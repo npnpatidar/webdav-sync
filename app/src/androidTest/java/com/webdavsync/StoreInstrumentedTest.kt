@@ -14,11 +14,13 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.WebDavAuth
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,30 +28,91 @@ import java.util.UUID
 
 /**
  * Instrumented tests for [Store] persistence against a real Android DataStore
- * and AndroidKeyStore. Requires a device/emulator. Each test uses unique ids
- * and restores the prior collections in [tearDown] because Store wraps a
- * process-wide DataStore singleton.
+ * and AndroidKeyStore. Requires a device/emulator.
+ *
+ * Store always opens the process-wide production `webdav_sync` DataStore (no
+ * injection seam yet), so these tests only run when that store is completely
+ * empty/default (clean install or dedicated CI device). On a device with any
+ * existing profiles, rules, records, logs, settings, reset warning or corrupt
+ * backup the tests are skipped instead of risking user data. Each test uses
+ * unique ids and restores the captured empty state in [tearDown] even when a
+ * test fails.
  */
 @RunWith(AndroidJUnit4::class)
 class StoreInstrumentedTest {
 
     private lateinit var store: Store
-    private lateinit var original: AppState
+    private var original: AppState? = null
+    private var active = false
 
     @Before
     fun setUp() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        store = Store(context)
-        original = store.load()
+        val candidate = Store(context)
+        // Read through stateFlow (not load()) so inspecting existing data does
+        // not persist legacy URL migrations on a device with real user data.
+        val state = candidate.stateFlow.first()
+        val hasData = containsUserData(candidate, state)
+        Assume.assumeTrue(
+            "Skipping StoreInstrumentedTest: existing app data must not be touched",
+            !hasData,
+        )
+        store = candidate
+        original = state
+        active = true
+    }
+
+    private suspend fun containsUserData(store: Store, state: AppState): Boolean {
+        if (
+            state.profiles.isNotEmpty() ||
+            state.rules.isNotEmpty() ||
+            state.syncedFiles.isNotEmpty() ||
+            state.logs.isNotEmpty() ||
+            state.settings != AppSettings() ||
+            state.lastSeenLogId != null ||
+            state.corruptKeys.isNotEmpty() ||
+            state.storeReset
+        ) {
+            return true
+        }
+        return CORRUPT_BACKUP_NAMES.any { store.corruptBackup(it) != null }
     }
 
     @After
     fun tearDown() = runBlocking {
-        store.saveProfiles(original.profiles)
-        store.saveRules(original.rules)
-        store.saveSettings(original.settings)
-        store.saveSyncedFiles(original.syncedFiles)
-        store.saveLogs(original.logs)
+        val snapshot = original
+        if (!active || snapshot == null) return@runBlocking
+        var firstFailure: Throwable? = null
+        suspend fun restore(step: suspend () -> Unit) {
+            try {
+                step()
+            } catch (t: Throwable) {
+                if (firstFailure == null) firstFailure = t
+            }
+        }
+        try {
+            // Attempt every collection even if one write fails, then surface
+            // the first error so partial cleanup is visible to the test runner.
+            restore { store.saveProfiles(snapshot.profiles) }
+            restore { store.saveRules(snapshot.rules) }
+            restore { store.saveSettings(snapshot.settings) }
+            restore { store.saveSyncedFiles(snapshot.syncedFiles) }
+            restore { store.saveLogs(snapshot.logs) }
+        } finally {
+            active = false
+            original = null
+        }
+        firstFailure?.let { throw it }
+    }
+
+    private companion object {
+        val CORRUPT_BACKUP_NAMES = listOf(
+            "servers",
+            "folder rules",
+            "settings",
+            "sync records",
+            "logs",
+        )
     }
 
     private fun profile(
