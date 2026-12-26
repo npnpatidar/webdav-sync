@@ -4,6 +4,19 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **Opt-in edit propagation** per folder (`propagateEdits`): records capture
+  local size/mtime and remote size/mtime baselines; a one-sided edit replaces
+  the unchanged other side (delete-then-transfer, keeping create-only PUT),
+  while two-sided edits stay conflicts.
+- **Opt-in deletion/rename propagation** per folder (`propagateDeletions`):
+  when one side deletes a file, the other side's unchanged copy is deleted;
+  an edited copy wins over a deletion. Renames appear as delete + new file.
+- Folder cards and wizard/review show Edit propagation / Deletion propagation
+  chips and switches; 220 tests (3 new end-to-end propagation tests).
+
 ## [0.3.1] - 2026-12-26
 
 ### Added
@@ -191,6 +204,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.4.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.4.0
 [0.3.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.1
 [0.3.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.2.0

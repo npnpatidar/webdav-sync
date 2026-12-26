@@ -5,7 +5,7 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.3.1 (versionCode 5) — see [CHANGELOG.md](CHANGELOG.md).
+**Current version:** 0.4.0 (versionCode 6) — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -107,8 +107,10 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
-- Missing-files sync, not edit propagation: a file on both sides is left
-  alone even if edited (same-size edits are undetectable). Conflicts are
+- By default sync is missing-files only. Opt-in **Propagate edits** applies
+  one-sided edits when the other side is unchanged since the last sync
+  (two-sided edits stay conflicts); opt-in **Propagate deletions & renames**
+  deletes unchanged copies on the other side, while edits win over deletions. Conflicts are
   listed in Logs with local/remote sizes for manual review; there is no
   automatic overwrite action.
 - Renames/deletions are not propagated: a vanished side may be re-created

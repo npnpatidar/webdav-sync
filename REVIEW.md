@@ -615,7 +615,7 @@ state, searchable server picker, folder-card long-press actions, and the
 remote-folder picker. No Nextcloud-specific protocols (no OAuth, no
 provider chunked-upload endpoints); Nextcloud help text remains guidance.
 
-Still open: edit propagation (missing-files sync only), resumable
+Still open (v0.4.0 adds opt-in edit and deletion/rename propagation): resumable
 Range/partial transfers, automatic conflict overwrite (explicit review
 resolution is implemented in v0.3.1),
 encrypted folder names / padding to hide approximate size, on-device

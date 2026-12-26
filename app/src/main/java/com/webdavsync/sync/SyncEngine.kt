@@ -329,9 +329,10 @@ class SyncEngine(private val deps: EngineDeps) {
 
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
         val tombstones = recordSynced.filter { it.tombstone }.associate { it.relativePath to it.remoteSize }
+        val remoteModifiedByPath = remotes.associate { it.relativePath to it.lastModifiedMs }
         val plan = Planner.plan(
             mode = rule.mode,
-            locals = locals.map { LocalEntry(it.relativePath, it.size) },
+            locals = locals.map { LocalEntry(it.relativePath, it.size, it.lastModified) },
             remotes = remotes,
             includeExtensions = rule.includeExtensions,
             excludeExtensions = rule.excludeExtensions,
@@ -342,11 +343,15 @@ class SyncEngine(private val deps: EngineDeps) {
             } else {
                 emptyMap()
             },
+            syncedRecords = recordSynced.filter { !it.tombstone }.associateBy { it.relativePath },
+            propagateEdits = rule.propagateEdits,
+            propagateDeletions = rule.propagateDeletions,
         )
 
         val localByPath = locals.associateBy { it.relativePath }
         val protectedPaths = mutableSetOf<String>()
         protectedPaths += plan.conflicts
+        val removedRelativePaths = mutableSetOf<String>()
         val newRecords = mutableListOf<SyncedFileRecord>()
         val dirCache = mutableMapOf<String, FsNode>()
         var uploaded = 0
@@ -399,6 +404,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     localModified = result.localModified,
                     remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
                     tombstone = false,
+                    remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                 )
                 downloaded++
             } catch (e: CancellationException) {
@@ -414,9 +420,76 @@ class SyncEngine(private val deps: EngineDeps) {
             // Persist completed transfers on cancellation so bookkeeping is
             // not lost and delete-after-sync timers stay accurate.
             withContext(kotlinx.coroutines.NonCancellable) {
-                mergeRuleRecords(rule, profile, newRecords, emptySet(), emptySet(), emptySet())
+                mergeRuleRecords(rule, profile, newRecords, emptySet(), emptySet(), emptySet(), removedRelativePaths = removedRelativePaths)
             }
             throw e
+        }
+
+        for (relativePath in plan.replaceUploads) {
+            try {
+                val rel = listing.remotePaths[relativePath] ?: relativePath
+                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                if (!client.deleteRemote(full)) throw IOException("could not replace remote copy (delete failed)")
+                val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
+                val outcome = uploadFile(client, rule, local, passphrase, fileNameKey, ensuredDirs)
+                newRecords += SyncedFileRecord(
+                    localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
+                    localSize = outcome.localSize, localModified = outcome.localModified,
+                    remoteSize = outcome.remoteSize, tombstone = false,
+                )
+                uploaded++
+                messages += "${rule.name}: edit propagated to server $relativePath"
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                errors++; protectedPaths += relativePath
+                messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
+            }
+        }
+        for (relativePath in plan.replaceDownloads) {
+            try {
+                val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
+                if (!deps.fs.delete(local.node)) throw IOException("could not replace local copy (delete failed)")
+                val result = downloadFile(
+                    client, rule, root, relativePath, passphrase,
+                    fileNameKey = fileNameKey,
+                    expectedRemoteSize = remoteByPath[relativePath],
+                    remoteRelativePath = listing.remotePaths[relativePath],
+                    dirCache = dirCache,
+                )
+                newRecords += SyncedFileRecord(
+                    localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
+                    localSize = result.localSize, localModified = result.localModified,
+                    remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
+                )
+                downloaded++
+                messages += "${rule.name}: remote edit propagated to phone $relativePath"
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                errors++; protectedPaths += relativePath
+                messages += "${rule.name}: propagate download $relativePath failed: ${e.message}"
+            }
+        }
+        for (relativePath in plan.deleteRemotes) {
+            try {
+                val rel = listing.remotePaths[relativePath] ?: relativePath
+                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                if (!client.deleteRemote(full)) throw IOException("delete failed")
+                removedRelativePaths += relativePath
+                messages += "${rule.name}: local deletion propagated to server $relativePath"
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                errors++; messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
+            }
+        }
+        for (relativePath in plan.deleteLocals) {
+            try {
+                val local = localByPath[relativePath] ?: continue
+                if (!deps.fs.delete(local.node)) throw IOException("delete failed")
+                removedRelativePaths += relativePath
+                messages += "${rule.name}: remote deletion propagated to phone $relativePath"
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                errors++; messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
+            }
         }
 
         for (relativePath in plan.conflicts) {
@@ -436,7 +509,11 @@ class SyncEngine(private val deps: EngineDeps) {
         // rule + account identity inside the same DataStore edit (no zombie
         // records if the rule/profile changed between check and write).
         withContext(kotlinx.coroutines.NonCancellable) {
-            mergeRuleRecords(rule, profile, newRecords, pruneKeys, expiry.removedKeys, expiry.tombstoneKeys)
+            mergeRuleRecords(
+                rule, profile, newRecords, pruneKeys,
+                expiry.removedKeys, expiry.tombstoneKeys,
+                remoteModifiedByPath, removedRelativePaths,
+            )
         }
 
         val summary = RunSummary(
@@ -614,7 +691,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     if (files.size >= MAX_REMOTE_FILES) {
                         throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
                     }
-                    files += RemoteEntry(relativePath, entry.size)
+                    files += RemoteEntry(relativePath, entry.size, entry.lastModifiedEpochMs ?: 0L)
                     remotePaths[relativePath] = WebDavPaths.joinRelativePath(relativeDir, rawName)
                 }
             }
@@ -949,6 +1026,8 @@ class SyncEngine(private val deps: EngineDeps) {
         pruneKeys: Set<String>,
         removedKeys: Set<String>,
         tombstoneKeys: Set<String>,
+        remoteBaselines: Map<String, Long> = emptyMap(),
+        removedRelativePaths: Set<String> = emptySet(),
     ): Boolean = deps.store.updateSyncedIfRule(
         ruleId = rule.id,
         ruleMatches = { fresh, profiles ->
@@ -961,8 +1040,15 @@ class SyncEngine(private val deps: EngineDeps) {
         val merged = current
             .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
             .filter { recordKey(it) !in pruneKeys && recordKey(it) !in removedKeys }
+            .filterNot { it.ruleId == rule.id && it.relativePath in removedRelativePaths }
             .map { rec ->
-                if (recordKey(rec) in tombstoneKeys) rec.copy(tombstone = true) else rec
+                var copy = rec
+                if (recordKey(copy) in tombstoneKeys) copy = copy.copy(tombstone = true)
+                val baseline = remoteBaselines[copy.relativePath]
+                if (copy.ruleId == rule.id && !copy.tombstone && baseline != null && baseline > 0L) {
+                    copy = copy.copy(remoteModified = baseline)
+                }
+                copy
             }
             .toMutableList()
         for (rec in newRecords) {

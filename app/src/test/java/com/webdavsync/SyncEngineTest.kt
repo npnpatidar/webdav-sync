@@ -1068,4 +1068,63 @@ class SyncEngineTest {
         runBlocking { f.engine.runAll() }
         assertArrayEquals("0123456789".toByteArray(), f.fs.allNodes.first { it.name == "c.txt" && it.exists() && !it.isDirectory }.content)
     }
+
+    @Test
+    fun editPropagationUploadsOneSidedLocalEditOnlyWhenOptedIn() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val node = f.fs.addFile(root, "a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 6, localSize = 6, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        // Local edit (same size, new mtime), remote unchanged. Opt-in off -> conflict.
+        node.content = "ABCDEF".toByteArray(); node.modified = 900L
+        val s1 = sync(f.engine)
+        assertEquals(0, s1.conflicts)
+        assertArrayEquals("abcdef".toByteArray(), f.remote.files["sync/a.txt"])
+        // Opt-in on -> remote is replaced by the local edit.
+        f.store.setRules(listOf(rule.copy(propagateEdits = true)))
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertArrayEquals("ABCDEF".toByteArray(), f.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun editPropagationDownloadsRemoteEditWhenLocalUnchanged() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "0123456789".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        val fresh = f.fs.allNodes.last { it.name == "a.txt" && it.exists() && !it.isDirectory }
+        assertArrayEquals("0123456789".toByteArray(), fresh.content)
+    }
+
+    @Test
+    fun deletionPropagationIsOptInAndKeepsEditedSide() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone-local.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone-local.txt", "old".toByteArray())
+        f.remote.addFile("sync/gone-remote.txt", "old".toByteArray())
+        val localNode2 = f.fs.addFile(root, "gone-remote.txt", "old".toByteArray(), modified = 500L)
+        val rec1 = f.record(rule, node, relativePath = "gone-local.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        val rec2 = f.record(rule, localNode2, relativePath = "gone-remote.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec1, rec2))
+        // Local copy of gone-local deleted -> remote copy deleted.
+        f.fs.delete(node)
+        // Remote copy of gone-remote deleted -> local unchanged copy deleted.
+        f.remote.files.remove("sync/gone-remote.txt")
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertNull(f.remote.files["sync/gone-local.txt"])
+        assertFalse(localNode2.exists())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
 }

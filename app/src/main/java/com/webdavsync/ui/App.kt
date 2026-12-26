@@ -1483,6 +1483,20 @@ private fun FolderCard(
                         )
                     }
                 }
+                if (rule.propagateEdits) {
+                    StatusChip(
+                        text = "Edit propagation",
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
+                if (rule.propagateDeletions) {
+                    StatusChip(
+                        text = "Deletion propagation",
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 if (!rule.enabled) {
                     StatusChip(
                         text = "Disabled",
@@ -2702,6 +2716,8 @@ private fun FolderForm(
     var excludeText by rememberSaveable { mutableStateOf(existing?.excludeExtensions?.joinToString(",") ?: "") }
     var recursive by rememberSaveable { mutableStateOf(existing?.recursive ?: true) }
     var includeHidden by rememberSaveable { mutableStateOf(existing?.includeHidden ?: false) }
+    var propagateEdits by rememberSaveable { mutableStateOf(existing?.propagateEdits ?: false) }
+    var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
     var encryptFilenames by rememberSaveable { mutableStateOf(existing?.encryptFilenames ?: false) }
@@ -2891,6 +2907,8 @@ private fun FolderForm(
         val excV = parsedExclude
         val recV = recursive
         val hiddenV = includeHidden
+        val propagateEditsV = propagateEdits
+        val propagateDeletionsV = propagateDeletions
         val daysV = deleteDays
         val encV = encryption
         val encryptNamesV = encryptFilenames && encV
@@ -2947,6 +2965,8 @@ private fun FolderForm(
             excludeExtensions = excV,
             recursive = recV,
             includeHidden = hiddenV,
+            propagateEdits = propagateEditsV,
+            propagateDeletions = propagateDeletionsV,
             deleteAfterDays = daysV,
             encryptionEnabled = encV,
             encryptFilenames = encryptNamesV,
@@ -3069,6 +3089,8 @@ private fun FolderForm(
         append(" · ")
         append(if (recursive) "includes subfolders" else "top-level files only")
         if (includeHidden) append(" · hidden files included")
+        if (propagateEdits) append(" · edit propagation on")
+        if (propagateDeletions) append(" · deletion propagation on")
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
         if (encryption) {
@@ -3360,6 +3382,20 @@ private fun FolderForm(
                 checked = includeHidden,
                 enabled = !busy && !saving,
                 onCheckedChange = { includeHidden = it },
+            )
+            SwitchRow(
+                title = "Propagate edits (opt-in)",
+                subtitle = "Apply a one-sided edit when the other side is unchanged since the last sync; two-sided edits stay conflicts",
+                checked = propagateEdits,
+                enabled = !busy && !saving,
+                onCheckedChange = { propagateEdits = it },
+            )
+            SwitchRow(
+                title = "Propagate deletions & renames (opt-in)",
+                subtitle = "When one side is deleted, delete the other side's unchanged copy; edits on the other side win",
+                checked = propagateDeletions,
+                enabled = !busy && !saving,
+                onCheckedChange = { propagateDeletions = it },
             )
             SwitchRow(
                 title = "Rule enabled",

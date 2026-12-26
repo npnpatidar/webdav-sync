@@ -46,6 +46,10 @@ data class FolderRule(
     val encryptionEnabled: Boolean = false,
     /** Encrypt base file names on the server (content encryption must be on too). */
     val encryptFilenames: Boolean = false,
+    /** Opt-in: propagate one-sided edits when the other side is unchanged since last sync. */
+    val propagateEdits: Boolean = false,
+    /** Opt-in: propagate deletions/renames of unchanged files. */
+    val propagateDeletions: Boolean = false,
     /** Sync dot-prefixed files/folders instead of skipping them. */
     val includeHidden: Boolean = false,
     /** When true, use the per-folder schedule/connection/notification fields below. */
@@ -106,6 +110,8 @@ data class SyncedFileRecord(
      * size has since changed.
      */
     val tombstone: Boolean = false,
+    /** Remote last-modified baseline captured at sync time (0 = unknown). */
+    val remoteModified: Long = 0L,
 )
 
 /** Log outcome values (kept as strings for forward-compatible serialization). */

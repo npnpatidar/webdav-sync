@@ -382,6 +382,8 @@ class EngineFixture(
         deleteAfterDays: Int = 0,
         encryption: Boolean = false,
         encryptFilenames: Boolean = false,
+        propagateEdits: Boolean = false,
+        propagateDeletions: Boolean = false,
         includeHidden: Boolean = false,
         passphrase: String = "",
         enabled: Boolean = true,
@@ -394,6 +396,7 @@ class EngineFixture(
         includeExtensions = include, excludeExtensions = exclude, recursive = recursive,
         deleteAfterDays = deleteAfterDays, encryptionEnabled = encryption,
         encryptFilenames = encryptFilenames, includeHidden = includeHidden,
+        propagateEdits = propagateEdits, propagateDeletions = propagateDeletions,
         encryptedPassphrase = passphrase, enabled = enabled,
     )
 

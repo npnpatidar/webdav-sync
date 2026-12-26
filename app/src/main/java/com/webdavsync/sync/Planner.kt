@@ -1,17 +1,26 @@
 package com.webdavsync.sync
 
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncedFileRecord
 
 /** size < 0 means "unknown" (SAF -1 or a server omitting getcontentlength). */
-data class LocalEntry(val relativePath: String, val size: Long)
+data class LocalEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L)
 
-data class RemoteEntry(val relativePath: String, val size: Long)
+data class RemoteEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L)
 
 data class SyncPlan(
     val uploads: List<String> = emptyList(),
     val downloads: List<String> = emptyList(),
     /** Relative paths present on both sides with differing known sizes. */
     val conflicts: List<String> = emptyList(),
+    /** Opt-in edit propagation: replacing an unchanged remote copy (delete then upload). */
+    val replaceUploads: List<String> = emptyList(),
+    /** Opt-in edit propagation: replacing an unchanged local copy (delete then download). */
+    val replaceDownloads: List<String> = emptyList(),
+    /** Opt-in deletion propagation: remote file gone, delete unchanged local copy. */
+    val deleteLocals: List<String> = emptyList(),
+    /** Opt-in deletion propagation: local file gone, delete unchanged remote copy. */
+    val deleteRemotes: List<String> = emptyList(),
 )
 
 /**
@@ -47,6 +56,10 @@ object Planner {
          * a conflict (edited since upload).
          */
         expectedRemoteSizes: Map<String, List<Long>> = emptyMap(),
+        /** Last synced records (non-tombstone) by logical relative path. */
+        syncedRecords: Map<String, SyncedFileRecord> = emptyMap(),
+        propagateEdits: Boolean = false,
+        propagateDeletions: Boolean = false,
     ): SyncPlan {
         fun visible(path: String): Boolean =
             ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
@@ -57,41 +70,88 @@ object Planner {
             .associateBy { it.relativePath }
 
         val conflicts = mutableListOf<String>()
+        val replaceUploads = mutableListOf<String>()
+        val replaceDownloads = mutableListOf<String>()
         for ((path, local) in localMap) {
             val remote = remoteMap[path] ?: continue
+            val record = syncedRecords[path]
+            if (propagateEdits && record != null && !record.tombstone) {
+                val localChanged = !SyncConstraints.isUnchanged(
+                    record.localSize, local.size, record.localModified, local.lastModifiedMs,
+                )
+                val remoteChanged = remote.size != record.remoteSize ||
+                    (record.remoteModified > 0 && remote.lastModifiedMs > 0 &&
+                        record.remoteModified != remote.lastModifiedMs)
+                when {
+                    localChanged && !remoteChanged -> {
+                        if (mode == SyncMode.DOWNLOAD_ONLY) conflicts += path else replaceUploads += path
+                    }
+                    !localChanged && remoteChanged -> {
+                        if (mode == SyncMode.UPLOAD_ONLY) conflicts += path else replaceDownloads += path
+                    }
+                    localChanged && remoteChanged -> conflicts += path
+                    else -> Unit // in sync
+                }
+                continue
+            }
             val expected = expectedRemoteSizes[path]
             val isConflict = when {
                 encrypted && expected != null -> remote.size >= 0 && remote.size !in expected
-                encrypted -> false // encrypted without expectation: presence = in sync
-                local.size < 0 || remote.size < 0 -> false // unknown: presence = in sync
+                encrypted -> false
+                local.size < 0 || remote.size < 0 -> false
                 else -> local.size != remote.size
             }
             if (isConflict) conflicts += path
         }
         val conflictSet = conflicts.toSet()
 
-        val uploads = if (mode == SyncMode.DOWNLOAD_ONLY) emptyList() else
-            localMap.keys.filter { it !in remoteMap && it !in conflictSet }.sorted()
-
-        val downloads = if (mode == SyncMode.UPLOAD_ONLY) emptyList() else
-            remoteMap.keys.filter { path ->
-                if (path in localMap || path in conflictSet) return@filter false
-                // Expired tombstone: don't re-download the just-deleted copy
-                // while the remote file is unchanged (or its size is unknown).
-                // A known size that differs means another device wrote a new
-                // version: download it.
-                val tombstoneSize = tombstones[path]
-                val remoteSize = remoteMap[path]?.size ?: -1L
-                if (tombstoneSize != null && (remoteSize < 0 || tombstoneSize == remoteSize)) {
-                    return@filter false
+        val deleteLocals = mutableListOf<String>()
+        val uploads = mutableListOf<String>()
+        if (mode != SyncMode.DOWNLOAD_ONLY) {
+            for ((path, local) in localMap) {
+                if (path in remoteMap || path in conflictSet) continue
+                val record = syncedRecords[path]
+                if (propagateDeletions && record != null && !record.tombstone &&
+                    record.localSize >= 0 && record.localModified > 0 && local.lastModifiedMs > 0 &&
+                    local.size == record.localSize && local.lastModifiedMs == record.localModified
+                ) {
+                    deleteLocals += path
+                } else {
+                    uploads += path
                 }
-                true
-            }.sorted()
+            }
+        }
+
+        val deleteRemotes = mutableListOf<String>()
+        val downloads = mutableListOf<String>()
+        if (mode != SyncMode.UPLOAD_ONLY) {
+            for ((path, remote) in remoteMap) {
+                if (path in localMap || path in conflictSet) continue
+                val record = syncedRecords[path]
+                if (propagateDeletions && record != null && !record.tombstone &&
+                    remote.size == record.remoteSize &&
+                    (record.remoteModified <= 0 || remote.lastModifiedMs <= 0 ||
+                        record.remoteModified == remote.lastModifiedMs)
+                ) {
+                    deleteRemotes += path
+                    continue
+                }
+                val tombstoneSize = tombstones[path]
+                if (tombstoneSize != null && (remote.size < 0 || tombstoneSize == remote.size)) {
+                    continue
+                }
+                downloads += path
+            }
+        }
 
         return SyncPlan(
-            uploads = uploads,
-            downloads = downloads,
+            uploads = uploads.sorted(),
+            downloads = downloads.sorted(),
             conflicts = conflicts.sorted(),
+            replaceUploads = replaceUploads.sorted(),
+            replaceDownloads = replaceDownloads.sorted(),
+            deleteLocals = deleteLocals.sorted(),
+            deleteRemotes = deleteRemotes.sorted(),
         )
     }
 }
