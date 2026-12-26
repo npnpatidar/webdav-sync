@@ -371,6 +371,31 @@ class WebDavClient(
      * the Base URL are handled. Used to recognise (and skip) the collection
      * itself in PROPFIND replies.
      */
+    override fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody {
+        val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
+        val builder = request(url, "GET", null).newBuilder()
+        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        val resp = client.newCall(builder.build()).execute()
+        if (resp.code == 412) {
+            resp.close()
+            throw IOException("GET $remoteRelativePath: remote file changed since listing (412)")
+        }
+        if (!resp.isSuccessful) {
+            val failure = httpFailure("GET", remoteRelativePath, resp.code, retryAfter(resp))
+            resp.close()
+            throw failure
+        }
+        val encoding = resp.header("Content-Encoding")
+        if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+            resp.close()
+            throw IOException("GET $remoteRelativePath: server forced Content-Encoding: $encoding — cannot save raw file")
+        }
+        return resp.body ?: run {
+            resp.close()
+            throw IOException("GET $remoteRelativePath: empty response body")
+        }
+    }
+
     override fun deleteRemote(remoteRelativePath: String): Boolean =
         runCatching { delete(remoteRelativePath); true }.getOrDefault(false)
 
@@ -593,6 +618,8 @@ interface RemoteApi {
     fun put(remoteRelativePath: String, body: RequestBody)
     fun head(remoteRelativePath: String): HeadResult
     fun openGet(remoteRelativePath: String): ResponseBody
+    /** GET with optional If-Match precondition; 412 throws (never replaces stale local data). */
+    fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody = openGet(remoteRelativePath)
     fun decodedServerPath(remoteRelativePath: String): String
     /** Explicit user-approved deletion of a remote file; returns true on success. */
     fun deleteRemote(remoteRelativePath: String): Boolean = false

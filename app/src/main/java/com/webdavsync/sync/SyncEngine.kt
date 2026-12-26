@@ -456,13 +456,14 @@ class SyncEngine(private val deps: EngineDeps) {
         for (relativePath in plan.replaceDownloads) {
             try {
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
-                if (!deps.fs.delete(local.node)) throw IOException("could not replace local copy (delete failed)")
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
                     expectedRemoteSize = remoteByPath[relativePath],
                     remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    replaceExisting = true,
+                    ifMatchEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -536,14 +537,17 @@ class SyncEngine(private val deps: EngineDeps) {
                     remoteSize = outcome.remoteSize, tombstone = false,
                 )
                 uploaded++
-                // Restore remote canonical at the original path (local edited copy moved aside).
-                if (!deps.fs.delete(local.node)) throw IOException("Could not move local conflict copy aside")
+                // Restore remote canonical at the original path, keeping the phone
+                // edit in the conflict copy and backing up the old local file
+                // until the replacement is verified.
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
                     expectedRemoteSize = remoteByPath[relativePath],
                     remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    replaceExisting = true,
+                    ifMatchEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -949,6 +953,8 @@ class SyncEngine(private val deps: EngineDeps) {
         expectedRemoteSize: Long?,
         remoteRelativePath: String?,
         dirCache: MutableMap<String, FsNode>,
+        replaceExisting: Boolean = false,
+        ifMatchEtag: String? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -973,7 +979,11 @@ class SyncEngine(private val deps: EngineDeps) {
             ?: throw IOException("Cannot create temp file for $baseName")
         val ownTempName = temp.name ?: tempName
         try {
-            val body = client.openGet(remotePath)
+            val body = if (ifMatchEtag != null) {
+                client.openGetChecked(remotePath, ifMatchEtag)
+            } else {
+                client.openGet(remotePath)
+            }
             try {
                 val output: OutputStream = deps.fs.openOutput(temp, "wt")
                     ?: throw IOException("Cannot write temp file for $baseName")
@@ -1010,11 +1020,35 @@ class SyncEngine(private val deps: EngineDeps) {
             val localSize = temp.size
             val localModified = temp.lastModified
 
-            // Race guard: the planner only downloads absent files, so a file
-            // with the real name appearing now is somebody else's new data.
-            // Never delete/overwrite it — abort; temp is removed below.
-            if (deps.fs.children(parent).any { it.isFile && it.name == baseName }) {
-                throw IOException("target appeared during download, kept existing: $baseName")
+            // Race guard: the planner only downloads absent files (unless an
+            // explicit, conditional replace was requested). Never overwrite an
+            // unexpected existing file; for replace, back it up first and restore
+            // it if promoting the verified temp file fails.
+            val existing = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
+            if (existing != null) {
+                if (!replaceExisting) {
+                    throw IOException("target appeared during download, kept existing: $baseName")
+                }
+                val backupName = ".wds-old-" + randomHex(8)
+                if (!deps.fs.rename(existing, backupName)) {
+                    throw IOException("could not back up existing $baseName before replacing; kept previous file")
+                }
+                val backup = deps.fs.children(parent).firstOrNull { it.name == backupName }
+                val promoted = deps.fs.rename(temp, baseName) &&
+                    deps.fs.children(parent).any { it.isFile && it.name == baseName }
+                if (!promoted) {
+                    backup?.let { deps.fs.rename(it, baseName) }
+                    throw IOException("could not replace existing $baseName; previous file restored")
+                }
+                backup?.let { runCatching { deps.fs.delete(it) } }
+                val replaced = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
+                    ?: throw IOException("download of $baseName could not be verified after replace")
+                return DownloadedFile(
+                    uri = replaced.uri,
+                    localSize = localSize,
+                    localModified = replaced.lastModified,
+                    remoteSize = expectedRemoteSize ?: localSize,
+                )
             }
             val renamed = deps.fs.rename(temp, baseName)
             if (renamed) {

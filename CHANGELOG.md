@@ -10,6 +10,9 @@ and versions use [Semantic Versioning](https://semver.org/).
 - ETag baselines (`DAV:getetag`) and conditional WebDAV replace (`PUT If-Match`,
   412 stops without overwriting) and conditional delete propagation
   (`DELETE If-Match`).
+- Conditional downloads for replacement (`GET If-Match`): replacing an unchanged local copy
+  or restoring a conflict's server copy is backed up and promoted safely; 412 keeps
+  the existing local file untouched.
 - Opt-in Keep-both conflict copies: on a two-sided conflict the phone version
   is saved as a synced `<name>.conflict-phone-<UTC timestamp>.<ext>` copy and
   the server version is restored at the original name. 225 tests.

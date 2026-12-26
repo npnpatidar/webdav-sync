@@ -648,4 +648,16 @@ class WebDavClientTest {
         assertFalse(client.deleteRemoteConditional("a.txt", "\"e2\""))
         assertEquals("\"e2\"", server.takeRequest().getHeader("If-Match"))
     }
+
+    @Test
+    fun conditionalGetSendsIfMatchAndFailsOn412() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(200).setBody("fresh"))
+        client.openGetChecked("a.txt", "\"e1\"").use { assertEquals("fresh", it.string()) }
+        assertEquals("\"e1\"", server.takeRequest().getHeader("If-Match"))
+        server.enqueue(MockResponse().setResponseCode(412))
+        val e = assertThrowsIo { client.openGetChecked("a.txt", "\"old\"") }
+        assertTrue(e.message!!.contains("412"))
+        assertEquals("\"old\"", server.takeRequest().getHeader("If-Match"))
+    }
 }
