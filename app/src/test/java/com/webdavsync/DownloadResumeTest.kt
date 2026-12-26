@@ -909,7 +909,8 @@ class DownloadResumeTest {
         assertEquals(2, f.remote.rangeGetCalls.size)
         assertEquals(listOf(0L, 0L), f.remote.rangeGetCalls.map { it.offset })
         assertNull(f.remote.rangeGetCalls[1].ifRangeEtag)
-        assertEquals("existing If-Match precondition kept on fresh offset-0 replace request", "W/\"e1\"", f.remote.rangeGetCalls[1].ifMatchEtag)
+        assertNull("weak If-Match is never sent on fresh or replace requests", f.remote.rangeGetCalls[0].ifMatchEtag)
+        assertNull("existing weak precondition must not be sent on replace request", f.remote.rangeGetCalls[1].ifMatchEtag)
         val current = f.fs.children(root).single { it.name == "a.txt" }
         assertArrayEquals(newContent, (current as FakeLocalFs.Node).content)
         val trashed = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
@@ -1195,7 +1196,7 @@ class DownloadResumeTest {
     }
 
     @Test
-    fun unknownTempSizeFailsSafelyWithoutPromotingFile() {
+    fun unknownTempSizeDownloadSucceedsUsingCountedBytes() {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
@@ -1203,12 +1204,14 @@ class DownloadResumeTest {
         f.remote.addFile("sync/a.txt", "hello".toByteArray())
         f.fs.reportUnknownSizeForTemps = true
         val s = sync(f.engine)
-        assertEquals(0, s.downloaded)
-        assertEquals(1, s.errors)
-        assertTrue("target must not be promoted when temp size is unknown", f.fs.children(root).isEmpty())
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        val local = f.fs.children(root).single { it.isFile && it.name == "a.txt" }
+        assertArrayEquals("hello".toByteArray(), (local as FakeLocalFs.Node).content)
         assertTrue(noExistingTemps(f))
-        assertTrue(f.store.state.syncedFiles.isEmpty())
-        assertTrue(f.store.state.logs.single().message.contains("Cannot write temp file"))
+        val rec = f.store.state.syncedFiles.single()
+        assertEquals(5L, rec.localSize)
+        assertEquals(5L, rec.remoteSize)
     }
 
     @Test

@@ -573,11 +573,81 @@ class EncryptedFoldersAndPaddingTest {
         assertEquals(0, s.uploaded)
         val log = f.store.state.logs.single()
         assertTrue("error must mention the too-long folder name: ${log.message}", log.message.contains("too long"))
-        assertTrue(f.remote.ensuredCalls.isEmpty())
-        assertTrue(f.remote.listCalls.isEmpty())
+        assertFalse("error/log must not leak the plaintext folder name", log.message.contains(longName))
+        assertEquals("only read-only listing/root ensure before failing", listOf("vault"), f.remote.listCalls)
+        assertEquals("root ensure only; the too-long folder is never MKCOL'd", listOf("vault"), f.remote.ensuredCalls)
         assertTrue(f.remote.files.isEmpty())
         assertTrue(f.store.state.syncedFiles.isEmpty())
         assertTrue(f.remote.files.keys.none { it.contains(longName) })
+        assertTrue(f.remote.ensuredCalls.none { it.contains(longName) || it.contains("wdsd1-") })
+    }
+
+    @Test
+    fun downloadOnlyIgnoresUnrelatedLongLocalFolder() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFolderNames = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        val longName = "d".repeat(200)
+        val longDir = f.fs.addDir(root, longName)
+        f.fs.addFile(longDir, "visible.txt", "local-only".toByteArray(), modified = 500L)
+        f.remote.addFile("vault/note.txt.enc", encryptBytes("remote".toByteArray(), pass, "WDS3"))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        assertArrayEquals(
+            "remote".toByteArray(),
+            f.fs.allNodes.single { it.name == "note.txt" && it.isFile && it.exists() }.content,
+        )
+    }
+
+    @Test
+    fun twoWayExtensionExcludedLongFolderDoesNotFailRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "vault",
+            encryption = true, encryptFolderNames = true, include = listOf("jpg"),
+            passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        val longName = "e".repeat(200)
+        val longDir = f.fs.addDir(root, longName)
+        f.fs.addFile(longDir, "excluded.txt", "skip".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "photo.jpg", "image".toByteArray(), modified = 500L)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.uploaded)
+        assertTrue(f.remote.files.keys.single().startsWith("vault/"))
+        assertFalse(f.remote.files.keys.any { it.contains(longName) })
+        assertEquals(LogOutcome.SUCCESS, f.store.state.logs.single().outcome)
+    }
+
+    @Test
+    fun legacyLongPlaintextRemoteFolderIsReusedForNewUploads() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFolderNames = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        val longName = "f".repeat(200)
+        val longDir = f.fs.addDir(root, longName)
+        f.fs.addFile(longDir, "new.txt", "new content".toByteArray(), modified = 500L)
+        f.remote.addFile("vault/$longName/other.txt.enc", encryptBytes("other".toByteArray(), pass, "WDS3"))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.uploaded)
+        val uploadedKey = f.remote.files.keys.single { it.endsWith("new.txt.enc") }
+        assertEquals("vault/$longName/new.txt.enc", uploadedKey)
+        assertTrue(f.remote.files.keys.none { it.split('/').drop(1).any { seg -> seg.startsWith("wdsd1-") } })
     }
 
     @Test

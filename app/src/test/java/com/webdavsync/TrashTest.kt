@@ -483,7 +483,7 @@ class TrashTest {
         val newStamp = stamp(f.now - 1 * day)
         val oldFile = f.fs.addFile(root, ".wds-trash-$oldStamp-old.txt", "o".toByteArray(), modified = f.now - 40 * day)
         val newFile = f.fs.addFile(root, ".wds-trash-$newStamp-new.txt", "n".toByteArray(), modified = f.now - 1 * day)
-        val fallbackOld = f.fs.addFile(root, ".wds-trash-bad-old.txt", "x".toByteArray(), modified = f.now - 40 * day)
+        val notesFile = f.fs.addFile(root, ".wds-trash-bad-old.txt", "x".toByteArray(), modified = f.now - 40 * day)
         val fallbackNew = f.fs.addFile(root, ".wds-trash-bad-new.txt", "y".toByteArray(), modified = f.now - 1 * day)
         val nestedDir = f.fs.addDir(root, "sub")
         val nestedOld = f.fs.addFile(nestedDir, ".wds-trash-$oldStamp-nested.txt", "z".toByteArray(), modified = f.now - 40 * day)
@@ -492,7 +492,7 @@ class TrashTest {
         val s = sync(f.engine)
         assertEquals(0, s.errors)
         assertFalse(oldFile.exists())
-        assertFalse(fallbackOld.exists())
+        assertTrue("files without a valid engine stamp must never be swept", notesFile.exists())
         assertFalse(nestedOld.exists())
         assertTrue(newFile.exists())
         assertTrue(fallbackNew.exists())
@@ -509,7 +509,7 @@ class TrashTest {
     }
 
     @Test
-    fun remoteTrashRetentionSweepUsesStampThenLastModifiedFallback() {
+    fun remoteTrashRetentionSweepUsesStampOnly() {
         val f = EngineFixture()
         f.tree()
         f.now = fixedNow
@@ -528,7 +528,11 @@ class TrashTest {
         assertEquals(0, s.errors)
         assertNull(f.remote.files[oldPath])
         assertArrayEquals("new".toByteArray(), f.remote.files[newPath])
-        assertNull("legacy entry with old mtime uses mtime fallback", f.remote.files[legacyOldPath])
+        assertArrayEquals(
+            "entries without an engine stamp are never deleted",
+            "legacy old".toByteArray(),
+            f.remote.files[legacyOldPath],
+        )
         assertArrayEquals("no stamp and no mtime must be kept safely", "legacy unknown".toByteArray(), f.remote.files[legacyUnknownPath])
 
         // Disabled rules never sweep.

@@ -163,6 +163,90 @@ class PlannerTest {
     }
 
     @Test
+    fun uploadOnlyPropagateDeletionsOnlyPropagatesLocalDeletion() {
+        val rec = record(localSize = 10, localModified = 100, remoteSize = 10, remoteModified = 100, etag = "\"e1\"")
+        val localOnly = Planner.plan(
+            SyncMode.UPLOAD_ONLY,
+            locals = listOf(LocalEntry("a.txt", 10, 100)),
+            remotes = emptyList(),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(emptyList<String>(), localOnly.deleteLocals)
+        assertEquals(listOf("a.txt"), localOnly.uploads)
+
+        val remoteOnly = Planner.plan(
+            SyncMode.UPLOAD_ONLY,
+            locals = emptyList(),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(listOf("a.txt"), remoteOnly.deleteRemotes)
+        assertEquals(emptyList<String>(), remoteOnly.downloads)
+    }
+
+    @Test
+    fun downloadOnlyPropagateDeletionsOnlyPropagatesRemoteDeletion() {
+        val rec = record(localSize = 10, localModified = 100, remoteSize = 10, remoteModified = 100, etag = "\"e1\"")
+        val remoteOnly = Planner.plan(
+            SyncMode.DOWNLOAD_ONLY,
+            locals = emptyList(),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(emptyList<String>(), remoteOnly.deleteRemotes)
+        assertEquals(listOf("a.txt"), remoteOnly.downloads)
+
+        val localOnly = Planner.plan(
+            SyncMode.DOWNLOAD_ONLY,
+            locals = listOf(LocalEntry("a.txt", 10, 100)),
+            remotes = emptyList(),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(listOf("a.txt"), localOnly.deleteLocals)
+        assertEquals(emptyList<String>(), localOnly.uploads)
+    }
+
+    @Test
+    fun twoWayPropagateDeletionsStillWorksBothWays() {
+        val rec = record(localSize = 10, localModified = 100, remoteSize = 10, remoteModified = 100, etag = "\"e1\"")
+        val localOnly = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 100)),
+            remotes = emptyList(),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(listOf("a.txt"), localOnly.deleteLocals)
+        assertEquals(emptyList<String>(), localOnly.uploads)
+
+        val remoteOnly = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = emptyList(),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(listOf("a.txt"), remoteOnly.deleteRemotes)
+        assertEquals(emptyList<String>(), remoteOnly.downloads)
+    }
+
+    @Test
     fun uploadOnlyUploadsMissingAndSkipsExisting() {
         val plan = Planner.plan(
             SyncMode.UPLOAD_ONLY,

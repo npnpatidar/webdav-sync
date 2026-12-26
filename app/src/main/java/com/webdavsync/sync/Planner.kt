@@ -140,36 +140,34 @@ object Planner {
 
         val deleteLocals = mutableListOf<String>()
         val uploads = mutableListOf<String>()
-        if (mode != SyncMode.DOWNLOAD_ONLY) {
-            for ((path, local) in localMap) {
-                if (path in remoteMap || path in conflictSet) continue
-                val record = syncedRecords[path]
-                if (propagateDeletions && record != null && !record.tombstone &&
-                    record.localSize >= 0 && record.localModified > 0 && local.lastModifiedMs > 0 &&
-                    local.size == record.localSize && local.lastModifiedMs == record.localModified
-                ) {
-                    deleteLocals += path
-                } else {
-                    uploads += path
-                }
+        for ((path, local) in localMap) {
+            if (path in remoteMap || path in conflictSet) continue
+            val record = syncedRecords[path]
+            val localUnchanged = propagateDeletions && record != null && !record.tombstone &&
+                record.localSize >= 0 && record.localModified > 0 && local.lastModifiedMs > 0 &&
+                local.size == record.localSize && local.lastModifiedMs == record.localModified
+            if (localUnchanged && mode != SyncMode.UPLOAD_ONLY) {
+                deleteLocals += path
+            } else if (mode != SyncMode.DOWNLOAD_ONLY) {
+                uploads += path
             }
         }
 
         val deleteRemotes = mutableListOf<String>()
         val downloads = mutableListOf<String>()
-        if (mode != SyncMode.UPLOAD_ONLY) {
-            for ((path, remote) in remoteMap) {
-                if (path in localMap || path in conflictSet) continue
-                val record = syncedRecords[path]
-                if (propagateDeletions && record != null && !record.tombstone &&
-                    !etagChanged(record, remote) &&
-                    remote.size == record.remoteSize &&
-                    (record.remoteModified <= 0 || remote.lastModifiedMs <= 0 ||
-                        record.remoteModified == remote.lastModifiedMs)
-                ) {
-                    deleteRemotes += path
-                    continue
-                }
+        for ((path, remote) in remoteMap) {
+            if (path in localMap || path in conflictSet) continue
+            val record = syncedRecords[path]
+            val remoteUnchanged = propagateDeletions && record != null && !record.tombstone &&
+                !etagChanged(record, remote) &&
+                remote.size == record.remoteSize &&
+                (record.remoteModified <= 0 || remote.lastModifiedMs <= 0 ||
+                    record.remoteModified == remote.lastModifiedMs)
+            if (remoteUnchanged && mode != SyncMode.DOWNLOAD_ONLY) {
+                deleteRemotes += path
+                continue
+            }
+            if (mode != SyncMode.UPLOAD_ONLY) {
                 if (record == null) {
                     val tombstoneSize = tombstones[path]
                     if (tombstoneSize != null && (remote.size < 0 || tombstoneSize == remote.size)) {
