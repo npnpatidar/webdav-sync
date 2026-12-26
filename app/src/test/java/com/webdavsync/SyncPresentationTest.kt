@@ -177,4 +177,16 @@ class SyncPresentationTest {
         // A blank query matches everything.
         assertEquals(4, SyncPresentation.filterLogs(logs, SyncPresentation.LogFilter.ALL, "   ").size)
     }
+
+    @Test
+    fun formatBytesUsesReadableUnits() {
+        assertEquals("unknown", SyncPresentation.formatBytes(-1))
+        assertEquals("0 B", SyncPresentation.formatBytes(0))
+        assertEquals("1023 B", SyncPresentation.formatBytes(1023))
+        assertEquals("1.0 KiB", SyncPresentation.formatBytes(1024))
+        assertEquals("1.5 KiB", SyncPresentation.formatBytes(1536))
+        assertEquals("2.0 MiB", SyncPresentation.formatBytes(2L * 1024 * 1024))
+        assertEquals("1.5 GiB", SyncPresentation.formatBytes(3L * 1024 * 1024 * 1024 / 2))
+        assertEquals("120 KiB", SyncPresentation.formatBytes(120L * 1024))
+    }
 }

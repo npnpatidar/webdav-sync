@@ -4,6 +4,57 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **Per-folder sync conditions** (Folder form → Sync conditions): each folder
+  can use app-wide settings or override its own schedule (manual/1/4/6/12/24 h),
+  network mode (Wi-Fi/unmetered or any network), allowed Wi-Fi names,
+  roaming permission, charging-only, minimum battery % and notification
+  preferences (success / changes / error). Scheduled sync evaluates these per
+  rule; manual Sync now still bypasses them. Folder cards label Local Folder,
+  Remote Folder and Sync Conditions, including per-folder chips.
+- **Guided Add-folder wizard** (Folders → Direction → Sync conditions →
+  Review) with file-type presets, summary review, Back/Continue validation
+  and large-font-safe footer; editing keeps the full form.
+- **Hidden files option** per rule ("Include hidden files").
+- **Encrypted file names option** per rule ("Hide file names on server"):
+  base names become reversible AES-256-GCM tokens (`wds1-…​.enc`) using a key
+  derived from the passphrase; legacy `<name>.enc` files remain readable.
+- **Conflict review dialog** in Logs: lists each conflicted path with local
+  and remote sizes and guidance; no automatic overwrite.
+- **Digest authentication** (RFC 7617/7616 MD5/SHA-256, qop=auth) with a
+  Basic/Digest selector on the server form.
+- **Pinned self-signed certificates**: after a certificate test failure,
+  the user can inspect and pin the server's SHA-256 leaf fingerprint
+  (trust-on-first-use); "Forget pinned certificate" clears it.
+- **Transient request retries** for idempotent WebDAV calls and safe upload
+  recovery (HEAD probe) when a PUT response is lost ambiguously.
+- **Appearance setting** (System / Light / Dark) in Settings; storage &
+  sync-records summary; Home/Folders labels; reduced-motion support;
+  background WorkManager runs reflected in the UI busy state; searchable
+  server choice when >4 servers; folder-card long-press opens actions;
+  Compose previews; extracted design tokens/theme (`ui/theme/Theme.kt`,
+  `ui/Motion.kt`); Gradle version catalog (`gradle/libs.versions.toml`).
+- Remote-folder picker improvements from earlier in the cycle: generic WebDAV
+  folder browsing with breadcrumbs, search, retry/parent recovery, inline
+  new folder (MKCOL) and confirm current/root.
+
+### Changed
+- All new protocol/features stay generic WebDAV; Nextcloud-specific
+  protocols (OAuth, chunked upload endpoints) are **not** implemented.
+  Nextcloud help text remains as guidance only.
+- Test suite expanded to 215 tests (210 pure-JVM + 5 opt-in live).
+
+### Still not implemented
+- Edit propagation (missing-files sync only; same-size edits undetected;
+  no rename/delete propagation).
+- Resumable Range downloads / resumable partial uploads (plain PUT with
+  retries + response-loss recovery only); approximate plaintext size still
+  inferable from encrypted file size; folder names stay visible.
+- Automatic overwrite resolution for conflicts (explicit review + guidance
+  only); OAuth; on-device instrumented tests (no emulator/KVM on host).
+
 ## [0.2.0] - 2026-12-26
 
 Hardening release addressing all P0 findings and most P1 findings from the
@@ -130,6 +181,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.3.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.1.1
 [0.1.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.1.0

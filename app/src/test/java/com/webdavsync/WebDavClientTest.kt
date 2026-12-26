@@ -1,5 +1,6 @@
 package com.webdavsync
 
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.WebDavClient
 import okhttp3.MediaType.Companion.toMediaType
@@ -579,5 +580,49 @@ class WebDavClientTest {
         assertThrows(IllegalArgumentException::class.java) {
             WebDavClient("https://user:pass@dav.example.com/dav", "user", "pass")
         }
+    }
+
+    @Test
+    fun digestAuthNegotiatesChallengeAndComputesResponse() {
+        expectRequests(2)
+        val digestClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret", auth = WebDavAuth.DIGEST,
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(401)
+                .setHeader("WWW-Authenticate", "Digest realm=\"dav\", nonce=\"abc123\", qop=\"auth\", algorithm=MD5, opaque=\"op\""),
+        )
+        server.enqueue(selfOnly("/dav/"))
+        assertNull(digestClient.testConnectionDetailed())
+        val first = server.takeRequest()
+        assertNull("digest must wait for the 401 challenge", first.getHeader("Authorization"))
+        val second = server.takeRequest()
+        val auth = second.getHeader("Authorization")!!
+        assertTrue(auth.startsWith("Digest "))
+        assertTrue(auth.contains("username=\"alice\""))
+        assertTrue(auth.contains("realm=\"dav\""))
+        assertTrue(auth.contains("nonce=\"abc123\""))
+        assertTrue(auth.contains("uri=\"/dav/\""))
+        assertTrue(auth.contains("qop=auth"))
+        assertTrue(auth.contains("nc=00000001"))
+        assertTrue(auth.contains("opaque=\"op\""))
+        val cnonce = Regex("cnonce=\"([^\"]+)\"").find(auth)!!.groupValues[1]
+        fun md5(v: String) = java.security.MessageDigest.getInstance("MD5")
+            .digest(v.toByteArray()).joinToString("") { "%02x".format(it) }
+        val ha1 = md5("alice:dav:s3cret")
+        val ha2 = md5("PROPFIND:/dav/")
+        val expected = md5("$ha1:abc123:00000001:$cnonce:auth:$ha2")
+        assertTrue("response digest should match RFC 2617: $auth", auth.contains("response=\"$expected\""))
+    }
+
+    @Test
+    fun retryPolicyRetriesTransientHeadFailures() {
+        expectRequests(2)
+        val retryClient = WebDavClient(server.url("/dav/").toString(), "alice", "s3cret", retries = 2)
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "7"))
+        assertEquals(HeadResult.Size(7), retryClient.head("a.bin"))
+        assertEquals("HEAD", server.takeRequest().method)
+        assertEquals("HEAD", server.takeRequest().method)
     }
 }

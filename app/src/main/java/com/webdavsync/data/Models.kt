@@ -6,6 +6,10 @@ enum class SyncMode { UPLOAD_ONLY, DOWNLOAD_ONLY, TWO_WAY }
 
 enum class NetworkMode { WIFI_ONLY, ANY_NETWORK }
 
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+enum class WebDavAuth { BASIC, DIGEST }
+
 @Serializable
 data class ServerProfile(
     val id: String,
@@ -15,6 +19,10 @@ data class ServerProfile(
     val username: String,
     /** Android-Keystore AES-GCM ciphertext (Base64, iv-prefixed). Never plain text. */
     val encryptedPassword: String = "",
+    /** HTTP auth scheme: Basic (default) or Digest (RFC 7616/2617). */
+    val auth: WebDavAuth = WebDavAuth.BASIC,
+    /** Optional SHA-256 hex fingerprint of a pinned (e.g. self-signed) server certificate. */
+    val pinnedCertSha256: String = "",
 )
 
 @Serializable
@@ -36,6 +44,28 @@ data class FolderRule(
     /** 0 = never delete locally; N = delete local copy N days after a successful sync. */
     val deleteAfterDays: Int = 0,
     val encryptionEnabled: Boolean = false,
+    /** Encrypt base file names on the server (content encryption must be on too). */
+    val encryptFilenames: Boolean = false,
+    /** Sync dot-prefixed files/folders instead of skipping them. */
+    val includeHidden: Boolean = false,
+    /** When true, use the per-folder schedule/connection/notification fields below. */
+    val perFolderConditions: Boolean = false,
+    /** 0 = manual only (for a per-folder schedule override), else 1/4/6/12/24 hours. */
+    val scheduleHours: Int = 0,
+    /** Per-folder network mode (used when [perFolderConditions] is true). */
+    val networkMode: NetworkMode = NetworkMode.WIFI_ONLY,
+    /** Optional allowed Wi-Fi SSIDs for this folder; empty = any. */
+    val allowedWifiNames: List<String> = emptyList(),
+    /** Allow this folder to sync while roaming on mobile data. */
+    val syncOnRoaming: Boolean = false,
+    /** Per-folder charging requirement. */
+    val chargingOnly: Boolean = false,
+    /** Per-folder minimum battery % (0 = off). */
+    val minBatteryPercent: Int = 0,
+    /** Per-folder notification preferences. */
+    val notifySuccess: Boolean = true,
+    val notifyChanges: Boolean = true,
+    val notifyErrors: Boolean = true,
     /** Android-Keystore AES-GCM ciphertext of the rule passphrase; empty if disabled. */
     val encryptedPassphrase: String = "",
     val enabled: Boolean = true,
@@ -49,6 +79,8 @@ data class AppSettings(
     val chargingOnly: Boolean = false,
     /** 0 = off; otherwise 1..100, deferred while below this unless charging. */
     val minBatteryPercent: Int = 0,
+    /** App appearance preference. */
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
 )
 
 @Serializable
@@ -87,6 +119,15 @@ object LogOutcome {
 }
 
 @Serializable
+data class ConflictInfo(
+    val relativePath: String,
+    /** Local file size in bytes, -1 when the provider did not report one. */
+    val localSize: Long = -1L,
+    /** Remote on-wire size in bytes, -1 when unknown. */
+    val remoteSize: Long = -1L,
+)
+
+@Serializable
 data class SyncLogEntry(
     val id: String,
     val timestampEpochMs: Long,
@@ -98,4 +139,6 @@ data class SyncLogEntry(
     val outcome: String = if (success) LogOutcome.SUCCESS else LogOutcome.ERROR,
     /** Rule this entry belongs to (null for app-level/background entries; absent in legacy logs). */
     val ruleId: String? = null,
+    /** Details of files kept on both sides (empty for legacy logs / non-conflict runs). */
+    val conflicts: List<ConflictInfo> = emptyList(),
 )

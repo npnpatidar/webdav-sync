@@ -248,8 +248,10 @@ follow-up — no emulator/KVM on this host.
     adaptations (health badges, inspector sheet, dashboard, Logs search +
     outcome filters, SyncViewModel/WorkManager manual sync, animations),
     signed release workflow, remote-folder picker, 198 tests.
-13. ⏳ Second-round independent reviewers on v0.2.0; fix findings; release
+13. ✅ Second-round independent reviewers on v0.2.0; fix findings; release
     v0.2.0; on-device smoke tests.
+14. ✅ v0.3.0: per-folder conditions (schedule/network/charging/notifications), guided add wizard, Folders labels, hidden files, encrypted filenames, Digest auth, pinned certificates, retries/upload recovery, conflict review, theme preference/tokens/reduced motion/previews, version catalog; 215 tests.
+15. ⏳ Edit propagation, resumable transfers, on-device instrumented tests.
 
 
 ## v0.2.0 architecture and review resolution (2026-12-26)

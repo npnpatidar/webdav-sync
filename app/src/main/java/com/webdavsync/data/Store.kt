@@ -400,6 +400,7 @@ class Store(context: Context) : SyncStore {
         success: Boolean,
         outcome: String = if (success) LogOutcome.SUCCESS else LogOutcome.ERROR,
         ruleId: String? = null,
+        conflicts: List<ConflictInfo> = emptyList(),
     ) = SyncLogEntry(
         id = UUID.randomUUID().toString(),
         timestampEpochMs = System.currentTimeMillis(),
@@ -408,6 +409,7 @@ class Store(context: Context) : SyncStore {
         success = success,
         outcome = outcome,
         ruleId = ruleId,
+        conflicts = conflicts,
     )
 
     companion object {

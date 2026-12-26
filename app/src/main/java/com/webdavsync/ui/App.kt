@@ -13,7 +13,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -80,6 +83,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -106,6 +110,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -140,6 +145,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -155,15 +161,19 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.ThemeMode
 import com.webdavsync.sync.ExtensionFilter
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavPaths
 import com.webdavsync.sync.WebDavUrl
+import com.webdavsync.ui.theme.WebDavSyncTheme
 import com.webdavsync.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -216,6 +226,24 @@ fun WebDavSyncApp() {
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
+    val darkTheme = when (state?.settings?.themeMode ?: ThemeMode.SYSTEM) {
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    val reducedMotion = rememberReducedMotion()
+    CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
+        WebDavSyncTheme(darkTheme = darkTheme) {
+            WebDavSyncAppContent()
+        }
+    }
+}
+
+@Composable
+private fun WebDavSyncAppContent() {
+    val context = LocalContext.current
+    val store = remember { Store(context) }
+    val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
     val syncVm: SyncViewModel = viewModel()
     val busy by syncVm.busy.collectAsStateWithLifecycle()
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
@@ -235,7 +263,7 @@ fun WebDavSyncApp() {
     LaunchedEffect(Unit) {
         runCatching {
             val loaded = store.load()
-            SyncScheduler.schedule(context, loaded.settings)
+            SyncScheduler.schedule(context, loaded.settings, loaded.rules)
         }
     }
     // Upgrading users with an existing background schedule never went
@@ -363,6 +391,7 @@ fun WebDavSyncApp() {
                             Screen.LOGS -> LogsScreen(
                                 store = store, state = loaded, scope = scope, onChanged = {},
                                 onSeen = { id -> scope.launch { store.markLogSeen(id) } },
+                                onSyncNow = onSyncNow,
                             )
                         }
                     }
@@ -1261,6 +1290,15 @@ private fun typesSummary(include: List<String>, exclude: List<String>): String {
     return parts.joinToString(" · ")
 }
 
+@Composable
+private fun CardFieldLabel(label: String) {
+    Text(
+        label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FolderCard(
@@ -1268,6 +1306,7 @@ private fun FolderCard(
     profileName: String,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     health: SyncHealth = SyncHealth.NO_RUN,
     lastRun: com.webdavsync.data.SyncLogEntry? = null,
@@ -1275,118 +1314,182 @@ private fun FolderCard(
     onClickLabel: String = "Open folder details",
 ) {
     val colors = MaterialTheme.colorScheme
+    val combined = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            role = Role.Button,
+            onClickLabel = onClickLabel,
+            onLongClickLabel = "Show folder actions",
+            onClick = { onClick?.invoke() },
+            onLongClick = onLongClick,
+        )
+    } else if (onClick != null) {
+        Modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
+    } else {
+        Modifier
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
         modifier = modifier
             .fillMaxWidth()
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
-                } else {
-                    Modifier
-                },
-            ),
+            .then(combined),
     ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = colors.surfaceContainer,
-                modifier = Modifier.size(44.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        FolderIcon,
-                        contentDescription = null,
-                        tint = if (rule.enabled) colors.primary else colors.onSurfaceVariant,
-                    )
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = CircleShape,
+                    color = colors.surfaceContainer,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            FolderIcon,
+                            contentDescription = null,
+                            tint = if (rule.enabled) colors.primary else colors.onSurfaceVariant,
+                        )
+                    }
                 }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         rule.name,
                         style = MaterialTheme.typography.titleMedium,
                         color = if (rule.enabled) colors.onSurface else colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.width(8.dp))
-                    SyncBadge(health)
+                    val runLine = when {
+                        health == SyncHealth.SYNCING -> "Syncing…"
+                        lastRun == null -> if (rule.enabled) "Not synced yet" else "Disabled — not synced"
+                        else -> "Last sync ${SyncPresentation.relativeTime(nowMs, lastRun.timestampEpochMs)} · ${outcomeLabel(lastRun.outcome)}"
+                    }
+                    Text(
+                        runLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (health == SyncHealth.NEEDS_REVIEW) colors.error else colors.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    "${rule.localLabel} → $profileName:/${WebDavPaths.normalizeRemotePath(rule.remotePath)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val runLine = when {
-                    health == SyncHealth.SYNCING -> "Syncing…"
-                    lastRun == null -> if (rule.enabled) "No run recorded yet" else "Disabled — not synced"
-                    else -> "Last run ${SyncPresentation.relativeTime(nowMs, lastRun.timestampEpochMs)} · ${outcomeLabel(lastRun.outcome)}"
+                Spacer(Modifier.width(8.dp))
+                SyncBadge(health)
+                if (trailing != null) {
+                    Spacer(Modifier.width(4.dp))
+                    trailing()
                 }
-                Text(
-                    runLine,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (health == SyncHealth.NEEDS_REVIEW) colors.error else colors.onSurfaceVariant,
+            }
+            Spacer(Modifier.height(12.dp))
+            CardFieldLabel("Local Folder")
+            Text(
+                rule.localLabel.ifBlank { "(folder name unavailable)" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(8.dp))
+            CardFieldLabel("Remote Folder")
+            Text(
+                "$profileName:${if (rule.remotePath.isBlank()) "/" else "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}"}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(8.dp))
+            CardFieldLabel("Sync Conditions")
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                StatusChip(
+                    text = modeLabel(rule.mode),
+                    containerColor = when (rule.mode) {
+                        SyncMode.TWO_WAY -> colors.primaryContainer
+                        SyncMode.UPLOAD_ONLY -> colors.secondaryContainer
+                        SyncMode.DOWNLOAD_ONLY -> colors.tertiaryContainer
+                    },
+                    contentColor = when (rule.mode) {
+                        SyncMode.TWO_WAY -> colors.onPrimaryContainer
+                        SyncMode.UPLOAD_ONLY -> colors.onSecondaryContainer
+                        SyncMode.DOWNLOAD_ONLY -> colors.onTertiaryContainer
+                    },
                 )
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                StatusChip(
+                    text = if (rule.recursive) "Subfolders" else "Top-level only",
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurfaceVariant,
+                )
+                StatusChip(
+                    text = typesSummary(rule.includeExtensions, rule.excludeExtensions),
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurfaceVariant,
+                )
+                StatusChip(
+                    text = if (rule.includeHidden) "Hidden included" else "Hidden skipped",
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurfaceVariant,
+                )
+                StatusChip(
+                    text = if (rule.deleteAfterDays > 0) "Delete local after ${rule.deleteAfterDays}d" else "Never delete local",
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurfaceVariant,
+                )
+                if (rule.encryptionEnabled) {
                     StatusChip(
-                        text = modeLabel(rule.mode),
-                        containerColor = when (rule.mode) {
-                            SyncMode.TWO_WAY -> colors.primaryContainer
-                            SyncMode.UPLOAD_ONLY -> colors.secondaryContainer
-                            SyncMode.DOWNLOAD_ONLY -> colors.tertiaryContainer
-                        },
-                        contentColor = when (rule.mode) {
-                            SyncMode.TWO_WAY -> colors.onPrimaryContainer
-                            SyncMode.UPLOAD_ONLY -> colors.onSecondaryContainer
-                            SyncMode.DOWNLOAD_ONLY -> colors.onTertiaryContainer
-                        },
+                        text = if (rule.encryptFilenames) "Encrypted names" else "Encrypted",
+                        containerColor = colors.primaryContainer,
+                        contentColor = colors.onPrimaryContainer,
+                        icon = Icons.Filled.Lock,
+                    )
+                }
+                if (rule.perFolderConditions) {
+                    StatusChip(
+                        text = if (rule.scheduleHours <= 0) "Schedule: manual" else "Schedule: every ${rule.scheduleHours}h",
+                        containerColor = colors.primaryContainer,
+                        contentColor = colors.onPrimaryContainer,
                     )
                     StatusChip(
-                        text = profileName,
+                        text = if (rule.networkMode == NetworkMode.WIFI_ONLY) "Wi-Fi only" else "Any network",
                         containerColor = colors.surfaceContainerHighest,
                         contentColor = colors.onSurfaceVariant,
                     )
-                    if (rule.encryptionEnabled) {
+                    if (rule.allowedWifiNames.isNotEmpty()) {
                         StatusChip(
-                            text = "Encrypted",
-                            containerColor = colors.primaryContainer,
-                            contentColor = colors.onPrimaryContainer,
-                            icon = Icons.Filled.Lock,
+                            text = "Wi-Fi: ${rule.allowedWifiNames.take(2).joinToString(", ")}" +
+                                if (rule.allowedWifiNames.size > 2) " +${rule.allowedWifiNames.size - 2}" else "",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
                         )
                     }
-                    if (rule.deleteAfterDays > 0) {
+                    if (rule.syncOnRoaming) {
                         StatusChip(
-                            text = "Delete local after ${rule.deleteAfterDays}d",
+                            text = "Roaming allowed",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (rule.chargingOnly) {
+                        StatusChip(
+                            text = "Charging only",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (rule.minBatteryPercent > 0) {
+                        StatusChip(
+                            text = "Min battery ${rule.minBatteryPercent}%",
                             containerColor = colors.surfaceContainerHighest,
                             contentColor = colors.onSurfaceVariant,
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Types: ${typesSummary(rule.includeExtensions, rule.excludeExtensions)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (trailing != null) {
-                Spacer(Modifier.width(8.dp))
-                trailing()
+                if (!rule.enabled) {
+                    StatusChip(
+                        text = "Disabled",
+                        containerColor = colors.surfaceContainerHighest,
+                        contentColor = colors.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
@@ -1674,6 +1777,9 @@ private fun ServerForm(
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var urlError by remember { mutableStateOf<String?>(null) }
+    var auth by rememberSaveable { mutableStateOf(existing?.auth ?: WebDavAuth.BASIC) }
+    var pinnedSha256 by rememberSaveable { mutableStateOf(existing?.pinnedCertSha256 ?: "") }
+    var pendingPin by remember { mutableStateOf<String?>(null) }
     // Failure text is persisted across rotation; testedKey is NOT saveable
     // because it contains the typed password.
     var testFailure by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1694,11 +1800,12 @@ private fun ServerForm(
     fun currentKey(urlV: String, userV: String, pwV: String): String =
         if (existing != null && pwV.isBlank() && existing.encryptedPassword.isNotEmpty() && storedReadable &&
             normalizedBaseForCompare(urlV) == normalizedBaseForCompare(existing.baseUrl) &&
-            userV.trim() == existing.username
+            userV.trim() == existing.username && auth == existing.auth &&
+            pinnedSha256 == existing.pinnedCertSha256
         ) {
             TRUSTED_EXISTING_KEY
         } else {
-            "${urlV.trim()}|${userV.trim()}|$pwV"
+            "${urlV.trim()}|${userV.trim()}|$pwV|${auth.name}|$pinnedSha256"
         }
 
     fun save() {
@@ -1708,6 +1815,8 @@ private fun ServerForm(
         val urlV = url.trim()
         val userV = username.trim()
         val pwV = password
+        val authV = auth
+        val pinV = pinnedSha256
         val parsedUrl = WebDavUrl.validateAndNormalize(urlV)
         if (parsedUrl.error != null || parsedUrl.normalized == null) {
             urlError = parsedUrl.error
@@ -1743,6 +1852,8 @@ private fun ServerForm(
                         } else {
                             existing?.encryptedPassword ?: ""
                         },
+                        auth = authV,
+                        pinnedCertSha256 = pinV,
                     )
                     val accountChanged = existing != null &&
                         (normalizedBaseForCompare(existing.baseUrl) != profile.baseUrl ||
@@ -1811,11 +1922,42 @@ private fun ServerForm(
                 Spacer(Modifier.height(8.dp))
             }
             Field("Username", username, enabled = !busy) { username = it }
+            Text("Authentication", style = MaterialTheme.typography.labelLarge)
+            Column(Modifier.selectableGroup()) {
+                SelectableRow(
+                    title = "Basic (default)",
+                    subtitle = "Username + password over HTTPS; supported by most WebDAV servers",
+                    selected = auth == WebDavAuth.BASIC,
+                    enabled = !busy,
+                    onClick = { auth = WebDavAuth.BASIC },
+                )
+                SelectableRow(
+                    title = "Digest",
+                    subtitle = "Server sends a nonce challenge (RFC 7616); password is not sent in clear",
+                    selected = auth == WebDavAuth.DIGEST,
+                    enabled = !busy,
+                    onClick = { auth = WebDavAuth.DIGEST },
+                )
+            }
             Field(
                 if (existing == null || storedUnreadable) "Password" else "Password (blank = keep current)",
                 password, password = true, enabled = !busy,
                 supportingText = "Nextcloud with 2FA needs an app password (Settings → Security → App passwords).",
             ) { password = it }
+            if (pinnedSha256.isNotBlank()) {
+                Text(
+                    "Pinned server certificate SHA-256: ${pinnedSha256.take(16)}…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        pinnedSha256 = ""
+                        testedKey = null
+                    },
+                ) { Text("Forget pinned certificate") }
+            }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 enabled = !busy,
@@ -1841,13 +1983,19 @@ private fun ServerForm(
                         setStatus("Enter the server password.")
                         return@OutlinedButton
                     }
+                    val authAtStart = auth
+                    val pinAtStart = pinnedSha256
                     val keyAtStart = currentKey(urlV, userV, pwV)
                     busy = true
                     testFailure = null
                     scope.launch {
                         val detail = try {
                             withContext(Dispatchers.IO) {
-                                WebDavClient(parsedUrl.normalized, userV, pwForTest).testConnectionDetailed()
+                                WebDavClient(
+                                    parsedUrl.normalized, userV, pwForTest,
+                                    auth = authAtStart, retries = 1,
+                                    pinnedCertSha256 = pinAtStart,
+                                ).testConnectionDetailed()
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -1881,6 +2029,34 @@ private fun ServerForm(
             testFailure?.let { detail ->
                 Spacer(Modifier.height(8.dp))
                 WarningCard(detail)
+                val certIssue = pinnedSha256.isBlank() && (
+                    detail.contains("certificate", ignoreCase = true) ||
+                        detail.contains("SSL", ignoreCase = true) ||
+                        detail.contains("handshake", ignoreCase = true) ||
+                        detail.contains("Trust", ignoreCase = true)
+                    )
+                if (certIssue) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            val parsed = WebDavUrl.validateAndNormalize(url)
+                            val target = parsed.normalized
+                            if (target == null) {
+                                urlError = parsed.error
+                            } else {
+                                busy = true
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        TlsCertificates.fetchServerCertificateSha256(target)
+                                    }
+                                    busy = false
+                                    result.onSuccess { pendingPin = it }
+                                        .onFailure { setStatus("Could not read server certificate: ${it.message}") }
+                                }
+                            }
+                        },
+                    ) { Text("Trust server certificate…") }
+                }
             }
             if (!busy && testedKey != null && testedKey == currentKey(url, username, password)) {
                 Spacer(Modifier.height(8.dp))
@@ -1909,7 +2085,50 @@ private fun ServerForm(
             onSave = { save() },
         )
     }
+
+    pendingPin?.let { fingerprint ->
+        AlertDialog(
+            onDismissRequest = { pendingPin = null },
+            icon = {
+                Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            title = { Text("Trust this server certificate?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "The server presented a certificate that Android does not trust (often self-signed). " +
+                            "Verify this SHA-256 fingerprint matches your server before trusting it:",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        fingerprint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Pinning accepts only this certificate; if the server certificate changes, " +
+                            "testing fails until you pin the new one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pinnedSha256 = fingerprint
+                    testedKey = null
+                    testFailure = null
+                    pendingPin = null
+                    setStatus("Certificate pinned — tap Test connection to verify and save.")
+                }) { Text("Trust certificate") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPin = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
+
 
 private const val TRUSTED_EXISTING_KEY = "existing-unchanged"
 
@@ -2015,6 +2234,14 @@ private fun FoldersScreen(
                     contentPadding = PaddingValues(bottom = 88.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    item(key = "folders-summary") {
+                        Text(
+                            "${state.rules.size} folder rule${if (state.rules.size == 1) "" else "s"} · " +
+                                "${state.rules.count { it.enabled }} enabled",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     items(state.rules, key = { it.id }) { rule ->
                         var menuExpanded by remember(rule.id) { mutableStateOf(false) }
                         val profileName =
@@ -2027,6 +2254,7 @@ private fun FoldersScreen(
                             health = health,
                             lastRun = lastRun,
                             onClick = { inspectingId = rule.id },
+                            onLongClick = { menuExpanded = true },
                             trailing = {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Switch(
@@ -2473,8 +2701,28 @@ private fun FolderForm(
     var includeText by rememberSaveable { mutableStateOf(existing?.includeExtensions?.joinToString(",") ?: "") }
     var excludeText by rememberSaveable { mutableStateOf(existing?.excludeExtensions?.joinToString(",") ?: "") }
     var recursive by rememberSaveable { mutableStateOf(existing?.recursive ?: true) }
+    var includeHidden by rememberSaveable { mutableStateOf(existing?.includeHidden ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
+    var encryptFilenames by rememberSaveable { mutableStateOf(existing?.encryptFilenames ?: false) }
+    var perFolderConditions by rememberSaveable { mutableStateOf(existing?.perFolderConditions ?: false) }
+    var ruleScheduleHours by rememberSaveable { mutableStateOf(existing?.scheduleHours ?: 0) }
+    var ruleNetworkMode by rememberSaveable {
+        mutableStateOf(existing?.networkMode ?: NetworkMode.WIFI_ONLY)
+    }
+    var allowedWifiText by rememberSaveable {
+        mutableStateOf(existing?.allowedWifiNames?.joinToString(", ") ?: "")
+    }
+    var syncOnRoaming by rememberSaveable { mutableStateOf(existing?.syncOnRoaming ?: false) }
+    var ruleChargingOnly by rememberSaveable { mutableStateOf(existing?.chargingOnly ?: false) }
+    var ruleMinBatteryText by rememberSaveable {
+        mutableStateOf((existing?.minBatteryPercent ?: 0).toString())
+    }
+    var notifySuccess by rememberSaveable { mutableStateOf(existing?.notifySuccess ?: true) }
+    var notifyChanges by rememberSaveable { mutableStateOf(existing?.notifyChanges ?: true) }
+    var notifyErrors by rememberSaveable { mutableStateOf(existing?.notifyErrors ?: true) }
+    var step by rememberSaveable(existing?.id) { mutableStateOf(0) }
+    var serverQuery by rememberSaveable { mutableStateOf("") }
     // Passphrases are deliberately NOT saveable (never in the saved-state Bundle).
     var passphrase by remember { mutableStateOf("") }
     var passphraseConfirm by remember { mutableStateOf("") }
@@ -2584,6 +2832,8 @@ private fun FolderForm(
     val parsedInclude = ExtensionFilter.parseExtensionList(includeText)
     val parsedExclude = ExtensionFilter.parseExtensionList(excludeText)
     val deleteDays = deleteDaysText.trim().toIntOrNull()
+    val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
+    val ruleAllowedWifi = allowedWifiText.split(',').map { it.trim() }.filter { it.isNotEmpty() }
     val newPassphraseRequired = encryption && !hasStoredPassphrase
     val passphraseError: String? = when {
         !encryption -> null
@@ -2594,6 +2844,39 @@ private fun FolderForm(
         else -> null
     }
     val passphraseChanged = encryption && passphrase.isNotBlank() && passphrase != storedPassphrase
+
+    fun validateSourceStep(): Boolean {
+        if (name.isBlank() || profileId.isBlank() || localTreeUri.isBlank()) {
+            setStatus("Give the rule a name, pick a server and a local folder.")
+            return false
+        }
+        return true
+    }
+
+    fun validateConditionsStep(): Boolean {
+        if (deleteDays == null || deleteDays < 0) {
+            setStatus("Delete-after days must be a number ≥ 0 (0 = never).")
+            return false
+        }
+        if (perFolderConditions && (ruleMinBattery == null || ruleMinBattery !in 0..100)) {
+            setStatus("Per-folder minimum battery must be 0–100.")
+            return false
+        }
+        if (encryption) {
+            if (passphrase.isNotBlank() && passphrase != passphraseConfirm) {
+                setStatus("Passphrases do not match.")
+                return false
+            }
+            if (passphrase.isBlank() && !hasStoredPassphrase) {
+                setStatus("Enter an encryption passphrase (at least ${PassphrasePolicy.MIN_LENGTH} characters) and confirm it.")
+                return false
+            }
+            if (passphrase.isNotBlank()) {
+                PassphrasePolicy.validate(passphrase)?.let { setStatus(it); return false }
+            }
+        }
+        return true
+    }
 
     fun trySave(confirmPassphraseChange: Boolean = false) {
         if (saving || busy) return
@@ -2607,8 +2890,20 @@ private fun FolderForm(
         val incV = parsedInclude
         val excV = parsedExclude
         val recV = recursive
+        val hiddenV = includeHidden
         val daysV = deleteDays
         val encV = encryption
+        val encryptNamesV = encryptFilenames && encV
+        val perFolderV = perFolderConditions
+        val scheduleV = ruleScheduleHours
+        val networkV = ruleNetworkMode
+        val wifiV = ruleAllowedWifi
+        val roamingV = syncOnRoaming
+        val chargingV = ruleChargingOnly
+        val minBatteryV = ruleMinBattery ?: 0
+        val notifySuccessV = notifySuccess
+        val notifyChangesV = notifyChanges
+        val notifyErrorsV = notifyErrors
         val enabledV = enabled
         val passV = passphrase
         val passConfirmV = passphraseConfirm
@@ -2621,6 +2916,10 @@ private fun FolderForm(
         }
         if (daysV == null || daysV < 0) {
             setStatus("Delete-after days must be a number ≥ 0 (0 = never).")
+            return
+        }
+        if (perFolderV && minBatteryV !in 0..100) {
+            setStatus("Per-folder minimum battery must be 0–100.")
             return
         }
         if (encV) {
@@ -2647,8 +2946,20 @@ private fun FolderForm(
             includeExtensions = incV,
             excludeExtensions = excV,
             recursive = recV,
+            includeHidden = hiddenV,
             deleteAfterDays = daysV,
             encryptionEnabled = encV,
+            encryptFilenames = encryptNamesV,
+            perFolderConditions = perFolderV,
+            scheduleHours = scheduleV,
+            networkMode = networkV,
+            allowedWifiNames = wifiV,
+            syncOnRoaming = roamingV,
+            chargingOnly = chargingV,
+            minBatteryPercent = minBatteryV,
+            notifySuccess = notifySuccessV,
+            notifyChanges = notifyChangesV,
+            notifyErrors = notifyErrorsV,
             encryptedPassphrase = existing?.encryptedPassphrase ?: "",
             enabled = enabledV,
         )
@@ -2739,6 +3050,53 @@ private fun FolderForm(
         }
     }
 
+    val isAdd = existing == null
+    val photoPreset = "jpg,jpeg,png,gif,webp,heic,mp4,mov,mkv"
+    val docsPreset = "pdf,txt,md,doc,docx,xls,xlsx,ppt,pptx,odt,ods,odp,csv"
+    val visibleProfiles = if (serverQuery.isBlank()) {
+        state.profiles
+    } else {
+        val q = serverQuery.trim()
+        state.profiles.filter {
+            it.name.contains(q, ignoreCase = true) ||
+                it.baseUrl.contains(q, ignoreCase = true) ||
+                it.username.contains(q, ignoreCase = true)
+        }
+    }
+    val remoteSummary = if (remotePath.isBlank()) "/ (account root)" else "/${WebDavPaths.normalizeRemotePath(remotePath)}"
+    val conditionsSummary = buildString {
+        append(typesSummary(parsedInclude, parsedExclude))
+        append(" · ")
+        append(if (recursive) "includes subfolders" else "top-level files only")
+        if (includeHidden) append(" · hidden files included")
+        append(" · ")
+        append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
+        if (encryption) {
+            append(" · encrypted")
+            if (encryptFilenames) append(" with hidden names")
+        }
+        if (perFolderConditions) {
+            append(" · folder schedule: ")
+            append(if (ruleScheduleHours <= 0) "manual only" else "every ${ruleScheduleHours}h")
+            append(", ")
+            append(if (ruleNetworkMode == NetworkMode.WIFI_ONLY) "Wi-Fi/unmetered" else "any network")
+            if (ruleAllowedWifi.isEmpty()) {
+                append(" (any Wi-Fi)")
+            } else {
+                append(" (${ruleAllowedWifi.joinToString(", ")})")
+            }
+            if (syncOnRoaming) append(", roaming allowed")
+            if (ruleChargingOnly) append(", charging only")
+            if ((ruleMinBattery ?: 0) > 0) append(", min ${ruleMinBattery}% battery")
+        }
+        if (!enabled) append(" · rule disabled")
+    }
+    val stepTitles = listOf("Folders", "Direction", "Sync conditions", "Review")
+    val showSource = !isAdd || step == 0
+    val showDirection = !isAdd || step == 1
+    val showConditions = !isAdd || step == 2
+    val showReview = !isAdd || step == 3
+
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -2746,277 +3104,566 @@ private fun FolderForm(
                 .verticalScroll(rememberScrollState()),
         ) {
         Spacer(Modifier.height(12.dp))
-        Text(
-            if (existing == null) "New folder rule" else "Edit folder rule",
-            style = MaterialTheme.typography.titleMedium,
-        )
-        if (storedUnreadable && encryption) {
-            Spacer(Modifier.height(8.dp))
-            WarningCard(
-                "The stored encryption passphrase for this rule cannot be read on this device. " +
-                    "Enter the passphrase again; files on the server stay encrypted with the old passphrase.",
+        if (isAdd) {
+            Text(
+                "Add folder sync",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.semantics { heading() },
             )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Step ${step + 1} of 4 · ${stepTitles[step]}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { (step + 1) / 4f },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+        } else {
+            Text(
+                "Edit folder rule",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() },
+            )
+            Spacer(Modifier.height(8.dp))
         }
-        Field("Rule name (e.g. Camera photos)", name, enabled = !busy && !saving) { name = it }
 
-        Text("Server:", style = MaterialTheme.typography.labelLarge)
-        if (state.profiles.isEmpty()) {
-            Text("Add a server first.")
-        }
-        Column(Modifier.selectableGroup()) {
-            state.profiles.forEach { profile ->
-                SelectableRow(
-                    title = profile.name,
-                    subtitle = profile.baseUrl,
-                    selected = profileId == profile.id,
-                    enabled = !busy && !saving,
-                    onClick = { profileId = profile.id },
+        if (showSource) {
+            if (storedUnreadable && encryption) {
+                WarningCard(
+                    "The stored encryption passphrase for this rule cannot be read on this device. " +
+                        "Enter the passphrase again; files on the server stay encrypted with the old passphrase.",
                 )
+                Spacer(Modifier.height(8.dp))
             }
-        }
+            Field("Rule name (e.g. Camera photos)", name, enabled = !busy && !saving) { name = it }
 
-        Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                modifier = Modifier.size(40.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        FolderIcon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            Text(
+                "Server",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            if (state.profiles.isEmpty()) {
+                Text("Add a server first.")
+            }
+            if (state.profiles.size > 4) {
+                OutlinedTextField(
+                    value = serverQuery,
+                    onValueChange = { serverQuery = it },
+                    singleLine = true,
+                    enabled = !busy && !saving,
+                    shape = RoundedCornerShape(12.dp),
+                    placeholder = { Text("Search servers") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+            Column(Modifier.selectableGroup()) {
+                visibleProfiles.forEach { profile ->
+                    SelectableRow(
+                        title = profile.name,
+                        subtitle = profile.baseUrl,
+                        selected = profileId == profile.id,
+                        enabled = !busy && !saving,
+                        onClick = { profileId = profile.id },
+                    )
+                }
+                if (visibleProfiles.isEmpty() && state.profiles.isNotEmpty()) {
+                    Text(
+                        "No servers match your search.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            Text(
-                localLabel.ifBlank { "No folder picked yet" },
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (localLabel.isBlank()) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(enabled = !busy && !saving, onClick = { pickFolder.launch(null) }) {
-                Text(if (localLabel.isBlank()) "Pick folder" else "Change")
-            }
-        }
-        Text(
-            "Use a subfolder (not the storage root or Download itself) — Android's picker blocks those. " +
-                "Hidden files (starting with '.') are not synced.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        folderAccessWarning?.let { warning ->
+
             Spacer(Modifier.height(8.dp))
-            WarningCard("Folder access problem: $warning")
-        }
-
-        Field(
-            "Remote directory (on server, e.g. photos/2026)", remotePath,
-            keyboardType = KeyboardType.Uri, enabled = !busy && !saving,
-            supportingText = "Pick a folder on the server or type it. Created automatically if missing; leave empty for the account root.",
-        ) { remotePath = it }
-        OutlinedButton(
-            enabled = remoteBrowseProblem == null && !busy && !saving,
-            onClick = { remotePickerOpen = true },
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) {
-            Icon(FolderIcon, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Browse server folders")
-        }
-        if (remoteBrowseProblem != null && selectedProfile != null) {
             Text(
-                remoteBrowseProblem,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                "Local Folder",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
             )
-        }
-        if (existing != null) {
-            Text(
-                "Changing the remote directory does not move files already on the server; this rule's sync records are reset.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        Text("Direction:", style = MaterialTheme.typography.labelLarge)
-        Column(Modifier.selectableGroup()) {
-            listOf(
-                Triple(SyncMode.UPLOAD_ONLY, "Upload only", "Phone → server"),
-                Triple(SyncMode.DOWNLOAD_ONLY, "Download only", "Server → phone"),
-                Triple(SyncMode.TWO_WAY, "Two-way", "Upload missing + download missing"),
-            ).forEach { (value, label, subtitle) ->
-                SelectableRow(
-                    title = label,
-                    subtitle = subtitle,
-                    selected = mode == value,
-                    enabled = !busy && !saving,
-                    onClick = { mode = value },
-                )
-            }
-        }
-        Text(
-            "Files present on both sides are never overwritten; if sizes differ " +
-                "the file is logged as a conflict for you to resolve by hand.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-
-        Field(
-            "Include types", includeText,
-            enabled = !busy && !saving,
-            supportingText = when {
-                includeText.isBlank() -> "Blank = all file types"
-                else -> "Matched extensions: " + parsedInclude.joinToString(", ") { ".$it" }
-            },
-        ) { includeText = it }
-        Field(
-            "Exclude types", excludeText,
-            enabled = !busy && !saving,
-            supportingText = if (excludeText.isBlank()) {
-                "Blank = none (excludes win over includes)"
-            } else {
-                "Excluded: " + parsedExclude.joinToString(", ") { ".$it" }
-            },
-        ) { excludeText = it }
-        Text(
-            "Tip: reuse the same local folder in another rule with different " +
-                "types to send them to a different remote directory.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Spacer(Modifier.height(8.dp))
-        SwitchRow(
-            title = "Include subfolders",
-            checked = recursive,
-            enabled = !busy && !saving,
-            onCheckedChange = { recursive = it },
-        )
-        SwitchRow(
-            title = "Rule enabled",
-            checked = enabled,
-            enabled = !busy && !saving,
-            onCheckedChange = { enabled = it },
-        )
-
-        Spacer(Modifier.height(8.dp))
-        Text("Delete local copy after sync", style = MaterialTheme.typography.labelLarge)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
-        ) {
-            listOf(0 to "Never", 1 to "1 day", 7 to "7 days", 30 to "30 days").forEach { (days, label) ->
-                FilterChip(
-                    selected = deleteDays == days,
-                    onClick = { deleteDaysText = days.toString() },
-                    enabled = !busy && !saving,
-                    label = { Text(label) },
-                    leadingIcon = if (deleteDays == days) {
-                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                    } else {
-                        null
-                    },
-                )
-            }
-        }
-        Field(
-            "Or custom days (0 = never)", deleteDaysText,
-            keyboardType = KeyboardType.Number,
-            enabled = !busy && !saving,
-            isError = deleteDays == null || deleteDays < 0,
-            supportingText = if (deleteDays == null || deleteDays < 0) {
-                "Enter a whole number of days, 0 or more"
-            } else {
-                null
-            },
-        ) { deleteDaysText = it }
-        WarningCard(
-            "Counted from each file's successful, verified sync. The local file is " +
-                "deleted only while its size and modified time are unchanged since that sync; " +
-                "edited files are kept. Downloaded files deleted this way are not pulled back down " +
-                "unless the server copy changes.",
-            isError = false,
-        )
-
-        Spacer(Modifier.height(12.dp))
-        SwitchRow(
-            title = "Encrypt files",
-            subtitle = "AES-256-GCM before upload; same passphrase on every device",
-            checked = encryption,
-            enabled = !busy && !saving,
-            onCheckedChange = { newValue ->
-                if (!newValue && existing?.encryptionEnabled == true && existing.encryptedPassphrase.isNotEmpty()) {
-                    showDisableEncryptionConfirm = true
-                } else {
-                    encryption = newValue
-                    if (!newValue) {
-                        passphrase = ""
-                        passphraseConfirm = ""
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            FolderIcon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
-            },
-        )
-        if (encryption) {
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    localLabel.ifBlank { "No folder picked yet" },
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (localLabel.isBlank()) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(enabled = !busy && !saving, onClick = { pickFolder.launch(null) }) {
+                    Text(if (localLabel.isBlank()) "Pick folder" else "Change")
+                }
+            }
+            Text(
+                "Use a subfolder (not the storage root or Download itself) — Android's picker blocks those. " +
+                    "Hidden files (starting with '.') are skipped unless you enable them under Sync conditions.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            folderAccessWarning?.let { warning ->
+                Spacer(Modifier.height(8.dp))
+                WarningCard("Folder access problem: $warning")
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Remote Folder",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
             Field(
-                if (hasStoredPassphrase) {
-                    "New passphrase (blank = keep current)"
-                } else {
-                    "Encryption passphrase"
-                },
-                passphrase, password = true,
+                "Remote directory (on server, e.g. photos/2026)", remotePath,
+                keyboardType = KeyboardType.Uri, enabled = !busy && !saving,
+                supportingText = "Pick a folder on the server or type it. Created automatically if missing; leave empty for the account root.",
+            ) { remotePath = it }
+            OutlinedButton(
+                enabled = remoteBrowseProblem == null && !busy && !saving,
+                onClick = { remotePickerOpen = true },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Icon(FolderIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Browse server folders")
+            }
+            if (remoteBrowseProblem != null && selectedProfile != null) {
+                Text(
+                    remoteBrowseProblem,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (existing != null) {
+                Text(
+                    "Changing the remote directory does not move files already on the server; this rule's sync records are reset.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (showDirection) {
+            Text(
+                "Sync direction",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            Column(Modifier.selectableGroup()) {
+                listOf(
+                    Triple(SyncMode.UPLOAD_ONLY, "Upload only", "Phone → server · uploads new local files; nothing is downloaded"),
+                    Triple(SyncMode.DOWNLOAD_ONLY, "Download only", "Server → phone · downloads new remote files; nothing is uploaded"),
+                    Triple(SyncMode.TWO_WAY, "Two-way", "Upload missing + download missing · never overwrites files present on both sides"),
+                ).forEach { (value, label, subtitle) ->
+                    SelectableRow(
+                        title = label,
+                        subtitle = subtitle,
+                        selected = mode == value,
+                        enabled = !busy && !saving,
+                        onClick = { mode = value },
+                    )
+                }
+            }
+            Text(
+                "Files present on both sides are never overwritten; if sizes differ " +
+                    "the file is logged as a conflict for you to review and resolve by hand.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (showConditions) {
+            Text(
+                "Sync conditions",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text("File type presets", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                listOf("" to "All file types", photoPreset to "Photos & videos", docsPreset to "Documents").forEach { (preset, label) ->
+                    val selected = includeText.trim() == preset
+                    FilterChip(
+                        selected = selected,
+                        onClick = { includeText = preset },
+                        enabled = !busy && !saving,
+                        label = { Text(label) },
+                        leadingIcon = if (selected) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+            Field(
+                "Include types", includeText,
                 enabled = !busy && !saving,
-                isError = passphrase.isNotBlank() && passphraseError != null,
-                supportingText = passphraseError ?: "At least ${PassphrasePolicy.MIN_LENGTH} characters. " +
-                    "You need the same passphrase on every device that uses this rule.",
-            ) { passphrase = it }
-            if (passphrase.isNotEmpty() || !hasStoredPassphrase) {
+                supportingText = when {
+                    includeText.isBlank() -> "Blank = all file types"
+                    else -> "Matched extensions: " + parsedInclude.joinToString(", ") { ".$it" }
+                },
+            ) { includeText = it }
+            Field(
+                "Exclude types", excludeText,
+                enabled = !busy && !saving,
+                supportingText = if (excludeText.isBlank()) {
+                    "Blank = none (excludes win over includes)"
+                } else {
+                    "Excluded: " + parsedExclude.joinToString(", ") { ".$it" }
+                },
+            ) { excludeText = it }
+            Text(
+                "Tip: reuse the same local folder in another rule with different " +
+                    "types to send them to a different remote directory.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(Modifier.height(8.dp))
+            SwitchRow(
+                title = "Include subfolders",
+                subtitle = "Off = sync files directly in the folder only",
+                checked = recursive,
+                enabled = !busy && !saving,
+                onCheckedChange = { recursive = it },
+            )
+            SwitchRow(
+                title = "Include hidden files",
+                subtitle = "Also sync dot-prefixed files ('.name'); temp files are always skipped",
+                checked = includeHidden,
+                enabled = !busy && !saving,
+                onCheckedChange = { includeHidden = it },
+            )
+            SwitchRow(
+                title = "Rule enabled",
+                checked = enabled,
+                enabled = !busy && !saving,
+                onCheckedChange = { enabled = it },
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Text("Delete local copy after sync", style = MaterialTheme.typography.labelLarge)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            ) {
+                listOf(0 to "Never", 1 to "1 day", 7 to "7 days", 30 to "30 days").forEach { (days, label) ->
+                    FilterChip(
+                        selected = deleteDays == days,
+                        onClick = { deleteDaysText = days.toString() },
+                        enabled = !busy && !saving,
+                        label = { Text(label) },
+                        leadingIcon = if (deleteDays == days) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+            Field(
+                "Or custom days (0 = never)", deleteDaysText,
+                keyboardType = KeyboardType.Number,
+                enabled = !busy && !saving,
+                isError = deleteDays == null || deleteDays < 0,
+                supportingText = if (deleteDays == null || deleteDays < 0) {
+                    "Enter a whole number of days, 0 or more"
+                } else {
+                    null
+                },
+            ) { deleteDaysText = it }
+            WarningCard(
+                "Counted from each file's successful, verified sync. The local file is " +
+                    "deleted only while its size and modified time are unchanged since that sync; " +
+                    "edited files are kept. Downloaded files deleted this way are not pulled back down " +
+                    "unless the server copy changes.",
+                isError = false,
+            )
+
+            Spacer(Modifier.height(12.dp))
+            SwitchRow(
+                title = "Encrypt files",
+                subtitle = "AES-256-GCM before upload; same passphrase on every device",
+                checked = encryption,
+                enabled = !busy && !saving,
+                onCheckedChange = { newValue ->
+                    if (!newValue && existing?.encryptionEnabled == true && existing.encryptedPassphrase.isNotEmpty()) {
+                        showDisableEncryptionConfirm = true
+                    } else {
+                        encryption = newValue
+                        if (!newValue) {
+                            passphrase = ""
+                            passphraseConfirm = ""
+                            encryptFilenames = false
+                        }
+                    }
+                },
+            )
+            if (encryption) {
                 Field(
-                    "Confirm passphrase", passphraseConfirm,
-                    password = true,
+                    if (hasStoredPassphrase) {
+                        "New passphrase (blank = keep current)"
+                    } else {
+                        "Encryption passphrase"
+                    },
+                    passphrase, password = true,
                     enabled = !busy && !saving,
-                    isError = passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase,
-                    supportingText = if (passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase) {
-                        "Passphrases do not match"
+                    isError = passphrase.isNotBlank() && passphraseError != null,
+                    supportingText = passphraseError ?: "At least ${PassphrasePolicy.MIN_LENGTH} characters. " +
+                        "You need the same passphrase on every device that uses this rule.",
+                ) { passphrase = it }
+                if (passphrase.isNotEmpty() || !hasStoredPassphrase) {
+                    Field(
+                        "Confirm passphrase", passphraseConfirm,
+                        password = true,
+                        enabled = !busy && !saving,
+                        isError = passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase,
+                        supportingText = if (passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase) {
+                            "Passphrases do not match"
+                        } else {
+                            null
+                        },
+                    ) { passphraseConfirm = it }
+                }
+                SwitchRow(
+                    title = "Hide file names on server",
+                    subtitle = "Upload names as encrypted tokens; folder names stay visible",
+                    checked = encryptFilenames,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { encryptFilenames = it },
+                )
+                WarningCard(
+                    if (encryptFilenames) {
+                        "Files are uploaded with encrypted names and encrypted contents (<token>.enc); " +
+                            "folder names stay visible. Legacy <name>.enc files remain readable. " +
+                            "If the passphrase is lost the files can never be decrypted. Enable this on a rule " +
+                            "with an empty or new remote directory; existing plaintext files there show up as " +
+                            "conflicts, and remote files without .enc are ignored while encryption is on."
+                    } else {
+                        "Files are uploaded as <name>.enc; file names stay visible. " +
+                            "If the passphrase is lost the files can never be decrypted. " +
+                            "Other WebDAV apps cannot read encrypted folders. " +
+                            "Enable this on a rule with an empty or new remote directory: " +
+                            "existing plaintext files there show up as conflicts, and remote files " +
+                            "without .enc are ignored while encryption is on."
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Per-folder schedule, connection & notifications",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            SwitchRow(
+                title = "Use folder-specific conditions",
+                subtitle = "Off = use the app-wide schedule, network, battery and notification settings",
+                checked = perFolderConditions,
+                enabled = !busy && !saving,
+                onCheckedChange = { perFolderConditions = it },
+            )
+            if (perFolderConditions) {
+                Text("Schedule for this folder", style = MaterialTheme.typography.labelMedium)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    listOf(0 to "Manual only", 1 to "Every 1h", 4 to "Every 4h", 6 to "Every 6h", 12 to "Every 12h", 24 to "Every 24h")
+                        .forEach { (hours, label) ->
+                            val selected = ruleScheduleHours == hours
+                            FilterChip(
+                                selected = selected,
+                                onClick = { ruleScheduleHours = hours },
+                                enabled = !busy && !saving,
+                                label = { Text(label) },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                }
+                Text("Connection for this folder", style = MaterialTheme.typography.labelMedium)
+                Column(Modifier.selectableGroup()) {
+                    SelectableRow(
+                        title = "Wi-Fi / unmetered only",
+                        subtitle = "Wait for an unmetered network (Wi-Fi or ethernet)",
+                        selected = ruleNetworkMode == NetworkMode.WIFI_ONLY,
+                        enabled = !busy && !saving,
+                        onClick = { ruleNetworkMode = NetworkMode.WIFI_ONLY },
+                    )
+                    SelectableRow(
+                        title = "Any network",
+                        subtitle = "Includes mobile data — may use your data plan",
+                        selected = ruleNetworkMode == NetworkMode.ANY_NETWORK,
+                        enabled = !busy && !saving,
+                        onClick = { ruleNetworkMode = NetworkMode.ANY_NETWORK },
+                    )
+                }
+                Field(
+                    "Allowed Wi-Fi names (comma separated, blank = any)", allowedWifiText,
+                    enabled = !busy && !saving,
+                    supportingText = if (ruleAllowedWifi.isEmpty()) {
+                        "Any allowed network is accepted"
+                    } else {
+                        "Only these Wi-Fi names: ${ruleAllowedWifi.joinToString(", ")}"
+                    },
+                ) { allowedWifiText = it }
+                SwitchRow(
+                    title = "Sync when roaming",
+                    subtitle = "Allow syncing while roaming on mobile data",
+                    checked = syncOnRoaming,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { syncOnRoaming = it },
+                )
+                SwitchRow(
+                    title = "Only while charging",
+                    subtitle = "Wait for charging before starting this folder",
+                    checked = ruleChargingOnly,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { ruleChargingOnly = it },
+                )
+                Field(
+                    "Minimum battery % for this folder (0 = off)", ruleMinBatteryText,
+                    keyboardType = KeyboardType.Number,
+                    enabled = !busy && !saving,
+                    isError = ruleMinBattery == null || ruleMinBattery !in 0..100,
+                    supportingText = if (ruleMinBattery == null || ruleMinBattery !in 0..100) {
+                        "Enter a number from 0 to 100"
                     } else {
                         null
                     },
-                ) { passphraseConfirm = it }
+                ) { ruleMinBatteryText = it }
+                Text("Notifications for this folder", style = MaterialTheme.typography.labelMedium)
+                SwitchRow(
+                    title = "Show notification on sync success",
+                    checked = notifySuccess,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { notifySuccess = it },
+                )
+                SwitchRow(
+                    title = "Show notification when changes occur",
+                    checked = notifyChanges,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { notifyChanges = it },
+                )
+                SwitchRow(
+                    title = "Show notification on sync error",
+                    checked = notifyErrors,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { notifyErrors = it },
+                )
             }
-            WarningCard(
-                "Files are uploaded as <name>.enc; file names stay visible. " +
-                    "If the passphrase is lost the files can never be decrypted. " +
-                    "Other WebDAV apps cannot read encrypted folders. " +
-                    "Enable this on a rule with an empty or new remote directory: " +
-                    "existing plaintext files there show up as conflicts, and remote files " +
-                    "without .enc are ignored while encryption is on.",
+        }
+
+        if (showReview) {
+            Text(
+                "Review",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
             )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SettingsSummaryRow("Rule name", name.ifBlank { "(none)" })
+                    SettingsSummaryRow("Server", selectedProfile?.name ?: "(none)")
+                    SettingsSummaryRow("Local Folder", localLabel.ifBlank { "(not picked)" })
+                    SettingsSummaryRow("Remote Folder", remoteSummary)
+                    SettingsSummaryRow("Direction", modeLabel(mode))
+                    SettingsSummaryRow("Sync conditions", conditionsSummary)
+                }
+            }
             Spacer(Modifier.height(8.dp))
+            WarningCard(
+                "Files present on both sides are never overwritten automatically. " +
+                    "Save to create this rule; the first sync will upload/download missing files only.",
+                isError = false,
+            )
+            if (existing != null) {
+                Spacer(Modifier.height(8.dp))
+                WarningCard(
+                    "Changing the folder, remote directory, filters, hidden-file option or encryption " +
+                        "resets this rule's sync records and delete-after timers.",
+                    isError = false,
+                )
+            }
         }
 
         Spacer(Modifier.height(24.dp))
         } // end scrollable form column
-        StickyActionBar(
-            saveLabel = "Save folder rule",
-            saveEnabled = !busy && !saving,
-            cancelEnabled = !busy && !saving,
-            onCancel = {
-                releasePendingGrants()
-                onDone()
-            },
-            onSave = { trySave() },
-        )
+        if (!isAdd) {
+            StickyActionBar(
+                saveLabel = "Save folder rule",
+                saveEnabled = !busy && !saving,
+                cancelEnabled = !busy && !saving,
+                onCancel = {
+                    releasePendingGrants()
+                    onDone()
+                },
+                onSave = { trySave() },
+            )
+        } else {
+            WizardFooter(
+                leftLabel = if (step == 0) "Cancel" else "Back",
+                rightLabel = if (step == 3) "Add folder rule" else "Continue",
+                leftEnabled = !saving,
+                rightEnabled = !saving && !busy,
+                saving = saving && step == 3,
+                onLeft = {
+                    if (step == 0) {
+                        releasePendingGrants()
+                        onDone()
+                    } else {
+                        step -= 1
+                    }
+                },
+                onRight = {
+                    when (step) {
+                        0 -> if (validateSourceStep()) step = 1
+                        1 -> step = 2
+                        2 -> if (validateConditionsStep()) step = 3
+                        else -> trySave()
+                    }
+                },
+            )
+        }
     } // end form column
 
     if (showDisableEncryptionConfirm) {
@@ -3117,7 +3764,12 @@ private fun RemoteFolderPickerDialog(
 ) {
     val scope = rememberCoroutineScope()
     val clientResult = remember(profile.id, profile.baseUrl, profile.username, password) {
-        runCatching { WebDavClient(profile.baseUrl, profile.username, password) }
+        runCatching {
+            WebDavClient(
+                profile.baseUrl, profile.username, password,
+                auth = profile.auth, pinnedCertSha256 = profile.pinnedCertSha256,
+            )
+        }
     }
     var currentPath by rememberSaveable(profile.id) {
         mutableStateOf(WebDavPaths.normalizeRemotePath(initialPath))
@@ -3428,6 +4080,7 @@ private fun SettingsScreen(
     var networkMode by rememberSaveable { mutableStateOf(settings.networkMode) }
     var chargingOnly by rememberSaveable { mutableStateOf(settings.chargingOnly) }
     var minBatteryText by rememberSaveable { mutableStateOf(settings.minBatteryPercent.toString()) }
+    var themeMode by rememberSaveable { mutableStateOf(settings.themeMode) }
     var saving by remember { mutableStateOf(false) }
     var showApplyConfirm by remember { mutableStateOf(false) }
     var showDiscardConfirm by remember { mutableStateOf(false) }
@@ -3436,13 +4089,15 @@ private fun SettingsScreen(
     val dirty = scheduleHours != settings.scheduleHours ||
         networkMode != settings.networkMode ||
         chargingOnly != settings.chargingOnly ||
-        minBatteryText.trim() != settings.minBatteryPercent.toString()
+        minBatteryText.trim() != settings.minBatteryPercent.toString() ||
+        themeMode != settings.themeMode
     val draft = if (batteryValid) {
         AppSettings(
             scheduleHours = scheduleHours,
             networkMode = networkMode,
             chargingOnly = chargingOnly,
             minBatteryPercent = minBattery!!,
+            themeMode = themeMode,
         )
     } else {
         null
@@ -3479,6 +4134,7 @@ private fun SettingsScreen(
         networkMode = settings.networkMode
         chargingOnly = settings.chargingOnly
         minBatteryText = settings.minBatteryPercent.toString()
+        themeMode = settings.themeMode
     }
 
     fun saveSettings(onComplete: () -> Unit = {}) {
@@ -3493,7 +4149,7 @@ private fun SettingsScreen(
         scope.launch {
             try {
                 store.saveSettings(newSettings)
-                SyncScheduler.schedule(context, newSettings)
+                SyncScheduler.schedule(context, newSettings, state.rules)
                 setStatus("Settings saved and schedule applied.")
                 requestNotificationsIfNeeded(newSettings.scheduleHours)
                 onChanged()
@@ -3515,6 +4171,81 @@ private fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Appearance card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        "Appearance",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        listOf(
+                            ThemeMode.SYSTEM to "System",
+                            ThemeMode.LIGHT to "Light",
+                            ThemeMode.DARK to "Dark",
+                        ).forEach { (mode, label) ->
+                            val selected = themeMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { themeMode = mode },
+                                enabled = !saving,
+                                label = { Text(label) },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                    Text(
+                        "Choose Light, Dark or follow the system setting. Applied when you save.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Storage & records summary card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                val records = state.syncedFiles
+                val activeRecords = records.count { !it.tombstone }
+                val tombstones = records.count { it.tombstone }
+                val localBytes = records.filter { !it.tombstone && it.localSize > 0 }.sumOf { it.localSize }
+                val remoteBytes = records.filter { !it.tombstone && it.remoteSize > 0 }.sumOf { it.remoteSize }
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Storage & sync records",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SettingsSummaryRow("Tracked files", "$activeRecords")
+                    SettingsSummaryRow("Expired tombstones", "$tombstones")
+                    SettingsSummaryRow("Recorded local size", SyncPresentation.formatBytes(localBytes))
+                    SettingsSummaryRow("Recorded server size", SyncPresentation.formatBytes(remoteBytes))
+                    Text(
+                        "Sizes come from the last verified sync of each tracked file. Records are stored only " +
+                            "on this device; clearing app data does not delete files on the server.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
             // Schedule card
             Card(
                 colors = CardDefaults.cardColors(
@@ -3735,6 +4466,14 @@ private fun SettingsScreen(
                             (if (c.chargingOnly) "Only while charging" else "Any battery level") +
                                 if (c.minBatteryPercent > 0) " · min ${c.minBatteryPercent}%" else "",
                         )
+                        SettingsSummaryRow(
+                            "Appearance",
+                            when (c.themeMode) {
+                                ThemeMode.SYSTEM -> "Follow system"
+                                ThemeMode.LIGHT -> "Light"
+                                ThemeMode.DARK -> "Dark"
+                            },
+                        )
                     }
                     Text(
                         "The next scheduled run uses these settings immediately. " +
@@ -3797,6 +4536,91 @@ private fun SettingsScreen(
 }
 
 @Composable
+private fun WizardFooter(
+    leftLabel: String,
+    rightLabel: String,
+    leftEnabled: Boolean,
+    rightEnabled: Boolean,
+    saving: Boolean,
+    onLeft: () -> Unit,
+    onRight: () -> Unit,
+) {
+    val fontScale = LocalDensity.current.fontScale
+    Column(modifier = Modifier.fillMaxWidth()) {
+        HorizontalDivider()
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (fontScale >= 1.5f) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onRight,
+                        enabled = rightEnabled,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) {
+                        if (saving) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(rightLabel)
+                    }
+                    OutlinedButton(
+                        onClick = onLeft,
+                        enabled = leftEnabled,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) { Text(leftLabel) }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onLeft,
+                        enabled = leftEnabled,
+                        modifier = Modifier
+                            .weight(0.4f)
+                            .heightIn(min = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) { Text(leftLabel) }
+                    Button(
+                        onClick = onRight,
+                        enabled = rightEnabled,
+                        modifier = Modifier
+                            .weight(0.6f)
+                            .heightIn(min = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        if (saving) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(rightLabel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsSummaryRow(label: String, value: String) {
     Column {
         Text(
@@ -3820,7 +4644,9 @@ private fun LogsScreen(
     scope: CoroutineScope,
     onChanged: () -> Unit,
     onSeen: (String) -> Unit,
+    onSyncNow: () -> Unit,
 ) {
+    var reviewLog by remember { mutableStateOf<com.webdavsync.data.SyncLogEntry?>(null) }
     var filterName by rememberSaveable { mutableStateOf(SyncPresentation.LogFilter.ALL.name) }
     var query by rememberSaveable { mutableStateOf("") }
     var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
@@ -3969,7 +4795,15 @@ private fun LogsScreen(
                         )
                     }
                     items(group.logs, key = { it.id }) { log ->
-                        LogCard(log, modifier = Modifier.animateItem())
+                        LogCard(
+                            log,
+                            modifier = if (LocalReducedMotion.current) Modifier else Modifier.animateItem(),
+                            onReviewConflicts = if (log.conflicts.isNotEmpty()) {
+                                { reviewLog = log }
+                            } else {
+                                null
+                            },
+                        )
                     }
                 }
                 if (visible.size < shown.size) {
@@ -4018,6 +4852,17 @@ private fun LogsScreen(
             onDismissRequest = { confirmClear = false },
         )
     }
+
+    reviewLog?.let { log ->
+        ConflictReviewDialog(
+            log = log,
+            onClose = { reviewLog = null },
+            onSyncNow = {
+                reviewLog = null
+                onSyncNow()
+            },
+        )
+    }
 }
 
 @Composable
@@ -4054,8 +4899,13 @@ private fun AttentionLogCard(log: com.webdavsync.data.SyncLogEntry) {
 }
 
 @Composable
-private fun LogCard(log: com.webdavsync.data.SyncLogEntry, modifier: Modifier = Modifier) {
+private fun LogCard(
+    log: com.webdavsync.data.SyncLogEntry,
+    modifier: Modifier = Modifier,
+    onReviewConflicts: (() -> Unit)? = null,
+) {
     val colors = MaterialTheme.colorScheme
+    val reducedMotion = LocalReducedMotion.current
     var expanded by remember(log.id) { mutableStateOf(false) }
     val isSuccess = log.outcome == LogOutcome.SUCCESS
     val isConflict = log.outcome == LogOutcome.CONFLICTS
@@ -4127,8 +4977,23 @@ private fun LogCard(log: com.webdavsync.data.SyncLogEntry, modifier: Modifier = 
                     color = colors.onSurfaceVariant,
                     maxLines = if (expanded) Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.animateContentSize(),
+                    modifier = if (reducedMotion) Modifier else Modifier.animateContentSize(),
                 )
+                if (onReviewConflicts != null) {
+                    TextButton(
+                        onClick = onReviewConflicts,
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Warning,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Review ${log.conflicts.size} conflict${if (log.conflicts.size == 1) "" else "s"}")
+                    }
+                }
             }
             Spacer(Modifier.width(8.dp))
             Icon(
@@ -4374,3 +5239,111 @@ private fun modeLabel(mode: SyncMode): String = when (mode) {
 
 private fun formatTime(epochMs: Long): String =
     SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()).format(Date(epochMs))
+
+
+@Composable
+private fun ConflictReviewDialog(
+    log: com.webdavsync.data.SyncLogEntry,
+    onClose: () -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        icon = {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+            )
+        },
+        title = { Text("Review conflicts (${log.conflicts.size})") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "These files exist on both the phone and the server with different sizes. " +
+                        "Nothing was overwritten. Decide which copy to keep on one side (delete or rename " +
+                        "the other copy there), then run Sync now so the remaining file is synced.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                log.conflicts.forEach { conflict ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(
+                                conflict.relativePath,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Local Folder copy: ${SyncPresentation.formatBytes(conflict.localSize)} · " +
+                                    "Remote Folder copy: ${SyncPresentation.formatBytes(conflict.remoteSize)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onSyncNow) { Text("Sync now") }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) { Text("Close") }
+        },
+    )
+}
+
+// ---- Compose previews (design-time only) -----------------------------------
+
+@Preview(showBackground = true, widthDp = 380, name = "Folder card — light")
+@Composable
+private fun FolderCardPreviewLight() {
+    WebDavSyncTheme(darkTheme = false) {
+        Box(Modifier.padding(12.dp)) {
+            FolderCard(
+                rule = FolderRule(
+                    id = "preview", profileId = "p1", name = "Camera photos",
+                    localTreeUri = "content://preview/tree", localLabel = "DCIM/Camera",
+                    remotePath = "photos/2026", mode = SyncMode.TWO_WAY,
+                    includeExtensions = listOf("jpg", "png"), recursive = true,
+                    deleteAfterDays = 7, encryptionEnabled = true, encryptFilenames = true,
+                    includeHidden = false, enabled = true,
+                ),
+                profileName = "Home NAS",
+                health = SyncHealth.CLEAN,
+            )
+        }
+    }
+}
+
+@Preview(showBackground = true, widthDp = 380, name = "Folder card — dark")
+@Composable
+private fun FolderCardPreviewDark() {
+    WebDavSyncTheme(darkTheme = true) {
+        Box(Modifier.padding(12.dp)) {
+            FolderCard(
+                rule = FolderRule(
+                    id = "preview2", profileId = "p1", name = "Documents",
+                    localTreeUri = "content://preview/tree", localLabel = "Documents",
+                    remotePath = "docs", mode = SyncMode.UPLOAD_ONLY,
+                    includeExtensions = listOf("pdf"), recursive = false, enabled = false,
+                ),
+                profileName = "Office Server",
+                health = SyncHealth.DISABLED,
+            )
+        }
+    }
+}

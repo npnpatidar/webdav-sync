@@ -4,6 +4,7 @@ import android.content.Context
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.data.AppState
+import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.ServerProfile
@@ -24,6 +25,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import javax.crypto.SecretKey
 import java.security.SecureRandom
 import java.util.UUID
 
@@ -95,7 +97,16 @@ class SyncEngine(private val deps: EngineDeps) {
         EngineDeps(
             store = store,
             fs = SafLocalFs(context.applicationContext),
-            remotes = { profile, password -> WebDavClient(profile.baseUrl, profile.username, password) },
+            remotes = { profile, password ->
+                WebDavClient(
+                    baseUrl = profile.baseUrl,
+                    username = profile.username,
+                    password = password,
+                    auth = profile.auth,
+                    retries = 2,
+                    pinnedCertSha256 = profile.pinnedCertSha256,
+                )
+            },
             secrets = { encoded, context -> KeystoreCrypto.decrypt(encoded, context) },
             clock = { System.currentTimeMillis() },
         ),
@@ -103,7 +114,13 @@ class SyncEngine(private val deps: EngineDeps) {
 
     private val random = SecureRandom()
 
-    suspend fun runAll(): RunSummary = withContext(Dispatchers.IO) {
+    suspend fun runAll(): RunSummary = runRules(null)
+
+    /**
+     * Runs enabled rules, optionally restricted to [onlyRuleIds] (used by
+     * scheduled runs after per-folder condition filtering).
+     */
+    suspend fun runRules(onlyRuleIds: Set<String>?): RunSummary = withContext(Dispatchers.IO) {
         if (!runMutex.tryLock()) {
             return@withContext RunSummary(
                 skippedBusy = true,
@@ -114,7 +131,9 @@ class SyncEngine(private val deps: EngineDeps) {
             // Only rule ids are taken from the initial snapshot; each rule's
             // definition and the record list are re-loaded fresh when it runs.
             val initial = deps.store.load()
-            val enabledIds = initial.rules.filter { it.enabled }.map { it.id }
+            val enabledIds = initial.rules
+                .filter { it.enabled && (onlyRuleIds == null || it.id in onlyRuleIds) }
+                .map { it.id }
             var total = RunSummary()
             for (ruleId in enabledIds) {
                 val fresh = deps.store.load()
@@ -164,6 +183,7 @@ class SyncEngine(private val deps: EngineDeps) {
         success: Boolean,
         outcome: String,
         ruleId: String? = null,
+        conflicts: List<ConflictInfo> = emptyList(),
     ) = SyncLogEntry(
         id = UUID.randomUUID().toString(),
         timestampEpochMs = deps.clock.now(),
@@ -172,6 +192,7 @@ class SyncEngine(private val deps: EngineDeps) {
         success = success,
         outcome = outcome,
         ruleId = ruleId,
+        conflicts = conflicts,
     )
 
     private suspend fun runRule(rule: FolderRule, state: AppState): RunSummary {
@@ -204,6 +225,13 @@ class SyncEngine(private val deps: EngineDeps) {
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
+        // Deterministic filename-encryption key (only when enabled). Derived
+        // once per rule run, not once per file.
+        val fileNameKey: SecretKey? = if (rule.encryptionEnabled && rule.encryptFilenames) {
+            EncryptedNames.deriveKey(passphrase)
+        } else {
+            null
+        }
 
         // Drop records that no longer belong to this rule (filters/recursion/tree).
         deps.store.updateSynced { current ->
@@ -230,8 +258,8 @@ class SyncEngine(private val deps: EngineDeps) {
         }
 
         val messages = mutableListOf<String>()
-        val locals = collectLocalFiles(root, rule.recursive, messages)
-        val listing = listRemoteFiles(client, rule)
+        val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, messages)
+        val listing = listRemoteFiles(client, rule, fileNameKey)
         messages += listing.notes
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
@@ -267,7 +295,7 @@ class SyncEngine(private val deps: EngineDeps) {
         for (relativePath in plan.uploads) {
             val local = localByPath[relativePath] ?: continue
             try {
-                val outcome = uploadFile(client, rule, local, passphrase, ensuredDirs)
+                val outcome = uploadFile(client, rule, local, passphrase, fileNameKey, ensuredDirs)
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri,
                     ruleId = rule.id,
@@ -293,7 +321,9 @@ class SyncEngine(private val deps: EngineDeps) {
             try {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
+                    fileNameKey = fileNameKey,
                     expectedRemoteSize = remoteByPath[relativePath],
+                    remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
                 )
                 newRecords += SyncedFileRecord(
@@ -359,6 +389,13 @@ class SyncEngine(private val deps: EngineDeps) {
             plan.conflicts.isNotEmpty() -> LogOutcome.CONFLICTS
             else -> LogOutcome.SUCCESS
         }
+        val conflictDetails = plan.conflicts.map { path ->
+            ConflictInfo(
+                relativePath = path,
+                localSize = localByPath[path]?.size ?: -1L,
+                remoteSize = remoteByPath[path] ?: -1L,
+            )
+        }
         val message = buildString {
             append("Uploaded $uploaded, downloaded $downloaded, ")
             append("conflicts ${plan.conflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
@@ -373,6 +410,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 success = outcome == LogOutcome.SUCCESS,
                 outcome = outcome,
                 ruleId = rule.id,
+                conflicts = conflictDetails,
             ),
         )
         return summary
@@ -385,6 +423,7 @@ class SyncEngine(private val deps: EngineDeps) {
     private fun collectLocalFiles(
         root: FsNode,
         recursive: Boolean,
+        includeHidden: Boolean,
         messages: MutableList<String>,
     ): List<LocalFile> {
         val out = mutableListOf<LocalFile>()
@@ -400,7 +439,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     }
                     continue
                 }
-                if (name.startsWith(".")) continue // hidden files/dirs are not synced (both sides)
+                if (name.startsWith(".") && !includeHidden) continue
                 val relative = prefix + name
                 when {
                     child.isDirectory -> if (recursive) walk(child, "$relative/")
@@ -451,11 +490,17 @@ class SyncEngine(private val deps: EngineDeps) {
 
     // -- remote listing ------------------------------------------------------
 
-    private data class RemoteListing(val files: List<RemoteEntry>, val notes: List<String>)
+    private data class RemoteListing(
+        val files: List<RemoteEntry>,
+        val notes: List<String>,
+        /** logical relative path -> actual remote path relative to the rule root */
+        val remotePaths: Map<String, String>,
+    )
 
-    private fun listRemoteFiles(client: RemoteApi, rule: FolderRule): RemoteListing {
+    private fun listRemoteFiles(client: RemoteApi, rule: FolderRule, fileNameKey: SecretKey?): RemoteListing {
         val files = mutableListOf<RemoteEntry>()
         val notes = mutableListOf<String>()
+        val remotePaths = mutableMapOf<String, String>()
         val seenDirs = mutableSetOf("")
         val seenFiles = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
@@ -475,7 +520,8 @@ class SyncEngine(private val deps: EngineDeps) {
                 // collection ("/photos/photos") must not be mistaken for it.
                 if (entryPath == selfPath) continue
                 val rawName = entry.fileName
-                if (rawName.isEmpty() || rawName.startsWith(".")) continue
+                if (rawName.isEmpty()) continue
+                if (rawName.startsWith(".") && !rule.includeHidden) continue
                 if (entry.isCollection) {
                     // Directories are never encrypted: keep their real name.
                     val relativePath = WebDavPaths.joinRelativePath(relativeDir, rawName)
@@ -487,18 +533,26 @@ class SyncEngine(private val deps: EngineDeps) {
                         ignoredPlaintext++
                         continue
                     }
-                    val logicalName = WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
+                    val logicalName = when {
+                        rule.encryptionEnabled && fileNameKey != null -> {
+                            val stem = rawName.dropLast(4)
+                            EncryptedNames.decryptFileName(stem, fileNameKey)
+                                ?: WebDavPaths.logicalFileName(rawName, true)
+                        }
+                        else -> WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
+                    }
                     val relativePath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
                     if (!seenFiles.add(relativePath)) {
                         throw IOException(
                             "Remote folder contains two files for the same name '$relativePath' " +
-                                "(e.g. plaintext and .enc) — resolve it on the server first",
+                                "(e.g. plaintext and .enc, or legacy and encrypted names) — resolve it on the server first",
                         )
                     }
                     if (files.size >= MAX_REMOTE_FILES) {
                         throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
                     }
                     files += RemoteEntry(relativePath, entry.size)
+                    remotePaths[relativePath] = WebDavPaths.joinRelativePath(relativeDir, rawName)
                 }
             }
             if (files.size > MAX_REMOTE_FILES) {
@@ -508,7 +562,7 @@ class SyncEngine(private val deps: EngineDeps) {
         if (ignoredPlaintext > 0) {
             notes += "${rule.name}: ignored $ignoredPlaintext remote file(s) without .enc (encryption is on for this rule)"
         }
-        return RemoteListing(files, notes)
+        return RemoteListing(files, notes, remotePaths)
     }
 
     // -- transfers -----------------------------------------------------------
@@ -524,11 +578,55 @@ class SyncEngine(private val deps: EngineDeps) {
         ensured += normalized
     }
 
+    /** Remote base name for an upload; encrypted when the rule asks for hidden names. */
+    private fun remoteNameFor(baseName: String, rule: FolderRule, fileNameKey: SecretKey?): String {
+        if (!rule.encryptionEnabled) return baseName
+        val stem = if (rule.encryptFilenames && fileNameKey != null) {
+            EncryptedNames.encryptFileName(baseName, fileNameKey)
+        } else {
+            baseName
+        }
+        return "$stem.enc"
+    }
+
+    /**
+     * PUT with one safe recovery attempt: if the request failed ambiguously
+     * (timeout/connection reset/5xx) a HEAD probe checks whether the object
+     * arrived anyway and has exactly the expected size. Explicit HTTP
+     * failures such as 412 (another device's file) are never recovered.
+     */
+    private fun putWithRecovery(
+        client: RemoteApi,
+        remotePath: String,
+        body: RequestBody,
+        expectedRemoteSize: Long,
+        baseName: String,
+    ) {
+        try {
+            client.put(remotePath, body)
+        } catch (e: Exception) {
+            if (!isAmbiguousUploadFailure(e)) throw e
+            val head = runCatching { client.head(remotePath) }.getOrNull()
+            if (head is HeadResult.Size && head.bytes == expectedRemoteSize) {
+                return // response lost after a successful upload
+            }
+            throw e
+        }
+    }
+
+    private fun isAmbiguousUploadFailure(e: Exception): Boolean {
+        val message = e.message ?: return true
+        // Explicit client-side/HTTP rejections are not ambiguous.
+        val explicitCodes = listOf(" 401", " 403", " 404", " 405", " 409", " 412", " 413", " 423", " 429", " 507")
+        return explicitCodes.none { message.contains(it) } && !message.contains("(412)")
+    }
+
     private fun uploadFile(
         client: RemoteApi,
         rule: FolderRule,
         local: LocalFile,
         passphrase: String,
+        fileNameKey: SecretKey?,
         ensuredDirs: MutableSet<String>,
     ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
@@ -539,7 +637,7 @@ class SyncEngine(private val deps: EngineDeps) {
         ensureRemoteDir(client, remoteDir, ensuredDirs)
         val remotePath = WebDavPaths.joinRelativePath(
             remoteDir,
-            WebDavPaths.remoteFileName(baseName, rule.encryptionEnabled),
+            remoteNameFor(baseName, rule, fileNameKey),
         )
 
         // Encrypted uploads always spool (known ciphertext length + snapshot);
@@ -556,7 +654,11 @@ class SyncEngine(private val deps: EngineDeps) {
                     input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
                 }
                 expectedRemoteSize = tmp.length()
-                client.put(remotePath, tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull()))
+                putWithRecovery(
+                    client, remotePath,
+                    tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull()),
+                    expectedRemoteSize, baseName,
+                )
             } finally {
                 tmp.delete()
             }
@@ -571,7 +673,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     input.use { it.copyTo(sink.outputStream()) }
                 }
             }
-            client.put(remotePath, body)
+            putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName)
         }
 
         // Verify after PUT. A mismatch must not be recorded as synced; the
@@ -622,15 +724,19 @@ class SyncEngine(private val deps: EngineDeps) {
         root: FsNode,
         relativePath: String,
         passphrase: String,
+        fileNameKey: SecretKey?,
         expectedRemoteSize: Long?,
+        remoteRelativePath: String?,
         dirCache: MutableMap<String, FsNode>,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
         val remotePath = WebDavPaths.joinRelativePath(
             WebDavPaths.normalizeRemotePath(rule.remotePath),
-            dirPart,
-            WebDavPaths.remoteFileName(baseName, rule.encryptionEnabled),
+            remoteRelativePath ?: WebDavPaths.joinRelativePath(
+                dirPart,
+                remoteNameFor(baseName, rule, fileNameKey),
+            ),
         )
         if (expectedRemoteSize != null && expectedRemoteSize > MAX_REMOTE_DOWNLOAD_BYTES) {
             throw IOException(

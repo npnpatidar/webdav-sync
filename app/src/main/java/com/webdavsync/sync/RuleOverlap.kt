@@ -153,6 +153,8 @@ object RuleIdentity {
             a.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() ==
             b.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&
             a.recursive == b.recursive &&
+            a.includeHidden == b.includeHidden &&
             a.encryptionEnabled == b.encryptionEnabled &&
+            a.encryptFilenames == b.encryptFilenames &&
             a.encryptedPassphrase == b.encryptedPassphrase
 }

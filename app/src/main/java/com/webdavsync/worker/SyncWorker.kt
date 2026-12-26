@@ -1,5 +1,6 @@
 package com.webdavsync.worker
 
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -7,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
 import android.os.BatteryManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -17,6 +21,7 @@ import androidx.work.WorkerParameters
 import com.webdavsync.MainActivity
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
+import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
@@ -77,26 +82,37 @@ class SyncWorker(
         // scheduled runs enforce them.
         val manual = inputData.getBoolean(KEY_MANUAL, false)
 
+        var eligibleIds: Set<String>? = null
         if (!manual) {
             val battery = readBattery()
-            val shouldRun = SyncConstraints.shouldRunNow(
-                batteryPercent = battery.percent,
-                isCharging = battery.isCharging,
-                minBatteryPercent = settings.minBatteryPercent,
-                chargingOnly = settings.chargingOnly,
-            )
-            if (!shouldRun) {
+            val network = readNetworkSnapshot()
+            val nowMs = System.currentTimeMillis()
+            val lastRuns = RuleConditions.latestRunByRule(state.logs)
+            val statuses = state.rules.filter { it.enabled }.associateWith { rule ->
+                RuleConditions.status(
+                    rule = rule,
+                    settings = settings,
+                    lastRunAtMs = lastRuns[rule.id],
+                    nowMs = nowMs,
+                    batteryPercent = battery.percent,
+                    charging = battery.isCharging,
+                    network = network,
+                )
+            }
+            val eligible = statuses.filterValues { it == RuleConditions.Status.ELIGIBLE }.keys.map { it.id }.toSet()
+            if (eligible.isEmpty()) {
+                val blocked = statuses.filterValues {
+                    it == RuleConditions.Status.NETWORK || it == RuleConditions.Status.BATTERY
+                }
+                if (blocked.isEmpty()) {
+                    // Nothing due (per-folder not-yet-due or manual-only rules).
+                    return Result.success()
+                }
                 val decision = WorkerDecision.decideDeferred(runAttemptCount)
-                // Deferrals must be visible in Logs (the Settings screen
-                // promises deferred runs are recorded).
                 runCatching {
                     withContext(NonCancellable) {
-                        val reason = when {
-                            settings.chargingOnly && !battery.isCharging ->
-                                "waiting for charging (battery ${battery.percent}%)"
-                            settings.minBatteryPercent > 0 && !battery.isCharging ->
-                                "battery ${battery.percent}% is below the minimum ${settings.minBatteryPercent}%"
-                            else -> "battery ${battery.percent}%, charging ${battery.isCharging}"
+                        val reasons = blocked.entries.joinToString("; ") { (rule, status) ->
+                            "${rule.name}: ${RuleConditions.describeStatus(status, rule, settings) ?: "waiting"}"
                         }
                         val next = when (decision) {
                             WorkerDecision.Outcome.RETRY -> "Will retry with backoff (attempt ${runAttemptCount + 1})."
@@ -105,7 +121,7 @@ class SyncWorker(
                         store.addLog(
                             store.newLog(
                                 title = "Sync deferred",
-                                message = "Scheduled sync postponed: $reason. $next",
+                                message = "Scheduled sync postponed ($reasons). $next",
                                 success = false,
                                 outcome = LogOutcome.DEFERRED,
                             ),
@@ -117,6 +133,7 @@ class SyncWorker(
                     else -> Result.failure()
                 }
             }
+            eligibleIds = eligible
         }
 
         ensureChannels()
@@ -148,7 +165,7 @@ class SyncWorker(
         }
 
         return try {
-            val summary = SyncEngine(applicationContext, store).runAll()
+            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds)
             if (!manual) notifyResult(store, summary)
             when (WorkerDecision.decide(summary, runAttemptCount)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success()
@@ -232,6 +249,17 @@ class SyncWorker(
 
     private suspend fun notifyResult(store: Store, summary: RunSummary) {
         if (summary.skippedBusy) return
+        val rules = runCatching { store.load().rules }.getOrDefault(emptyList())
+            .filter { it.enabled }
+        val cleanRun = summary.errors == 0 && summary.conflicts == 0
+        val anyPerFolder = rules.any { it.perFolderConditions }
+        val allowNotification = !anyPerFolder || when {
+            !cleanRun -> rules.any { !it.perFolderConditions || it.notifyErrors }
+            summary.uploaded + summary.downloaded > 0 ->
+                rules.any { !it.perFolderConditions || it.notifySuccess || it.notifyChanges }
+            else -> rules.any { !it.perFolderConditions || it.notifySuccess }
+        }
+        if (!allowNotification) return
         runCatching {
             val text = "Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}" +
                 (if (summary.conflicts > 0) ", conflicts ${summary.conflicts}" else "") +
@@ -251,6 +279,47 @@ class SyncWorker(
                 manager.notify(STATUS_NOTIFICATION_ID, notification)
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readNetworkSnapshot(): RuleConditions.NetworkSnapshot {
+        return runCatching {
+            val cm = applicationContext.getSystemService(ConnectivityManager::class.java)
+                ?: return RuleConditions.NetworkSnapshot(connected = false)
+            val network = cm.activeNetwork ?: return RuleConditions.NetworkSnapshot(connected = false)
+            val caps = cm.getNetworkCapabilities(network)
+                ?: return RuleConditions.NetworkSnapshot(connected = false)
+            val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val roaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+            } else {
+                false
+            }
+            val wifiName = if (wifi) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        (caps.transportInfo as? WifiInfo)?.ssid
+                            ?.trim('"')
+                            ?.takeIf { it.isNotEmpty() && it != "<unknown ssid>" }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        (applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                            ?.connectionInfo?.ssid)
+                            ?.trim('"')
+                            ?.takeIf { it.isNotEmpty() && it != "<unknown ssid>" }
+                    }
+                }.getOrNull()
+            } else {
+                null
+            }
+            RuleConditions.NetworkSnapshot(
+                connected = true,
+                unmetered = unmetered,
+                wifiName = wifiName,
+                roaming = roaming,
+            )
+        }.getOrDefault(RuleConditions.NetworkSnapshot(connected = false))
     }
 
     private data class Battery(val percent: Int, val isCharging: Boolean)

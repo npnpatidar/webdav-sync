@@ -5,11 +5,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.webdavsync.data.Store
+import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.SyncWorker
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -43,11 +46,17 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            workManager.getWorkInfosForUniqueWorkFlow(MANUAL_WORK_NAME).collect { infos ->
-                val info = infos.firstOrNull()
-                val running = info != null && !info.state.isFinished
-                _busy.value = running
-                if (running) {
+            combine(
+                workManager.getWorkInfosForUniqueWorkFlow(MANUAL_WORK_NAME),
+                workManager.getWorkInfosForUniqueWorkFlow(SyncScheduler.PERIODIC_WORK_NAME),
+            ) { manual, periodic -> manual to periodic }.collect { (manualInfos, periodicInfos) ->
+                val info = manualInfos.firstOrNull()
+                val manualRunning = info != null && !info.state.isFinished
+                // Scheduled/background runs are visible too (only while actually
+                // RUNNING, not while merely enqueued waiting for constraints).
+                val backgroundRunning = periodicInfos.any { it.state == WorkInfo.State.RUNNING }
+                _busy.value = manualRunning || backgroundRunning
+                if (manualRunning) {
                     if (!sawRunning) {
                         sawRunning = true
                         runStartedAt = System.currentTimeMillis()

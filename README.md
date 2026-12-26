@@ -5,13 +5,22 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.2.0 (versionCode 3) — see [CHANGELOG.md](CHANGELOG.md).
+**Current version:** 0.3.0 (versionCode 4) — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
 - **Multiple WebDAV accounts** — add as many server profiles as you need
   (home NAS, office Nextcloud, …). Every folder rule chooses its own
   account, and one sync run covers enabled rules across *all* accounts.
+- **Per-folder conditions**: each folder can use the app-wide schedule,
+  network, battery and notification settings or override them (schedule
+  every 1/4/6/12/24 h or manual only, Wi-Fi/unmetered vs any network,
+  allowed Wi-Fi names, roaming, charging-only, minimum battery %, and
+  notification preferences for success/changes/errors). Manual Sync now
+  bypasses them. Folder cards clearly label **Local Folder**, **Remote
+  Folder** and **Sync Conditions**.
+- **Guided add wizard**: pick the folder, direction and conditions step by
+  step with review and file-type presets.
 - **Per-folder direction**: upload only, download only, or two-way
   (uploads missing local files, downloads missing remote files; files on
   both sides are never overwritten).
@@ -52,6 +61,13 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
   for 403-on-existing and trailing-slash quirks, non-multistatus responses
   (e.g. a login page returned with 200) treated as errors rather than an
   empty folder.
+- **Hidden files** can be included per rule; encrypted rules can optionally
+  **hide file names** on the server with encrypted name tokens while legacy
+  `<name>.enc` files remain readable.
+- **Authentication**: Basic or Digest (RFC 7616/2617), plus optional SHA-256
+  certificate pinning for self-signed servers (trust-on-first-use with a
+  fingerprint confirmation). Transient WebDAV request failures are retried
+  and ambiguous upload responses are verified with HEAD.
 - **Activity log** with search, counted outcome filters (All / Issues /
   Failed / Conflicts / Success), outcome-aware icons, expandable cards,
   and per-folder attribution (each entry records its rule and outcome).
@@ -92,7 +108,9 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 ## Known limitations (by design)
 
 - Missing-files sync, not edit propagation: a file on both sides is left
-  alone even if edited (same-size edits are undetectable).
+  alone even if edited (same-size edits are undetectable). Conflicts are
+  listed in Logs with local/remote sizes for manual review; there is no
+  automatic overwrite action.
 - Renames/deletions are not propagated: a vanished side may be re-created
   by the next sync and renames orphan the old remote copy.
 - Basic auth over HTTPS (system-trusted certs). Digest-only and
@@ -115,7 +133,14 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   a failed large upload restarts from zero on the next run.
 - Manual "Sync now" and periodic runs are best-effort background work:
   exempt the app from battery optimisation for reliable scheduled runs.
-- Hidden (dot-prefixed) files are skipped.
+- Hidden files are skipped by default; enable "Include hidden files" per
+  rule.
+- No Nextcloud-specific protocols are implemented (no OAuth login flow, no
+  chunked-upload API endpoints); Nextcloud guidance is shown only as help
+  text. Large uploads use plain PUT with retries and lost-response recovery;
+  partial uploads/downloads are not resumable across runs.
+- Encrypted folder names remain visible; only base file names can be
+  encrypted per rule (approximate plaintext length is still inferable).
 - A file that is in conflict, or whose remote copy is missing/unconfirmed,
   is never expired/deleted; the log explains why. There is no per-conflict
   interactive resolution UI yet.

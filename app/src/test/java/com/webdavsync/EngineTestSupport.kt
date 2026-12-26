@@ -376,6 +376,8 @@ class EngineFixture(
         recursive: Boolean = true,
         deleteAfterDays: Int = 0,
         encryption: Boolean = false,
+        encryptFilenames: Boolean = false,
+        includeHidden: Boolean = false,
         passphrase: String = "",
         enabled: Boolean = true,
         profileId: String = "p1",
@@ -386,6 +388,7 @@ class EngineFixture(
         localLabel = "Test", remotePath = remotePath, mode = mode,
         includeExtensions = include, excludeExtensions = exclude, recursive = recursive,
         deleteAfterDays = deleteAfterDays, encryptionEnabled = encryption,
+        encryptFilenames = encryptFilenames, includeHidden = includeHidden,
         encryptedPassphrase = passphrase, enabled = enabled,
     )
 

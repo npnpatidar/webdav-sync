@@ -1,8 +1,11 @@
 package com.webdavsync.sync
 
+import com.webdavsync.data.WebDavAuth
+import okhttp3.Authenticator
 import okhttp3.Credentials
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -10,8 +13,11 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.Route
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /** Result of a HEAD size probe. */
@@ -39,6 +45,11 @@ class WebDavClient(
     username: String,
     password: String,
     private val http: OkHttpClient = sharedHttp,
+    private val auth: WebDavAuth = WebDavAuth.BASIC,
+    /** Retries for idempotent requests on transient errors (0 = disabled). */
+    private val retries: Int = 0,
+    /** Optional pinned leaf certificate SHA-256 hex (self-signed servers). */
+    pinnedCertSha256: String = "",
 ) : RemoteApi {
 
     // UTF-8 credentials: Nextcloud/SabreDAV advertise charset="UTF-8" for
@@ -49,6 +60,21 @@ class WebDavClient(
     private val normalizedBase: String = parsedBase?.let {
         it.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
     } ?: baseUrl.trim().trimEnd('/')
+
+    // Digest auth, retries and pinned TLS live on a derived client sharing the pool.
+    private val client: OkHttpClient = if (auth == WebDavAuth.DIGEST || retries > 0 || pinnedCertSha256.isNotBlank()) {
+        http.newBuilder().apply {
+            if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
+            if (retries > 0) addInterceptor(RetryInterceptor(retries))
+            if (pinnedCertSha256.isNotBlank()) {
+                val (factory, trustManager) = TlsCertificates.pinnedSsl(pinnedCertSha256)
+                sslSocketFactory(factory, trustManager)
+                hostnameVerifier(TlsCertificates.hostnameVerifier())
+            }
+        }.build()
+    } else {
+        http
+    }
 
     init {
         // Reject legacy profiles that still embed credentials in the URL so
@@ -62,7 +88,7 @@ class WebDavClient(
     private fun request(url: String, method: String, body: RequestBody? = null): Request =
         Request.Builder()
             .url(url)
-            .header("Authorization", authHeader)
+            .apply { if (auth == WebDavAuth.BASIC) header("Authorization", authHeader) }
             // Identity encoding on every request: OkHttp's transparent gzip
             // decompresses GET bodies but NOT HEAD, so a gzipping server
             // (rclone does this) would report the *compressed* Content-Length
@@ -132,7 +158,7 @@ class WebDavClient(
         return try {
             val req = request(normalizedBase + "/", "PROPFIND", PROPFIND_BODY)
                 .newBuilder().header("Depth", "0").build()
-            http.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 val code = resp.code
                 when {
                     code == 207 -> {
@@ -169,7 +195,7 @@ class WebDavClient(
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath).trimEnd('/') + "/"
         val req = request(url, "PROPFIND", PROPFIND_BODY)
             .newBuilder().header("Depth", "1").build()
-        http.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val code = resp.code
             if (code != 207) throw httpFailure("PROPFIND", remoteRelativePath.ifEmpty { "/" }, code, retryAfter(resp))
             val text = readBodyCapped(resp, "PROPFIND $remoteRelativePath")
@@ -202,7 +228,7 @@ class WebDavClient(
             val req = request(url, "PROPFIND", PROPFIND_BODY)
                 .newBuilder().header("Depth", depth).build()
             val exists = runCatching {
-                http.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (resp.code != 207) return@use false
                     val text = readBodyCapped(resp, "PROPFIND probe")
                     if (!PropfindParser.isMultistatus(text)) return@use false
@@ -217,7 +243,7 @@ class WebDavClient(
 
     private fun mkcol(url: String): Int {
         val req = request(url, "MKCOL", EMPTY_BODY)
-        http.newCall(req).execute().use { return it.code }
+        client.newCall(req).execute().use { return it.code }
     }
 
     private fun mkcolFailure(methodPath: String, code: Int): IOException = IOException(
@@ -265,7 +291,7 @@ class WebDavClient(
         // created this name after our listing, fail instead of overwriting.
         val req = request(url, "PUT", body)
             .newBuilder().header("If-None-Match", "*").build()
-        http.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
             }
@@ -280,7 +306,7 @@ class WebDavClient(
     override fun head(remoteRelativePath: String): HeadResult {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val req = request(url, "HEAD", null)
-        http.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val code = resp.code
             return when {
                 resp.isSuccessful -> {
@@ -308,7 +334,7 @@ class WebDavClient(
     fun delete(remoteRelativePath: String) {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val req = request(url, "DELETE", null)
-        http.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 404) {
                 throw httpFailure("DELETE", remoteRelativePath, resp.code, retryAfter(resp))
             }
@@ -318,7 +344,7 @@ class WebDavClient(
     override fun openGet(remoteRelativePath: String): ResponseBody {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val req = request(url, "GET", null)
-        val resp = http.newCall(req).execute()
+        val resp = client.newCall(req).execute()
         if (!resp.isSuccessful) {
             val failure = httpFailure("GET", remoteRelativePath, resp.code, retryAfter(resp))
             resp.close()
@@ -373,6 +399,163 @@ class WebDavClient(
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
+
+        private fun parseDigestParams(input: String): Map<String, String> {
+            val out = LinkedHashMap<String, String>()
+            var i = 0
+            while (i < input.length) {
+                while (i < input.length && (input[i] == ' ' || input[i] == ',')) i++
+                val eq = input.indexOf('=', i)
+                if (eq < 0) break
+                val key = input.substring(i, eq).trim().lowercase(Locale.US)
+                i = eq + 1
+                while (i < input.length && input[i] == ' ') i++
+                val value: String
+                if (i < input.length && input[i] == '"') {
+                    i++
+                    val sb = StringBuilder()
+                    while (i < input.length && input[i] != '"') {
+                        if (input[i] == '\\' && i + 1 < input.length) {
+                            i++
+                            sb.append(input[i])
+                            i++
+                        } else {
+                            sb.append(input[i])
+                            i++
+                        }
+                    }
+                    i++
+                    value = sb.toString()
+                } else {
+                    val comma = input.indexOf(',', i)
+                    if (comma < 0) {
+                        value = input.substring(i).trim()
+                        i = input.length
+                    } else {
+                        value = input.substring(i, comma).trim()
+                        i = comma
+                    }
+                }
+                out[key] = value
+            }
+            return out
+        }
+
+        private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+        private fun digestHex(algorithm: String, value: String): String =
+            hex(MessageDigest.getInstance(algorithm).digest(value.toByteArray(Charsets.UTF_8)))
+
+        private fun escapeQuoted(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    }
+
+    /** OkHttp Authenticator implementing HTTP Digest auth (RFC 2617/7616). */
+    private class DigestAuthenticator(
+        private val username: String,
+        private val password: String,
+    ) : Authenticator {
+        override fun authenticate(route: Route?, response: Response): Request? {
+            if (response.code != 401) return null
+            if (response.request.header("Authorization")?.startsWith("Digest ", ignoreCase = true) == true) return null
+            val challenge = response.headers("WWW-Authenticate")
+                .firstOrNull { it.trimStart().startsWith("Digest ", ignoreCase = true) }
+                ?: return null
+            val params = parseDigestParams(challenge.trimStart().substringAfter(' ', "").trim())
+            val realm = params["realm"] ?: return null
+            val nonce = params["nonce"] ?: return null
+            val algorithmRaw = params["algorithm"] ?: "MD5"
+            val hashAlg = when (algorithmRaw.uppercase(Locale.US)) {
+                "MD5", "MD5-SESS" -> "MD5"
+                "SHA-256", "SHA-256-SESS" -> "SHA-256"
+                else -> return null
+            }
+            val algorithmHeader = when (algorithmRaw.uppercase(Locale.US)) {
+                "MD5-SESS" -> "MD5-sess"
+                "SHA-256-SESS" -> "SHA-256-sess"
+                else -> hashAlg
+            }
+            val qopOptions = params["qop"]?.split(',')?.map { it.trim().lowercase(Locale.US) }.orEmpty()
+            val qop = if (qopOptions.isEmpty()) {
+                null
+            } else if ("auth" in qopOptions) {
+                "auth"
+            } else {
+                return null
+            }
+            val nc = "00000001"
+            val cnonce = hex(ByteArray(8).also { java.security.SecureRandom().nextBytes(it) })
+            val url = response.request.url
+            val uri = url.encodedPath + (url.encodedQuery?.let { "?$it" } ?: "")
+            val ha1Base = digestHex(hashAlg, "$username:$realm:$password")
+            val ha1 = if (algorithmHeader.endsWith("-sess")) {
+                digestHex(hashAlg, "$ha1Base:$nonce:$cnonce")
+            } else {
+                ha1Base
+            }
+            val ha2 = digestHex(hashAlg, "${response.request.method}:$uri")
+            val responseDigest = if (qop == "auth") {
+                digestHex(hashAlg, "$ha1:$nonce:$nc:$cnonce:$qop:$ha2")
+            } else {
+                digestHex(hashAlg, "$ha1:$nonce:$ha2")
+            }
+            val header = buildString {
+                append("Digest username=\"").append(escapeQuoted(username)).append("\", ")
+                append("realm=\"").append(escapeQuoted(realm)).append("\", ")
+                append("nonce=\"").append(escapeQuoted(nonce)).append("\", ")
+                append("uri=\"").append(uri).append("\", ")
+                append("response=\"").append(responseDigest).append('"')
+                if (qop != null) {
+                    append(", qop=").append(qop)
+                    append(", nc=").append(nc)
+                    append(", cnonce=\"").append(cnonce).append('"')
+                }
+                params["opaque"]?.let { append(", opaque=\"").append(escapeQuoted(it)).append('"') }
+                append(", algorithm=").append(algorithmHeader)
+            }
+            return response.request.newBuilder().header("Authorization", header).build()
+        }
+    }
+
+    /** Bounded retry for idempotent requests (network errors and 429/502/503/504). */
+    private class RetryInterceptor(private val maxAttempts: Int) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request()
+            val method = request.method
+            val idempotent = method == "GET" || method == "HEAD" || method == "PROPFIND" ||
+                method == "DELETE" || method == "MKCOL" || method == "OPTIONS"
+            if (!idempotent || maxAttempts <= 1) return chain.proceed(request)
+            var attempt = 1
+            while (true) {
+                var response: Response? = null
+                try {
+                    response = chain.proceed(request)
+                    val code = response.code
+                    val retryable = code == 429 || code == 502 || code == 503 || code == 504
+                    if (!retryable || attempt >= maxAttempts) return response
+                    val delay = response.header("Retry-After")?.trim()?.toLongOrNull()
+                        ?.let { minOf(it * 1000L, 2000L) }
+                        ?: (300L * attempt)
+                    response.close()
+                    try {
+                        Thread.sleep(delay)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IOException("Retry interrupted", e)
+                    }
+                    attempt++
+                } catch (e: IOException) {
+                    response?.close()
+                    if (attempt >= maxAttempts) throw e
+                    try {
+                        Thread.sleep(300L * attempt)
+                    } catch (ie: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw e
+                    }
+                    attempt++
+                }
+            }
+        }
     }
 }
 

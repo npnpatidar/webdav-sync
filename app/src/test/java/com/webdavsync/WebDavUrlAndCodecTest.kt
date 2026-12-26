@@ -9,6 +9,10 @@ import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.StateCodec
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.ThemeMode
+import com.webdavsync.data.WebDavAuth
+import com.webdavsync.sync.TlsCertificates
+import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.WebDavUrl
 import org.junit.Assert.assertEquals
@@ -140,5 +144,60 @@ class WebDavUrlAndCodecTest {
         assertNull(WebDavUrl.stripCredentials("https://cloud.example.com/dav"))
         assertNull(WebDavUrl.legacyUserInfo("not a url"))
         assertNull(WebDavUrl.stripCredentials("not a url"))
+    }
+
+    @Test
+    fun newRuleSettingsAndConflictFieldsRoundTripWithLegacyDefaults() {
+        val rules = listOf(
+            FolderRule(
+                id = "r1", profileId = "p1", name = "Hidden", localTreeUri = "content://tree/x",
+                localLabel = "X", remotePath = "sync", encryptionEnabled = true,
+                encryptFilenames = true, includeHidden = true, encryptedPassphrase = "enc",
+                perFolderConditions = true, scheduleHours = 6, networkMode = NetworkMode.ANY_NETWORK,
+                allowedWifiNames = listOf("HomeNet"), syncOnRoaming = true, chargingOnly = true,
+                minBatteryPercent = 30, notifySuccess = false, notifyChanges = true, notifyErrors = false,
+            ),
+        )
+        val decodedRules = StateCodec.decodeRules(StateCodec.encodeRules(rules))
+        assertTrue(decodedRules.ok)
+        assertEquals(rules, decodedRules.value)
+
+        val settings = AppSettings(themeMode = ThemeMode.DARK)
+        assertEquals(settings, StateCodec.decodeSettings(StateCodec.encodeSettings(settings)).value)
+        // Old settings JSON without themeMode keeps the system default.
+        val legacySettings = StateCodec.decodeSettings("""{"scheduleHours":4,"networkMode":"ANY_NETWORK","chargingOnly":false,"minBatteryPercent":20}""")
+        assertTrue(legacySettings.ok)
+        assertEquals(ThemeMode.SYSTEM, legacySettings.value.themeMode)
+        assertEquals(4, legacySettings.value.scheduleHours)
+
+        val logs = listOf(
+            SyncLogEntry(
+                "c1", 1L, "Needs attention: X", "conflict", false, LogOutcome.CONFLICTS, "r1",
+                conflicts = listOf(ConflictInfo("a.txt", 3, 10)),
+            ),
+        )
+        assertEquals(logs, StateCodec.decodeLogs(StateCodec.encodeLogs(logs)).value)
+        // Old log JSON without conflicts/defaults decodes with empty list.
+        val legacyLog = StateCodec.decodeLogs("""[{"id":"a","timestampEpochMs":1,"title":"t","message":"m","success":true,"outcome":"SUCCESS","ruleId":"r1"}]""")
+        assertTrue(legacyLog.ok)
+        assertTrue(legacyLog.value.single().conflicts.isEmpty())
+    }
+
+    @Test
+    fun tlsFingerprintHashAndProfileAuthFieldsRoundTrip() {
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            TlsCertificates.sha256Hex("abc".toByteArray()),
+        )
+        val profiles = listOf(
+            ServerProfile(
+                "p1", "NAS", "https://nas.local/dav", "me", "enc",
+                auth = WebDavAuth.DIGEST,
+                pinnedCertSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+        )
+        val decoded = StateCodec.decodeProfiles(StateCodec.encodeProfiles(profiles))
+        assertTrue(decoded.ok)
+        assertEquals(profiles, decoded.value)
     }
 }

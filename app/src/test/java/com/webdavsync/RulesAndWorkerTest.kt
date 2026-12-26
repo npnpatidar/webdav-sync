@@ -57,6 +57,14 @@ class RulesAndWorkerTest {
         assertFalse(RuleIdentity.sameIdentity(base, base.copy(encryptionEnabled = true)))
         assertFalse(RuleIdentity.sameIdentity(base, base.copy(localTreeUri = "content://other/tree/x")))
         assertFalse(RuleIdentity.sameIdentity(base, base.copy(profileId = "p2")))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(includeHidden = true)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(encryptionEnabled = true)))
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                base.copy(encryptionEnabled = true, encryptFilenames = false),
+                base.copy(encryptionEnabled = true, encryptFilenames = true),
+            ),
+        )
         // Passphrase change is identity-defining for encrypted rules (engine
         // must not keep/delete records written with the old passphrase).
         assertFalse(RuleIdentity.sameIdentity(base, base.copy(encryptedPassphrase = "old-pass")))

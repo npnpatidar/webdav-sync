@@ -888,4 +888,149 @@ class SyncEngineTest {
         assertTrue("local file must be kept when the account changed mid-run", node.exists())
         assertTrue(f.store.state.logs.single().message.contains("expiry stopped"))
     }
+
+    @Test
+    fun encryptedFilenamesHideBaseNamesAndDecryptOnAnotherDevice() {
+        val pass = "correct horse battery staple"
+        val plain = "top secret".toByteArray()
+        val a = EngineFixture()
+        val rootA = a.tree()
+        val ruleA = a.rule(
+            id = "rA", mode = SyncMode.UPLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFilenames = true, passphrase = pass,
+        )
+        a.setState(listOf(ruleA))
+        a.fs.addFile(rootA, "secret.txt", plain, modified = 500L)
+
+        val sA = sync(a.engine)
+        assertEquals(1, sA.uploaded)
+        assertEquals(1, a.remote.files.size)
+        val remoteKey = a.remote.files.keys.single()
+        assertTrue("remote name must hide the original name: $remoteKey", remoteKey.startsWith("vault/wds1-"))
+        assertFalse(remoteKey.contains("secret"))
+        assertTrue(remoteKey.endsWith(".enc"))
+        val cipher = a.remote.files.getValue(remoteKey)
+        assertFalse(cipher.contentEquals(plain))
+        assertArrayEquals(plain, decrypt(cipher, pass))
+
+        // Device B with the same passphrase decrypts the name and content.
+        val b = EngineFixture(remote = a.remote)
+        b.tree("primary:DeviceB")
+        val ruleB = b.rule(
+            id = "rB", treeId = "primary:DeviceB", mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFilenames = true, passphrase = pass,
+        )
+        b.setState(listOf(ruleB))
+        val sB = sync(b.engine)
+        assertEquals(1, sB.downloaded)
+        assertEquals(0, sB.errors)
+        val downloaded = b.fs.allNodes.single { it.name == "secret.txt" }
+        assertArrayEquals(plain, downloaded.content)
+    }
+
+    @Test
+    fun encryptedFilenameRuleStillDownloadsLegacyPlaintextNameEncFile() {
+        val pass = "correct horse battery staple"
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFilenames = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/legacy.txt.enc", encrypt("legacy body".toByteArray(), pass))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.errors)
+        assertArrayEquals("legacy body".toByteArray(), f.fs.allNodes.single { it.name == "legacy.txt" }.content)
+        assertTrue(root.exists())
+    }
+
+    @Test
+    fun hiddenFilesAreSkippedByDefaultAndSyncedWhenIncludeHiddenIsOn() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, ".hidden-local", "h".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "visible.txt", "v".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/.hidden-remote", "r".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertNull(f.remote.files["sync/.hidden-local"])
+        assertNull(f.fs.allNodes.firstOrNull { it.name == ".hidden-remote" })
+
+        // Fresh fixture with hidden support enabled (two-way syncs hidden files both ways).
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", includeHidden = true)
+        g.setState(listOf(ruleG))
+        g.fs.addFile(rootG, ".hidden-local", "h".toByteArray(), modified = 500L)
+        g.fs.addFile(rootG, "visible.txt", "v".toByteArray(), modified = 500L)
+        g.remote.addFile("sync/.hidden-remote", "r".toByteArray())
+
+        val sG = sync(g.engine)
+        assertEquals(2, sG.uploaded) // .hidden-local + visible? .hidden-remote exists remotely so local one absent -> conflict for hidden-local? no remote lacks .hidden-local; visible only local; remote has .hidden-remote only -> 2 uploads
+        assertEquals(1, sG.downloaded)
+        assertEquals(0, sG.errors)
+        assertArrayEquals("h".toByteArray(), g.remote.files["sync/.hidden-local"])
+        assertArrayEquals("r".toByteArray(), g.fs.allNodes.single { it.name == ".hidden-remote" }.content)
+    }
+
+    @Test
+    fun conflictLogEntryCarriesPathAndSideSizes() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.conflicts)
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.CONFLICTS, log.outcome)
+        val info = log.conflicts.single()
+        assertEquals("c.txt", info.relativePath)
+        assertEquals(3L, info.localSize)
+        assertEquals(10L, info.remoteSize)
+    }
+
+    @Test
+    fun ambiguousUploadFailureRecoversWhenRemoteSizeMatchesExpected() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        // Server stored the object but the response was lost (timeout).
+        f.remote.beforePut = { path -> f.remote.files[path] = "hello".toByteArray() }
+        f.remote.failPut = { IOException("timeout") }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.errors)
+        assertEquals(1, f.store.state.syncedFiles.size)
+        assertEquals(5L, f.store.state.syncedFiles.single().remoteSize)
+    }
+
+    @Test
+    fun explicit412UploadFailureIsNeverTreatedAsRecovered() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        // Another device's file has the same size, but PUT failed with 412.
+        f.remote.beforePut = { path -> f.remote.files[path] = "other".toByteArray() }
+        f.remote.failPut = { IOException("PUT sync/a.txt: 412 precondition failed") }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
 }

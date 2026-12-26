@@ -598,3 +598,25 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
   Logs attention/day-grouping were added in round 2.
 - Interactive conflict resolution UI (deliberately not built; policy
   stays non-destructive).
+
+
+---
+
+## 8. v0.3.0 scope notes (2026-12-26)
+
+Added: per-folder conditions (schedule/network/allowed Wi-Fi/roaming/charging/
+battery/notifications), guided Add-folder wizard, labeled Folder cards
+(Local Folder / Remote Folder / Sync Conditions), hidden files, encrypted
+file names, conflict review dialog with sizes, Digest auth, pinned
+self-signed certificates (TOFU fingerprint confirmation), transient retries
+and upload recovery, appearance setting, storage summary, reduced motion,
+theme tokens extraction, Compose previews, version catalog, background busy
+state, searchable server picker, folder-card long-press actions, and the
+remote-folder picker. No Nextcloud-specific protocols (no OAuth, no
+provider chunked-upload endpoints); Nextcloud help text remains guidance.
+
+Still open: edit propagation (missing-files sync only), resumable
+Range/partial transfers, automatic conflict overwrite resolution,
+encrypted folder names / padding to hide approximate size, on-device
+instrumented tests (host has no emulator/KVM), and dependency verification
+metadata.

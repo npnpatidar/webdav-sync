@@ -77,6 +77,21 @@ object SyncPresentation {
         }
     }
 
+    /** Human-readable byte sizes (binary units, one decimal for >= 1 KiB). */
+    fun formatBytes(bytes: Long): String {
+        if (bytes < 0) return "unknown"
+        if (bytes < 1024) return "$bytes B"
+        val units = listOf("KiB", "MiB", "GiB", "TiB")
+        var value = bytes.toDouble() / 1024.0
+        var unit = 0
+        while (value >= 1024.0 && unit < units.lastIndex) {
+            value /= 1024.0
+            unit++
+        }
+        return if (value >= 100) String.format(java.util.Locale.US, "%.0f %s", value, units[unit])
+        else String.format(java.util.Locale.US, "%.1f %s", value, units[unit])
+    }
+
     /** Counts per outcome for the Logs filter chips. */
     data class OutcomeCounts(
         val all: Int,

@@ -11,6 +11,10 @@ Source wish-list (Christmas wish 2027 screenshot): an Android app that
 - Passwords stored encrypted at rest (Android Keystore AES-GCM), never plain text.
 - "Test connection" (WebDAV `PROPFIND`) before saving; saved secrets that
   can no longer be decrypted produce a clear "re-enter" message.
+- Authentication: Basic (default) or Digest (RFC 7617/7616). Optional
+  certificate pinning for self-signed servers (TOFU, SHA-256 leaf
+  fingerprint confirmed by the user before pinning). No OAuth or
+  provider-specific protocol.
 - Base URL validated and normalised (http/https only, no userinfo/query/
   fragment). HTTPS strongly recommended; plain HTTP allowed with a visible
   warning (LAN use). Redirects are never followed automatically
@@ -27,6 +31,9 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Recursive | on/off | Off = only files directly in the folder |
 | Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this |
 | Encryption | on/off + passphrase | Optional per-rule client-side AES-256-GCM file encryption (see R8) |
+| Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (temp files always skipped) |
+| Hide file names | on/off (needs encryption) | Encrypts remote base names (reversible AES-GCM key derived from passphrase); folder names stay visible; legacy `<name>.enc` files remain readable |
+| Per-folder conditions | on/off | When on, overrides app-wide conditions for this folder: schedule (manual/1/4/6/12/24 h), network mode, allowed Wi-Fi names, roaming, charging-only, minimum battery %, notification preferences (success/changes/error). Manual Sync now bypasses conditions |
 | Enabled | on/off | Disabled rules are skipped by scheduled and manual sync |
 
 Safety rules (multi-device, R4):
