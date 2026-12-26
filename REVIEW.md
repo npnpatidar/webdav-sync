@@ -1,0 +1,439 @@
+# Exhaustive multi-agent review — WebDAV Sync @ `d192847`
+
+Seven independent read-only reviewers covered: WebDAV/Nextcloud protocol,
+data safety & sync semantics, security & cryptography, Android platform &
+background execution, UI/UX & accessibility, tests/build/CI/release, and
+requirements traceability. This file consolidates their findings, deduplicated
+and ordered by severity. Line numbers refer to commit `d192847`.
+
+**Status: not ready for release-grade use.** 1 platform blocker, several
+high-severity data-loss/feedback/security issues, and real gaps in automated
+testing of the engine and UI were confirmed. Pure-logic safety design and the
+WebDAV client's core safeguards were verified sound.
+
+---
+
+## 0. Verdicts by review
+
+| Review | Verdict |
+|---|---|
+| 1. WebDAV / Nextcloud protocol | Not yet fully Nextcloud-hardened: 1 High (UTF-8 Basic auth), 9 Medium |
+| 2. Data safety & sync semantics | Do not ship with "data must not be lost" bar until B1 + H1 fixed |
+| 3. Security & cryptography | No Critical; 2 High (passphrase/KDF policy, debug-signed APK), 2 Medium |
+| 4. Android platform & background | **Not ready for Android 15/16**: blocking FGS type crash; H1 silent FGS failure; H2 manual sync lifetime |
+| 5. UI/UX & accessibility | Not ready: snackbar regression silences all feedback; forms lose drafts; diagnostics transient |
+| 6. Tests, build, CI, release | Changes requested: engine glue/crypto/Store/worker/UI untested; CI no release/live/checksum; version/branch metadata wrong |
+| 7. Requirements traceability | Functional core delivers the wish-list; several refinements need owner confirmation; "exhaustive testing" overclaimed |
+
+---
+
+## 1. P0 — Blocking (fix before the next APK)
+
+### P0-1. Scheduled background sync crashes on Android 14/15/16 — `ForegroundInfo` lacks the runtime FGS type
+`worker/SyncWorker.kt:31,75` creates `ForegroundInfo(NOTIFICATION_ID, notification)` →
+`foregroundServiceType = 0`. WorkManager 2.11.2 calls
+`startForeground(id, notification, 0)`; an explicit `0` overrides the manifest
+`dataSync`, and Android 14+ throws `InvalidForegroundServiceTypeException`
+inside `SystemForegroundService` (main thread). WorkManager catches only
+`ForegroundServiceStartNotAllowedException`/`SecurityException`, so the process
+**crashes**. This affects every periodic run on the owner's device; manual
+"Sync now" is unaffected.
+**Fix:** `ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)` + regression test.
+
+### P0-2. All snackbar feedback is never displayed (regression introduced in v0.1.1)
+`ui/App.kt:186-192`: `LaunchedEffect(status)` sets `status = null` *before*
+`showSnackbar(msg)`. `status` is the effect key → recomposition cancels the
+effect coroutine → `showSnackbar` is cancelled → the snackbar is removed before
+it fades in. Result: validation errors, test-connection diagnostics (incl. the
+Nextcloud guidance), "saved/deleted" confirmations and sync summaries are all
+silent.
+**Fix:** clear *after* the suspending call (`try { showSnackbar } finally { if (status == msg) status = null }`) or use a monotonically increasing event id / `Channel`. Add a Compose UI test asserting a snackbar node appears.
+
+### P0-3. Changing an encrypted rule's passphrase can delete the last decryptable local copy
+`ui/App.kt:1806-1814,1832-1843`; `sync/SyncEngine.kt:588-659`; `sync/Planner.kt:61-67`.
+Records are not cleared when only the passphrase changes (`identityChanged`
+excludes it). Old remote files stay encrypted with the old passphrase while the
+device now only knows the new one. After `deleteAfterDays`, expiry sees the
+ciphertext size unchanged, local fingerprint unchanged → deletes local
+plaintext. Remote ciphertext is no longer decryptable unless the user
+remembers the old passphrase; new uploads create a mixed-passphrase tree.
+Also no UI warning that changing the passphrase makes existing remote files
+unreadable on this device.
+**Fix:** treat a new passphrase as a key-generation change: clear records/tombstones and warn/confirm explicitly. Consider a generation marker on records and refusing expiry deletes across generations.
+
+### P0-4. UI rule mutations race a running sync: stale snapshot restores records / expiry runs after rule disabled
+`sync/SyncEngine.kt:76-113,148-286,262`; `ui/App.kt:1659-1682,1832-1844,1512-1516`.
+The engine loads state once under its private mutex; UI mutations do not take
+that lock. Confirmed scenarios: rule deleted mid-run → engine finishes it,
+deletes files/expiry, and saves the whole list including its old records →
+**zombie records** forever; rule edited (folder/filters/encryption) mid-run →
+UI-cleared records restored; rule disabled or `deleteAfterDays` set to 0
+mid-run → engine still expiry-deletes; editing rule B while A runs restores B's
+cleared records.
+**Fix:** share one mutex with UI mutations, or save deltas per rule after reloading fresh state and drop records for rules that no longer exist/changed identity (e.g. `ruleGeneration` in rule + record); re-read rule enabled/deleteAfterDays right before each expiry delete.
+
+### P0-5. Manual "Sync now" is owned by the Activity composition scope
+`ui/App.kt:177-215`; `sync/SyncEngine.kt:76-113,262,89`.
+Rotation/config change cancels `rememberCoroutineScope`; blocking OkHttp calls
+finish but the first suspension (`saveSyncedFiles`/`addLog`) throws
+`CancellationException`, which `runCatching` catches and then re-throws from
+`addLog` — files transferred for that rule are not recorded/logged, remaining
+rules skipped. Backgrounding exposes the run to process death (no service/FGS).
+`busy` resets on recreation while the old thread may still hold the mutex, so
+"Sync now" reports `skippedBusy`. Form save/test coroutines have the same
+lifetime issue.
+**Fix:** run manual sync as a `OneTimeWorkRequest` (unique `KEEP`) through the
+same foreground worker, or an application-scoped controller/foreground service.
+Rethrow `CancellationException` before `runCatching`; persist progress per
+rule; observe WorkInfo/log state in the UI.
+
+---
+
+## 2. P1 — High severity (fix before calling release-grade / data-safe)
+
+### Data safety
+- **H2 Other-rule expiry guard wrong both ways** (`SyncEngine.kt:617-628`):
+  two unrelated rules with the same relative filename (e.g. `IMG_0001.jpg` in
+  `/Photos` and `/Documents`) block each other's expiry (feature silently
+  broken); cross-tree records for the same physical doc (nested/opaque SAF) are
+  missed, so one rule can delete a file another enabled rule still needs. Fix:
+  canonical doc identity `(treeId, docId)` when path-like; skip tombstones;
+  compare `relativePath` only within the same tree; use fresh rule state.
+- **M1 Expiry may delete a directory** (`SyncEngine.kt:604-659`): `doc.delete()`
+  has no `doc.isFile && name matches` guard; a 0-byte record whose URI now
+  resolves to a folder (mtime 0) could recursively delete the folder.
+- **Strict fingerprint caveat**: README "edited files are never deleted" is
+  stronger than code — when the provider reports `lastModified()==0`, only size
+  is checked. Reword docs; consider refusing expiry when mtime is 0.
+- **M5 Engine/UI/file state races in UI**: `toggleEnabled` checks overlap
+  against a stale snapshot; server delete uses snapshot; rule delete does two
+  separate edits; `addLog` non-atomic; duplicate server profiles pointing to the
+  same account aren't detected as overlap (`RuleOverlap` compares `profileId`
+  only).
+- **M6 Corrupt JSON silently decodes to empty** (`Store.kt:45-54`): no warning
+  or backup before overwrite.
+- **M7 Encryption toggle on populated rules**: disabling leaves remote
+  `*.enc` files that are then listed/downloaded as opaque `.enc` duplicates;
+  enabling on existing plaintext remote causes permanent conflicts/decrypt
+  errors. Document/guard with warnings and a "fresh remote folder"
+  recommendation; detect non-WDS2 files on encrypted rules as conflicts.
+- **M9 Partial remote uploads** can later be downloaded as complete when the
+  local file disappeared (server-dependent; document or verify via ETag).
+- **M10 Encrypted upload changed during spool** records the stale listing
+  `localSize/Modified` → expiry never deletes that file (safe but inconsistent).
+
+### WebDAV / Nextcloud
+- **F1 Basic auth uses ISO-8859-1** (`WebDavClient.kt:37`): OkHttp's
+  `Credentials.basic(u,p)` defaults to ISO-8859-1 while Nextcloud/SabreDAV
+  expects UTF-8 (RFC 7617 charset="UTF-8"). Non-ASCII passwords/usernames fail
+  with 401 and can trip Nextcloud brute-force throttling. Fix:
+  `Credentials.basic(username, password, Charsets.UTF_8)` + test.
+- **F2 Raw-space Base URL breaks self-entry skip** (`WebDavClient.kt:262-266`):
+  `URI("https://host/.../John Doe")` throws → basePath "" → self collection
+  queued as child → recursive PROPFIND `/Photos/Photos/` 404 → rule always
+  fails. Fix: derive decoded base path from OkHttp `HttpUrl`.
+- **F3 Segment trimming corrupts whitespace names** (`WebDavPaths.kt:11-15`):
+  `" a.txt"` downloads `a.txt` content under the wrong name (silent wrong
+  content), uploads loop with 412, folders 404. Fix: never trim segment
+  contents; trim only user-entered `remotePath` at save.
+- **F4 HEAD 403 treated as "unsupported"** (`WebDavClient.kt:222`): silently
+  skips upload verification. Only 405/501 should be Unsupported; 403 → Failed
+  (optionally PROPFIND Depth 0 / Range fallback).
+- **F5 PROPFIND parser ignores `propstat` status and self-closing tags**
+  (`PropfindParser.kt:34-57`): an empty/self-closing property in a 404
+  propstat can mask the real 200 propstat → size `-1` or folder classified as
+  file; also numeric XML entities not decoded, path-absolute href query kept,
+  namespace-unaware `contains("collection")`.
+- **F6 Empty/partial 207 accepted as an empty folder** (`WebDavClient.kt:62-69,110-119`):
+  tombstones pruned and all files re-uploaded. Require the parsed self-entry
+  for the requested collection and a closing multistatus (or real XML parser).
+- **F7 No Nextcloud chunked upload v2 / Range resume / retries**: large files
+  fail with proxy/PHP limits (413/504) and restart from zero; 429/503/connection
+  resets fail the rule immediately. Implement chunked v2 for Nextcloud/large
+  files, Range resume, bounded retry honoring `Retry-After`; or document limits.
+- **F8 Raw HTTP codes only** for 423 Locked, 429 throttled, 413/507 quota,
+  503 maintenance, 401/403 during listing (which currently prints "not a WebDAV
+  multistatus response (HTTP 401)"). Central `httpFailure(method, path, code, retryAfter)`.
+  Persist more than the first 5 messages per rule.
+- **F9 Malformed Base URL crashes Test connection** (`WebDavClient.kt:80-82`;
+  `App.kt:1340-1341,1436`): `request()` is outside `try`; `https://` or bad port
+  throws `IllegalArgumentException` in a `scope.launch` → crash. Validate with
+  `toHttpUrlOrNull()`, reject userinfo/query/fragment, wrap UI call.
+- **F10 `.enc` suffix stripped from folders too** (`SyncEngine.kt:341-343`):
+  any folder named `*.enc` breaks encrypted rules. Apply only to files.
+- **F16 MKCOL 405 blindly accepted** even when a *file* occupies the path;
+  `collectionExists` accepts a Depth-0 response for a file; 401/403 probe
+  treated as "not exists". **F17** `ensureCollection` is called per uploaded
+  file → redundant MKCOL/PROPFIND storm.
+- Low: GET forced-gzip not handled (F12); HEAD `Content-Encoding: identity`
+  treated as encoded, HEAD missing Content-Length fails (F13); output stream
+  leak if `openGet` throws (F14); hidden dotfiles undocumented (F18);
+  `/remote.php/dav` root passes test connection (F20); 3xx diagnostics lack
+  Location/https hint (F21); Nextcloud forbidden names `.part`/`.filepart`
+  yield raw 400 (F22).
+
+### Android platform & background
+- **H1 Foreground promotion can fail silently** on Android 12+ background FGS
+  restrictions, Android 15 `dataSync` 6 h/24 h budget, Android 16 job quota.
+  WorkManager swallows `ForegroundServiceStartNotAllowedException` → run
+  continues without FGS and is cut at the ~10 min job limit with no log.
+  `setForeground` runs before the battery gate (notification flash on deferred
+  runs), no `onStopped`/`stopReason` logging, no battery-optimisation exemption
+  check/deep-link (REQUIREMENTS claims the app asks; it only shows text).
+  Wrap `setForeground` in `try/catch`, evaluate battery first, log FGS/stop
+  reasons, add onboarding button.
+- **M4 POST_NOTIFICATIONS never requested** (hidden FGS notification on Android
+  13+ fresh installs), no `contentIntent`, no completion/failure notification.
+- **M2 UI state loaded once**, never refreshed on resume / DataStore flow →
+  background sync results stay invisible until another UI action.
+- **M3 DataStore failure can crash the UI** (no corruption handler / try-catch)
+  and JSON decode runs on the main thread.
+- **M5 SAF auto-renamed directories/files silently accepted**: directory
+  `photos (1)` becomes untracked → duplicate downloads each run; `renameTo`
+  returning true with an auto-renamed display name can record a derived URI of
+  a pre-existing `a.txt` on case-insensitive providers (possible later expiry
+  delete of the wrong file). Verify returned names; use the URI returned by
+  rename; never guess.
+- **M6 Copy-fallback download** writes directly to the real name; process death
+  mid-copy leaves a truncated file under the final name (rename-unsupported
+  providers only).
+- **M7 SAF performance**: repeated full `listFiles()` per segment and per
+  download (O(N²) provider calls).
+- **M9 Worker retry semantics**: battery deferral retries drift the period
+  phase; transient all-rule failures return `failure` → next attempt only
+  after the full interval (up to 24 h). Consider bounded `Result.retry()` for
+  transient errors.
+- **M10 SAF grants**: taken at pick time and leaked on cancel/re-pick; READ|WRITE
+  can fail on read-only providers (should fall back to READ and honour the
+  returned grant flags); documented picker restrictions (storage root,
+  `Download`) missing from UI/README.
+- **M11** No launcher icon; `Theme.Material.NoActionBar` is the dark platform
+  theme → dark splash/flash in light mode. **M12** `allowBackup=false` without
+  `dataExtractionRules`/`fullBackupContent`.
+- Rethrow `CancellationException` in `runAll` and `doWork` (M1).
+
+### Security & cryptography
+- **H1 Weak passphrase policy + PBKDF2 120k** (OWASP recommends ≥600k for
+  PBKDF2-HMAC-SHA256): 1–2 character passphrases accepted; offline dictionary
+  attack by a server/backup thief is cheap; per-file PBKDF2 cost multiplies for
+  many small files. Enforce minimum length/strength, raise iterations, add a
+  versioned header (WDS3) with kdfId/iterations/chunkSize while still
+  decrypting WDS2.
+- **H2 Shipping the debug-signed, debuggable APK**: the committed debug keystore
+  is public, so anyone can sign an "update" for `com.webdavsync` that keeps the
+  app UID and the AndroidKeyStore master key → decrypt/exfiltrate all stored
+  server passwords and rule passphrases. Also `adb run-as` on debuggable builds
+  exposes app-private DataStore. Create a private release keystore (secrets),
+  ship a signed, minified, non-debuggable release APK from CI, assert
+  `debuggable=false`, and rotate credentials if a debug APK was used with real
+  secrets.
+- **M1 Untrusted-server DoS**: the PROPFIND block regex is quadratic on
+  adversarial input (`"<"*80_000` ≈ 21 s measured on JVM; 1 MB ≈ 50 min),
+  `resp.body.string()` has no size cap (OOM), recursion/entries unbounded. Cap
+  bodies (4–8 MB), cap depth/entries, replace regex with a pull parser (or
+  bound the namespace prefix) + regression tests.
+- **M2 Keystore decrypt failures mishandled**: after restore/key loss, "Test
+  connection" decrypts to `""` → misleading 401; `trustedExistingKey` allows
+  saving undecryptable ciphertext without testing; engine logs only technical
+  exception text. Add `tryDecrypt` and explicit "re-enter password/passphrase"
+  flows.
+- Low: whiteout metadata/logs + D2D exclusion rules (L1); decrypt writes
+  plaintext to temp before the trailing-bytes check; stale temp residue (L2);
+  no HTTP→HTTPS redirect hint (L3); OkHttpClient per rule never evicted, no
+  call timeout (L4); exact plaintext size leakage undocumented (L5);
+  `PBEKeySpec` not cleared; `testedKey` string holds plaintext password (L7);
+  no FLAG_SECURE (L8); URL userinfo/query accepted (L9); Keystore ciphertext
+  not AAD-bound, unversioned, key creation not synchronized (L6); supply chain:
+  actions tag-pinned, no wrapper checksum/verification metadata/Dependabot,
+  OkHttp 4.12.0 old (CVE-2026-129482 not applicable — no CertificatePinner)
+  (L12).
+
+### UI/UX & accessibility
+- **H2 Unsaved form drafts silently lost** on tab switch, adaptive branch
+  change (600/840 dp) and Back (no confirmation). `rememberSaveable` does not
+  survive leaving composition; no `SaveableStateHolder`; Settings draft uses
+  `remember(settings)`. Hoist form ids above `BoxWithConstraints`, wrap
+  destination in `SaveableStateHolder(screen.name)`, add discard confirm, make
+  Settings draft saveable.
+- **H3 Connection diagnostics only in a 4 s snackbar**, not inline (README says
+  inline); inline OK row depends on remember-only `testedKey`. Hold test state
+  (`Idle/Testing/Ok/Failed`) in `ServerForm`, render `WarningCard` under the
+  URL field; add 2FA app-password hint as password supporting text.
+- **M1/M2/M3/M18 Accessibility semantics**: All/Errors pills, delete-day and
+  battery presets convey selection visually only (no `selected` semantics — use
+  `FilterChip`/`SegmentedButton`); `SelectableRow` has two focus stops and no
+  `Role.RadioButton` selected state; clickable Cards/Rows lack Button role
+  (`Card(onClick)`); Log expand lacks affordance/expanded state, duplicate
+  status icon description.
+- **M4/M5/M6/M7 Font-scale/layout**: battery presets `Row` overflows at
+  fontScale 2.0; StickyActionBar Cancel squeezed at large fonts/narrow widths;
+  nav labels overflow at 2.0; EmptyState not scrollable; Logs FlowRow rows
+  touch; `widthIn(max=760).fillMaxWidth` order wrong (content >760 dp on
+  1060 dp+ windows).
+- **M10/M11/M12** `busy` stuck if sync throws (no try/finally); mutating UI
+  still active during sync; FolderForm fields editable during save; validation
+  mostly snackbar-only; snackbar overlays StickyActionBar.
+- **M13** Conflict-only runs labelled "Failed"/counted in Errors while summary
+  says errors 0 → explicit outcome enum (`SUCCESS/CONFLICTS/ERROR`).
+- **M14/M15/M16/M17** No launcher icon / dark platform splash / unused
+  `app_name`; no `contentIntent`, no POST_NOTIFICATIONS request, no completion
+  notification; no battery-optimisation settings button; Logs badge not
+  announced & never acknowledged.
+- Low: hero `BrandMark` invisible (primaryContainer on primaryContainer);
+  light card separation 1.06:1; copy inconsistencies ("Add a server first
+  (Servers tab)" on rail, "No server added", "reliable hourly runs", "inline");
+  top bar shows tab name not form title; refresh icon means Sync now; IME Next
+  on last field; `imePadding` double bottom gap; BackHandler no predictive
+  back; ~all strings hardcoded.
+
+### Tests, build, CI, release
+- **A1 SyncEngine glue has zero direct tests** (expiry, tombstone bookkeeping,
+  upload verification, temp/rename, shared records, single-flight, pruning).
+  Refactor behind `LocalFs`/`RemoteFactory`/`SecretStore`/`Clock`/`SyncRepository`
+  and add pure-JVM `SyncEngineTest` with fakes + MockWebServer.
+- **A2 FileCrypto tests weak**: 19 broad `assertThrows(Exception)`, ineffective
+  plaintext-absence assertion, no golden WDS2 fixture / header/magic check, no
+  chunk-length tamper, no no-plaintext-on-tamper, no nonce/salt uniqueness.
+- **A3 WebDavClientTest** broad exceptions; leftover MockWebServer responses not
+  detected; 412/404/500 paths don't assert method/path/headers.
+- **A4 PropfindParser** tests thin: no multi-propstat, no realistic Nextcloud
+  fixture, no empty/self-closing length, no large/malicious XML, weak XXE test.
+- **A5/A6** untested statuses (429/507/423), PUT/GET redirects, HEAD missing CL,
+  exception diagnostics, exact Authorization, streaming; 405 semantics vs
+  REQUIREMENTS; LiveWebDavTest env gating only URL (user/pass default),
+  fragile cleanup, unasserted cleanup claim.
+- **A7** no tests for Store/Models codec, KeystoreCrypto, SyncWorker,
+  SyncScheduler, UI; dead `androidTestImplementation` runner.
+- **B1 Kotlin compiler 2.2.10 vs resolved kotlin-stdlib 2.3.20** (via
+  kotlinx-serialization-json 1.11.0) — align.
+- **B2** no dependency verification / wrapper checksum / wrapper validation.
+- **B3** CI never runs `assembleRelease`/R8; release unsigned.
+- **B4** lint: 20 warnings + 1 hint not gated (MissingApplicationIcon,
+  DataExtractionRules, UnusedResources app_name, UseKtx, OldTargetApi,
+  GradleDependency/NewerVersionAvailable, AutoboxingStateCreation,
+  ModifierParameter).
+- **B5/D1** versionCode 1 / versionName 0.1.0 for both v0.1.0 and v0.1.1;
+  footer shows 0.1.0. **D2** v0.1.1 notes claim MKCOL tolerance as new though it
+  was already in v0.1.0; only Nextcloud guidance/diagnostics are new; CI does
+  not run the 4 live tests (91 run, 4 skipped); v0.1.1 notes omit debug-signed
+  caveat. **D3** no SHA256SUMS asset. **D4** tags remote-only/lightweight.
+- **C1 GitHub default branch is the stale `feature/v1-webdav-sync`** (cb6bd4b,
+  93 tests, old README); `main` has d192847. Set default branch to `main`, retire
+  the stale branch, protect main.
+- **C2** no tag-triggered release workflow/signing/checksum asset. **C3** no
+  Gradle caching, actions tag-pinned (setup-java v4 deprecated). **C4** no
+  test/lint report artifacts, no release smoke, no live-rclone job, no
+  instrumented job.
+- Docs: PLAN.md:189 says WebDavClientTest 17 (actual 26); TESTING.md:76 wrong
+  test name; PLAN milestones 9/10 still ⏳; TESTING "needs a real device" frames
+  testable logic as device-only and lists KeystoreCrypto as covered; README/
+  BUILDING build-tools mismatch CI (36.0.0); README "inline" claim; README
+  "edited files are never deleted" overclaim.
+
+---
+
+## 3. Verified correct (reviewers confirmed)
+
+- **WDS2 crypto core**: per-chunk nonces `baseNonce||uint32BE(index)` with
+  per-file random salt/key; AAD binds magic/index/plainLen/isLast; tag verified
+  via `doFinal` before any plaintext write; terminal chunk + trailing-byte
+  rejection; bounded chunk lengths; `encryptedSize()` exact at all boundaries;
+  blank passphrase guard; wrong-passphrase message has no oracle.
+- **Keystore**: AES-256-GCM, `setUserAuthenticationRequired(false)`, 12-byte
+  Keystore IV, 128-bit tag, payload length guard; decrypt done on IO.
+- **No secret logging**: no Log/println/logging interceptor; errors contain
+  only codes/paths; Authorization never logged.
+- **Redirects disabled** both HTTP/HTTPS → Basic header not leaked; 200 HTML /
+  login pages rejected (207 + multistatus required); XXE not expanded.
+- **If-None-Match honoured by Nextcloud/SabreDAV with 412**; fixed
+  Content-Length streaming PUT (no chunked); MKCOL codes match SabreDAV (405
+  existing, 409 missing parent, 403 forbidden, 400 invalid name).
+- **Engine safety**: no remote file ever deleted by the engine; downloads
+  temp→verify→rename with race guard; uploads HEAD-verified; `ExpiryDecision`
+  pure function covers protected paths / remote-intact / other-rule /
+  fingerprint; tombstones suppress re-download while remote size unchanged;
+  encrypted tombstones compare ciphertext size; unknown sizes never conflict;
+  hidden files skipped both sides; exact self-entry skip; shared record list.
+- **UI theme**: all text/container pairs pass WCAG AA in light and dark
+  (computed); colour never sole carrier for status; 48 dp targets; adaptive
+  breakpoints; hoisted screen/busy/scope; non-secret fields saveable; passwords
+  not saveable; server test gate snapshots values; destructive confirms;
+  FolderForm scroll + sticky bar verified (not reproducible as "not
+  scrollable").
+- **Manifest**: minimal permissions, only launcher exported, FGS service merge
+  + `FOREGROUND_SERVICE_DATA_SYNC` present (runtime type missing → P0-1 only).
+- **WorkManager**: intervals/unique name/UPDATE/backoff/periodic reset
+  semantics verified against 2.11.2 bytecode; battery gate sticky broadcast safe
+  for targetSdk 36.
+- **Repo hygiene**: no build dirs/APKs/secrets tracked; debug keystore
+  intentionally public; release asset SHA matches notes; CI green on main.
+
+---
+
+## 4. Refinements needing an owner decision
+
+1. **Insta-sync** is implemented as manual "Sync now", not real-time file
+   watching (SAF has no reliable change events; MediaStore observer for
+   DCIM/Pictures is ~0.5–1 day extra). Keep or extend?
+2. **Default schedule** is manual-only (0) until the user saves Settings. OK,
+   or default to e.g. 4 h Wi-Fi-only?
+3. **Network gate** is global and binary (Wi-Fi/unmetered vs any network incl.
+   mobile data); not per-rule or per-SSID. OK?
+4. **Phone "sidebar"**: phone portrait shows the bottom NavigationBar; the
+   permanent sidebar appears ≥840 dp and a rail at 600–839 dp. Keep adaptive
+   Material 3, or add a hamburger modal drawer on phones too?
+5. **Delete-after-sync**: local-only, remote never deleted, tombstones prevent
+   re-download while remote size unchanged; uploaded files are removed from the
+   phone after N days with the only copy on the server. Confirm.
+6. **Battery % ignored while charging**; manual Sync now bypasses all gates.
+7. **Encryption**: filenames/extensions visible, same passphrase on every
+   device, no key exchange. Passphrase change / toggling encryption on existing
+   rules needs a policy (block vs warn + clear records).
+8. **Background-sync prerequisite**: if the device needs battery-optimisation
+   exemption for FGS start, make "Unrestricted battery usage" an explicit
+   onboarding step.
+
+---
+
+## 5. Recommended fix sequence
+
+**Phase 1 — P0 blockers (small, high impact)**
+1. `ForegroundInfo(..., FOREGROUND_SERVICE_TYPE_DATA_SYNC)` + test.
+2. Snackbar effect fix (`status` cleared after `showSnackbar`) + Compose UI test.
+3. Passphrase change: clear records/tombstones + confirm dialog.
+4. Engine/UI mutation lock or per-rule delta save + fresh-state expiry re-check.
+5. Manual Sync now via foreground `OneTimeWorkRequest` (or app-scoped controller);
+   rethrow `CancellationException`.
+
+**Phase 2 — P1 correctness/security/UX**
+- Other-rule guard canonical identity; `doc.isFile` guard; expiry mtime policy.
+- `Credentials.basic(..., UTF_8)`; HttpUrl base path; no segment trimming;
+  HEAD 403 → Failed; propstat-200 parsing + self-entry requirement; `.enc`
+  files only; malformed URL validation; `httpFailure` mapping; per-run dir
+  cache; 405/`collectionExists` isCollection.
+- PROPFIND body cap + linear parser; passphrase minimum length + PBKDF2 ≥600k
+  with versioned header; `tryDecrypt` flows.
+- Release signing via private keystore + CI release job; stop shipping debug APK
+  with real credentials.
+- FGS fallback logging, battery exemption button, POST_NOTIFICATIONS request,
+  notification tap; DataStore corruption handler + Flow refresh; SAF rename /
+  dir-name verification; FileChooser grant flags; cancellation rethrow.
+- UI: SaveableStateHolder + hoisted form ids + discard confirm; inline test
+  diagnostics; semantics (FilterChip, selectable rows, Card(onClick)); 2.0 font
+  fixes; `widthIn(max=760).fillMaxWidth()`; busy try/finally; conflict outcome
+  enum; launcher icon + DayNight theme + dataExtractionRules.
+
+**Phase 3 — tests/CI/release**
+- DI refactor + SyncEngine tests (expiry matrix, upload/download verify, temp
+  handling, shared records, single-flight, pruning); FileCrypto golden vector +
+  strict exceptions; MockWebServer request-count/exception tests; Nextcloud XML
+  fixtures; Store codec tests; Robolectric Worker/Scheduler/UI tests; rclone
+  live job in CI; assembleRelease smoke; wrapper validation + dependency
+  verification + SHA-pinned actions + Gradle cache; reports + SHA256SUMS
+  artifacts; tag-driven versionCode/Name and release workflow; fix default
+  branch to main; docs corrections.
+
+---
+
+## 6. Source reports
+Per-reviewer notes saved at `/tmp/opencode/webdav-sync-review-notes.md`.
