@@ -246,6 +246,28 @@ class WebDavClientTest {
     }
 
     @Test
+    fun connectionDiagnosticsExplainCommonFailures() {
+        // 401 -> credentials / Nextcloud app password.
+        server.enqueue(MockResponse().setResponseCode(401))
+        assertTrue(client.testConnectionDetailed()!!.contains("Authentication failed (401)"))
+        // 403 -> Nextcloud's wrong-Base-URL signature, with the fix in the message.
+        server.enqueue(MockResponse().setResponseCode(403))
+        val forbidden = client.testConnectionDetailed()!!
+        assertTrue(forbidden.contains("remote.php/dav/files/<username>"))
+        // 404 -> wrong path.
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertTrue(client.testConnectionDetailed()!!.contains("Not found (404)"))
+        // Non-WebDAV gateway error.
+        server.enqueue(MockResponse().setResponseCode(502))
+        assertTrue(client.testConnectionDetailed()!!.contains("HTTP 502"))
+        // 207 + multistatus -> null (success).
+        server.enqueue(
+            MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>"),
+        )
+        assertNull(client.testConnectionDetailed())
+    }
+
+    @Test
     fun headReportsExplicitOutcomes() {
         server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "12"))
         assertEquals(HeadResult.Size(12), client.head("a.bin"))

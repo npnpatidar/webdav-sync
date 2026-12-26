@@ -1395,7 +1395,8 @@ private fun ServerForm(
                 "Base URL", url,
                 keyboardType = KeyboardType.Uri,
                 enabled = !busy,
-                supportingText = "Include the path to your WebDAV endpoint",
+                supportingText = "Nextcloud: https://host/remote.php/dav/files/<username> " +
+                    "(or https://host/remote.php/webdav/)",
             ) { url = it }
             if (url.startsWith("http://", ignoreCase = true)) {
                 WarningCard(
@@ -1431,27 +1432,17 @@ private fun ServerForm(
                     }
                     busy = true
                     scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            runCatching {
-                                WebDavClient(urlV, userV, pwForTest).testConnection()
-                            }
+                        val detail = withContext(Dispatchers.IO) {
+                            WebDavClient(urlV, userV, pwForTest).testConnectionDetailed()
                         }
                         busy = false
-                        result.fold(
-                            onSuccess = { ok ->
-                                if (ok) {
-                                    testedKey = keyAtStart
-                                    setStatus("Connection OK — you can save.")
-                                } else {
-                                    testedKey = null
-                                    setStatus("Server answered but not OK (check URL/auth)")
-                                }
-                            },
-                            onFailure = {
-                                testedKey = null
-                                setStatus("Connection failed: ${it.message}")
-                            },
-                        )
+                        if (detail == null) {
+                            testedKey = keyAtStart
+                            setStatus("Connection OK — you can save.")
+                        } else {
+                            testedKey = null
+                            setStatus(detail)
+                        }
                     }
                 },
             ) {

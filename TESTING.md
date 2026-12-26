@@ -33,7 +33,7 @@ WEBDAV_TEST_USER=testuser WEBDAV_TEST_PASSWORD=testpass \
 The suite writes only under a unique `wds-live-test-<timestamp>/` folder
 and deletes it afterwards (verified: server root is empty after a run).
 
-## Current suite: 94 tests, 0 failures
+## Current suite: 95 tests, 0 failures
 
 | Suite | Tests | Focus |
 |---|---|---|
@@ -45,7 +45,7 @@ and deletes it afterwards (verified: server root is empty after a run).
 | `SyncConstraintsTest` | 6 | charging-only, min-battery deferral (charging bypass), strict size+mtime fingerprint (unknown `-1`/missing mtime → keep), expiry boundaries, `expiryDecision` for every keep/delete precondition |
 | `RuleOverlapTest` | 6 | disjoint types allowed, overlaps rejected, catch-all vs specific, same remote, disabled rules, self-edit |
 | `EdgeCasesTest` | 21 | absolute-URL hrefs normalised to paths, missing `getcontentlength` = unknown (-1), non-multistatus detection, no-prefix XML, XXE non-expansion, ISO dates, bad percent, planner edges (unknown sizes never conflict, encrypted tombstone re-downloads when remote size changed, tombstone stays for unknown remote size), nested local trees & nested remote paths (ancestor only blocks when recursive), tree-id decoding, crypto chunk tamper + exact chunk boundaries |
-| `WebDavClientTest` (MockWebServer) | 25 | PROPFIND Depth 0/1 + Basic auth, 401/404 throw, 200 HTML/login page and non-multistatus rejected, testConnection requires 207+multistatus, MKCOL cumulative paths, 403-means-exists probe (Depth 0 then Depth 1 fallback), trailing-slash retry, 403-truly-missing throws, PUT + `If-None-Match: *` + 412, GET/HEAD/DELETE, explicit HEAD outcomes (Size/Encoded/Unsupported/Failed), identity encoding, redirects not followed |
+| `WebDavClientTest` (MockWebServer) | 26 | PROPFIND Depth 0/1 + Basic auth, 401/404 throw, 200 HTML/login page and non-multistatus rejected, testConnection requires 207+multistatus, MKCOL cumulative paths, 403-means-exists probe (Depth 0 then Depth 1 fallback), trailing-slash retry, 403-truly-missing throws, PUT + `If-None-Match: *` + 412, GET/HEAD/DELETE, explicit HEAD outcomes (Size/Encoded/Unsupported/Failed), connection diagnostics incl. Nextcloud 403 hint, identity encoding, redirects not followed |
 | `LiveWebDavTest` (real rclone) | 4 | byte-exact PUT/HEAD/GET round-trip incl. unicode/space names, nested dir, empty file, second client (second device) sees identical bytes; encrypted upload/download/wrong-passphrase/tamper; missing folder + bad credentials fail loudly; MKCOL idempotent |
 
 ### Real bug caught by the live suite

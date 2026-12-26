@@ -45,6 +45,23 @@ rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
   FABs, detail forms with sticky Save/Cancel bars, confirmation dialogs
   for destructive actions, test-before-save for servers.
 
+## Nextcloud setup (important)
+
+Nextcloud's WebDAV Base URL must include your username:
+
+```
+https://your-host/remote.php/dav/files/<nextcloud-username>
+```
+
+or the legacy alias `https://your-host/remote.php/webdav/`.
+The **Remote directory** is then a folder *inside* your account, e.g.
+`Photos` or `Remote_xyz` (the app creates it with MKCOL; you can also
+create it in Nextcloud Files first). If the Base URL is missing
+`files/<username>`, Nextcloud answers `MKCOL /files/xyz/` with **403**
+(it reads `xyz` as a username) — "Test connection" now explains this
+inline. Accounts with 2FA need a Nextcloud **app password**, not the
+login password.
+
 ## v1 limitations (by design)
 
 - Missing-files sync, not edit propagation: a file on both sides is left
@@ -77,7 +94,7 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-94 automated tests pass (pure-JVM logic, MockWebServer WebDAV client
+95 automated tests pass (pure-JVM logic, MockWebServer WebDAV client
 integration, and a live rclone WebDAV server suite) plus lint. The live
 suite caught and fixed a real gzip-HEAD size bug. On-device smoke tests
 (SAF grant across reboot, WorkManager constraints, Keystore) are still

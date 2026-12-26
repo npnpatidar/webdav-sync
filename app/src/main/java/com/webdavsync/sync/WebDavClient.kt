@@ -68,12 +68,41 @@ class WebDavClient(
         }
     }
 
-    fun testConnection(): Boolean {
+    fun testConnection(): Boolean = testConnectionDetailed() == null
+
+    /**
+     * Null when the server answered like WebDAV; otherwise a human-readable
+     * diagnosis (incl. Nextcloud's usual Base URL mistake: a 403 on
+     * /remote.php/dav/files/<name> means <name> was taken as a username,
+     * i.e. the Base URL is missing its own files/<username> segment).
+     */
+    fun testConnectionDetailed(): String? {
         val req = request(baseUrl.trimEnd('/') + "/", "PROPFIND", PROPFIND_BODY)
             .newBuilder().header("Depth", "0").build()
-        http.newCall(req).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            return resp.code == 207 && PropfindParser.isMultistatus(text)
+        return try {
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string() ?: ""
+                when {
+                    resp.code == 207 && PropfindParser.isMultistatus(text) -> null
+                    resp.code == 401 ->
+                        "Authentication failed (401) — check username/password. " +
+                            "Nextcloud with 2FA needs an app password."
+                    resp.code == 403 ->
+                        "Forbidden (403) — check the URL path and permissions. " +
+                            "Nextcloud Base URL must be https://host/remote.php/dav/files/<username> " +
+                            "(or https://host/remote.php/webdav/) and the folder must already exist."
+                    resp.code == 404 ->
+                        "Not found (404) — wrong Base URL path. " +
+                            "Nextcloud Base URL must be https://host/remote.php/dav/files/<username> " +
+                            "(or https://host/remote.php/webdav/)."
+                    resp.code == 207 ->
+                        "Server answered 207 but not a WebDAV multistatus response — check the URL."
+                    else ->
+                        "Server answered HTTP ${resp.code}, not WebDAV (expected 207)."
+                }
+            }
+        } catch (e: Exception) {
+            "Connection failed: ${e.message}"
         }
     }
 
@@ -146,14 +175,16 @@ class WebDavClient(
                 if (collectionExists(cumulative)) continue
                 throw IOException(
                     "MKCOL $retryCode for $cumulative — create this folder on the server " +
-                        "first, or check that the account can write there",
+                        "first, or check that the account can write there. Nextcloud: Base URL " +
+                        "must be https://host/remote.php/dav/files/<username> (or /remote.php/webdav/).",
                 )
             }
             // Anything else (401/500/507…): only tolerate if it exists.
             if (collectionExists(cumulative)) continue
             throw IOException(
                 "MKCOL $code for $cumulative — create this folder on the server " +
-                    "first, or check that the account can write there",
+                    "first, or check that the account can write there. Nextcloud: Base URL " +
+                    "must be https://host/remote.php/dav/files/<username> (or /remote.php/webdav/).",
             )
         }
     }

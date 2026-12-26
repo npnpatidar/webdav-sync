@@ -185,7 +185,7 @@ isLast 1. Key = PBKDF2-HMAC-SHA256(passphrase, salt, 120_000, 256 bit).
 
 ## Testing
 
-See `TESTING.md` for the matrix. 94 tests: pure-JVM logic suites,
+See `TESTING.md` for the matrix. 95 tests: pure-JVM logic suites,
 MockWebServer `WebDavClientTest` (17), and opt-in `LiveWebDavTest` (4)
 against a real rclone WebDAV server. Gates: `:app:testDebugUnitTest
 :app:lintDebug :app:assembleDebug` locally and in CI. On-device smoke
@@ -210,6 +210,6 @@ a documented follow-up — no emulator/KVM on this host.
 5. ✅ WebDavClient + SyncEngine (hardened after review).
 6. ✅ Worker + scheduler.
 7. ✅ Modern Compose UI (adaptive sidebar shell, teal light/dark).
-8. ✅ Exhaustive tests (94, incl. live rclone server) + lint + APK.
+8. ✅ Exhaustive tests (95, incl. live rclone server) + lint + APK.
 9. ⏳ Git repo on GitHub `npnpatidar/webdav-sync`, push, CI run, APK.
 10. ⏳ Notification + summary with APK path and SHA-256.
