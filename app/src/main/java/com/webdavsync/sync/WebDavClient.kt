@@ -89,17 +89,25 @@ class WebDavClient(
         }
     }
 
-    /** True when [remoteRelativePath] is an existing collection (PROPFIND Depth 0). */
+    /**
+     * True when [remoteRelativePath] is an existing collection. Probes with
+     * Depth 0 first; some servers reject Depth 0, so a Depth 1 listing that
+     * returns a valid multistatus also proves the collection exists.
+     */
     private fun collectionExists(remoteRelativePath: String): Boolean {
         val url = WebDavPaths.joinUrl(baseUrl, remoteRelativePath).trimEnd('/') + "/"
-        val req = request(url, "PROPFIND", PROPFIND_BODY)
-            .newBuilder().header("Depth", "0").build()
-        return runCatching {
-            http.newCall(req).execute().use { resp ->
-                val text = resp.body?.string() ?: ""
-                resp.code == 207 && PropfindParser.isMultistatus(text)
-            }
-        }.getOrDefault(false)
+        for (depth in listOf("0", "1")) {
+            val req = request(url, "PROPFIND", PROPFIND_BODY)
+                .newBuilder().header("Depth", depth).build()
+            val exists = runCatching {
+                http.newCall(req).execute().use { resp ->
+                    val text = resp.body?.string() ?: ""
+                    resp.code == 207 && PropfindParser.isMultistatus(text)
+                }
+            }.getOrDefault(false)
+            if (exists) return true
+        }
+        return false
     }
 
     private fun mkcol(url: String): Int {
@@ -136,11 +144,17 @@ class WebDavClient(
                 val retryCode = mkcol(baseUrlForDir)
                 if (retryCode == 201 || retryCode == 200 || retryCode == 405) continue
                 if (collectionExists(cumulative)) continue
-                throw IOException("MKCOL $retryCode for $cumulative")
+                throw IOException(
+                    "MKCOL $retryCode for $cumulative — create this folder on the server " +
+                        "first, or check that the account can write there",
+                )
             }
             // Anything else (401/500/507…): only tolerate if it exists.
             if (collectionExists(cumulative)) continue
-            throw IOException("MKCOL $code for $cumulative")
+            throw IOException(
+                "MKCOL $code for $cumulative — create this folder on the server " +
+                    "first, or check that the account can write there",
+            )
         }
     }
 

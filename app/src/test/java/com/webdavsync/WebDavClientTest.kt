@@ -111,7 +111,8 @@ class WebDavClientTest {
     @Test
     fun ensureCollectionThrowsOn500() {
         server.enqueue(MockResponse().setResponseCode(500))
-        // Not tolerated: confirmation probe says the collection does not exist.
+        // Not tolerated: existence probes (Depth 0, then Depth 1) both fail.
+        server.enqueue(MockResponse().setResponseCode(404))
         server.enqueue(MockResponse().setResponseCode(404))
         assertThrows(Exception::class.java) { client.ensureCollection("x") }
     }
@@ -134,13 +135,15 @@ class WebDavClientTest {
         // Some servers reject "dir/" on MKCOL; missing dir -> PROPFIND 404,
         // then MKCOL without slash creates it.
         server.enqueue(MockResponse().setResponseCode(403))
-        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(404)) // Depth 0 probe
+        server.enqueue(MockResponse().setResponseCode(404)) // Depth 1 probe
         server.enqueue(MockResponse().setResponseCode(201))
         client.ensureCollection("newdir")
         val first = server.takeRequest()
         assertEquals("MKCOL", first.method)
         assertEquals("/dav/newdir/", first.path)
         assertEquals("PROPFIND", server.takeRequest().method) // existence probe
+        assertEquals("PROPFIND", server.takeRequest().method) // depth-1 fallback probe
         val retry = server.takeRequest()
         assertEquals("MKCOL", retry.method)
         assertEquals("/dav/newdir", retry.path)
@@ -149,11 +152,29 @@ class WebDavClientTest {
     @Test
     fun ensureCollection403ForTrulyMissingDirectoryThrows() {
         server.enqueue(MockResponse().setResponseCode(403)) // with slash
-        server.enqueue(MockResponse().setResponseCode(404)) // does not exist
+        server.enqueue(MockResponse().setResponseCode(404)) // does not exist (depth 0)
+        server.enqueue(MockResponse().setResponseCode(404)) // does not exist (depth 1)
         server.enqueue(MockResponse().setResponseCode(403)) // retry without slash
         server.enqueue(MockResponse().setResponseCode(404)) // still does not exist
+        server.enqueue(MockResponse().setResponseCode(404))
         val e = assertThrows(Exception::class.java) { client.ensureCollection("forbidden") }
         assertTrue(e.message!!.contains("MKCOL 403 for forbidden"))
+    }
+
+    @Test
+    fun ensureCollectionFallsBackToDepth1Probe() {
+        // Server rejects Depth 0 but answers Depth 1 multistatus.
+        server.enqueue(MockResponse().setResponseCode(403)) // MKCOL: exists
+        server.enqueue(MockResponse().setResponseCode(403)) // PROPFIND Depth 0 rejected
+        server.enqueue(multistatus("<d:multistatus xmlns:d=\"DAV:\"/>")) // Depth 1 OK
+        client.ensureCollection("dav-only-depth1")
+        assertEquals("MKCOL", server.takeRequest().method)
+        val depth0 = server.takeRequest()
+        assertEquals("PROPFIND", depth0.method)
+        assertEquals("0", depth0.getHeader("Depth"))
+        val depth1 = server.takeRequest()
+        assertEquals("PROPFIND", depth1.method)
+        assertEquals("1", depth1.getHeader("Depth"))
     }
 
     @Test

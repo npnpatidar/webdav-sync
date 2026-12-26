@@ -77,7 +77,7 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-93 automated tests pass (pure-JVM logic, MockWebServer WebDAV client
+94 automated tests pass (pure-JVM logic, MockWebServer WebDAV client
 integration, and a live rclone WebDAV server suite) plus lint. The live
 suite caught and fixed a real gzip-HEAD size bug. On-device smoke tests
 (SAF grant across reboot, WorkManager constraints, Keystore) are still
