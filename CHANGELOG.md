@@ -4,18 +4,151 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-26
 
 ### Added
-- ETag baselines (`DAV:getetag`) and conditional WebDAV replace (`PUT If-Match`,
-  412 stops without overwriting) and conditional delete propagation
-  (`DELETE If-Match`).
-- Conditional downloads for replacement (`GET If-Match`): replacing an unchanged local copy
-  or restoring a conflict's server copy is backed up and promoted safely; 412 keeps
-  the existing local file untouched.
-- Opt-in Keep-both conflict copies: on a two-sided conflict the phone version
-  is saved as a synced `<name>.conflict-phone-<UTC timestamp>.<ext>` copy and
-  the server version is restored at the original name. 225 tests.
+- **Trash & retention before destructive deletes**: conflict resolution,
+  deletion propagation, no-ETag replace uploads, and replacements of existing
+  downloads move the old copy into a hidden trash first instead of deleting
+  outright — remote `<ruleRoot>/.wds-trash/<UTC stamp>-<name>` via WebDAV
+  `MOVE` (`Overwrite: F`, optional `If-Match`; only 201/204 succeed), local
+  `.wds-trash-<UTC stamp>-<name>` siblings (verified copy fallback when the
+  provider cannot rename). A failed trash move aborts the operation and
+  leaves the original untouched. Per-rule `trashRetentionDays` (default 30,
+  0 = keep forever) sweeps expired trash during sync: bounded per run,
+  failure-tolerant, ages remote entries by the UTC stamp in their name (not
+  file mtime), never sweeps remote trash for download-only rules, and never
+  leaks basenames in encrypted-rule trash. Trash and reserved engine names
+  (`.wds-trash*`, `.wds-part-*`, `.wds-old-*`) are never synced, even with
+  hidden files enabled.
+- **Range-resume downloads within a run**: retries interrupted downloads with
+  `Range`, `If-Range` and `If-Match`, accepting only strong (quoted) ETags as
+  resume validators; weak/missing ETags restart safely from zero. Handles
+  `206` with strict `Content-Range`/ETag validation (rejecting wildcard or
+  mismatched totals), restarts on `200` or provider append failure, handles
+  `416`, bounds attempts (`MAX_DOWNLOAD_ATTEMPTS = 4`) and transfer size per
+  attempt, honours retryable HTTP statuses and clamped `Retry-After`, and
+  decrypts encrypted downloads via a ciphertext temp + plaintext temp,
+  cleaning every temp on failure, cancellation and provider auto-rename.
+  Resume is within a single run only (no cross-run partial files).
+- **Opt-in padded encrypted format (WDS4)** via `padEncryptedSizes`:
+  encrypted uploads with a known size use WDS4 (PBKDF2 600k, chunked
+  AES-256-GCM) with deterministic 4 KiB size buckets and an encrypted,
+  authenticated plaintext length prefix; the cleartext header carries no
+  length or plaintext. Unknown local size falls back to WDS3; `MAX_PLAIN_SIZE`
+  is 8 GiB − 8 MiB so padded ciphertext stays under the 8 GiB download cap.
+  Legacy WDS3/WDS2 files remain decryptable and accepted without conflicts
+  when padded mode is on.
+- **Opt-in encrypted folder names** via `encryptFolderNames`: remote
+  subfolder names below the plaintext rule root become `wdsd1-` tokens using
+  a domain-separated key (`webdav-sync-dirname-v1`, 600,000 PBKDF2
+  iterations) distinct from file-name tokens (`wds1-`, legacy 120k KDF);
+  legacy plaintext folders remain readable and are reused for new uploads in
+  that folder, while new folders get tokens. Oversized tokens (>240 chars)
+  fail safely before any network mutation; wrong/undecryptable tokens fail
+  loudly with no plaintext fallback; token folders move to raw trash paths.
+  Both new flags are rule identity fields, serialized with legacy defaults
+  off, and shown on folder cards/wizard/review.
+- **ETag baselines and conditional WebDAV operations** (`DAV:getetag`):
+  conditional replace (`PUT If-Match`; 412 stops without overwriting),
+  conditional delete propagation (`DELETE If-Match`), conditional download
+  replace (`GET If-Match`, local copy backed up and promoted safely; 412
+  leaves it untouched), and changed-ETag detection before propagation
+  propagate/delete actions (changed remote becomes a conflict instead of
+  being overwritten or deleted).
+- **Opt-in Keep-both conflict copies**: on a two-sided conflict the phone
+  version is saved as a synced `<name>.conflict-phone-<UTC timestamp>.<ext>`
+  copy and the server version is restored at the original name (conditional
+  GET where an ETag exists); explicit conflict resolution now moves the
+  discarded side to trash first.
+- Instrumented `androidTest` suite (`KeystoreCryptoInstrumentedTest`,
+  `StoreInstrumentedTest`, `MainActivitySmokeTest`) compiles in CI via
+  `:app:assembleDebugAndroidTest`; dependency verification metadata now
+  covers the `androidTest` artifacts (aapt2, BOMs) for fresh CI caches.
+- Test suite expanded to 419 tests (414 non-live + 5 opt-in live tests
+  skipped without live env): new `FinalReviewFixesTest` (28),
+  `DownloadCapTest` (4), `TrashTest` (38), `DownloadResumeTest` (40),
+  `EncryptedFoldersAndPaddingTest` (29), expanded `WebDavClientTest` (62),
+  `FileCryptoTest` (30), `EncryptedNamesTest` (9), `PlannerTest` (20) and
+  `SyncEngineTest` (56).
+
+### Fixed
+- WDS4 header no longer exposes the exact plaintext length (crypto review
+  P0); length is inside the authenticated encrypted payload and padding is
+  validated.
+- Trash retention now ages remote entries by their UTC stamp rather than
+  server-preserved mtime (a just-trashed old file is not swept immediately),
+  and the per-rule trash/flag fields are wired through models, codec, UI and
+  rule identity.
+- Range resume hardening: wildcard `Content-Range` totals on unknown-size
+  listings and weak/missing ETags on replace paths are rejected/restarted
+  instead of splicing partial data; failed/cancelled downloads clean both
+  ciphertext and plaintext temps, including provider-renamed temps.
+- MOVE treats only 201/204 as success and is never retried; 412/409 fail
+  safely.
+- **Final review round fixes**:
+  - Post-upload/remote baselines: `RemoteStat` + Depth-0 PROPFIND `stat`
+    capture ETag/last-modified after upload, replace-upload and conflict-copy
+    upload, so a later same-size remote edit conflicts instead of being
+    overwritten or trashed; if `stat` is unavailable the baseline stays
+    unknown until the next listing merge.
+  - Direction-aware one-way deletion propagation: upload-only moves a deleted
+    local file's remote copy to trash and re-uploads a deleted remote file;
+    download-only moves a deleted remote file's local copy to trash and never
+    mutates remote or MKCOLs `.wds-trash`; two-way unchanged.
+  - Weak/non-strong ETags are filtered to null before every conditional
+    `PUT`/`GET`/`MOVE`/`DELETE` (replace-upload falls back to trash+create,
+    replace-download fresh GET, delete-propagation MOVE without `If-Match`,
+    conflict resolution same); `If-Match` rejects wildcard `*`,
+    whitespace/control and malformed values client-side; conditional
+    206/200 GET responses must carry a matching strong ETag.
+  - Shared trash retention uses the maximum `trashRetentionDays` across
+    enabled sibling rules sharing the same local tree or same profile
+    account + normalized remote root, and any `0` (keep forever) disables
+    sweeping there; only engine-stamped trash entries are swept (no mtime
+    fallback; arbitrary files in `.wds-trash*` untouched); exact local
+    `.wds-trash` excluded even with hidden files enabled.
+  - Keep-both conflict copies restricted to two-way rules (switch hidden and
+    saved false on one-way); conflict review labels encrypted server sizes as
+    encrypted on-wire sizes; accurate UI copy for encryption/trash/padding
+    fallbacks (including that disabling file-name hiding exposes `wds1-*`
+    literal names and resets records, and non-`.enc` remote files are
+    ignored/reported, not conflicts).
+  - Cancellation checks in every transfer/delete/conflict loop; completed
+    records and removals persisted under `NonCancellable` before rethrow,
+    with the final merge before trash sweeps.
+  - Providers reporting temp size `-1` are supported by trusting counted
+    bounded bytes (encrypted GCM/length still verified); stream leaks fixed
+    in trash/download copy fallbacks and conflict-copy creation (partial
+    copies deleted, inputs closed).
+  - `resolveConflicts` takes the run mutex non-blocking (fails fast when
+    busy), KEEP_REMOTE works without a profile/password, KEEP_LOCAL returns
+    clear unreadable-secret errors, and rule identity is rechecked before
+    record removal.
+  - Folder-token validation limited to directories needed by visible planned
+    uploads/replacements/two-way conflict copies (reusing legacy plaintext
+    dirs); a too-long planned upload fails before MKCOL/PUT; padding-skipped
+    note logged per unpadded fallback upload.
+  - `ensureCollection` preserves segment whitespace (MKCOL for folder names
+    with leading/trailing spaces); `DownloadCapTest` covers the exact 8 GiB
+    boundary, 8 GiB+1 pre-GET rejection and unknown-size 512 MiB 206 totals.
+  - Instrumented `androidTest` safety: Keystore tests never delete a
+    pre-existing production alias; Store tests skip on devices with existing
+    app data and restore captured state.
+  - Replace-existing downloads still require provider rename support
+    (copy-promote fallback intentionally not implemented; clear error leaves
+    the previous file intact).
+- Test determinism fixes (fixed clocks/stamps for trash and conflict-copy
+  names, temp-file assertions) to remove flakiness.
+
+### Still not implemented
+- Cross-run resume for uploads or downloads (Range resume is within one run
+  only), resumable uploads, generic WebDAV chunking, Nextcloud OAuth or
+  provider chunked-upload APIs (guidance only).
+- Automatic newer-wins conflict policy (explicit review, keep-both copies and
+  trash-backed resolution only).
+- On-device execution of the instrumented suite (compiled only; needs device
+  or KVM emulator), plus device Keystore/SAF/WorkManager/TLS-pinning checks.
 
 ## [0.4.0] - 2026-12-26
 
@@ -217,6 +350,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.5.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.5.0
 [0.4.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.4.0
 [0.3.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.1
 [0.3.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.0

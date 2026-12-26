@@ -29,51 +29,95 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Direction | Upload only / Download only / Two-way (full) | Two-way uploads missing local files **and** downloads missing remote files |
 | Extension filter | include list, exclude list (comma separated, case-insensitive, dots optional) | Empty include = all types. Excludes win over includes. The **same local folder may appear in several rules** with different filters/ranges mapping to **different remote directories** (e.g. `*.jpg` → `/photos`, `*.pdf` → `/docs`) |
 | Recursive | on/off | Off = only files directly in the folder |
-| Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this |
+| Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this; expiry deletes the local file directly (not trashed) after all guards |
+| Trash retention | days (default 30; 0 = keep forever) | Discarded/replaced copies from conflict resolution, deletion propagation and replacements are moved to remote `<ruleRoot>/.wds-trash/` (WebDAV `MOVE`, `Overwrite: F`, optional `If-Match`) or local `.wds-trash-<UTC>-<name>` siblings before deletion; failed move = no delete. Entries older than N days are swept during sync (bounded, failure-tolerant; remote trash never swept by download-only rules; age by UTC stamp). Delete-after-sync expiry is not trashed |
 | Encryption | on/off + passphrase | Optional per-rule client-side AES-256-GCM file encryption (see R8) |
-| Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (temp files always skipped) |
-| Hide file names | on/off (needs encryption) | Encrypts remote base names (reversible AES-GCM key derived from passphrase); folder names stay visible; legacy `<name>.enc` files remain readable |
+| Pad encrypted sizes | on/off (needs encryption) | Writes opt-in WDS4 padded format: 4 KiB buckets, exact plaintext length encrypted/authenticated, unknown local size falls back to WDS3; max plaintext 8 GiB − 8 MiB; legacy WDS3/WDS2 accepted |
+| Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (engine temp/trash `.wds-*` names always skipped) |
+| Hide file names | on/off (needs encryption) | Encrypts remote base names as `wds1-…` tokens (legacy 120k KDF); legacy `<name>.enc` files remain readable |
+| Hide folder names | on/off (needs encryption) | Encrypts remote subfolder names below the plaintext rule root as domain-separated `wdsd1-…` tokens (600k PBKDF2); legacy plaintext folders remain readable/reused; >240-char tokens fail safely |
+| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; 412/changed ETag stops as conflict); two-sided edits stay conflicts |
+| Propagate deletions & renames | on/off (opt-in) | When one side deletes a file, move the other side's unchanged copy to trash (ETag-conditional for remote); edits win over deletions; renames appear as delete + new file |
+| Keep both conflict copies | on/off (opt-in) | On a two-sided conflict save the phone version as a synced conflict copy and restore the server version at the original name (conditional where ETag exists) |
 | Per-folder conditions | on/off | When on, overrides app-wide conditions for this folder: schedule (manual/1/4/6/12/24 h), network mode, allowed Wi-Fi names, roaming, charging-only, minimum battery %, notification preferences (success/changes/error). Manual Sync now bypasses conditions |
 | Enabled | on/off | Disabled rules are skipped by scheduled and manual sync |
 
 Safety rules (multi-device, R4):
-- No deletion is ever propagated to the server.
+- Default sync never deletes remote files. Opt-in deletion propagation and
+  explicit conflict resolution move the discarded side to trash first
+  (remote `.wds-trash/`, local `.wds-trash-*`); a failed trash move aborts
+  the operation safely.
 - If a file exists on both sides with different sizes, it is a **conflict**
   in every mode: skipped and logged, never silently overwritten. For
-  encrypted rules the comparison uses the expected on-wire size.
-  Same-size different-content edits may go undetected (documented).
-- v1 is missing-files sync, not edit propagation. Renames/deletions are
-  not propagated: a missing side may be re-created next run, and a rename
-  orphans the old remote copy.
-- Enabled rules must not overlap (same local folder, or same
-  account+remote directory, with overlapping extension filters);
+  encrypted rules the comparison uses the expected on-wire size (WDS2/WDS3
+  and, when padded mode is on, WDS4). Same-size different-content edits may
+  go undetected (documented).
+- Default is missing-files sync. Opt-in edit propagation replaces the
+  unchanged side using ETag conditionals (`PUT`/`GET If-Match`); changed
+  ETags or 412 stop as conflicts. Weak/malformed ETags are never sent as
+  `If-Match`; without a usable ETag replace-upload falls back to moving the
+  old remote copy to trash then create-only PUT, and replace-download does a
+  fresh GET. Uploads capture a best-effort post-upload ETag/mtime baseline
+  via Depth-0 PROPFIND `stat` (if unavailable the baseline stays unknown
+  until the next listing merge). Opt-in deletion propagation is
+  direction-aware: upload-only local deletion moves remote to trash and a
+  deleted remote is re-uploaded from local; download-only remote deletion
+  moves local to trash and local deletion never mutates remote (no
+  `.wds-trash` MKCOL); two-way moves the unchanged other side to trash; edits
+  win. Keep-both conflict copies apply to two-way rules only. There is no
+  automatic newer-wins conflict policy.
+- Shared trash retention: enabled sibling rules sharing the same local tree
+  or same profile account + normalized remote root use the maximum
+  `trashRetentionDays`; any `0` (keep forever) disables sweeping there. Only
+  engine-stamped trash entries are swept (no mtime fallback; arbitrary files
+  in `.wds-trash*` untouched).
+- Enabled rules must not overlap (same local folder or same
+  account+remote directory with overlapping extension filters);
   overlapping saves are rejected. Same folder + disjoint types is allowed.
 - Transfers are verified: uploads are checked with a HEAD size probe (a
   mismatch is logged and never recorded as synced; the remote object is
   NOT deleted because it may be another device's complete copy), downloads
-  land in a temp file, are verified, then moved into place. Manual and
-  scheduled runs are single-flight (mutex) and always reload fresh state.
+  land in a temp file, are verified, then moved into place. Downloads resume
+  within a run using Range/If-Range/If-Match with strong ETags only, bounded
+  attempts (4) and size caps, strict 206/conditional-200 response ETag
+  validation, restarting from zero on 200/weak ETag; there is no cross-run
+  resume. Providers reporting temp size `-1` work via bounded counted bytes.
+  Replace-existing downloads require provider rename support (old file to
+  local trash, temp renamed in; copy-promote fallback intentionally not
+  implemented). Manual and scheduled runs are single-flight (mutex) and
+  always reload fresh state; conflict resolution fails fast if busy.
+  Completed records/removals are persisted before cancellation rethrow and
+  before trash sweeps.
 - Delete-after-sync is allowed only when the run was clean for that file,
   the remote listing still shows the recorded size (remote confirmed
   intact), the local size+mtime are both known and unchanged, the recorded
   URI still resolves to the same file (never a directory), the rule is
   still enabled and unchanged mid-run, and no other enabled rule needs the
   same physical document. Editing a rule's folder/remote/filters/encryption
-  clears that rule's records; deleting a rule removes them.
+  flags clears that rule's records; deleting a rule removes them.
 - All local writes use a unique hidden temp file (`.wds-part-<random>`),
   verify size before promoting, never replace a target that appeared
   mid-download, and abort if the SAF provider auto-renames a created
-  directory. Stale temp files older than 1 h are swept.
+  directory. Stale temp files older than 1 h are swept; replacement
+  backups use trash naming.
 - Remote writes use `If-None-Match: *`; a 412 is an error and never
   overwrites another device's copy. `MKCOL` accepts 403/405 only after a
-  PROPFIND confirms the collection exists (or is retried without slash).
+  PROPFIND confirms the collection exists (or is retried without slash) and
+  preserves segment whitespace. WebDAV `MOVE` into trash is never retried
+  and succeeds only on 201/204. `If-Match` rejects wildcard `*`,
+  whitespace/control and malformed values client-side; conditional 206/200
+  GET responses must carry a matching strong ETag.
 - PROPFIND bodies are capped (8 MiB), parsed by a linear-time tokenizer
   with depth/node limits and no entity expansion; listing requires the
-  folder's self entry and rejects unknown propstat statuses.
+  folder's self entry and rejects unknown propstat statuses. It requests
+  `getetag` for ETag baselines and conditionals; Depth-0 `stat` provides
+  best-effort post-upload ETag/mtime baselines (null on failure/missing).
 - MKCOL is only used for upload/two-way rules and tolerates servers that
   answer 403/405 for an existing collection (confirmed via PROPFIND) or
   reject the trailing slash.
-- Missing-on-one-side files are what sync moves.
+- Missing-on-one-side files are what sync moves by default. Trash and
+  reserved engine names (`.wds-*`) are never synced even with hidden files
+  on.
 
 ## R3. Automatic expiry of synced local files
 - Every successful upload/download records `(file, rule, time)`.
@@ -116,13 +160,27 @@ Refined into two layers:
    chunked AES-256-GCM'd (64 KiB chunks) in WDS3 format (`WDS3` magic,
    PBKDF2-HMAC-SHA256 600,000 iterations, 16-byte salt, 8-byte random base
    nonce, authenticated header, unique nonce per chunk) and uploaded as
-   `<name>.enc`; legacy WDS2 files remain decryptable. The rule passphrase
+   `<name>.enc`; legacy WDS2 files remain decryptable. Opt-in padded WDS4
+   uses deterministic 4 KiB buckets with the exact plaintext length inside
+   the encrypted/authenticated payload (no cleartext length; max plaintext
+   8 GiB − 8 MiB; unknown size falls back to WDS3). Opt-in hidden file names
+   use `wds1-` tokens; opt-in hidden folder names use `wdsd1-` tokens with a
+   separate domain-separated key (`webdav-sync-dirname-v1`, 600k PBKDF2)
+   below the plaintext rule root; legacy plaintext folders remain
+   readable/reused. Padding hides exact size only when it succeeds (unknown
+   or oversized files upload unpadded WDS3 and log a note); disabling
+   padding makes existing padded files conflicts; disabling file-name hiding
+   exposes `wds1-*` literal names and resets sync records; folder tokens are
+   validated only for visible planned uploads/replacements/two-way conflict
+   copies, and >240-char tokens fail with an error (never plaintext
+   fallback). The rule passphrase
    must pass a policy (>= 12 chars, >= 3 distinct chars) and be entered on
-   every device that syncs that rule. Trade-off (documented in-app): the
-   server sees only ciphertext; file names, extensions and approximate
-   plaintext lengths (from the `.enc` size) remain visible. WebDAV clients
-   other than this app cannot read those files. Non-`.enc` remote files in
-   an encrypted rule's directory are ignored and reported in the log.
+   every device that syncs that rule. Trade-off (documented in-app): without
+   filename/folder-name hiding the server sees file/folder names and
+   extensions; without size padding approximate plaintext lengths remain
+   visible. WebDAV clients other than this app cannot read encrypted files.
+   Non-`.enc` remote files in an encrypted rule's directory are ignored and
+   reported in the log.
 
 ## R9. Observability
 - Results of each run (uploaded/downloaded/skipped/error counts + messages)
@@ -139,7 +197,23 @@ Refined into two layers:
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
   reliable change events). "Insta-sync" = manual immediate run.
-- Deletion propagation, versioning, shareable links, non-WebDAV backends.
+- Automatic newer-wins conflict policy (conflicts stay explicit; opt-in
+  keep-both copies and trash-backed resolution only), versioning, shareable
+  links, non-WebDAV backends.
 - Direct `/sdcard` path typing: Android scoped storage requires the SAF
   folder picker.
+- Nextcloud-specific protocols (OAuth, provider chunked-upload endpoints)
+  and generic WebDAV resumable uploads/chunking; cross-run download resume.
 - iOS/desktop clients.
+
+## Status (v0.5.0, 2026-12-26)
+Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
+trash/retention, within-run Range-resume downloads, WDS4 size padding,
+encrypted folder names, ETag conditionals with post-upload baselines,
+keep-both conflict copies, explicit conflict resolution, and an instrumented
+`androidTest` suite that compiles in CI. Final review round complete (all
+findings fixed, no P0 unfixed; see `REVIEW.md` §9). Remaining
+optional/device/P2 work: automatic newer-wins policy, running instrumented
+tests on a device/KVM emulator, on-device verification of
+SAF/Keystore/WorkManager/TLS pinning, replace-existing-provider-rename
+limitation, post-upload `stat` fallback (see `TESTING.md`, `HANDOFF.md`).

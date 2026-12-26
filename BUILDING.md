@@ -10,7 +10,7 @@ through `apk-build/env.sh` + `apk-build/setup-env.sh` (adapted from the MCQ
 cd /home/naresh/repo/webdav-sync
 . apk-build/env.sh        # reuses /tmp/mcq-apk-env if present, else builds /tmp/webdav-sync-apk-env
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
-  $WEBDAV_AAPT2_OVERRIDE --no-daemon
+  :app:assembleDebugAndroidTest $WEBDAV_AAPT2_OVERRIDE --no-daemon
 sha256sum app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -20,7 +20,12 @@ sha256sum app/build/outputs/apk/debug/app-debug.apk
 - `/tmp` is volatile: after a reboot, sourcing `env.sh` re-runs
   `setup-env.sh` automatically (seconds — Nix store keeps the artefacts).
 - All unit tests are pure-JVM (no Robolectric), so they run on this ARM64
-  host; there are no instrumented tests yet.
+  host. The instrumented `androidTest` suite lives under
+  `app/src/androidTest/` and is **compiled** with `:app:assembleDebugAndroidTest`
+  (also in CI); it is not run on this host or CI because there is no
+  device/KVM emulator. The instrumented tests are safe on populated devices:
+  Keystore tests never delete a pre-existing production alias; Store tests
+  skip if app data exists and restore state on teardown.
 - Debug APKs share one committed fixed debug keystore
   (`apk-build/debug.keystore`, public `android` credentials), so local and
   CI builds install over each other. Never sign a distributed release with it.
@@ -55,26 +60,47 @@ bash "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs \
 ```
 
 On NixOS call `apksigner` through `bash` (its shebang is `/bin/bash`).
+Check the output shows a V3 signer certificate with DN `CN=WebDAV Sync`
+(verified locally for v0.5.0: `CN=WebDAV Sync, OU=Release, O=npnpatidar,
+L=India, ST=India, C=IN`, SHA-256
+`b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`) and
+never `CN=Android Debug`. Private key details must not be committed or
+recorded in docs.
 
 The private keystore lives outside the repo (`~/.config/webdav-sync/` on
 this machine, mode 600). Never commit it. Losing the key means users must
 uninstall/reinstall to move to a new signing key. The release certificate
 subject must contain `CN=WebDAV Sync` (the release workflow checks this and
 fails if the APK is signed with `CN=Android Debug`); update both the
-certificate and the workflow guard if the key is rotated.
+certificate and the workflow guard if the key is rotated. Known P2 (not
+changed): the release workflow still has workflow-level `contents: write`
+instead of a least-privilege split.
 
 Dependency verification metadata (`gradle/verification-metadata.xml`) is
-committed; Gradle verifies SHA-256 checksums of downloaded artifacts. The
-wrapper checksum and SHA-pinned CI actions are also in place.
+committed; Gradle verifies SHA-256 checksums of downloaded artifacts,
+including `androidTest` artifacts (aapt2, BOMs) for fresh CI caches. The
+wrapper checksum and SHA-pinned CI actions are also in place. Whenever
+dependencies change, regenerate and verify (fresh-cache procedure: run the
+write command including every task/configuration whose artifacts are needed,
+commit added entries, then run a normal build with an empty/fresh Gradle
+cache to prove metadata completeness):
+
+```sh
+./gradlew --write-verification-metadata sha256 \
+  :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest \
+  :app:assembleRelease $WEBDAV_AAPT2_OVERRIDE --no-daemon
+# then run a normal build without --write-verification-metadata
+```
 
 ## CI and releases
 
 `.github/workflows/build-apk.yml` (pinned actions, Gradle wrapper
 validation + cache):
 
-1. **build** — job runs unit tests, `lintDebug`, `assembleDebug` and an
-   unsigned `assembleRelease` R8 smoke build; uploads the debug APK,
-   `SHA256SUMS`, test reports and lint reports.
+1. **build** — job runs unit tests, `lintDebug`, `lintRelease`,
+   `assembleDebug`, an unsigned `assembleRelease` R8 smoke build and
+   `assembleDebugAndroidTest` (compile-only instrumented suite); uploads the
+   debug APK, `SHA256SUMS`, test reports and lint reports.
 2. **live-webdav** — starts a throwaway `rclone serve webdav` on
    `127.0.0.1:18080` and runs `LiveWebDavTest`.
 

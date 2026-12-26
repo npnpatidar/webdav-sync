@@ -580,6 +580,11 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
 
 ### Still open / deferred
 
+> Historical v0.2.0/early-v0.3 status. Several items below (resumable downloads,
+> encrypted file/folder names and padding, conflict resolution UI, dependency
+> verification metadata, range/crypto hardening) were delivered in
+> v0.3.0–v0.5.0; see §8 and §9 (completed final review) for current status.
+
 - On-device verification (SAF grant across reboot, WorkManager/Doze,
   AndroidKeyStore.provider encryption, UI at 360/600/840 dp, 200% font,
   dark mode) — no emulator/KVM on the build host. UI-only paths (snackbar
@@ -587,7 +592,9 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
   pending-grant disposal, WorkManager/FGS wiring) are review-verified only.
 - Large-file hardening: Nextcloud chunked upload / Range resume / request
   retries are not implemented (plain PUT streams the whole object; a
-  failed large upload restarts from zero).
+  failed large upload restarts from zero). *Range resume and retries were
+  added in v0.5.0; Nextcloud chunked upload remains intentionally not
+  implemented.*
 - Dependency verification metadata (`gradle/verification-metadata.xml`) is
   now committed and verified in local builds.
 - SAF providers that cannot rename: copy fallback writes the verified temp
@@ -621,3 +628,160 @@ resolution is implemented in v0.3.1),
 encrypted folder names / padding to hide approximate size, on-device
 instrumented tests (host has no emulator/KVM), and dependency verification
 metadata.
+
+> These v0.3.0 open items were delivered in v0.4.0–v0.5.0; see §9 below
+> for the current status.
+
+---
+
+## 9. v0.4.0–v0.5.0 review-round status (2026-12-26)
+
+v0.4.0 added ETag baselines and opt-in edit/deletion propagation, explicit
+conflict resolution (v0.3.1), keep-both conflict copies and conditional
+download replacement. v0.5.0 added trash/retention, within-run Range-resume
+downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, the
+instrumented `androidTest` suite (compile-only in CI) and completed
+dependency verification metadata.
+
+Findings raised in the independent review rounds on these features and
+fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
+
+- **Crypto P0 — WDS4 cleartext length leak**: the first WDS4 design exposed
+  the exact plaintext length in the cleartext header. Fixed (`21e42be`):
+  WDS4's header now carries no length/plaintext; the exact length is an
+  authenticated encrypted payload prefix, padding is validated zero and
+  length-bound, `MAX_PLAIN_SIZE` keeps padded ciphertext under the 8 GiB
+  download cap. Covered by `FileCryptoTest` WDS4 tests and
+  `EncryptedFoldersAndPaddingTest`.
+- **Trash P0/P1s**: remote retention originally aged entries by server
+  mtime (a just-trashed old file could be swept immediately) and the new
+  rule flags were not wired through identity/codec/UI. Fixed (`7668cd0`,
+  `111b230`, `8d2e96c`, `a9e9a61`): retention ages only entries with a
+  valid UTC stamp embedded in the trash name (no mtime fallback; arbitrary
+  non-engine files in `.wds-trash*` are left untouched), flags wired and in
+  `RuleIdentity`, trash move failures are fail-safe, MOVE accepts only
+  201/204 and is not retried, download-only rules never sweep remote trash,
+  reserved names excluded, encrypted trash basenames hidden. Shared trash
+  locations (same local tree or same profile+normalized remote root) use
+  the maximum `trashRetentionDays` across enabled sibling rules; any `0`
+  (keep forever) disables sweeping there. Exact local `.wds-trash` is
+  excluded even with hidden files enabled.
+- **Range P0/P1s**: wildcard `Content-Range` totals and weak/missing ETags
+  on replace paths could splice/replace partial data; temp cleanup missed
+  provider-renamed/decrypt-failure/cancellation paths. Fixed (`82471f1`,
+  `fadae82`, `315ac1b`, `a9e9a61`): strong quoted ETag only as resume
+  validator, strict 206 validation of start/end/total and response ETag
+  (must match sent validator), 200 with `If-Match` requires present matching
+  response ETag, wildcard total on unknown-size listing rejected, bounded
+  attempts + caps (boundary tests in `DownloadCapTest`: exactly 8 GiB
+  accepted at the pre-GET check, 8 GiB+1 rejected pre-GET, unknown-size
+  512 MiB via 206 totals, within-cap works), ciphertext/plaintext two-temp
+  cleanup in all exits. Covered by `DownloadResumeTest`, `DownloadCapTest`
+  and `WebDavClientTest`.
+- **ETag/MOVE hardening**: changed remote ETag vs baseline now blocks
+  delete-propagation/replace as a conflict; conflict-copy restore is
+  conditional where an ETag exists; MOVE success only 201/204. Final review
+  (`a9e9a61`) filtered weak/non-strong ETags to null for all conditional
+  PUT/GET/MOVE/DELETE paths (replace-upload falls back to trash+create,
+  replace-download does a fresh GET, delete-propagation MOVE without
+  If-Match, conflict resolution same); `If-Match` rejects wildcard `*`,
+  whitespace/control/malformed values client-side.
+- **Build/CI/tests**: `androidTest` suite added and compiled in CI
+  (`759178b`); dependency verification metadata completed for fresh CI
+  caches including aapt2/BOMs/androidTest artifacts (`e2ecd52`).
+  Instrumented tests made safe (`5dad38c`): Keystore tests never delete a
+  pre-existing production alias; Store tests skip on devices with existing
+  app data and restore state.
+
+### Final-tree review round (completed)
+
+Three independent read-only reviewers (design/domain + security;
+implementation/integration; tests/build/CI) reviewed the `8d2e96c` tree and
+the version bump. All findings were fixed; **no P0 remains unfixed**.
+
+Fix commits since `8d2e96c`:
+
+- **`5dad38c` (instrumented-test safety)**: `KeystoreCryptoInstrumentedTest`
+  snapshots production alias existence and deletes it only if the test
+  created it; `StoreInstrumentedTest` skips (JUnit `Assume`) on any device
+  with existing profiles/rules/records/logs/settings/reset warning/corrupt
+  backup and restores the captured empty state on teardown.
+- **`619ddbf` (UI copy/gating)**: accurate encryption, trash/replacement and
+  padding warnings (padding may fall back to unpadded WDS3; conditional PUT
+  in place vs trash fallback; disabling file hiding exposes `wds1-*` literal
+  names and resets records; non-`.enc` remote files ignored/reported, not
+  conflicts; folder root stays plaintext; legacy folders readable/reused);
+  keep-both conflict copies switch only for two-way rules and is saved false
+  on one-way rules; conflict review labels encrypted server sizes as
+  encrypted on-wire sizes.
+- **`315ac1b` (protocol/client)**: `ensureCollection` preserves segment
+  whitespace (MKCOL for lead/trail-space folder names); new
+  `RemoteStat` + `RemoteApi.stat`/`WebDavClient.stat` Depth-0 PROPFIND for
+  post-upload baselines (null on non-207/malformed/collection/IO); strict
+  conditional GET validation (206 with sent validator requires matching
+  response ETag; 200 with `If-Match` requires present matching ETag);
+  `If-Match` sanity rejects wildcard `*`/whitespace/control/malformed
+  values; cap boundary tests (`DownloadCapTest`).
+- **`a9e9a61` (engine/planner)**: post-upload ETag/mtime baselines from
+  best-effort `stat` stored for upload/replace-upload/conflict-copy records
+  (same-size remote edits conflict/never overwritten/never trashed; if
+  `stat` unavailable baseline stays null until the next listing merge);
+  corrected one-way deletion propagation (upload-only: local deletion moves
+  remote to trash, remote deletion leaves/re-uploads local; download-only:
+  remote deletion moves local to trash, local deletion never mutates remote
+  and does no `.wds-trash` MKCOL; two-way unchanged); weak/non-strong ETags
+  filtered for conditionals; shared trash retention uses maximum days across
+  enabled sibling rules sharing local tree or profile+normalized remote root
+  with any `0` disabling sweeps; only engine-stamped trash entries swept (no
+  mtime fallback); exact local `.wds-trash` excluded even with hidden files;
+  keep-both restricted to two-way; cancellation checks in transfer/delete/
+  conflict loops and completed records/removals persisted under
+  `NonCancellable` before rethrow, with final merge before trash sweep;
+  providers reporting temp size `-1` work by trusting counted bounded bytes
+  (encrypted GCM/length verified); `resolveConflicts` takes run mutex
+  non-blocking (fails fast if busy), KEEP_REMOTE works without
+  profile/password, KEEP_LOCAL reports clear unreadable-secret errors, rule
+  identity rechecked before record removal; folder-token validation limited
+  to directories needed by visible planned uploads/replacements/two-way
+  conflict copies (reusing legacy plaintext dirs), too-long planned upload
+  fails before MKCOL/PUT; stream leaks fixed in trash/download copy
+  fallbacks and conflict-copy creation; padding-skipped note logged per
+  unpadded fallback upload; replace-existing downloads still require
+  provider rename support (copy-promote fallback intentionally not
+  implemented, clear error).
+- **`FinalReviewFixesTest` (28)** and **`DownloadCapTest` (4)** added, plus
+  expanded `WebDavClientTest` (62 total), `DownloadResumeTest` (40),
+  `EncryptedFoldersAndPaddingTest` (29), `PlannerTest` (20); total 419
+  tests (414 non-live + 5 live).
+
+**Verified release checks (local):**
+
+- Final local verification build with live rclone at `a9e9a61`
+  (`/tmp/opencode/final-build.log`, `BUILD SUCCESSFUL`, `EXIT:0`,
+  `:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
+  :app:assembleDebugAndroidTest`): 419 tests total, **418 passed + 1
+  skipped, 0 failures/errors** (414 non-live all pass; 4/5 live pass, rclone
+  precondition skip). Results in `app/build/test-results/testDebugUnitTest/
+  TEST-*.xml`.
+- Signed `assembleRelease` with the private release keystore passed;
+  `apksigner verify --print-certs` shows V3 signer certificate DN
+  `CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN`,
+  SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`.
+  No debug-key substitution; private key details are not recorded here.
+- CI runs on pushed `8d2e96c` (`Build & Test`, including live-webdav) were
+  green; final local commits (`5dad38c`–`a9e9a61`) are not yet pushed.
+
+**Remaining documented P2s / limitations (not fixed):**
+
+- `WebDavClientTest` MockWebServer `takeRequest()` without a short timeout
+  (test-only hardening).
+- Release workflow least-privilege split (workflow-level `contents: write`
+  not narrowed).
+- Dependabot PRs #1 (setup-gradle SHA bump, safe) and #2 (Gradle wrapper
+  9.9.4) deferred until after v0.5.0.
+- `v0.4.0` tag exists on origin without a GitHub release (predates metadata
+  fix; leave tag alone).
+- Cross-run resume not implemented; automatic newer-wins conflict policy not
+  implemented; `androidTest` runs only on device/KVM; replace-existing
+  downloads require provider rename support; post-upload `stat` unavailable
+  leaves baseline unknown until next listing merge.
