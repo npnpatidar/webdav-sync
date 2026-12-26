@@ -45,12 +45,14 @@ jobs:
       - name: Install Android platform and build tools
         run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
 
-      - name: Unit tests, debug + release lint, debug APK and R8 release smoke build
+      - name: Unit tests, debug + release lint, APKs and R8 release smoke build
         # assembleRelease runs without signing secrets here: R8/resource
         # shrinking and the release manifest are still fully exercised,
         # and lintRelease covers release-only lint checks.
+        # assembleDebugAndroidTest compiles the instrumented suite but does
+        # not run it (no emulator/KVM on the CI runner).
         run: >-
-          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest
           --no-daemon --console=plain
 
       - name: Prepare debug APK and checksum

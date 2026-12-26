@@ -39,6 +39,7 @@ android {
         // release workflow fails if they differ.
         versionCode = 6
         versionName = "0.4.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -149,4 +150,10 @@ dependencies {
     testImplementation(platform(libs.kotlin.bom))
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
+
+    androidTestImplementation(platform(libs.kotlin.bom))
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.core)
 }
