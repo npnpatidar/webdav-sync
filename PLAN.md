@@ -207,7 +207,7 @@ The exact byte layout precedes each chunk; see `FileCrypto.kt` constants and
 
 ## Testing
 
-See `TESTING.md` for the matrix. 191 tests in the suite: pure-JVM logic
+See `TESTING.md` for the matrix. 198 tests in the suite: pure-JVM logic
 suites, 37 MockWebServer `WebDavClientTest` tests, 38 end-to-end
 `SyncEngineTest` tests, and 5 opt-in `LiveWebDavTest` tests against a real
 rclone WebDAV server (run in CI). Gates: `:app:testDebugUnitTest
@@ -240,14 +240,14 @@ follow-up — no emulator/KVM on this host.
 5. ✅ WebDavClient + SyncEngine (hardened after review).
 6. ✅ Worker + scheduler.
 7. ✅ Modern Compose UI (adaptive sidebar shell, teal light/dark).
-8. ✅ Exhaustive tests (191 in the v0.2.0 suite, incl. live rclone server) + lint + APK.
+8. ✅ Exhaustive tests (195 in the v0.2.0 suite, incl. live rclone server) + lint + APK.
 9. ✅ Git repo on GitHub `npnpatidar/webdav-sync`, push, CI run, APK.
 10. ✅ Notification + summary with APK path and SHA-256.
 11. ✅ v0.1.0/v0.1.1 releases; consolidated 7-agent review (`REVIEW.md`).
-12. ✅ v0.2.0 review fixes (all P0/P1 findings), Obiente-inspired UI
+12. ✅ v0.2.0 review fixes (all P0 and most P1 findings), Obiente-inspired UI
     adaptations (health badges, inspector sheet, dashboard, Logs search +
     outcome filters, SyncViewModel/WorkManager manual sync, animations),
-    signed release workflow, 180 tests.
+    signed release workflow, remote-folder picker, 198 tests.
 13. ⏳ Second-round independent reviewers on v0.2.0; fix findings; release
     v0.2.0; on-device smoke tests.
 

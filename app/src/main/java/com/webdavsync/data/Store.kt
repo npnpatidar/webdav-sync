@@ -48,7 +48,7 @@ interface SyncStore {
      */
     suspend fun updateSyncedIfRule(
         ruleId: String,
-        ruleMatches: (FolderRule?) -> Boolean,
+        ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean
 
@@ -128,41 +128,54 @@ class Store(context: Context) : SyncStore {
         .flowOn(Dispatchers.Default)
 
     override suspend fun load(): AppState = withContext(Dispatchers.Default) {
-        val state = decode(dataStore.data.first())
-        // Migrate legacy profiles whose Base URL embedded credentials in
-        // plaintext: move them into the proper (encrypted) account fields.
-        val sanitized = sanitizeLegacyProfiles(state.profiles)
-        if (sanitized !== state.profiles) {
-            runCatching {
-                dataStore.edit { prefs -> prefs[Keys.profiles] = StateCodec.encodeProfiles(sanitized) }
-            }
-            state.copy(profiles = sanitized)
-        } else {
-            state
+        val prefs = dataStore.data.first()
+        val rawProfiles = StateCodec.decodeProfiles(prefs[Keys.profiles]).value
+        if (rawProfiles.none { WebDavUrl.legacyUserInfo(it.baseUrl) != null }) {
+            return@withContext decode(prefs)
         }
+        // Migrate legacy profiles whose Base URL embedded credentials in
+        // plaintext, inside a single edit over the FRESHEST persisted profiles
+        // so a concurrent profile save cannot be overwritten.
+        dataStore.edit { fresh ->
+            val current = StateCodec.decodeProfiles(fresh[Keys.profiles])
+            if (!current.ok) fresh[Keys.backupKeyOf(Keys.profiles)] = fresh[Keys.profiles] ?: ""
+            val sanitized = sanitizeLegacyProfiles(current.value)
+            if (sanitized !== current.value) {
+                fresh[Keys.profiles] = StateCodec.encodeProfiles(sanitized)
+            }
+        }
+        decode(dataStore.data.first())
     }
 
-    /** Returns the same list instance when nothing needs migrating. */
+    /**
+     * Moves URL-embedded credentials into the proper fields (username and a
+     * Keystore-encrypted password). If encryption of an embedded password
+     * fails, that profile is left untouched so the password is never dropped
+     * silently. Returns the same list instance when nothing changed.
+     */
     private fun sanitizeLegacyProfiles(profiles: List<ServerProfile>): List<ServerProfile> {
         var changed = false
         val result = profiles.map { profile ->
             val info = WebDavUrl.legacyUserInfo(profile.baseUrl) ?: return@map profile
             val cleanUrl = WebDavUrl.stripCredentials(profile.baseUrl) ?: return@map profile
-            changed = true
             val username = profile.username.ifBlank { info.username }
             var encryptedPassword = profile.encryptedPassword
             if (encryptedPassword.isEmpty() && info.password.isNotEmpty()) {
-                encryptedPassword = runCatching {
+                val encrypted = runCatching {
                     KeystoreCrypto.encrypt(info.password, "profile:${profile.id}:password")
-                }.getOrDefault("")
+                }.getOrNull()
+                if (encrypted.isNullOrEmpty()) return@map profile // keep original; retry next load
+                encryptedPassword = encrypted
             }
+            changed = true
             profile.copy(baseUrl = cleanUrl, username = username, encryptedPassword = encryptedPassword)
         }
         return if (changed) result else profiles
     }
 
     private fun decode(prefs: Preferences): AppState {
-        val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+        val rawProfiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+        val profiles = rawProfiles.copy(value = sanitizeLegacyProfiles(rawProfiles.value))
         val rules = StateCodec.decodeRules(prefs[Keys.rules])
         val settings = StateCodec.decodeSettings(prefs[Keys.settings])
         val synced = StateCodec.decodeSynced(prefs[Keys.synced])
@@ -269,14 +282,15 @@ class Store(context: Context) : SyncStore {
 
     override suspend fun updateSyncedIfRule(
         ruleId: String,
-        ruleMatches: (FolderRule?) -> Boolean,
+        ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean {
         var applied = false
         dataStore.edit { prefs ->
             val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
             val fresh = rules.value.firstOrNull { it.id == ruleId }
-            if (!ruleMatches(fresh)) return@edit
+            if (!ruleMatches(fresh, profiles.value)) return@edit
             val current = StateCodec.decodeSynced(prefs[Keys.synced])
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
             prefs[Keys.synced] = StateCodec.encodeSynced(transform(current.value))

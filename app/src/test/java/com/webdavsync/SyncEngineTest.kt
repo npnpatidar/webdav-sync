@@ -829,4 +829,63 @@ class SyncEngineTest {
         assertTrue(f.store.state.syncedFiles.isEmpty())
         assertTrue(f.store.state.logs.single().message.contains("changed during upload"))
     }
+
+    @Test
+    fun listedDownloadSizeAboveAbsoluteLimitIsRejectedBeforeGet() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/huge.bin", "tiny".toByteArray())
+        f.remote.listedSizes["sync/huge.bin"] = Long.MAX_VALUE
+        var getCalled = false
+        f.remote.beforeGet = { getCalled = true }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertFalse("must reject before downloading", getCalled)
+        assertTrue(f.store.state.logs.single().message.contains("8 GiB download limit"))
+        assertTrue(f.fs.children(root).isEmpty())
+    }
+
+    @Test
+    fun profileAccountChangedMidRunDoesNotResurrectOrRecordForOldServer() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.beforePut = {
+            f.store.state = f.store.state.copy(
+                profiles = listOf(f.profile.copy(baseUrl = "https://other.example.com/dav")),
+                syncedFiles = emptyList(),
+            )
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertTrue("records for the old account must not be written", f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun expiryStopsWhenTheServerAccountChangesMidRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.onList = {
+            f.store.state = f.store.state.copy(
+                profiles = listOf(f.profile.copy(username = "other-user")),
+            )
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("local file must be kept when the account changed mid-run", node.exists())
+        assertTrue(f.store.state.logs.single().message.contains("expiry stopped"))
+    }
 }

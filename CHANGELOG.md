@@ -80,8 +80,8 @@ items are listed in `REVIEW.md` §7.
   semantics.
 
 ### Quality
-- Test suite expanded to 191 unit tests (37 WebDAV client tests,
-  38 sync-engine end-to-end tests, crypto, Keystore framing, parser,
+- Test suite expanded to 198 unit tests (37 WebDAV client tests,
+  41 sync-engine end-to-end tests, crypto, Keystore framing, parser,
   overlap, worker, presentation and corruption tests) plus opt-in live
   WebDAV tests; the live tests run in CI against a throwaway rclone WebDAV
   server.
@@ -100,6 +100,11 @@ items are listed in `REVIEW.md` §7.
   profile's records; battery deferrals logged (`DEFERRED`) and startup
   notification permission prompt; Logs attention strip, day grouping and
   "Show older runs" pagination.
+- Round 3 review fixes: absolute 8 GiB download cap, profile-account
+  identity checked atomically on record merge and expiry, cancellation
+  persistence includes completed transfers alongside expiry tombstones,
+  unchanged passphrase retype preserves records, safer legacy profile
+  migration, explicit reset-warning dismissal.
 - Build: version 0.2.0 (versionCode 3), Gradle wrapper checksum,
   `lint { abortOnError, warningsAsErrors }`, `lintRelease` in CI, added
   `.editorconfig`, Dependabot and this changelog.

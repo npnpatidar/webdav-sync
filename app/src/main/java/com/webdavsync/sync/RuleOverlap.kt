@@ -82,6 +82,12 @@ object RuleOverlap {
         return "acct:${profile.baseUrl.trim().trimEnd('/').lowercase()}|${profile.username.trim()}"
     }
 
+    /** True when two profile snapshots point at the same account (URL + username). */
+    fun sameProfileAccount(a: ServerProfile, b: ServerProfile): Boolean =
+        a.id == b.id &&
+            a.baseUrl.trim().trimEnd('/').lowercase() == b.baseUrl.trim().trimEnd('/').lowercase() &&
+            a.username.trim() == b.username.trim()
+
     fun sameAccount(a: FolderRule, b: FolderRule, profiles: List<ServerProfile> = emptyList()): Boolean =
         a.profileId == b.profileId || accountKey(a.profileId, profiles) == accountKey(b.profileId, profiles)
 

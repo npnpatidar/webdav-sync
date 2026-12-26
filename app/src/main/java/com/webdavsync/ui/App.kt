@@ -14,6 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -46,6 +47,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
@@ -155,6 +157,7 @@ import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.ExtensionFilter
+import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.SyncEngine
@@ -265,7 +268,6 @@ fun WebDavSyncApp() {
                 "Local app data was reset after a storage error. " +
                     "Re-add servers and folder rules if they are missing.",
             )
-            runCatching { store.acknowledgeStoreReset() }
         }
     }
     // Snackbar pipeline: keyed on a unique event; statusEvent is cleared only
@@ -336,6 +338,9 @@ fun WebDavSyncApp() {
                                 busy = busy,
                                 onSyncNow = onSyncNow,
                                 onOpenTab = { navigateTo(it) },
+                                onAcknowledgeReset = {
+                                    scope.launch { runCatching { store.acknowledgeStoreReset() } }
+                                },
                             )
                             Screen.SERVERS -> ServersScreen(
                                 store = store, state = loaded, scope = scope, busy = busy,
@@ -826,6 +831,7 @@ private fun HomeScreen(
     busy: Boolean,
     onSyncNow: () -> Unit,
     onOpenTab: (Screen) -> Unit,
+    onAcknowledgeReset: () -> Unit,
 ) {
     val enabledRules = state.rules.count { it.enabled }
     val scheduleText = if (state.settings.scheduleHours <= 0) {
@@ -1047,9 +1053,12 @@ private fun HomeScreen(
         }
         if (state.storeReset) {
             item(key = "corrupt-reset") {
-                WarningCard(
-                    "Local app data was reset after a storage error. Re-add servers and folder rules if they are missing.",
-                )
+                Column {
+                    WarningCard(
+                        "Local app data was reset after a storage error. Re-add servers and folder rules if they are missing.",
+                    )
+                    TextButton(onClick = onAcknowledgeReset) { Text("Dismiss warning") }
+                }
             }
         }
 
@@ -2480,6 +2489,20 @@ private fun FolderForm(
     var showPassphraseChangeConfirm by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var folderAccessWarning by rememberSaveable { mutableStateOf<String?>(null) }
+    var remotePickerOpen by rememberSaveable { mutableStateOf(false) }
+    val selectedProfile = state.profiles.firstOrNull { it.id == profileId }
+    val selectedProfilePassword: String? = remember(selectedProfile?.id, selectedProfile?.encryptedPassword) {
+        selectedProfile?.takeIf { it.encryptedPassword.isNotEmpty() }
+            ?.let { KeystoreCrypto.tryDecrypt(it.encryptedPassword, "profile:${it.id}:password").getOrNull() }
+    }
+    val remoteBrowseProblem: String? = when {
+        selectedProfile == null -> "Pick a server to browse its folders."
+        selectedProfile.encryptedPassword.isEmpty() ->
+            "Save the server password first (Servers → Edit) to browse folders."
+        selectedProfilePassword == null ->
+            "The stored server password cannot be read on this device — re-enter it in Servers."
+        else -> null
+    }
 
     // Stored secrets are device-bound; if the Keystore key was lost the old
     // passphrase is unusable and a new one must be entered.
@@ -2651,6 +2674,12 @@ private fun FolderForm(
                 withContext(Dispatchers.IO) {
                     store.updateRulesAndSynced { rules, synced, profilesNow ->
                         val toSave = when {
+                            encV && passV.isNotBlank() && passV != storedPassV ->
+                                candidate.copy(encryptedPassphrase = KeystoreCrypto.encrypt(passV, "rule:${candidate.id}:passphrase"))
+                            encV && passV.isNotBlank() && !existingRule?.encryptedPassphrase.isNullOrEmpty() ->
+                                // Re-typed unchanged passphrase: reuse the existing
+                                // ciphertext so identity/records are not reset.
+                                candidate.copy(encryptedPassphrase = existingRule.encryptedPassphrase)
                             encV && passV.isNotBlank() ->
                                 candidate.copy(encryptedPassphrase = KeystoreCrypto.encrypt(passV, "rule:${candidate.id}:passphrase"))
                             !encV || passClearedV || !hasStoredV ->
@@ -2793,8 +2822,24 @@ private fun FolderForm(
         Field(
             "Remote directory (on server, e.g. photos/2026)", remotePath,
             keyboardType = KeyboardType.Uri, enabled = !busy && !saving,
-            supportingText = "Folder inside your WebDAV account; created automatically. Leaving it empty syncs the account root.",
+            supportingText = "Pick a folder on the server or type it. Created automatically if missing; leave empty for the account root.",
         ) { remotePath = it }
+        OutlinedButton(
+            enabled = remoteBrowseProblem == null && !busy && !saving,
+            onClick = { remotePickerOpen = true },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Icon(FolderIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Browse server folders")
+        }
+        if (remoteBrowseProblem != null && selectedProfile != null) {
+            Text(
+                remoteBrowseProblem,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (existing != null) {
             Text(
                 "Changing the remote directory does not move files already on the server; this rule's sync records are reset.",
@@ -3042,6 +3087,325 @@ private fun FolderForm(
             onDismissRequest = { showPassphraseChangeConfirm = false },
         )
     }
+
+    if (remotePickerOpen && selectedProfile != null && selectedProfilePassword != null) {
+        RemoteFolderPickerDialog(
+            profile = selectedProfile,
+            password = selectedProfilePassword,
+            initialPath = remotePath,
+            onDismiss = { remotePickerOpen = false },
+            onSelected = { picked ->
+                remotePath = picked
+                remotePickerOpen = false
+                setStatus(
+                    if (picked.isEmpty()) "Remote folder set to account root."
+                    else "Remote folder set to /$picked.",
+                )
+            },
+        )
+    }
+}
+
+
+@Composable
+private fun RemoteFolderPickerDialog(
+    profile: ServerProfile,
+    password: String,
+    initialPath: String,
+    onDismiss: () -> Unit,
+    onSelected: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val clientResult = remember(profile.id, profile.baseUrl, profile.username, password) {
+        runCatching { WebDavClient(profile.baseUrl, profile.username, password) }
+    }
+    var currentPath by rememberSaveable(profile.id) {
+        mutableStateOf(WebDavPaths.normalizeRemotePath(initialPath))
+    }
+    var query by rememberSaveable(profile.id) { mutableStateOf("") }
+    var loadAttempt by rememberSaveable(profile.id) { mutableStateOf(0) }
+    var entries by remember(profile.id) { mutableStateOf<List<PropfindEntry>?>(null) }
+    var serverSelfPath by remember(profile.id) { mutableStateOf("") }
+    var loading by remember(profile.id) { mutableStateOf(true) }
+    var error by remember(profile.id) { mutableStateOf<String?>(null) }
+    var showCreate by rememberSaveable(profile.id) { mutableStateOf(false) }
+    var newName by rememberSaveable(profile.id) { mutableStateOf("") }
+    var createError by remember(profile.id) { mutableStateOf<String?>(null) }
+    var creating by remember(profile.id) { mutableStateOf(false) }
+
+    LaunchedEffect(profile.id, currentPath, loadAttempt) {
+        val client = clientResult.getOrElse { e ->
+            loading = false
+            entries = null
+            error = e.message ?: "Invalid server URL."
+            return@LaunchedEffect
+        }
+        loading = true
+        error = null
+        entries = null
+        try {
+            val listed = withContext(Dispatchers.IO) {
+                client.list(currentPath) to client.decodedServerPath(currentPath)
+            }
+            entries = listed.first
+            serverSelfPath = listed.second
+            loading = false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            entries = null
+            loading = false
+            error = e.message ?: "Could not list this folder."
+        }
+    }
+
+    val directories = remember(entries, serverSelfPath, query) {
+        RemoteFolderUi.subdirectories(entries.orEmpty(), serverSelfPath, query)
+    }
+    val breadcrumbs = remember(currentPath) { RemoteFolderUi.breadcrumbs(currentPath) }
+    val parent = remember(currentPath) { RemoteFolderUi.parent(currentPath) }
+    val canSelect = !loading && entries != null && error == null && !creating
+    val newFolderTarget = if (showCreate) RemoteFolderUi.newFolderPath(currentPath, newName) else null
+
+    AlertDialog(
+        onDismissRequest = { if (!creating) onDismiss() },
+        title = { Text("Choose remote folder") },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                item(key = "remote-current") {
+                    Column {
+                        Text(
+                            profile.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            if (currentPath.isEmpty()) "Account root (/)" else "/$currentPath",
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                item(key = "remote-breadcrumbs") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        breadcrumbs.forEachIndexed { index, (label, path) ->
+                            if (index > 0) {
+                                Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            TextButton(
+                                enabled = !creating && path != currentPath,
+                                onClick = {
+                                    query = ""
+                                    createError = null
+                                    currentPath = path
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) {
+                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                item(key = "remote-search") {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it.take(80) },
+                        singleLine = true,
+                        enabled = !creating,
+                        shape = RoundedCornerShape(12.dp),
+                        placeholder = { Text("Search this folder") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                when {
+                    loading -> item(key = "remote-loading") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Loading folder…", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    entries == null || error != null -> item(key = "remote-error") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                error ?: "Could not open this folder.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    enabled = !creating,
+                                    onClick = { loadAttempt += 1 },
+                                ) { Text("Retry") }
+                                if (parent != null) {
+                                    OutlinedButton(
+                                        enabled = !creating,
+                                        onClick = {
+                                            query = ""
+                                            createError = null
+                                            currentPath = parent
+                                        },
+                                    ) { Text("Go to parent") }
+                                }
+                            }
+                        }
+                    }
+                    directories.isEmpty() -> item(key = "remote-empty") {
+                        Text(
+                            if (query.isBlank()) {
+                                "No subfolders here. Choose this folder, or create a new folder below."
+                            } else {
+                                "No folders match your search."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    }
+                    else -> items(directories, key = { "dir:${it.fileName}" }) { directory ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(
+                                    enabled = !creating,
+                                    role = Role.Button,
+                                    onClickLabel = "Open folder ${directory.fileName}",
+                                ) {
+                                    query = ""
+                                    createError = null
+                                    currentPath = WebDavPaths.joinRelativePath(currentPath, directory.fileName)
+                                }
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .padding(8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(FolderIcon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                directory.fileName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                item(key = "remote-new-folder-toggle") {
+                    OutlinedButton(
+                        enabled = !creating && !loading && entries != null && error == null,
+                        onClick = {
+                            showCreate = !showCreate
+                            createError = null
+                            newName = ""
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (showCreate) "Cancel new folder" else "New folder here")
+                    }
+                }
+                if (showCreate) {
+                    item(key = "remote-new-folder") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = newName,
+                                onValueChange = {
+                                    newName = it.take(200)
+                                    createError = null
+                                },
+                                singleLine = true,
+                                enabled = !creating,
+                                shape = RoundedCornerShape(12.dp),
+                                label = { Text("New folder name") },
+                                isError = createError != null,
+                                supportingText = createError?.let { message -> { Text(message) } },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(
+                                enabled = !creating && newFolderTarget != null,
+                                onClick = {
+                                    val target = newFolderTarget ?: return@Button
+                                    val client = clientResult.getOrNull() ?: return@Button
+                                    creating = true
+                                    createError = null
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { client.ensureCollection(target) }
+                                            showCreate = false
+                                            newName = ""
+                                            query = ""
+                                            currentPath = target
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            createError = e.message ?: "Could not create this folder."
+                                        } finally {
+                                            creating = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                if (creating) {
+                                    CircularProgressIndicator(
+                                        Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Creating…")
+                                } else {
+                                    Text("Create and open")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = canSelect,
+                onClick = { onSelected(currentPath) },
+            ) { Text(if (currentPath.isEmpty()) "Use account root" else "Use this folder") }
+        },
+        dismissButton = {
+            TextButton(enabled = !creating, onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Settings

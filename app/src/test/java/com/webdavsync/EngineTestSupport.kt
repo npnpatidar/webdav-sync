@@ -314,11 +314,11 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
 
     override suspend fun updateSyncedIfRule(
         ruleId: String,
-        ruleMatches: (FolderRule?) -> Boolean,
+        ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean {
         val fresh = state.rules.firstOrNull { it.id == ruleId }
-        if (!ruleMatches(fresh)) return false
+        if (!ruleMatches(fresh, state.profiles)) return false
         state = state.copy(syncedFiles = transform(state.syncedFiles))
         return true
     }

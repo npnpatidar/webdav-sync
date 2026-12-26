@@ -510,7 +510,7 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
   large-font action bar stacking, 760 dp content width, IME/insets
   handling, per-rule health badges, inspector sheet, Logs search/filters,
   accessibility roles/state descriptions/live regions, animations.
-- **Tests/build/CI/release:** 180 tests incl. 36 client + 36 engine tests
+- **Tests/build/CI/release:** 198 tests incl. 37 client + 41 engine tests
   and live suite; lint `abortOnError` + `warningsAsErrors`; Gradle wrapper
   checksum; SHA-pinned CI actions with wrapper validation/cache; live
   rclone job; tag-version consistency gate; signed release workflow with
@@ -545,6 +545,38 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
   day groups and "Show older runs" pagination; blank CI secrets handled;
   `lintRelease` runs in CI; unused coroutines-test dependency and test
   tautologies removed; `dist/` ignored; live test `@After` guard fixed.
+
+### Feature added after round 2: remote-folder picker
+
+- `FolderForm` now has **Browse server folders** next to Remote directory:
+  a dialog lists the selected server's folders (PROPFIND Depth 1), with
+  breadcrumbs, per-folder search, retry / go-to-parent error recovery,
+  inline **New folder here** (MKCOL via `ensureCollection`), and a confirm
+  action (`Use this folder` / `Use account root`). Manual path entry stays.
+  Pure helpers in `ui/RemoteFolderUi.kt` are covered by
+  `RemoteFolderPickerTest` (breadcrumbs, parent, folder-name validation,
+  subdirectory filtering/search/sorting).
+
+### Round 3 verification fixes
+
+- Known-size download cap now also has an absolute 8 GiB limit (rejects
+  larger listed sizes before GET), preventing hostile `Long.MAX_VALUE`
+  sizes from bypassing the bound; engine test added.
+- Conditional record merge/expiry accepts fresh profiles and verifies the
+  server account identity (URL/username) inside the store transaction, so
+  changing a profile mid-run neither resurrects old-account records nor
+  allows expiry deletion; two engine tests added.
+- Cancellation during expiry persists both expiry tombstones and completed
+  transfer records from the same run.
+- Re-typing an unchanged passphrase on an existing rule reuses the existing
+  ciphertext instead of resetting records/tombstones silently.
+- Legacy profile migration runs inside a single DataStore edit over fresh
+  profiles, aborts for a profile if password encryption fails (never drops
+  the password), and sanitizes profiles for display before load migration
+  completes. `store_reset` is acknowledged via a Dismiss action on Home
+  rather than immediately, so the persistent warning is visible.
+- P3 noted for later: UI busy state currently observes only the manual
+  WorkManager job, not an in-progress scheduled background run.
 
 ### Still open / deferred
 

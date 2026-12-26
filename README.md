@@ -15,6 +15,10 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 - **Per-folder direction**: upload only, download only, or two-way
   (uploads missing local files, downloads missing remote files; files on
   both sides are never overwritten).
+- **Remote folder picker**: browse the selected WebDAV account's folders in
+  a dialog (breadcrumbs, search, retry/parent recovery), create a new
+  folder inline (MKCOL), or type the path manually. The same picker pattern
+  is used for choosing where a rule syncs on the server.
 - **File-type filter** per rule (include/exclude extensions), plus
   recursive on/off. Overlapping rules on one folder are rejected at save
   time unless their filters are disjoint; duplicate accounts for the same
@@ -78,8 +82,9 @@ https://your-host/remote.php/dav/files/<nextcloud-username>
 
 or the legacy alias `https://your-host/remote.php/webdav/`.
 The **Remote directory** is then a folder *inside* your account, e.g.
-`Photos` or `Remote_xyz` (the app creates it with MKCOL; you can also
-create it in Nextcloud Files first). If the Base URL is missing
+`Photos` or `Remote_xyz` — use **Browse server folders** in the rule form
+to pick it (or create a new folder there), or type it manually. The app
+creates missing folders with MKCOL. If the Base URL is missing
 `files/<username>`, Nextcloud answers `MKCOL /files/xyz/` with **403**
 (it reads `xyz` as a username) — "Test connection" explains this inline.
 Accounts with 2FA need a Nextcloud **app password**, not the login password.
@@ -101,10 +106,11 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   remote files in an encrypted rule's directory are ignored (and reported
   in the log). There is no encrypted-filename support yet.
 - Large encrypted uploads spool to the app cache directory before sending.
-- Downloads are bounded against misbehaving servers: known remote sizes are
-  capped at the listed size, and files whose size the server omits
-  (`getcontentlength` missing) are capped at 512 MiB. Nextcloud reports
-  sizes, so this only affects unusual servers.
+- Downloads are bounded against misbehaving servers: files larger than
+  8 GiB are rejected, known remote sizes are capped at the listed size, and
+  files whose size the server omits (`getcontentlength` missing) are capped
+  at 512 MiB. Nextcloud reports sizes, so the 512 MiB cap only affects
+  unusual servers.
 - Uploads are plain `PUT`s (no Nextcloud chunked-upload API / Range resume);
   a failed large upload restarts from zero on the next run.
 - Manual "Sync now" and periodic runs are best-effort background work:
@@ -149,7 +155,7 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**191 unit tests** (`./gradlew :app:testDebugUnitTest`): pure-JVM logic,
+**198 unit tests** (`./gradlew :app:testDebugUnitTest`): pure-JVM logic,
 MockWebServer WebDAV client tests, crypto/parser/codec tests, Keystore
 blob framing tests, presentation helpers, and end-to-end `SyncEngine` tests
 against in-memory SAF/WebDAV fakes. Five `LiveWebDavTest` tests are opt-in

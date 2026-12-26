@@ -321,7 +321,7 @@ class SyncEngine(private val deps: EngineDeps) {
             // Persist completed transfers on cancellation so bookkeeping is
             // not lost and delete-after-sync timers stay accurate.
             withContext(kotlinx.coroutines.NonCancellable) {
-                mergeRuleRecords(rule, newRecords, emptySet(), emptySet(), emptySet())
+                mergeRuleRecords(rule, profile, newRecords, emptySet(), emptySet(), emptySet())
             }
             throw e
         }
@@ -337,13 +337,13 @@ class SyncEngine(private val deps: EngineDeps) {
             .map { recordKey(it) }
             .toSet()
 
-        val expiry = applyExpiry(rule, remoteByPath, protectedPaths, messages)
+        val expiry = applyExpiry(rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys)
 
         // Persist: merge into the freshest list atomically; the store checks
-        // rule identity inside the same DataStore edit (no zombie records if
-        // the rule is edited/deleted between check and write).
+        // rule + account identity inside the same DataStore edit (no zombie
+        // records if the rule/profile changed between check and write).
         withContext(kotlinx.coroutines.NonCancellable) {
-            mergeRuleRecords(rule, newRecords, pruneKeys, expiry.removedKeys, expiry.tombstoneKeys)
+            mergeRuleRecords(rule, profile, newRecords, pruneKeys, expiry.removedKeys, expiry.tombstoneKeys)
         }
 
         val summary = RunSummary(
@@ -632,6 +632,11 @@ class SyncEngine(private val deps: EngineDeps) {
             dirPart,
             WebDavPaths.remoteFileName(baseName, rule.encryptionEnabled),
         )
+        if (expectedRemoteSize != null && expectedRemoteSize > MAX_REMOTE_DOWNLOAD_BYTES) {
+            throw IOException(
+                "remote file $baseName is larger than the ${MAX_REMOTE_DOWNLOAD_BYTES / (1024 * 1024 * 1024)} GiB download limit",
+            )
+        }
         val parent = ensureLocalDir(root, dirPart, dirCache)
         val mime = MimeTypes.of(baseName)
 
@@ -649,7 +654,11 @@ class SyncEngine(private val deps: EngineDeps) {
                 // fill local storage by streaming more than the listing size
                 // (or an unbounded body when the size is unknown).
                 val knownSize = expectedRemoteSize != null && expectedRemoteSize >= 0
-                val cap = if (knownSize) expectedRemoteSize!! else MAX_UNKNOWN_REMOTE_BYTES
+                val cap = if (knownSize) {
+                    minOf(expectedRemoteSize!!, MAX_REMOTE_DOWNLOAD_BYTES)
+                } else {
+                    MAX_UNKNOWN_REMOTE_BYTES
+                }
                 val limited = SizeLimitedInputStream(body.byteStream(), cap, baseName)
                 output.use { out ->
                     if (rule.encryptionEnabled) {
@@ -760,24 +769,25 @@ class SyncEngine(private val deps: EngineDeps) {
     )
 
     /**
-     * Applies delete-after-sync for [rule]. Uses a fresh state snapshot and
-     * re-validates the rule before each deletion, so disabling/deleting or
-     * editing the rule while a sync is running prevents deletion.
-     */
-    /**
      * Atomically merges this rule's completed records/prunes/tombstones,
      * writing nothing when the rule was deleted or its identity (including
-     * encryption passphrase) changed mid-run.
+     * encryption passphrase) or server account changed mid-run.
      */
     private suspend fun mergeRuleRecords(
         rule: FolderRule,
+        profile: ServerProfile,
         newRecords: List<SyncedFileRecord>,
         pruneKeys: Set<String>,
         removedKeys: Set<String>,
         tombstoneKeys: Set<String>,
     ): Boolean = deps.store.updateSyncedIfRule(
         ruleId = rule.id,
-        ruleMatches = { fresh -> fresh != null && RuleIdentity.sameIdentity(fresh, rule) },
+        ruleMatches = { fresh, profiles ->
+            fresh != null &&
+                RuleIdentity.sameIdentity(fresh, rule) &&
+                fresh.profileId == profile.id &&
+                profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+        },
     ) { current ->
         val merged = current
             .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
@@ -796,18 +806,31 @@ class SyncEngine(private val deps: EngineDeps) {
         merged
     }
 
+    /**
+     * Applies delete-after-sync for [rule]. Uses a fresh state snapshot and
+     * re-validates the rule and server account before each deletion, so
+     * disabling/deleting/editing the rule or changing the profile while a
+     * sync is running prevents deletion.
+     */
     private suspend fun applyExpiry(
         rule: FolderRule,
+        profile: ServerProfile,
         remoteByPath: Map<String, Long>,
         protectedPaths: Set<String>,
         messages: MutableList<String>,
+        completedRecords: List<SyncedFileRecord>,
+        pruneKeys: Set<String>,
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
         suspend fun ruleStillValid(): Boolean {
-            val fresh = deps.store.load().rules.firstOrNull { it.id == rule.id } ?: return false
+            val state = deps.store.load()
+            val fresh = state.rules.firstOrNull { it.id == rule.id } ?: return false
+            val freshProfile = state.profiles.firstOrNull { it.id == profile.id } ?: return false
             return fresh.enabled && fresh.deleteAfterDays == rule.deleteAfterDays &&
-                fresh.deleteAfterDays > 0 && RuleIdentity.sameIdentity(fresh, rule)
+                fresh.deleteAfterDays > 0 &&
+                RuleIdentity.sameIdentity(fresh, rule) &&
+                RuleOverlap.sameProfileAccount(freshProfile, profile)
         }
 
         var deleted = 0
@@ -886,7 +909,9 @@ class SyncEngine(private val deps: EngineDeps) {
             // Persist tombstones/removals for files already deleted before
             // rethrowing, so cancellation never resurrects expired files.
             withContext(kotlinx.coroutines.NonCancellable) {
-                mergeRuleRecords(rule, emptyList(), emptySet(), removedKeys, tombstoneKeys)
+                // Persist completed transfer records AND expiry tombstones so
+                // cancelling mid-expiry never loses the earlier work.
+                mergeRuleRecords(rule, profile, completedRecords, pruneKeys, removedKeys, tombstoneKeys)
             }
             throw e
         }
@@ -900,6 +925,13 @@ class SyncEngine(private val deps: EngineDeps) {
          * listing size (including encrypted ciphertext size).
          */
         internal const val MAX_UNKNOWN_REMOTE_BYTES = 512L * 1024 * 1024
+
+        /**
+         * Absolute hard cap for a single download, even when the server claims
+         * a larger listing size (protects against hostile Long.MAX_VALUE sizes
+         * streaming forever and filling storage).
+         */
+        internal const val MAX_REMOTE_DOWNLOAD_BYTES = 8L * 1024 * 1024 * 1024
 
         private val runMutex = Mutex()
         private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L
