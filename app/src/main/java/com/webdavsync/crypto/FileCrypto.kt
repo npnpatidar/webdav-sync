@@ -62,19 +62,24 @@ object PassphrasePolicy {
  * errors. Key = PBKDF2-HMAC-SHA256(passphrase, salt, iterations, 256 bit).
  *
  * WDS4 (opt-in padded) layout: `WDS4` (4) || iterations uint32BE (4) ||
- * salt (16) || baseNonce (8) || plainLength uint64BE (8) || chunks...
- * || terminal chunk. (40-byte header.) The encrypted plaintext stream is
- * the real `plainLength` bytes followed by zero padding up to
- * [paddedPlainSize] (deterministic 4 KiB buckets, 0 -> 0); the padding is
- * encrypted and authenticated like data. Chunk framing and KDF are the
- * same as WDS3, but each WDS4 chunk's AAD additionally commits to the
- * file-level `plainLength` and `paddedLength`:
- * AAD = magic (4) || uint64BE(i) || plainLen u64 || isLast(0/1) ||
- * plainLength u64 || paddedLength u64. Tampering with the header
- * `plainLength` therefore fails GCM authentication even when the forged
- * length maps to the same bucket. Decryption strips padding across chunk
- * boundaries, verifies every trailing padding byte is zero, and emits only
- * `plainLength` bytes. WDS2/WDS3 formats are unchanged.
+ * salt (16) || baseNonce (8) || chunks... || terminal chunk. (32-byte
+ * header, same shape as WDS3; it carries no length or plaintext data.)
+ * The encrypted/authenticated payload stream is `plainLength` uint64BE
+ * (8 bytes) || real `plainLength` bytes || zero padding up to
+ * [paddedPlainSize] (deterministic 4 KiB buckets of the real length,
+ * 0 -> 0), so the payload is always `8 + paddedPlainSize(plainLength)`
+ * bytes. The exact plaintext length is therefore encrypted (and GCM-
+ * authenticated) rather than exposed in the cleartext header; the server
+ * only sees the bucket-rounded ciphertext size. Chunk framing, KDF and
+ * nonce construction are the same as WDS3; WDS4 uses
+ * AAD = magic `WDS4` (4) || uint64BE(i) || plainLen u64 || isLast(0/1)
+ * (exact length authenticity comes from GCM over the payload). Decryption
+ * reads the 8-byte length prefix from the verified payload, validates
+ * `plainLength in 0..MAX_PLAIN_SIZE`, derives the expected payload length
+ * `8 + paddedPlainSize(plainLength)`, strips padding across chunk
+ * boundaries, verifies every trailing padding byte is zero and the total
+ * payload length matches, and emits only `plainLength` bytes. WDS2/WDS3
+ * formats are unchanged.
  */
 object FileCrypto {
 
@@ -89,17 +94,26 @@ object FileCrypto {
     private const val BASE_NONCE_LEN = 8
     private const val V2_HEADER_LEN = 4 + SALT_LEN + BASE_NONCE_LEN
     private const val V3_HEADER_LEN = 4 + 4 + SALT_LEN + BASE_NONCE_LEN
-    private const val V4_HEADER_LEN = 4 + 4 + SALT_LEN + BASE_NONCE_LEN + 8
+    private const val V4_HEADER_LEN = 4 + 4 + SALT_LEN + BASE_NONCE_LEN
     private const val KEY_BITS = 256
     private const val TAG_BITS = 128
     private const val TAG_BYTES = TAG_BITS / 8
+    private const val V4_PREFIX_LEN = 8
     const val CHUNK_SIZE = 64 * 1024
 
     /** Deterministic WDS4 padding bucket size (4 KiB). */
     const val PADDING_BUCKET = 4096
 
-    /** Upper bound for a WDS4 plaintext length (1 TiB), rejecting absurd headers. */
-    const val MAX_PLAIN_SIZE = 1_099_511_627_776L
+    /**
+     * Upper bound for a WDS4 plaintext length: 8 GiB - 8 MiB. Chosen so a
+     * padded WDS4 ciphertext ([encryptedSizePadded]) always stays under the
+     * engine's 8 GiB per-download cap (`SyncEngine.MAX_REMOTE_DOWNLOAD_BYTES`):
+     * overhead is 32-byte header + 20 bytes per chunk + 8-byte encrypted
+     * length prefix + 20-byte terminal + up to 4 KiB padding (~2.6 MiB at
+     * this size), leaving >5 MiB of headroom. The engine still enforces the
+     * exact download caps; reject larger plaintexts before encrypting.
+     */
+    const val MAX_PLAIN_SIZE = 8L * 1024 * 1024 * 1024 - 8L * 1024 * 1024
 
     private fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
         require(passphrase.isNotBlank()) { "Encryption passphrase must not be blank" }
@@ -121,10 +135,12 @@ object FileCrypto {
     }
 
     /**
-     * Deterministic padded plaintext length for WDS4: zero stays zero, every
+     * Deterministic padded body length for WDS4: zero stays zero, every
      * positive length rounds up to a full [PADDING_BUCKET] (4 KiB) multiple
-     * (1 -> 4096, 4096 -> 4096, 4097 -> 8192). Throws if [plainSize] is
-     * negative or exceeds [MAX_PLAIN_SIZE].
+     * (1 -> 4096, 4096 -> 4096, 4097 -> 8192). The encrypted payload is
+     * `8 + paddedPlainSize(n)` bytes (an 8-byte encrypted length prefix
+     * followed by the real bytes and zero padding). Throws if [plainSize]
+     * is negative or exceeds [MAX_PLAIN_SIZE].
      */
     fun paddedPlainSize(plainSize: Long): Long {
         require(plainSize in 0..MAX_PLAIN_SIZE) { "plainSize must be between 0 and $MAX_PLAIN_SIZE" }
@@ -134,9 +150,9 @@ object FileCrypto {
 
     /** Exact on-wire size for a WDS4 padded ciphertext of [plainSize]. */
     fun encryptedSizePadded(plainSize: Long): Long {
-        val padded = paddedPlainSize(plainSize)
-        val dataChunks = if (padded <= 0) 0 else (padded + CHUNK_SIZE - 1) / CHUNK_SIZE
-        return V4_HEADER_LEN + dataChunks * 20L + padded + 20L
+        val payload = V4_PREFIX_LEN + paddedPlainSize(plainSize)
+        val dataChunks = (payload + CHUNK_SIZE - 1) / CHUNK_SIZE
+        return V4_HEADER_LEN + dataChunks * 20L + payload + 20L
     }
 
     /**
@@ -167,25 +183,6 @@ object FileCrypto {
         out.write(if (isLast) 1 else 0)
         return out.toByteArray()
     }
-
-    /**
-     * WDS4 AAD: same prefix as WDS3 plus the file-level plaintext and padded
-     * lengths, so the header length fields are authenticated by every chunk.
-     */
-    private fun aadV4(
-        index: Long,
-        chunkPlainLen: Int,
-        isLast: Boolean,
-        plainLength: Long,
-        paddedLength: Long,
-    ): ByteArray = ByteBuffer.allocate(4 + 8 + 8 + 1 + 8 + 8)
-        .put(MAGIC_V4)
-        .putLong(index)
-        .putLong(chunkPlainLen.toLong())
-        .put(if (isLast) 1 else 0)
-        .putLong(plainLength)
-        .putLong(paddedLength)
-        .array()
 
     private fun cipher(mode: Int, key: SecretKeySpec, baseNonce: ByteArray, index: Long): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply {
@@ -252,12 +249,16 @@ object FileCrypto {
 
     /**
      * Encrypts exactly [plainSize] bytes read from [input] into the padded
-     * WDS4 format (600_000 iterations, random salt/base nonce), appending
-     * zero padding up to [paddedPlainSize]. Throws IOException if [input]
-     * ends before [plainSize] bytes or has extra bytes beyond it (in which
-     * case any bytes already written to [output] are incomplete and must be
-     * discarded). Throws IllegalArgumentException for a negative or
-     * over-large [plainSize]. Streaming: uses one [CHUNK_SIZE] buffer.
+     * WDS4 format (600_000 iterations, random salt/base nonce). Writes a
+     * 32-byte cleartext header (magic, iterations, salt, baseNonce) and an
+     * encrypted/authenticated payload: 8-byte `plainSize` uint64BE prefix,
+     * the real bytes, then zero padding up to [paddedPlainSize]. Throws
+     * IOException if [input] ends before [plainSize] bytes or has extra
+     * bytes beyond it (in which case any bytes already written to [output]
+     * are incomplete and must be discarded). Throws IllegalArgumentException
+     * for a negative or over-large [plainSize]. Streaming: uses one
+     * [CHUNK_SIZE] buffer. [plainSize] must not exceed [MAX_PLAIN_SIZE] so
+     * the padded ciphertext stays under the engine's 8 GiB download cap.
      */
     fun encryptPadded(input: InputStream, output: OutputStream, passphrase: String, plainSize: Long) {
         require(plainSize in 0..MAX_PLAIN_SIZE) { "plainSize must be between 0 and $MAX_PLAIN_SIZE" }
@@ -271,8 +272,10 @@ object FileCrypto {
      * WDS4 writer with caller-supplied parameters, mirroring
      * [encryptWithParams]. Internal so tests can use fixed parameters / a
      * low iteration count. [paddingByte] exists only so tests can produce a
-     * validly authenticated file with non-zero padding and verify that
-     * decryption rejects it; production always writes zero padding.
+     * validly authenticated file with non-zero padding, and [declaredLength]
+     * only so tests can write a validly authenticated but forged length
+     * prefix; both so decryption can be verified to reject them. Production
+     * always writes zero padding with `declaredLength == plainSize`.
      */
     internal fun encryptPaddedWithParams(
         input: InputStream,
@@ -283,6 +286,7 @@ object FileCrypto {
         baseNonce: ByteArray,
         plainSize: Long,
         paddingByte: Byte = 0,
+        declaredLength: Long = plainSize,
     ) {
         require(salt.size == SALT_LEN) { "salt must be $SALT_LEN bytes" }
         require(baseNonce.size == BASE_NONCE_LEN) { "baseNonce must be $BASE_NONCE_LEN bytes" }
@@ -293,48 +297,60 @@ object FileCrypto {
         output.write(ByteBuffer.allocate(4).putInt(iterations).array())
         output.write(salt)
         output.write(baseNonce)
-        output.write(ByteBuffer.allocate(8).putLong(plainSize).array())
 
+        val prefix = ByteBuffer.allocate(V4_PREFIX_LEN).putLong(declaredLength).array()
+        var prefixPos = 0
         var index = 0L
         var remainingPlain = plainSize
         var remainingPad = paddedLength - plainSize
         val buffer = ByteArray(CHUNK_SIZE)
-        while (remainingPlain > 0 || remainingPad > 0) {
-            var len = 0
-            while (len < CHUNK_SIZE && remainingPlain > 0) {
-                val toRead = minOf((CHUNK_SIZE - len).toLong(), remainingPlain).toInt()
-                val r = input.read(buffer, len, toRead)
-                if (r < 0) {
-                    throw IOException("Unexpected end of input while encrypting (expected $plainSize bytes)")
+        try {
+            while (prefixPos < V4_PREFIX_LEN || remainingPlain > 0 || remainingPad > 0) {
+                var len = 0
+                if (prefixPos < V4_PREFIX_LEN) {
+                    val n = minOf(V4_PREFIX_LEN - prefixPos, CHUNK_SIZE)
+                    System.arraycopy(prefix, prefixPos, buffer, 0, n)
+                    prefixPos += n
+                    len = n
                 }
-                len += r
-                remainingPlain -= r
+                while (len < CHUNK_SIZE && remainingPlain > 0) {
+                    val toRead = minOf((CHUNK_SIZE - len).toLong(), remainingPlain).toInt()
+                    val r = input.read(buffer, len, toRead)
+                    if (r < 0) {
+                        throw IOException("Unexpected end of input while encrypting (expected $plainSize bytes)")
+                    }
+                    len += r
+                    remainingPlain -= r
+                }
+                if (len < CHUNK_SIZE && remainingPad > 0) {
+                    val pad = minOf((CHUNK_SIZE - len).toLong(), remainingPad).toInt()
+                    Arrays.fill(buffer, len, len + pad, paddingByte)
+                    len += pad
+                    remainingPad -= pad
+                }
+                val plain = buffer.copyOf(len)
+                val c = cipher(Cipher.ENCRYPT_MODE, key, baseNonce, index)
+                c.updateAAD(aad(MAGIC_V4, index, len, isLast = false))
+                val cipherText = c.doFinal(plain)
+                output.write(ByteBuffer.allocate(4).putInt(cipherText.size).array())
+                output.write(cipherText)
+                plain.fill(0)
+                index++
             }
-            if (len < CHUNK_SIZE && remainingPad > 0) {
-                val pad = minOf((CHUNK_SIZE - len).toLong(), remainingPad).toInt()
-                Arrays.fill(buffer, len, len + pad, paddingByte)
-                len += pad
-                remainingPad -= pad
+            if (input.read() != -1) {
+                throw IOException("Input has more than $plainSize bytes")
             }
-            val plain = buffer.copyOf(len)
-            val c = cipher(Cipher.ENCRYPT_MODE, key, baseNonce, index)
-            c.updateAAD(aadV4(index, len, isLast = false, plainSize, paddedLength))
-            val cipherText = c.doFinal(plain)
-            output.write(ByteBuffer.allocate(4).putInt(cipherText.size).array())
-            output.write(cipherText)
-            plain.fill(0)
-            index++
+            val terminal = cipher(Cipher.ENCRYPT_MODE, key, baseNonce, index).apply {
+                updateAAD(aad(MAGIC_V4, index, 0, isLast = true))
+            }
+            val terminalBytes = terminal.doFinal(ByteArray(0))
+            output.write(ByteBuffer.allocate(4).putInt(terminalBytes.size).array())
+            output.write(terminalBytes)
+            output.flush()
+        } finally {
+            buffer.fill(0)
+            prefix.fill(0)
         }
-        if (input.read() != -1) {
-            throw IOException("Input has more than $plainSize bytes")
-        }
-        val terminal = cipher(Cipher.ENCRYPT_MODE, key, baseNonce, index).apply {
-            updateAAD(aadV4(index, 0, isLast = true, plainSize, paddedLength))
-        }
-        val terminalBytes = terminal.doFinal(ByteArray(0))
-        output.write(ByteBuffer.allocate(4).putInt(terminalBytes.size).array())
-        output.write(terminalBytes)
-        output.flush()
     }
 
     fun decrypt(input: InputStream, output: OutputStream, passphrase: String) {
@@ -410,29 +426,24 @@ object FileCrypto {
         }
         val salt = ByteArray(SALT_LEN)
         val baseNonce = ByteArray(BASE_NONCE_LEN)
-        val lenBytes = ByteArray(8)
-        if (readChunk(input, salt) < SALT_LEN ||
-            readChunk(input, baseNonce) < BASE_NONCE_LEN ||
-            readChunk(input, lenBytes) < 8
-        ) {
+        if (readChunk(input, salt) < SALT_LEN || readChunk(input, baseNonce) < BASE_NONCE_LEN) {
             throw IOException("Truncated encrypted file header")
         }
-        val plainLength = ByteBuffer.wrap(lenBytes).long
-        if (plainLength !in 0..MAX_PLAIN_SIZE) {
-            throw IOException("Invalid encrypted file header (plain length)")
-        }
-        val paddedLength = paddedPlainSize(plainLength)
         val key = deriveKey(passphrase, salt, iterations)
 
         var index = 0L
+        var plainLength = -1L
+        var paddedLength = 0L
+        var bodyConsumed = 0L
         var emitted = 0L
-        var consumed = 0L
+        val prefix = ByteArray(V4_PREFIX_LEN)
+        var prefixFilled = 0
         while (true) {
-            val chunkLenBytes = ByteArray(4)
-            if (readChunk(input, chunkLenBytes) < 4) {
+            val lenBytes = ByteArray(4)
+            if (readChunk(input, lenBytes) < 4) {
                 throw IOException("Truncated encrypted file (no terminal chunk)")
             }
-            val cipherLen = ByteBuffer.wrap(chunkLenBytes).int
+            val cipherLen = ByteBuffer.wrap(lenBytes).int
             if (cipherLen < TAG_BYTES || cipherLen > CHUNK_SIZE + TAG_BYTES) {
                 throw IOException("Invalid encrypted chunk length $cipherLen")
             }
@@ -441,7 +452,7 @@ object FileCrypto {
             val chunkPlainLen = cipherLen - TAG_BYTES
             val isLast = chunkPlainLen == 0
             val c = cipher(Cipher.DECRYPT_MODE, key, baseNonce, index)
-            c.updateAAD(aadV4(index, chunkPlainLen, isLast, plainLength, paddedLength))
+            c.updateAAD(aad(MAGIC_V4, index, chunkPlainLen, isLast))
             // doFinal verifies the tag; plaintext is released only on success.
             val plain = try {
                 c.doFinal(cipherText)
@@ -450,35 +461,54 @@ object FileCrypto {
             }
             if (isLast) {
                 plain.fill(0)
-                if (consumed != paddedLength) {
-                    throw IOException("Invalid encrypted file (padding length mismatch)")
+                if (plainLength < 0 || bodyConsumed != paddedLength || emitted != plainLength) {
+                    throw IOException("Invalid encrypted file (length mismatch)")
                 }
                 break
             }
-            val nextConsumed = consumed + plain.size
-            if (nextConsumed > paddedLength) {
-                plain.fill(0)
-                throw IOException("Invalid encrypted file (padding length mismatch)")
-            }
-            // Bytes before plainLength are real data; the rest of the stream is padding.
-            val realCount = if (emitted < plainLength) {
-                minOf(plainLength - emitted, plain.size.toLong()).toInt()
-            } else {
-                0
-            }
-            for (i in realCount until plain.size) {
-                if (plain[i] != 0.toByte()) {
-                    plain.fill(0)
-                    throw IOException("Invalid encrypted file (non-zero padding)")
+            var pos = 0
+            if (plainLength < 0) {
+                val take = minOf(V4_PREFIX_LEN - prefixFilled, plain.size)
+                System.arraycopy(plain, 0, prefix, prefixFilled, take)
+                prefixFilled += take
+                pos = take
+                if (prefixFilled == V4_PREFIX_LEN) {
+                    val declared = ByteBuffer.wrap(prefix).long
+                    if (declared !in 0..MAX_PLAIN_SIZE) {
+                        plain.fill(0)
+                        throw IOException("Invalid encrypted file (plain length)")
+                    }
+                    plainLength = declared
+                    paddedLength = paddedPlainSize(declared)
                 }
             }
-            if (realCount > 0) output.write(plain, 0, realCount)
+            if (pos < plain.size) {
+                // 8-byte prefix was completed in an earlier or this chunk.
+                val remaining = plain.size - pos
+                if (bodyConsumed + remaining > paddedLength) {
+                    plain.fill(0)
+                    throw IOException("Invalid encrypted file (length mismatch)")
+                }
+                // Bytes before plainLength are real data; the rest of the payload is padding.
+                val realCount = if (emitted < plainLength) {
+                    minOf(plainLength - emitted, remaining.toLong()).toInt()
+                } else {
+                    0
+                }
+                for (i in realCount until remaining) {
+                    if (plain[pos + i] != 0.toByte()) {
+                        plain.fill(0)
+                        throw IOException("Invalid encrypted file (non-zero padding)")
+                    }
+                }
+                if (realCount > 0) output.write(plain, pos, realCount)
+                emitted += realCount
+                bodyConsumed += remaining
+            }
             plain.fill(0)
-            emitted += realCount
-            consumed = nextConsumed
             index++
         }
-        if (emitted != plainLength) throw IOException("Invalid encrypted file (padding length mismatch)")
+        prefix.fill(0)
         if (input.read() != -1) throw IOException("Trailing bytes after encrypted file")
         output.flush()
     }

@@ -24,7 +24,10 @@ import javax.crypto.spec.SecretKeySpec
  * ([deriveFolderKey]/[encryptFolderName]/[decryptFolderName]). Those use a
  * separate domain-separated key and prefix: `wdsd1-` + Base64url(
  * iv(12) || AES-256-GCM(folderName) ), key = PBKDF2-HMAC-SHA256(passphrase,
- * "webdav-sync-dirname-v1", 120_000, 256 bit). File and folder tokens are
+ * "webdav-sync-dirname-v1", 600_000, 256 bit) — the current OWASP guidance
+ * and matching file-content encryption. Folder tokens are new, so unlike
+ * the legacy file-name KDF they can start at the stronger iteration count.
+ * File and folder tokens are
  * not interchangeable: different prefixes and keys mean a file token cannot
  * be decrypted as a folder token (or vice versa), even with the same
  * passphrase. Legacy plaintext folder names are not tokens; callers fall
@@ -36,22 +39,29 @@ object EncryptedNames {
     const val DIR_PREFIX = "wdsd1-"
     private const val SALT = "webdav-sync-filename-v1"
     private const val DIR_SALT = "webdav-sync-dirname-v1"
-    private const val ITERATIONS = 120_000
+    private const val FILE_ITERATIONS = 120_000
+    private const val FOLDER_ITERATIONS = 600_000
     private const val IV_LEN = 12
     private const val TAG_BITS = 128
     private const val MAX_ENCRYPTED_NAME_LENGTH = 240
     private val random = SecureRandom()
 
-    fun deriveKey(passphrase: String): SecretKey = deriveKey(passphrase, SALT)
+    fun deriveKey(passphrase: String): SecretKey = deriveKey(passphrase, SALT, FILE_ITERATIONS)
 
-    /** Derives the domain-separated AES-256 key for folder-name tokens. */
-    fun deriveFolderKey(passphrase: String): SecretKey = deriveKey(passphrase, DIR_SALT)
+    /** Derives the domain-separated AES-256 key for folder-name tokens (600_000 iterations). */
+    fun deriveFolderKey(passphrase: String): SecretKey = deriveKey(passphrase, DIR_SALT, FOLDER_ITERATIONS)
 
-    private fun deriveKey(passphrase: String, salt: String): SecretKey {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt.toByteArray(Charsets.UTF_8), ITERATIONS, 256)
+    private fun deriveKey(passphrase: String, salt: String, iterations: Int): SecretKey {
+        val spec = PBEKeySpec(passphrase.toCharArray(), salt.toByteArray(Charsets.UTF_8), iterations, 256)
         try {
             val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+            val encoded = factory.generateSecret(spec).encoded
+            try {
+                // SecretKeySpec copies the bytes; wipe the temporary encoded key.
+                return SecretKeySpec(encoded, "AES")
+            } finally {
+                encoded.fill(0)
+            }
         } finally {
             spec.clearPassword()
         }

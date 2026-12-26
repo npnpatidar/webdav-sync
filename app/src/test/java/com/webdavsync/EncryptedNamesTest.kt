@@ -10,6 +10,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 class EncryptedNamesTest {
 
@@ -90,21 +92,45 @@ class EncryptedNamesTest {
         assertNull(EncryptedNames.decryptFolderName("wdsd1-", dirKey))
         assertNull(EncryptedNames.decryptFolderName("wdsd1-!!!!", dirKey))
         assertNull(EncryptedNames.decryptFolderName("wdsd1-AAAA", dirKey))
+        // Legacy plaintext folder names that merely start with the token prefix.
+        assertNull(EncryptedNames.decryptFolderName("wdsd1-legacy-folder", dirKey))
+        assertNull(EncryptedNames.decryptFolderName("wdsd1-My Documents", dirKey))
+        assertNull(EncryptedNames.decryptFolderName("wdsd1-AAAAAAAAAAAAAAAAAAAA", dirKey))
         assertNull(EncryptedNames.decryptFolderName("wds1-not-a-folder-token", dirKey))
+    }
+
+    @Test
+    fun folderKeyUsesDomainSeparatedSaltAndStrongerIterations() {
+        val expectedFolder = pbkdf2(pass, "webdav-sync-dirname-v1", 600_000)
+        assertArrayEquals(expectedFolder, dirKey.encoded)
+        val expectedFile = pbkdf2(pass, "webdav-sync-filename-v1", 120_000)
+        assertArrayEquals(expectedFile, fileKey.encoded)
+        assertFalse(expectedFolder.contentEquals(expectedFile))
+    }
+
+    private fun pbkdf2(passphrase: String, salt: String, iterations: Int): ByteArray {
+        val spec = PBEKeySpec(passphrase.toCharArray(), salt.toByteArray(Charsets.UTF_8), iterations, 256)
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     @Test
     fun tamperedTokensReturnNull() {
         val token = EncryptedNames.encryptFolderName("Reports 2026", dirKey)
-        fun flip(c: Char): Char = if (c == 'A') 'B' else 'A'
-        val flippedLast = token.dropLast(1) + flip(token.last())
-        assertNull(EncryptedNames.decryptFolderName(flippedLast, dirKey))
+        // Flip non-final base64url chars (their bits are all significant) so decoding changes.
+        assertNull(EncryptedNames.decryptFolderName(flipChar(token, EncryptedNames.DIR_PREFIX.length + 3), dirKey))
+        assertNull(EncryptedNames.decryptFolderName(flipChar(token, token.length / 2), dirKey))
         assertNull(EncryptedNames.decryptFolderName(token.dropLast(1), dirKey))
         assertNull(EncryptedNames.decryptFolderName(token + "AAAA", dirKey))
-        val mid = token.length / 2
-        val flippedMid = token.substring(0, mid) + flip(token[mid]) + token.substring(mid + 1)
-        assertNull(EncryptedNames.decryptFolderName(flippedMid, dirKey))
         assertNull(EncryptedNames.decryptFolderName(token.removePrefix(EncryptedNames.DIR_PREFIX), dirKey))
+    }
+
+    private fun flipChar(text: String, index: Int): String {
+        val replacement = if (text[index] == 'A') 'B' else 'A'
+        return text.substring(0, index) + replacement + text.substring(index + 1)
     }
 
     @Test
@@ -155,8 +181,7 @@ class EncryptedNamesTest {
         assertFalse(token.contains("photo.jpg"))
         assertNull(EncryptedNames.decryptFileName("photo.jpg", fileKey))
         assertNull(EncryptedNames.decryptFileName(token, EncryptedNames.deriveKey("wrong passphrase")))
-        val flipped = token.dropLast(1) + if (token.last() == 'A') 'B' else 'A'
-        assertNull(EncryptedNames.decryptFileName(flipped, fileKey))
+        assertNull(EncryptedNames.decryptFileName(flipChar(token, EncryptedNames.PREFIX.length + 3), fileKey))
         // Prefix is 5 chars; 148-byte name -> 235-char body -> 240-char token.
         val maxFileName = "a".repeat(148)
         assertEquals(

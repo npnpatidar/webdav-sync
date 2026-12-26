@@ -2,6 +2,7 @@ package com.webdavsync
 
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.crypto.PassphrasePolicy
+import com.webdavsync.sync.SyncEngine
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,6 +43,7 @@ class FileCryptoTest {
         salt: ByteArray = ByteArray(16) { 7 },
         baseNonce: ByteArray = ByteArray(8) { 9 },
         paddingByte: Byte = 0,
+        declaredLength: Long = plainSize,
     ): ByteArray {
         val out = ByteArrayOutputStream()
         FileCrypto.encryptPaddedWithParams(
@@ -53,6 +55,7 @@ class FileCryptoTest {
             baseNonce,
             plainSize,
             paddingByte,
+            declaredLength,
         )
         return out.toByteArray()
     }
@@ -288,7 +291,6 @@ class FileCryptoTest {
             assertEquals("size=$size", FileCrypto.encryptedSizePadded(size.toLong()), encrypted.size.toLong())
             assertEquals("magic size=$size", "WDS4", String(encrypted, 0, 4, Charsets.US_ASCII))
             assertEquals("iterations size=$size", FileCrypto.ITERATIONS, ByteBuffer.wrap(encrypted, 4, 4).int)
-            assertEquals("plainLength size=$size", size.toLong(), ByteBuffer.wrap(encrypted, 32, 8).long)
             val decrypted = decrypt(encrypted)
             assertArrayEquals("content size=$size", plain, decrypted)
             assertEquals("output length size=$size", size, decrypted.size)
@@ -305,42 +307,65 @@ class FileCryptoTest {
             assertEquals("size=$size", listOf(v4, v3, v2), FileCrypto.encryptedSizes(size, padded = true))
             assertEquals("size=$size", 3, FileCrypto.encryptedSizes(size, padded = true).distinct().size)
         }
-        // 40-byte header + empty terminal chunk (4 + 16).
-        assertEquals(60L, FileCrypto.encryptedSizePadded(0))
-        // 40 + (4 + 4096 + 16) + 20.
+        // 32-byte header + one 8-byte prefix chunk (4 + 8 + 16) + terminal (4 + 16).
+        assertEquals(80L, FileCrypto.encryptedSizePadded(0))
+        // 32 + (4 + (8 + 4096) + 16) + 20.
         assertEquals(4176L, FileCrypto.encryptedSizePadded(1))
         assertEquals(4176L, FileCrypto.encryptedSizePadded(4096))
         assertEquals(8272L, FileCrypto.encryptedSizePadded(4097))
+        // 8-byte prefix pushes a 64 KiB body into a second chunk (65536 + 8 bytes).
+        assertEquals(65636L, FileCrypto.encryptedSizePadded(65536))
+        // Payload 8 + 200_704 = 200_712 -> four 64 KiB chunks.
+        assertEquals(200844L, FileCrypto.encryptedSizePadded(200_000))
     }
 
     @Test
-    fun tamperedPaddedPlainLengthHeaderFailsAndWritesNoPlaintext() {
-        val plain = "hidden payload".repeat(300).toByteArray()
-        val encrypted = encryptPaddedFast(plain)
-        assertEquals(FileCrypto.encryptedSizePadded(plain.size.toLong()), encrypted.size.toLong())
-        // Same-bucket tamper (4200 -> 4201): header lengths look valid but AAD mismatches.
-        val sameBucket = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 8).putLong(plain.size + 1L) }
-        val out1 = assertDecryptFails(sameBucket, "Decryption failed")
-        assertEquals(0, out1.size())
-        // Truncation attempt: forge plainLength=100 (a valid deterministic bucket length).
-        val shorter = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 8).putLong(100) }
-        val out2 = assertDecryptFails(shorter, "Decryption failed")
-        assertEquals("tampered length must not release truncated output", 0, out2.size())
-        // Out-of-range / negative plainLength is rejected at header validation.
-        val negative = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 8).putLong(-1L) }
-        assertDecryptFails(negative, "Invalid encrypted file header (plain length)")
-        val tooLarge = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 8).putLong(FileCrypto.MAX_PLAIN_SIZE + 1) }
-        assertDecryptFails(tooLarge, "Invalid encrypted file header (plain length)")
-        val maxLong = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 8).putLong(Long.MAX_VALUE) }
-        assertDecryptFails(maxLong, "Invalid encrypted file header (plain length)")
+    fun cleartextWds4HeaderCarriesNoLengthOrPlaintext() {
+        val salt = ByteArray(16) { (it + 1).toByte() }
+        val baseNonce = ByteArray(8) { (it + 33).toByte() }
+        val shortPlain = ByteArray(100) { 0x41 }
+        val longPlain = ByteArray(4000) { 0x42 }
+        val encShort = encryptPaddedFast(shortPlain, salt = salt, baseNonce = baseNonce)
+        val encLong = encryptPaddedFast(longPlain, salt = salt, baseNonce = baseNonce)
+        // Clear-text header is exactly magic || iterations || salt || baseNonce; no length field.
+        val expectedHeader = ByteBuffer.allocate(32)
+            .put("WDS4".toByteArray(Charsets.US_ASCII))
+            .putInt(10_000)
+            .put(salt)
+            .put(baseNonce)
+            .array()
+        assertArrayEquals(expectedHeader, encShort.copyOfRange(0, 32))
+        assertArrayEquals(expectedHeader, encLong.copyOfRange(0, 32))
+        // Same 4 KiB bucket, different exact lengths: identical header and ciphertext size.
+        assertEquals(encShort.size, encLong.size)
+        assertEquals(FileCrypto.encryptedSizePadded(100), encShort.size.toLong())
+        assertEquals(FileCrypto.encryptedSizePadded(4000), encLong.size.toLong())
+        assertFalse(String(encShort, 0, 32, Charsets.ISO_8859_1).contains("AAAA"))
+        assertFalse(String(encLong, 0, 32, Charsets.ISO_8859_1).contains("BBBB"))
+        // The exact lengths still round-trip from the encrypted payload.
+        assertArrayEquals(shortPlain, decrypt(encShort))
+        assertArrayEquals(longPlain, decrypt(encLong))
+    }
+
+    @Test
+    fun tamperedWds4LengthPrefixFailsAuthentication() {
+        val encrypted = encryptPaddedFast(ByteArray(100) { 0x5A })
+        assertEquals(FileCrypto.encryptedSizePadded(100), encrypted.size.toLong())
+        // Header 32 + chunk length 4 = 36; the encrypted length prefix is ciphertext bytes 36..43.
+        for (offset in listOf(32 + 4, 32 + 4 + 7)) {
+            val tampered = encrypted.copyOf()
+            tampered[offset] = (tampered[offset].toInt() xor 0x01).toByte()
+            val out = assertDecryptFails(tampered, "Decryption failed")
+            assertEquals("offset=$offset", 0, out.size())
+        }
     }
 
     @Test
     fun tamperedPaddingRegionByteFailsAuthentication() {
         val encrypted = encryptPaddedFast(ByteArray(100) { 0x5A })
-        // Header 40 + length 4 = 44; real plaintext occupies ciphertext offsets 44..143,
-        // padding occupies 144..4155, tag occupies 4140..4155.
-        for (offset in listOf(44 + 100, 44 + 4095, 44 + 4096 + 15)) {
+        // Header 32 + length 4 = 36; encrypted prefix is 8 bytes (36..43), real plaintext is
+        // 100 bytes (44..143), padding is 144..4139, tag is 4140..4155.
+        for (offset in listOf(36 + 8 + 100, 36 + 8 + 4095, 36 + 8 + 4096 + 15)) {
             val tampered = encrypted.copyOf()
             tampered[offset] = (tampered[offset].toInt() xor 0x01).toByte()
             val out = assertDecryptFails(tampered, "Decryption failed")
@@ -360,7 +385,8 @@ class FileCryptoTest {
         assertEquals("real bytes in a chunk with bad padding must not be released", 0, out.size())
 
         // Padding in a later chunk is caught after earlier verified chunks; the
-        // second chunk's real bytes are withheld too.
+        // second chunk's real bytes are withheld too. Chunk 0 holds 8 prefix +
+        // 65_528 real bytes; chunk 1 holds 4_472 real bytes + 3_728 padding bytes.
         val multi = ByteArray(70_000) { (it % 97).toByte() }
         val badMulti = encryptPaddedFast(multi, paddingByte = 1)
         val outMulti = ByteArrayOutputStream()
@@ -368,18 +394,51 @@ class FileCryptoTest {
             FileCrypto.decrypt(ByteArrayInputStream(badMulti), outMulti, pass)
         }
         assertTrue("message was: ${e2.message}", e2.message!!.contains("non-zero padding"))
-        assertEquals(FileCrypto.CHUNK_SIZE.toLong(), outMulti.size().toLong())
+        assertEquals((FileCrypto.CHUNK_SIZE - 8).toLong(), outMulti.size().toLong())
+    }
+
+    @Test
+    fun forgedWds4LengthPrefixIsValidated() {
+        val plain = ByteArray(100) { 0x2A }
+        // Declared length outside 0..MAX_PLAIN_SIZE is rejected as soon as the prefix decrypts.
+        for (bad in listOf(-1L, FileCrypto.MAX_PLAIN_SIZE + 1, Long.MIN_VALUE, Long.MAX_VALUE)) {
+            val forged = encryptPaddedFast(plain, declaredLength = bad)
+            val out = assertDecryptFails(forged, "Invalid encrypted file (plain length)")
+            assertEquals("declared=$bad", 0, out.size())
+        }
+        // Huge in-range declared length on a tiny body: fails at the terminal chunk
+        // without allocating or emitting based on the declared size.
+        val huge = encryptPaddedFast(plain, declaredLength = FileCrypto.MAX_PLAIN_SIZE)
+        val hugeOut = ByteArrayOutputStream()
+        val e = assertThrows(IOException::class.java) {
+            FileCrypto.decrypt(ByteArrayInputStream(huge), hugeOut, pass)
+        }
+        assertTrue("message was: ${e.message}", e.message!!.contains("length mismatch"))
+        assertTrue(
+            "output must be bounded by the actual payload, was ${hugeOut.size()}",
+            hugeOut.size() <= 8 + FileCrypto.paddedPlainSize(100),
+        )
+        // A declared length in a different bucket expects more payload than the body has.
+        val wrongBucket = encryptPaddedFast(plain, declaredLength = 5000)
+        val wrongOut = assertDecryptFails(wrongBucket, "Invalid encrypted file (length mismatch)")
+        assertTrue(wrongOut.size() <= 8 + FileCrypto.paddedPlainSize(100))
+        // A smaller same-bucket declared length treats old real bytes as padding -> rejected.
+        val shrink = encryptPaddedFast(plain, declaredLength = 50)
+        val shrinkOut = assertDecryptFails(shrink, "Invalid encrypted file (non-zero padding)")
+        assertEquals(0, shrinkOut.size())
     }
 
     @Test
     fun paddedTruncationTrailingWrongPassphraseAndBadParamsAreRejected() {
         val plain = ByteArray(5000) { (it % 251).toByte() }
         val encrypted = encryptPaddedFast(plain)
-        // 40-byte header, one 8212-byte data chunk (ends at 8252), 20-byte terminal.
+        // 32-byte header, one 8216-byte ciphertext at 36..8251 (len 4 at 32..35),
+        // 20-byte terminal at 8252..8271.
+        assertEquals(FileCrypto.encryptedSizePadded(5000), encrypted.size.toLong())
         assertDecryptFails(encrypted.copyOf(10), "Truncated encrypted file header")
-        assertDecryptFails(encrypted.copyOf(39), "Truncated encrypted file header")
-        assertDecryptFails(encrypted.copyOf(44), "Truncated encrypted chunk")
-        assertDecryptFails(encrypted.copyOf(44 + 100), "Truncated encrypted chunk")
+        assertDecryptFails(encrypted.copyOf(31), "Truncated encrypted file header")
+        assertDecryptFails(encrypted.copyOf(36), "Truncated encrypted chunk")
+        assertDecryptFails(encrypted.copyOf(36 + 100), "Truncated encrypted chunk")
         assertDecryptFails(encrypted.copyOf(8252), "Truncated encrypted file (no terminal chunk)")
         assertDecryptFails(encrypted.copyOf(encrypted.size - 1), "Truncated encrypted chunk")
         assertDecryptFails(encrypted + byteArrayOf(0x7F), "Trailing bytes after encrypted file")
@@ -392,16 +451,16 @@ class FileCryptoTest {
         assertDecryptFails(badIterations, "Invalid encrypted file header (KDF parameters)")
         val tamperedIterations = encrypted.copyOf().also { ByteBuffer.wrap(it, 4, 4).putInt(599_999) }
         assertDecryptFails(tamperedIterations, "Decryption failed")
-        val badLen = encrypted.copyOf().also { ByteBuffer.wrap(it, 40, 4).putInt(Int.MAX_VALUE) }
+        val badLen = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 4).putInt(Int.MAX_VALUE) }
         assertDecryptFails(badLen, "Invalid encrypted chunk length")
-        val tooSmall = encrypted.copyOf().also { ByteBuffer.wrap(it, 40, 4).putInt(4) }
+        val tooSmall = encrypted.copyOf().also { ByteBuffer.wrap(it, 32, 4).putInt(4) }
         assertDecryptFails(tooSmall, "Invalid encrypted chunk length")
 
         // Dropping the final data chunk and keeping the terminal: nonce/AAD index mismatch.
         val multi = encryptPaddedFast(ByteArray(70_000) { (it % 251).toByte() })
         val firstChunkLen = 4 + FileCrypto.CHUNK_SIZE + 16
         val terminal = multi.copyOfRange(multi.size - 20, multi.size)
-        val withoutSecondChunk = multi.copyOfRange(0, 40 + firstChunkLen) + terminal
+        val withoutSecondChunk = multi.copyOfRange(0, 32 + firstChunkLen) + terminal
         val out = assertDecryptFails(withoutSecondChunk, "Decryption failed")
         assertTrue(out.size() <= FileCrypto.CHUNK_SIZE)
     }
@@ -444,6 +503,22 @@ class FileCryptoTest {
         assertThrows(IllegalArgumentException::class.java) { FileCrypto.encryptedSizePadded(-1) }
         assertThrows(IllegalArgumentException::class.java) { FileCrypto.encryptedSizes(-1, padded = true) }
         assertEquals(FileCrypto.MAX_PLAIN_SIZE, FileCrypto.paddedPlainSize(FileCrypto.MAX_PLAIN_SIZE))
+    }
+
+    @Test
+    fun paddedPlainSizeCapKeepsCiphertextUnderDownloadLimit() {
+        assertEquals(8L * 1024 * 1024 * 1024 - 8L * 1024 * 1024, FileCrypto.MAX_PLAIN_SIZE)
+        val maxCipher = FileCrypto.encryptedSizePadded(FileCrypto.MAX_PLAIN_SIZE)
+        assertTrue("max padded ciphertext $maxCipher must fit 8 GiB", maxCipher <= 8L * 1024 * 1024 * 1024)
+        assertTrue(
+            "max padded ciphertext $maxCipher must fit the engine download cap",
+            maxCipher <= SyncEngine.MAX_REMOTE_DOWNLOAD_BYTES,
+        )
+        // The largest bucket-rounded value below the cap must also fit.
+        assertEquals(maxCipher, FileCrypto.encryptedSizePadded(FileCrypto.MAX_PLAIN_SIZE - 1))
+        assertThrows(IllegalArgumentException::class.java) {
+            FileCrypto.encryptedSizePadded(FileCrypto.MAX_PLAIN_SIZE + 1)
+        }
     }
 
     @Test
@@ -505,5 +580,33 @@ class FileCryptoTest {
             FileCrypto.encryptedSizes(size),
         )
         assertTrue(FileCrypto.encryptedSizes(size, padded = true).contains(v4.size.toLong()))
+    }
+
+    @Test
+    fun legacyWds2CiphertextTamperAndTruncationAreRejected() {
+        val plain = ByteArray(150_000) { (it % 251).toByte() }
+        val legacy = encrypt(plain, legacyV2 = true)
+        assertEquals("WDS2", String(legacy, 0, 4, Charsets.US_ASCII))
+        // WDS2 header is 28 bytes; first chunk length is at 28..31, ciphertext starts at 32.
+        val tampered = legacy.copyOf()
+        tampered[32] = (tampered[32].toInt() xor 0xFF).toByte()
+        val out = assertDecryptFails(tampered, "Decryption failed")
+        assertEquals("no plaintext before first tag verifies", 0, out.size())
+        assertDecryptFails(legacy.copyOf(10), "Truncated encrypted file header")
+        assertDecryptFails(legacy.copyOf(28), "Truncated encrypted file (no terminal chunk)")
+        assertDecryptFails(legacy.copyOf(32 + 100), "Truncated encrypted chunk")
+        assertDecryptFails(legacy.copyOf(legacy.size - 20), "Truncated encrypted file (no terminal chunk)")
+        assertDecryptFails(legacy.copyOf(legacy.size - 1), "Truncated encrypted chunk")
+        assertDecryptFails(legacy + byteArrayOf(1), "Trailing bytes after encrypted file")
+        assertDecryptFails(legacy, "Decryption failed", "wrong")
+        val badLen = legacy.copyOf().also { ByteBuffer.wrap(it, 28, 4).putInt(Int.MAX_VALUE) }
+        assertDecryptFails(badLen, "Invalid encrypted chunk length")
+        // Tampering a later chunk fails after at most the verified earlier chunks.
+        val later = legacy.copyOf()
+        later[legacy.size / 2] = (later[legacy.size / 2].toInt() xor 1).toByte()
+        val outLater = assertDecryptFails(later, "Decryption failed")
+        assertTrue(outLater.size() <= FileCrypto.CHUNK_SIZE)
+        // WDS2 still decrypts untampered.
+        assertArrayEquals(plain, decrypt(legacy))
     }
 }
