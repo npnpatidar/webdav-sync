@@ -1,0 +1,109 @@
+package com.webdavsync.sync
+
+import com.webdavsync.data.FolderRule
+import java.net.URLDecoder
+
+/**
+ * Save-time validation for overlapping rules (pure, unit-testable).
+ *
+ * Two enabled rules conflict when they can move the same file:
+ * - local trees that are the same or nested: same SAF tree, or one rule's
+ *   tree is an ancestor of the other's and the ancestor rule is recursive
+ *   (e.g. /DCIM recursive vs /DCIM/Camera) — with overlapping filters;
+ * - same server + same or nested remote directory (ancestor rule recursive)
+ *   with overlapping filters — two local files could map to the same
+ *   remote object path;
+ * - any of the above with overlapping extension filters.
+ *
+ * The same folder in several rules stays allowed with disjoint filters
+ * (e.g. jpg -> /photos, pdf -> /docs). Opaque SAF providers whose tree IDs
+ * are not path-like can only be compared for equality.
+ */
+object RuleOverlap {
+
+    private fun normalized(list: List<String>): Set<String> =
+        list.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet()
+
+    /** True when some file name (with or without extension) matches both filters. */
+    fun extensionsOverlap(
+        aInclude: List<String>, aExclude: List<String>,
+        bInclude: List<String>, bExclude: List<String>,
+    ): Boolean {
+        val aInc = normalized(aInclude)
+        val aExc = normalized(aExclude)
+        val bInc = normalized(bInclude)
+        val bExc = normalized(bExclude)
+
+        // Extensionless files match only when both includes are empty.
+        if (aInc.isEmpty() && bInc.isEmpty()) return true
+
+        fun matches(inc: Set<String>, exc: Set<String>, ext: String) =
+            ext !in exc && (inc.isEmpty() || ext in inc)
+
+        return when {
+            aInc.isEmpty() -> bInc.any { matches(aInc, aExc, it) && matches(bInc, bExc, it) }
+            bInc.isEmpty() -> aInc.any { matches(aInc, aExc, it) && matches(bInc, bExc, it) }
+            else -> (aInc intersect bInc).any { matches(aInc, aExc, it) && matches(bInc, bExc, it) }
+        }
+    }
+
+    /** Decoded tree id from a SAF tree URI, e.g. "primary:DCIM". */
+    fun treeId(treeUri: String): String? {
+        if (treeUri.isBlank()) return null
+        val marker = "/tree/"
+        val idx = treeUri.indexOf(marker)
+        if (idx < 0) return treeUri
+        var id = treeUri.substring(idx + marker.length)
+        val cutDocument = id.indexOf("/document/")
+        val cutChildren = id.indexOf("/children")
+        val cut = listOf(cutDocument, cutChildren).filter { it >= 0 }.minOrNull()
+        if (cut != null) id = id.substring(0, cut)
+        return runCatching {
+            URLDecoder.decode(id.replace("+", "%2B"), "UTF-8")
+        }.getOrDefault(id)
+    }
+
+    /** "" is the root and therefore an ancestor of any non-empty path. */
+    private fun isSameOrAncestor(ancestor: String, descendant: String): Boolean =
+        ancestor == descendant ||
+            ancestor.isEmpty() ||
+            descendant.startsWith("$ancestor/")
+
+    private fun looksLikeHierarchyPath(id: String): Boolean = id.contains(':') || id.contains('/')
+
+    fun rulesConflict(a: FolderRule, b: FolderRule): Boolean {
+        if (a.id == b.id || !a.enabled || !b.enabled) return false
+        if (!extensionsOverlap(
+                a.includeExtensions, a.excludeExtensions,
+                b.includeExtensions, b.excludeExtensions,
+            )
+        ) {
+            return false
+        }
+
+        // --- local trees ---
+        val aTree = treeId(a.localTreeUri)
+        val bTree = treeId(b.localTreeUri)
+        if (aTree != null && bTree != null) {
+            if (aTree == bTree) return true
+            if (looksLikeHierarchyPath(aTree) && looksLikeHierarchyPath(bTree)) {
+                if (isSameOrAncestor(aTree, bTree) && a.recursive) return true
+                if (isSameOrAncestor(bTree, aTree) && b.recursive) return true
+            }
+        }
+
+        // --- remote directories ---
+        if (a.profileId == b.profileId) {
+            val aRemote = WebDavPaths.normalizeRemotePath(a.remotePath)
+            val bRemote = WebDavPaths.normalizeRemotePath(b.remotePath)
+            if (aRemote == bRemote) return true
+            if (isSameOrAncestor(aRemote, bRemote) && a.recursive) return true
+            if (isSameOrAncestor(bRemote, aRemote) && b.recursive) return true
+        }
+        return false
+    }
+
+    /** Names of existing enabled rules that [candidate] would conflict with. */
+    fun conflictsWith(candidate: FolderRule, existing: List<FolderRule>): List<String> =
+        existing.filter { rulesConflict(candidate, it) }.map { it.name }
+}
