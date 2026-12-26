@@ -5,7 +5,7 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.3.0 (versionCode 4) — see [CHANGELOG.md](CHANGELOG.md).
+**Current version:** 0.3.1 (versionCode 5) — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 

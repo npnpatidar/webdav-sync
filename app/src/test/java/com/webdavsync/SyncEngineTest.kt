@@ -1033,4 +1033,39 @@ class SyncEngineTest {
         assertEquals(1, s.errors)
         assertTrue(f.store.state.syncedFiles.isEmpty())
     }
+
+    @Test
+    fun conflictResolutionKeepsChosenSideAndRemovesOther() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val localNode = f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+        val rec = f.record(rule, localNode, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.store.setSynced(listOf(rec))
+        // Keep local: remote copy deleted, next sync uploads the local copy.
+        assertTrue(runBlocking { f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL) }.isSuccess)
+        assertNull(f.remote.files["sync/c.txt"])
+        assertTrue(localNode.exists())
+        runBlocking { f.engine.runAll() }
+        assertArrayEquals("abc".toByteArray(), f.remote.files["sync/c.txt"])
+    }
+
+    @Test
+    fun conflictResolutionKeepRemoteDeletesLocalAndNextSyncDownloads() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val localNode = f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+        val rec = f.record(rule, localNode, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.store.setSynced(listOf(rec))
+        assertTrue(runBlocking { f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE) }.isSuccess)
+        assertFalse(localNode.exists())
+        assertNotNull(f.remote.files["sync/c.txt"])
+        runBlocking { f.engine.runAll() }
+        assertArrayEquals("0123456789".toByteArray(), f.fs.allNodes.first { it.name == "c.txt" && it.exists() && !it.isDirectory }.content)
+    }
 }

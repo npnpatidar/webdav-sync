@@ -291,6 +291,11 @@ class FakeRemote : RemoteApi {
         val dir = norm(remoteRelativePath)
         return if (dir.isEmpty()) "/" else "/$dir"
     }
+
+    override fun deleteRemote(remoteRelativePath: String): Boolean {
+        val path = norm(remoteRelativePath)
+        return files.remove(path) != null
+    }
 }
 
 class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {

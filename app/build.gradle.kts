@@ -37,8 +37,8 @@ android {
         targetSdk = 36
         // Keep in sync with the release tag (vX.Y.Z == versionName) — the CI
         // release workflow fails if they differ.
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.3.1"
     }
 
     signingConfigs {

@@ -371,6 +371,9 @@ class WebDavClient(
      * the Base URL are handled. Used to recognise (and skip) the collection
      * itself in PROPFIND replies.
      */
+    override fun deleteRemote(remoteRelativePath: String): Boolean =
+        runCatching { delete(remoteRelativePath); true }.getOrDefault(false)
+
     override fun decodedServerPath(remoteRelativePath: String): String {
         val basePath = parsedBase?.encodedPath?.let { PropfindParser.percentDecode(it) }?.trimEnd('/')
             ?: runCatching { java.net.URI(normalizedBase).path }.getOrNull()?.trimEnd('/')
@@ -567,4 +570,6 @@ interface RemoteApi {
     fun head(remoteRelativePath: String): HeadResult
     fun openGet(remoteRelativePath: String): ResponseBody
     fun decodedServerPath(remoteRelativePath: String): String
+    /** Explicit user-approved deletion of a remote file; returns true on success. */
+    fun deleteRemote(remoteRelativePath: String): Boolean = false
 }

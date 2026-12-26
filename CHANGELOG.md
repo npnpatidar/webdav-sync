@@ -4,6 +4,16 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-26
+
+### Added
+- Explicit conflict resolution in the Logs conflict review dialog: choose
+  "Keep local copies" (deletes remote copies, next sync uploads local) or
+  "Keep remote copies" (deletes local copies, next sync downloads remote),
+  with a destructive confirmation; only listed conflict paths are affected.
+- Support for this resolution flow in the WebDAV client and engine with
+  unit tests (217 tests total).
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -181,6 +191,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.3.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.1
 [0.3.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.0
 [0.2.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.2.0
 [0.1.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.1.1

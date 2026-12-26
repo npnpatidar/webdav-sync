@@ -616,7 +616,8 @@ remote-folder picker. No Nextcloud-specific protocols (no OAuth, no
 provider chunked-upload endpoints); Nextcloud help text remains guidance.
 
 Still open: edit propagation (missing-files sync only), resumable
-Range/partial transfers, automatic conflict overwrite resolution,
+Range/partial transfers, automatic conflict overwrite (explicit review
+resolution is implemented in v0.3.1),
 encrypted folder names / padding to hide approximate size, on-device
 instrumented tests (host has no emulator/KVM), and dependency verification
 metadata.

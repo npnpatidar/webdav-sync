@@ -173,6 +173,69 @@ class SyncEngine(private val deps: EngineDeps) {
         val lastModified: Long,
     )
 
+    enum class ConflictChoice { KEEP_LOCAL, KEEP_REMOTE }
+
+    /**
+     * Explicit user conflict resolution: KEEP_REMOTE deletes the local copies
+     * (next sync downloads the remote ones); KEEP_LOCAL deletes the remote
+     * copies (next sync uploads the local ones). Only the listed paths are
+     * touched; the caller asks for confirmation first.
+     */
+    suspend fun resolveConflicts(
+        ruleId: String,
+        relativePaths: Set<String>,
+        choice: ConflictChoice,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (relativePaths.isEmpty()) return@withContext Result.success(0)
+        try {
+            val state = deps.store.load()
+            val rule = state.rules.firstOrNull { it.id == ruleId }
+                ?: return@withContext Result.failure(IOException("Folder rule no longer exists"))
+            val profile = state.profiles.firstOrNull { it.id == rule.profileId }
+                ?: return@withContext Result.failure(IOException("Server profile is missing"))
+            val password = deps.secrets.decrypt(profile.encryptedPassword, "profile:${profile.id}:password")
+            val client = deps.remotes.create(profile, password)
+            var count = 0
+            if (choice == ConflictChoice.KEEP_REMOTE) {
+                val root = deps.fs.tree(rule.localTreeUri)
+                    ?: return@withContext Result.failure(IOException("Local folder is unavailable"))
+                val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, mutableListOf())
+                val byPath = locals.associateBy { it.relativePath }
+                for (path in relativePaths) {
+                    val node = byPath[path] ?: continue
+                    if (deps.fs.delete(node.node)) count++
+                }
+            } else {
+                val passphrase = if (rule.encryptionEnabled) {
+                    deps.secrets.decrypt(rule.encryptedPassphrase, "rule:${rule.id}:passphrase")
+                } else ""
+                val key: SecretKey? = if (rule.encryptionEnabled && rule.encryptFilenames) {
+                    EncryptedNames.deriveKey(passphrase)
+                } else null
+                val listing = listRemoteFiles(client, rule, key)
+                for (path in relativePaths) {
+                    val rel = listing.remotePaths[path] ?: continue
+                    val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                    if (client.deleteRemote(full)) count++
+                }
+            }
+            deps.store.updateSyncedIfRule(
+                ruleId = rule.id,
+                ruleMatches = { fresh, profiles ->
+                    fresh != null && fresh.id == rule.id &&
+                        profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+                },
+            ) { current ->
+                current.filterNot { it.ruleId == rule.id && it.relativePath in relativePaths }
+            }
+            Result.success(count)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private suspend fun logError(title: String, message: String, ruleId: String? = null) {
         deps.store.appendLog(newLog(title, message, success = false, outcome = LogOutcome.ERROR, ruleId = ruleId))
     }

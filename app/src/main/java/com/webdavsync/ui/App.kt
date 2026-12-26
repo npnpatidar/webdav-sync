@@ -4647,6 +4647,9 @@ private fun LogsScreen(
     onSyncNow: () -> Unit,
 ) {
     var reviewLog by remember { mutableStateOf<com.webdavsync.data.SyncLogEntry?>(null) }
+    var resolveBusy by remember { mutableStateOf(false) }
+    var resolveError by remember { mutableStateOf<String?>(null) }
+    val resolveContext = LocalContext.current
     var filterName by rememberSaveable { mutableStateOf(SyncPresentation.LogFilter.ALL.name) }
     var query by rememberSaveable { mutableStateOf("") }
     var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
@@ -4856,10 +4859,41 @@ private fun LogsScreen(
     reviewLog?.let { log ->
         ConflictReviewDialog(
             log = log,
-            onClose = { reviewLog = null },
+            resolving = resolveBusy,
+            error = resolveError,
+            onClose = {
+                if (!resolveBusy) {
+                    reviewLog = null
+                    resolveError = null
+                }
+            },
             onSyncNow = {
                 reviewLog = null
                 onSyncNow()
+            },
+            onResolve = { choice ->
+                val ruleId = log.ruleId
+                if (ruleId == null) {
+                    resolveError = "This log entry has no folder rule attached."
+                } else {
+                    resolveBusy = true
+                    resolveError = null
+                    scope.launch {
+                        val result = SyncEngine(resolveContext, store).resolveConflicts(
+                            ruleId = ruleId,
+                            relativePaths = log.conflicts.map { it.relativePath }.toSet(),
+                            choice = choice,
+                        )
+                        resolveBusy = false
+                        result.onSuccess { count ->
+                            reviewLog = null
+                            resolveError = null
+                            onSyncNow()
+                        }.onFailure { e ->
+                            resolveError = e.message ?: "Could not resolve conflicts."
+                        }
+                    }
+                }
             },
         )
     }
@@ -5244,11 +5278,16 @@ private fun formatTime(epochMs: Long): String =
 @Composable
 private fun ConflictReviewDialog(
     log: com.webdavsync.data.SyncLogEntry,
+    resolving: Boolean,
+    error: String?,
     onClose: () -> Unit,
     onSyncNow: () -> Unit,
+    onResolve: (SyncEngine.ConflictChoice) -> Unit,
 ) {
+    var choice by remember { mutableStateOf<SyncEngine.ConflictChoice?>(null) }
+    var confirmChoice by remember { mutableStateOf<SyncEngine.ConflictChoice?>(null) }
     AlertDialog(
-        onDismissRequest = onClose,
+        onDismissRequest = { if (!resolving) onClose() },
         icon = {
             Icon(
                 Icons.Filled.Warning,
@@ -5267,8 +5306,8 @@ private fun ConflictReviewDialog(
             ) {
                 Text(
                     "These files exist on both the phone and the server with different sizes. " +
-                        "Nothing was overwritten. Decide which copy to keep on one side (delete or rename " +
-                        "the other copy there), then run Sync now so the remaining file is synced.",
+                        "Nothing has been overwritten. Choose one side to keep and the other side's copy " +
+                        "will be deleted, then Sync now copies the kept side across.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -5295,15 +5334,74 @@ private fun ConflictReviewDialog(
                         }
                     }
                 }
+                Column(Modifier.selectableGroup()) {
+                    SelectableRow(
+                        title = "Keep local copies",
+                        subtitle = "Delete the remote copies of these files; the phone versions are uploaded next",
+                        selected = choice == SyncEngine.ConflictChoice.KEEP_LOCAL,
+                        enabled = !resolving,
+                        onClick = { choice = SyncEngine.ConflictChoice.KEEP_LOCAL },
+                    )
+                    SelectableRow(
+                        title = "Keep remote copies",
+                        subtitle = "Delete the local copies of these files; the server versions are downloaded next",
+                        selected = choice == SyncEngine.ConflictChoice.KEEP_REMOTE,
+                        enabled = !resolving,
+                        onClick = { choice = SyncEngine.ConflictChoice.KEEP_REMOTE },
+                    )
+                }
+                error?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                if (resolving) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Resolving conflicts…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = onSyncNow) { Text("Sync now") }
+            Button(
+                enabled = !resolving && choice != null,
+                onClick = { confirmChoice = choice },
+            ) { Text("Resolve…") }
         },
         dismissButton = {
-            TextButton(onClick = onClose) { Text("Close") }
+            TextButton(enabled = !resolving, onClick = onClose) { Text("Close") }
         },
     )
+    confirmChoice?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { if (!resolving) confirmChoice = null },
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Delete conflicting copies?") },
+            text = {
+                Text(
+                    if (pending == SyncEngine.ConflictChoice.KEEP_LOCAL) {
+                        "The remote copies of ${log.conflicts.size} file(s) will be deleted from the server. " +
+                            "The local copies on this phone are kept and uploaded on the next sync. This cannot be undone."
+                    } else {
+                        "The local copies of ${log.conflicts.size} file(s) will be deleted from this phone. " +
+                            "The copies on the server are kept and downloaded on the next sync. This cannot be undone."
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !resolving,
+                    onClick = {
+                        confirmChoice = null
+                        onResolve(pending)
+                    },
+                ) { Text("Delete and resolve", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(enabled = !resolving, onClick = { confirmChoice = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 // ---- Compose previews (design-time only) -----------------------------------
