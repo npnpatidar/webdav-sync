@@ -139,6 +139,7 @@ class TrashTest {
         f.now = fixedNow
         val existingName = ".wds-trash-${stamp(f.now)}-gone.txt"
         val blocker = f.fs.addFile(root, existingName, "existing".toByteArray(), modified = 500L)
+        val blocker2 = f.fs.addFile(root, "$existingName-2", "second".toByteArray(), modified = 500L)
         val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
@@ -147,7 +148,11 @@ class TrashTest {
         val s = sync(f.engine)
         assertEquals(0, s.errors)
         assertArrayEquals("existing".toByteArray(), blocker.content)
-        val moved = f.fs.children(root).single { it !== blocker && (it.name ?: "").startsWith("$existingName-") }
+        assertArrayEquals("second".toByteArray(), blocker2.content)
+        val moved = f.fs.children(root).single {
+            it !== blocker && it !== blocker2 && (it.name ?: "").startsWith("$existingName-")
+        }
+        assertEquals("$existingName-3", moved.name)
         assertArrayEquals("old".toByteArray(), (moved as FakeLocalFs.Node).content)
         assertTrue(f.store.state.syncedFiles.isEmpty())
     }
@@ -243,7 +248,7 @@ class TrashTest {
         assertEquals(2, f.remote.moveCalls.size)
         assertEquals(baseDest, f.remote.moveCalls[0].to)
         val movedDest = f.remote.moveCalls[1].to
-        assertTrue("second attempt must use a suffix: $movedDest", movedDest.startsWith("$baseDest-"))
+        assertEquals("$baseDest-2", movedDest)
         assertArrayEquals("blocker".toByteArray(), f.remote.files[baseDest])
         assertArrayEquals("old".toByteArray(), f.remote.files[movedDest])
         assertNull(f.remote.files["sync/gone.txt"])
@@ -504,7 +509,7 @@ class TrashTest {
     }
 
     @Test
-    fun remoteTrashRetentionSweepUsesLastModifiedAndZeroKeepsForever() {
+    fun remoteTrashRetentionSweepUsesStampThenLastModifiedFallback() {
         val f = EngineFixture()
         f.tree()
         f.now = fixedNow
@@ -512,16 +517,19 @@ class TrashTest {
         f.setState(listOf(rule))
         val oldPath = "sync/.wds-trash/${stamp(f.now - 40 * day)}-old.txt"
         val newPath = "sync/.wds-trash/${stamp(f.now - 1 * day)}-new.txt"
-        val unknownPath = "sync/.wds-trash/${stamp(f.now - 40 * day)}-unknown.txt"
+        val legacyOldPath = "sync/.wds-trash/legacy-old.txt"
+        val legacyUnknownPath = "sync/.wds-trash/legacy-unknown.txt"
         f.remote.addFile(oldPath, "old".toByteArray(), modified = f.now - 40 * day)
         f.remote.addFile(newPath, "new".toByteArray(), modified = f.now - 1 * day)
-        f.remote.addFile(unknownPath, "unknown".toByteArray())
+        f.remote.addFile(legacyOldPath, "legacy old".toByteArray(), modified = f.now - 40 * day)
+        f.remote.addFile(legacyUnknownPath, "legacy unknown".toByteArray())
 
         val s = sync(f.engine)
         assertEquals(0, s.errors)
         assertNull(f.remote.files[oldPath])
         assertArrayEquals("new".toByteArray(), f.remote.files[newPath])
-        assertArrayEquals("unknown mtime must be kept safely", "unknown".toByteArray(), f.remote.files[unknownPath])
+        assertNull("legacy entry with old mtime uses mtime fallback", f.remote.files[legacyOldPath])
+        assertArrayEquals("no stamp and no mtime must be kept safely", "legacy unknown".toByteArray(), f.remote.files[legacyUnknownPath])
 
         // Disabled rules never sweep.
         val disabledOld = "sync/.wds-trash/${stamp(f.now - 40 * day)}-disabled.txt"
@@ -537,6 +545,83 @@ class TrashTest {
         val s3 = sync(f.engine)
         assertEquals(0, s3.errors)
         assertNotNull(f.remote.files[foreverOld])
+    }
+
+    @Test
+    fun remoteTrashSweepAgesByStampNotLastModified() {
+        val f = EngineFixture()
+        f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 30)
+        f.setState(listOf(rule))
+        val freshStampOldMtime = "sync/.wds-trash/${stamp(f.now - 1 * day)}-fresh-oldmtime.txt"
+        val oldStampRecentMtime = "sync/.wds-trash/${stamp(f.now - 40 * day)}-old-recentmtime.txt"
+        val freshStampCollisionSuffix = "sync/.wds-trash/${stamp(f.now - 1 * day)}-fresh-2.txt-2"
+        val oldStampCollisionSuffix = "sync/.wds-trash/${stamp(f.now - 40 * day)}-old-2.txt-2"
+        f.remote.addFile(freshStampOldMtime, "fresh".toByteArray(), modified = f.now - 40 * day)
+        f.remote.addFile(oldStampRecentMtime, "old".toByteArray(), modified = f.now - 1 * day)
+        f.remote.addFile(freshStampCollisionSuffix, "fresh suffix".toByteArray(), modified = f.now - 40 * day)
+        f.remote.addFile(oldStampCollisionSuffix, "old suffix".toByteArray(), modified = f.now - 1 * day)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertArrayEquals(
+            "fresh trash stamp must win over old server mtime",
+            "fresh".toByteArray(),
+            f.remote.files[freshStampOldMtime],
+        )
+        assertNull("old trash stamp must expire even with recent mtime", f.remote.files[oldStampRecentMtime])
+        assertArrayEquals("fresh collision suffix still parses stamp", "fresh suffix".toByteArray(), f.remote.files[freshStampCollisionSuffix])
+        assertNull("old collision suffix still parses stamp", f.remote.files[oldStampCollisionSuffix])
+    }
+
+    @Test
+    fun sameRunPropagationOfOldMtimeRemoteFileIsNotSwept() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = f.now - 40 * day)
+        val rec = f.record(rule, node, relativePath = "gone.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        val expectedTrash = "sync/.wds-trash/${stamp(f.now)}-gone.txt"
+        assertArrayEquals(
+            "file trashed this run must survive the same run's retention sweep",
+            "old".toByteArray(),
+            f.remote.files[expectedTrash],
+        )
+        assertNull(f.remote.files["sync/gone.txt"])
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun remoteTrashSweepCapIgnoresFreshEntries() {
+        val f = EngineFixture()
+        f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 7)
+        f.setState(listOf(rule))
+        repeat(250) { i ->
+            f.remote.addFile(
+                "sync/.wds-trash/${stamp(f.now)}-fresh$i.txt",
+                "n".toByteArray(),
+                modified = f.now,
+            )
+        }
+        val oldStamp = stamp(f.now - 40 * day)
+        repeat(3) { i ->
+            f.remote.addFile("sync/.wds-trash/$oldStamp-old$i.txt", "o".toByteArray(), modified = f.now - 40 * day)
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(250, f.remote.files.keys.count { it.contains("-fresh") })
+        assertEquals(0, f.remote.files.keys.count { it.contains("-old") })
     }
 
     @Test
@@ -585,6 +670,285 @@ class TrashTest {
         assertTrue(log.success)
     }
 
+    @Test
+    fun downloadOnlyRuleDoesNotTouchRemoteTrashButStillSweepsLocalTrash() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", trashRetentionDays = 7)
+        f.setState(listOf(rule))
+        val remoteOld = "sync/.wds-trash/${stamp(f.now - 40 * day)}-old.txt"
+        f.remote.addFile(remoteOld, "old".toByteArray(), modified = f.now - 40 * day)
+        val localOld = f.fs.addFile(
+            root,
+            ".wds-trash-${stamp(f.now - 40 * day)}-local.txt",
+            "x".toByteArray(),
+            modified = f.now - 40 * day,
+        )
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertNotNull("download-only must never delete remote trash", f.remote.files[remoteOld])
+        assertTrue(
+            "download-only must not PROPFIND remote trash",
+            f.remote.listCalls.none { it == "sync/.wds-trash" },
+        )
+        assertFalse("local trash sweep still runs for download-only", localOld.exists())
+    }
+
+    @Test
+    fun reservedRemoteNamesAreExcludedWithAndWithoutIncludeHidden() {
+        for (includeHidden in listOf(false, true)) {
+            val f = EngineFixture()
+            f.tree()
+            f.now = fixedNow
+            val rule = f.rule(
+                mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync",
+                includeHidden = includeHidden, trashRetentionDays = 0,
+            )
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/.wds-old-abc", "old".toByteArray())
+            f.remote.addFile("sync/.wds-trash-x", "trash".toByteArray())
+            f.remote.addFile("sync/.wds-part-y", "part".toByteArray())
+            f.remote.addFile("sync/.wds-old-dir/inner.txt", "inner".toByteArray())
+            f.remote.addFile("sync/.wds-trash-dir/inner2.txt", "inner2".toByteArray())
+            f.remote.addFile("sync/.wds-part-dir/inner3.txt", "inner3".toByteArray())
+            f.remote.addFile("sync/.hidden-ok", "hidden".toByteArray())
+            f.remote.addFile("sync/sub/visible.txt", "visible".toByteArray())
+
+            val s = sync(f.engine)
+            assertEquals(0, s.errors)
+            val names = f.fs.allNodes
+                .filter { it.exists() && !it.isDirectory }
+                .mapNotNull { it.name }
+                .toSet()
+            assertTrue("visible file downloads (hidden=$includeHidden)", "visible.txt" in names)
+            assertEquals("normal hidden file behavior unchanged", includeHidden, ".hidden-ok" in names)
+            for (reserved in listOf(".wds-old-abc", ".wds-trash-x", ".wds-part-y", "inner.txt", "inner2.txt", "inner3.txt")) {
+                assertFalse("reserved '$reserved' excluded (hidden=$includeHidden)", reserved in names)
+            }
+        }
+    }
+
+    @Test
+    fun reservedRemoteNamesAreSkippedBeforeEncryptedNameDecoding() {
+        val pass = "correct horse battery staple"
+        val f = EngineFixture()
+        f.tree()
+        f.now = fixedNow
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, encryptFilenames = true, passphrase = pass,
+            includeHidden = true, trashRetentionDays = 0,
+        )
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/.wds-part-secret.enc", "garbage".toByteArray())
+        f.remote.addFile("vault/.wds-old-secret.enc", "garbage".toByteArray())
+        f.remote.addFile("vault/.wds-trash-secret.enc", "garbage".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(0, s.errors)
+        assertTrue(f.fs.allNodes.none { (it.name ?: "").startsWith(".wds-") && it.exists() })
+    }
+
+    @Test
+    fun localTrashUnknownSizeCopyFallbackRefusesAndKeepsOriginal() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val node = f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        node.sizeUnknown = true
+        f.remote.addFile("sync/c.txt", "server".toByteArray())
+        f.store.setSynced(
+            listOf(f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)),
+        )
+        f.fs.renameSupported = false
+
+        val result = runBlocking {
+            f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE)
+        }
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()!!.message!!.contains("unknown"))
+        assertTrue(node.exists())
+        assertArrayEquals("abc".toByteArray(), node.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertEquals("c.txt", f.store.state.syncedFiles.single().relativePath)
+        assertTrue(f.store.state.logs.single().message.contains("unknown"))
+    }
+
+    @Test
+    fun replaceDownloadReportsTrashBackupWhenRestoreFails() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray())
+        val rec = conflictRecord(rule, node, "a.txt", f.now - day, localSize = 3, localModified = 500L, remoteSize = 3)
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.renameOverride = { renamed, newName ->
+            val current = renamed.name ?: ""
+            if (newName == "a.txt" && (current.startsWith(".wds-part-") || current.startsWith(".wds-trash-"))) {
+                false
+            } else {
+                null
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        val children = f.fs.children(root)
+        assertTrue("target must not be replaced after failed restore", children.none { it.name == "a.txt" })
+        val backup = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("abc".toByteArray(), (backup as FakeLocalFs.Node).content)
+        val msg = f.store.state.logs.single().message
+        assertFalse(msg.contains("previous file restored"))
+        assertTrue(msg.contains("safely in trash"))
+        assertTrue(msg.contains(backup.name!!))
+    }
+
+    @Test
+    fun trashSweepSkippedWhenRuleIdentityChangesMidRun() {
+        val f = EngineFixture()
+        f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 7)
+        f.setState(listOf(rule))
+        val remoteOld = "sync/.wds-trash/${stamp(f.now - 40 * day)}-old.txt"
+        f.remote.addFile(remoteOld, "old".toByteArray(), modified = f.now - 40 * day)
+        f.remote.onList = { dir ->
+            if (dir == "sync") f.store.setRules(listOf(rule.copy(remotePath = "other")))
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertNotNull("rule identity changed mid-run: trash sweep must be skipped", f.remote.files[remoteOld])
+        assertTrue(f.remote.listCalls.none { it == "sync/.wds-trash" })
+    }
+
+    @Test
+    fun changedRemoteEtagBlocksDeleteRemotesAndDownloadsFreshRemote() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/gone.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertTrue("changed remote must never be moved to trash", f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/gone.txt"])
+        val downloaded = f.fs.children(root).single { it.name == "gone.txt" && it.exists() }
+        assertArrayEquals("NEW".toByteArray(), (downloaded as FakeLocalFs.Node).content)
+        assertEquals(1, s.downloaded)
+    }
+
+    @Test
+    fun changedRemoteEtagBlocksReplaceUploadAsConflict() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = conflictRecord(
+            rule, node, "a.txt", f.now - day,
+            localSize = 6, localModified = 500L, remoteSize = 6,
+        ).copy(remoteModified = 500L, remoteEtag = "\"e1\"")
+        f.setState(listOf(rule), listOf(rec))
+        node.content = "ABCDEF".toByteArray()
+        node.modified = 900L
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.single().outcome)
+        assertTrue(f.remote.putReplaceCalls.isEmpty())
+        assertArrayEquals("abcdef".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertArrayEquals("ABCDEF".toByteArray(), node.content)
+    }
+
+    @Test
+    fun changedRemoteEtagBlocksReplaceDownloadAsConflict() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = conflictRecord(
+            rule, node, "a.txt", f.now - day,
+            localSize = 3, localModified = 500L, remoteSize = 3,
+        ).copy(remoteModified = 500L, remoteEtag = "\"e1\"")
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.single().outcome)
+        assertEquals(0, s.downloaded)
+        assertArrayEquals("old".toByteArray(), node.content)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+    }
+
+    @Test
+    fun downloadStoresRemoteEtagBaselineInRecord() {
+        val f = EngineFixture()
+        f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        f.remote.etags["sync/a.txt"] = "\"e1\""
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals("\"e1\"", f.store.state.syncedFiles.single().remoteEtag)
+    }
+
+    @Test
+    fun equalEtagStillAllowsDeletionPropagation() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.etags["sync/gone.txt"] = "\"e1\""
+        val rec = f.record(
+            rule, node, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        val call = f.remote.moveCalls.single()
+        assertEquals("sync/gone.txt", call.from)
+        assertEquals("\"e1\"", call.ifMatchEtag)
+        assertNull(f.remote.files["sync/gone.txt"])
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
     // ---- encrypted names -----------------------------------------------------
 
     @Test
@@ -594,7 +958,7 @@ class TrashTest {
         f.tree()
         f.now = fixedNow
         val rule = f.rule(
-            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault",
             encryption = true, encryptFilenames = true, passphrase = pass,
             trashRetentionDays = 30,
         )

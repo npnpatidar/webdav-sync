@@ -287,6 +287,7 @@ class FakeRemote : RemoteApi {
     val listedSizes = mutableMapOf<String, Long>()
     val lastModified = mutableMapOf<String, Long>()
     val ensuredCalls = mutableListOf<String>()
+    val listCalls = mutableListOf<String>()
     val listErrors = mutableMapOf<String, Exception>()
     val getErrors = mutableMapOf<String, Exception>()
     val headOverrides = mutableMapOf<String, HeadResult>()
@@ -317,6 +318,7 @@ class FakeRemote : RemoteApi {
 
     override fun list(remoteRelativePath: String): List<PropfindEntry> {
         val dir = norm(remoteRelativePath)
+        listCalls += dir
         onList?.invoke(dir)
         failList?.invoke(dir)?.let { throw it }
         listErrors[dir]?.let { throw it }
@@ -591,11 +593,14 @@ class EngineFixture(
         localSize: Long = node.size,
         localModified: Long = node.lastModified,
         tombstone: Boolean = false,
+        remoteModified: Long = 0L,
+        remoteEtag: String? = null,
     ) = SyncedFileRecord(
         localUri = node.uri, ruleId = rule.id,
         relativePath = relativePath ?: node.name!!,
         syncedAtEpochMs = syncedAt, direction = direction,
         localSize = localSize, localModified = localModified,
         remoteSize = remoteSize, tombstone = tombstone,
+        remoteModified = remoteModified, remoteEtag = remoteEtag,
     )
 }

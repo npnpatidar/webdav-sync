@@ -697,7 +697,7 @@ class WebDavClientTest {
 
     @Test
     fun moveRemoteReturnsFalseOn412And409AndThrowsMappedErrors() {
-        expectRequests(6)
+        expectRequests(8)
         server.enqueue(MockResponse().setResponseCode(412))
         assertFalse(client.moveRemote("sync/a.txt", "sync/.wds-trash/x-a.txt", "\"old\""))
         assertEquals("\"old\"", server.takeRequest().getHeader("If-Match"))
@@ -717,7 +717,15 @@ class WebDavClientTest {
         server.enqueue(MockResponse().setResponseCode(403))
         val forbidden = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
         assertTrue(forbidden.message!!.contains("forbidden (403)"))
-        repeat(5) { assertEquals("MOVE", server.takeRequest().method) }
+        server.enqueue(MockResponse().setResponseCode(207))
+        val multistatus = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(multistatus.message!!.contains("MOVE"))
+        assertTrue(multistatus.message!!.contains("HTTP 207"))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val okButNotMove = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(okButNotMove.message!!.contains("MOVE"))
+        assertTrue(okButNotMove.message!!.contains("HTTP 200"))
+        repeat(7) { assertEquals("MOVE", server.takeRequest().method) }
     }
 
     @Test

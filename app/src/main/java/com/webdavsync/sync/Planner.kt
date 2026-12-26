@@ -84,6 +84,15 @@ object Planner {
         fun visible(path: String): Boolean =
             ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
 
+        // ETag baseline mismatch (only when both sides know an ETag) means the
+        // remote copy changed even if size/mtime look unchanged; conservatively
+        // treat propagation decisions as conflicting rather than overwriting.
+        fun etagChanged(record: SyncedFileRecord, remote: RemoteEntry): Boolean {
+            val recorded = record.remoteEtag?.trim().orEmpty()
+            val current = remote.etag?.trim().orEmpty()
+            return recorded.isNotEmpty() && current.isNotEmpty() && recorded != current
+        }
+
         val localMap = locals.filter { visible(it.relativePath) }
             .associateBy { it.relativePath }
         val remoteMap = remotes.filter { visible(it.relativePath) }
@@ -96,6 +105,10 @@ object Planner {
             val remote = remoteMap[path] ?: continue
             val record = syncedRecords[path]
             if (propagateEdits && record != null && !record.tombstone) {
+                if (etagChanged(record, remote)) {
+                    conflicts += path
+                    continue
+                }
                 val localChanged = !SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModifiedMs,
                 )
@@ -149,6 +162,7 @@ object Planner {
                 if (path in localMap || path in conflictSet) continue
                 val record = syncedRecords[path]
                 if (propagateDeletions && record != null && !record.tombstone &&
+                    !etagChanged(record, remote) &&
                     remote.size == record.remoteSize &&
                     (record.remoteModified <= 0 || remote.lastModifiedMs <= 0 ||
                         record.remoteModified == remote.lastModifiedMs)
@@ -156,9 +170,11 @@ object Planner {
                     deleteRemotes += path
                     continue
                 }
-                val tombstoneSize = tombstones[path]
-                if (tombstoneSize != null && (remote.size < 0 || tombstoneSize == remote.size)) {
-                    continue
+                if (record == null) {
+                    val tombstoneSize = tombstones[path]
+                    if (tombstoneSize != null && (remote.size < 0 || tombstoneSize == remote.size)) {
+                        continue
+                    }
                 }
                 downloads += path
             }

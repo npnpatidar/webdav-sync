@@ -5484,7 +5484,8 @@ private fun ConflictReviewDialog(
                 Text(
                     "These files exist on both the phone and the server with different sizes. " +
                         "Nothing has been overwritten. Choose one side to keep and the other side's copy " +
-                        "will be moved to trash first where possible, then Sync now copies the kept side across.",
+                        "will be moved to trash first; if that fails nothing is deleted and an error is shown, " +
+                        "then Sync now copies the kept side across.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -5558,11 +5559,12 @@ private fun ConflictReviewDialog(
                 Text(
                     if (pending == SyncEngine.ConflictChoice.KEEP_LOCAL) {
                         "The remote copies of ${log.conflicts.size} file(s) will be moved to the server's " +
-                            "hidden trash folder first (where supported). The local copies on this phone are " +
-                            "kept and uploaded on the next sync."
+                            "hidden trash folder first. If moving to trash fails, nothing is deleted and an " +
+                            "error is shown instead. The local copies on this phone are kept and uploaded on the next sync."
                     } else {
                         "The local copies of ${log.conflicts.size} file(s) will be moved to a hidden local " +
-                            "trash folder first. The copies on the server are kept and downloaded on the next sync."
+                            "trash folder first. If moving to trash fails, nothing is deleted and an error is " +
+                            "shown instead. The copies on the server are kept and downloaded on the next sync."
                     },
                 )
             },

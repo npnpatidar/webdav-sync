@@ -2,6 +2,7 @@ package com.webdavsync
 
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.LocalEntry
 import com.webdavsync.sync.Planner
 import com.webdavsync.sync.RemoteEntry
@@ -13,6 +14,153 @@ class PlannerTest {
 
     private fun local(vararg entries: Pair<String, Long>) = entries.map { LocalEntry(it.first, it.second) }
     private fun remote(vararg entries: Pair<String, Long>) = entries.map { RemoteEntry(it.first, it.second) }
+
+    private fun record(
+        path: String = "a.txt",
+        localSize: Long = 10,
+        localModified: Long = 100,
+        remoteSize: Long = 10,
+        remoteModified: Long = 100,
+        etag: String? = "\"e1\"",
+    ) = SyncedFileRecord(
+        localUri = "content://doc/$path",
+        ruleId = "r1",
+        relativePath = path,
+        syncedAtEpochMs = 1_000L,
+        direction = "UPLOAD",
+        localSize = localSize,
+        localModified = localModified,
+        remoteSize = remoteSize,
+        remoteModified = remoteModified,
+        remoteEtag = etag,
+    )
+
+    @Test
+    fun etagMismatchBlocksDeleteRemotesAndBothReplacePropagations() {
+        val changedRemote = RemoteEntry("a.txt", 10, 100, etag = "\"e2\"")
+        val rec = record(etag = "\"e1\"")
+
+        val deletePlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = emptyList(),
+            remotes = listOf(changedRemote),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            tombstones = mapOf("a.txt" to 10L),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(emptyList<String>(), deletePlan.deleteRemotes)
+        assertEquals(listOf("a.txt"), deletePlan.downloads)
+
+        val localEditPlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 200)),
+            remotes = listOf(changedRemote),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(listOf("a.txt"), localEditPlan.conflicts)
+        assertEquals(emptyList<String>(), localEditPlan.replaceUploads)
+
+        val remoteEditPlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 100)),
+            remotes = listOf(changedRemote),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(listOf("a.txt"), remoteEditPlan.conflicts)
+        assertEquals(emptyList<String>(), remoteEditPlan.replaceDownloads)
+    }
+
+    @Test
+    fun equalEtagsPreservePropagationBehavior() {
+        val rec = record(etag = "\"e1\"")
+
+        val deletePlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = emptyList(),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateDeletions = true,
+        )
+        assertEquals(listOf("a.txt"), deletePlan.deleteRemotes)
+        assertEquals(emptyList<String>(), deletePlan.downloads)
+
+        val localEditPlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 200)),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(emptyList<String>(), localEditPlan.conflicts)
+        assertEquals(listOf("a.txt"), localEditPlan.replaceUploads)
+
+        val remoteEditPlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 100)),
+            remotes = listOf(RemoteEntry("a.txt", 10, 200, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(emptyList<String>(), remoteEditPlan.conflicts)
+        assertEquals(listOf("a.txt"), remoteEditPlan.replaceDownloads)
+    }
+
+    @Test
+    fun missingOrBlankEtagsKeepSizeAndMtimeFallback() {
+        val cases = listOf(
+            record(etag = null) to RemoteEntry("a.txt", 10, 100, etag = "\"e2\""),
+            record(etag = "\"e1\"") to RemoteEntry("a.txt", 10, 100, etag = null),
+            record(etag = " ") to RemoteEntry("a.txt", 10, 100, etag = "\"e2\""),
+        )
+        for ((rec, remote) in cases) {
+            val deletePlan = Planner.plan(
+                SyncMode.TWO_WAY,
+                locals = emptyList(),
+                remotes = listOf(remote),
+                includeExtensions = emptyList(),
+                excludeExtensions = emptyList(),
+                syncedRecords = mapOf("a.txt" to rec),
+                propagateDeletions = true,
+            )
+            assertEquals(listOf("a.txt"), deletePlan.deleteRemotes)
+
+            val localEditPlan = Planner.plan(
+                SyncMode.TWO_WAY,
+                locals = listOf(LocalEntry("a.txt", 10, 200)),
+                remotes = listOf(remote),
+                includeExtensions = emptyList(),
+                excludeExtensions = emptyList(),
+                syncedRecords = mapOf("a.txt" to rec),
+                propagateEdits = true,
+            )
+            assertEquals(listOf("a.txt"), localEditPlan.replaceUploads)
+
+            val remoteEditPlan = Planner.plan(
+                SyncMode.TWO_WAY,
+                locals = listOf(LocalEntry("a.txt", 10, 100)),
+                remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = remote.etag)),
+                includeExtensions = emptyList(),
+                excludeExtensions = emptyList(),
+                syncedRecords = mapOf("a.txt" to rec.copy(remoteModified = 50)),
+                propagateEdits = true,
+            )
+            assertEquals(listOf("a.txt"), remoteEditPlan.replaceDownloads)
+        }
+    }
 
     @Test
     fun uploadOnlyUploadsMissingAndSkipsExisting() {

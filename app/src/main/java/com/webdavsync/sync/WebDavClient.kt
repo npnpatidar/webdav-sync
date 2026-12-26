@@ -547,9 +547,11 @@ class WebDavClient(
 
     /**
      * WebDAV MOVE with an absolute, URL-encoded Destination and Overwrite: F
-     * (never replace an existing trash entry). Non-idempotent, so deliberately
-     * not retried. 2xx success -> true; 412 (source changed) and 409 (target
-     * exists / parent missing) -> false; other statuses throw mapped errors.
+     * (never replace an existing trash entry). RFC 4918 §9.9 MOVE is
+     * idempotent but not safe; deliberately not retried because an ambiguous
+     * response loss could repeat a side-effecting move. Only 201/204 count as
+     * success; 412 (source changed) and 409 (target exists / parent missing)
+     * -> false; 207 and all other statuses throw mapped errors.
      */
     override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
         val fromUrl = WebDavPaths.joinUrl(normalizedBase, fromRelative)
@@ -559,9 +561,9 @@ class WebDavClient(
             .header("Overwrite", "F")
         if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
         client.newCall(builder.build()).execute().use { resp ->
-            return when {
-                resp.isSuccessful -> true
-                resp.code == 412 || resp.code == 409 -> false
+            return when (resp.code) {
+                201, 204 -> true
+                412, 409 -> false
                 else -> throw httpFailure("MOVE", fromRelative, resp.code, retryAfter(resp))
             }
         }
@@ -815,8 +817,9 @@ interface RemoteApi {
         deleteRemote(remoteRelativePath)
     /**
      * WebDAV MOVE of a remote file (used to move deletions into the hidden
-     * trash collection). Returns false when the server refused the move (412
-     * source changed, 409 target exists); throws mapped errors otherwise.
+     * trash collection). Returns true only on 201/204, false when the server
+     * refused the move (412 source changed, 409 target exists); throws mapped
+     * errors for all other statuses (including 207/200).
      */
     fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String? = null): Boolean = false
 }
