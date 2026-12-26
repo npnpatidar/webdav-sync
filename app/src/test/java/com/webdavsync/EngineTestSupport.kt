@@ -9,6 +9,7 @@ import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineClock
 import com.webdavsync.sync.EngineDeps
+import com.webdavsync.sync.EncryptedNames
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
@@ -32,6 +33,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLDecoder
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.SecretKey
 
 /** URL-encodes every byte like Android's DocumentsContract ids (spaces => %20). */
 fun pctEncode(value: String): String =
@@ -562,6 +565,31 @@ class FakeSecrets : SecretCrypto {
 }
 
 /** Common fixture helpers for engine tests. */
+private val testFolderKeys = ConcurrentHashMap<String, SecretKey>()
+
+/** Derives (once, cached for test speed) the folder-name key for [passphrase]. */
+fun testFolderKey(passphrase: String): SecretKey =
+    testFolderKeys.computeIfAbsent(passphrase) { EncryptedNames.deriveFolderKey(it) }
+
+private val testFileKeys = ConcurrentHashMap<String, SecretKey>()
+
+/** Derives (once, cached for test speed) the file-name key for [passphrase]. */
+fun testFileKey(passphrase: String): SecretKey =
+    testFileKeys.computeIfAbsent(passphrase) { EncryptedNames.deriveKey(it) }
+
+/** Encodes each segment of a logical relative folder path with `wdsd1-` tokens. */
+fun encodeFolderPath(logicalPath: String, passphrase: String): String {
+    val key = testFolderKey(passphrase)
+    return WebDavPaths.normalizeRelativePath(logicalPath)
+        .split('/')
+        .filter { it.isNotEmpty() }
+        .joinToString("/") { EncryptedNames.encryptFolderName(it, key) }
+}
+
+/** Decodes one `wdsd1-` folder segment; null for non-token/wrong key. */
+fun decodeFolderSegment(token: String, passphrase: String): String? =
+    EncryptedNames.decryptFolderName(token, testFolderKey(passphrase))
+
 class EngineFixture(
     val fs: FakeLocalFs = FakeLocalFs(),
     val remote: FakeRemote = FakeRemote(),
@@ -595,6 +623,8 @@ class EngineFixture(
         trashRetentionDays: Int = 30,
         encryption: Boolean = false,
         encryptFilenames: Boolean = false,
+        padEncryptedSizes: Boolean = false,
+        encryptFolderNames: Boolean = false,
         propagateEdits: Boolean = false,
         propagateDeletions: Boolean = false,
         keepBothConflictCopies: Boolean = false,
@@ -610,7 +640,10 @@ class EngineFixture(
         includeExtensions = include, excludeExtensions = exclude, recursive = recursive,
         deleteAfterDays = deleteAfterDays, trashRetentionDays = trashRetentionDays,
         encryptionEnabled = encryption,
-        encryptFilenames = encryptFilenames, includeHidden = includeHidden,
+        encryptFilenames = encryptFilenames,
+        padEncryptedSizes = padEncryptedSizes,
+        encryptFolderNames = encryptFolderNames,
+        includeHidden = includeHidden,
         propagateEdits = propagateEdits, propagateDeletions = propagateDeletions,
         keepBothConflictCopies = keepBothConflictCopies,
         encryptedPassphrase = passphrase, enabled = enabled,

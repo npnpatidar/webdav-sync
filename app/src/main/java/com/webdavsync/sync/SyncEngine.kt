@@ -244,7 +244,10 @@ class SyncEngine(private val deps: EngineDeps) {
                 val key: SecretKey? = if (rule.encryptionEnabled && rule.encryptFilenames) {
                     EncryptedNames.deriveKey(passphrase)
                 } else null
-                val listing = listRemoteFiles(client, rule, key)
+                val folderKey: SecretKey? = if (rule.encryptionEnabled && rule.encryptFolderNames) {
+                    EncryptedNames.deriveFolderKey(passphrase)
+                } else null
+                val listing = listRemoteFiles(client, rule, key, folderKey)
                 val recordEtags = state.syncedFiles
                     .filter { it.ruleId == rule.id && !it.tombstone }
                     .associate { it.relativePath to it.remoteEtag }
@@ -351,10 +354,15 @@ class SyncEngine(private val deps: EngineDeps) {
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
-        // Deterministic filename-encryption key (only when enabled). Derived
-        // once per rule run, not once per file.
+        // Deterministic filename- and folder-encryption keys (only when
+        // enabled). Derived once per rule run, not once per file.
         val fileNameKey: SecretKey? = if (rule.encryptionEnabled && rule.encryptFilenames) {
             EncryptedNames.deriveKey(passphrase)
+        } else {
+            null
+        }
+        val folderNameKey: SecretKey? = if (rule.encryptionEnabled && rule.encryptFolderNames) {
+            EncryptedNames.deriveFolderKey(passphrase)
         } else {
             null
         }
@@ -362,13 +370,6 @@ class SyncEngine(private val deps: EngineDeps) {
         // Drop records that no longer belong to this rule (filters/recursion/tree).
         deps.store.updateSynced { current ->
             current.filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
-        }
-
-        val client = deps.remotes.create(profile, password)
-        val ensuredDirs = mutableSetOf<String>()
-        // Never MKCOL for download-only rules: the share may be read-only.
-        if (rule.mode != SyncMode.DOWNLOAD_ONLY) {
-            ensureRemoteDir(client, WebDavPaths.normalizeRemotePath(rule.remotePath), ensuredDirs)
         }
 
         val root = deps.fs.tree(rule.localTreeUri)
@@ -385,10 +386,32 @@ class SyncEngine(private val deps: EngineDeps) {
 
         val messages = mutableListOf<String>()
         val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, messages)
-        val listing = listRemoteFiles(client, rule, fileNameKey)
+        // Reject folder names whose encrypted token would exceed the limit
+        // before any remote mutation (MKCOL/PUT) happens.
+        if (folderNameKey != null) {
+            try {
+                validateLocalFolderNames(rule, locals, folderNameKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = "${rule.name}: ${e.message ?: "folder name cannot be encrypted"}"
+                logError("Sync failed: ${rule.name}", msg, rule.id)
+                return RunSummary(errors = 1, messages = listOf(msg))
+            }
+        }
+
+        val client = deps.remotes.create(profile, password)
+        val ensuredDirs = mutableSetOf<String>()
+        // Never MKCOL for download-only rules: the share may be read-only.
+        if (rule.mode != SyncMode.DOWNLOAD_ONLY) {
+            ensureRemoteDir(client, WebDavPaths.normalizeRemotePath(rule.remotePath), ensuredDirs)
+        }
+
+        val listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey)
         messages += listing.notes
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
+        val remoteDirCache = mutableMapOf<String, String>()
 
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
         val recordEtagByPath = recordSynced
@@ -406,7 +429,13 @@ class SyncEngine(private val deps: EngineDeps) {
             encrypted = rule.encryptionEnabled,
             tombstones = tombstones,
             expectedRemoteSizes = if (rule.encryptionEnabled) {
-                locals.filter { it.size >= 0 }.associate { it.relativePath to FileCrypto.encryptedSizes(it.size) }
+                buildMap {
+                    for (local in locals) {
+                        if (local.size < 0) continue
+                        val expected = Planner.expectedEncryptedSizes(local.size, rule.padEncryptedSizes) ?: continue
+                        put(local.relativePath, expected)
+                    }
+                }
             } else {
                 emptyMap()
             },
@@ -430,7 +459,10 @@ class SyncEngine(private val deps: EngineDeps) {
         for (relativePath in plan.uploads) {
             val local = localByPath[relativePath] ?: continue
             try {
-                val outcome = uploadFile(client, rule, local, passphrase, fileNameKey, ensuredDirs)
+                val outcome = uploadFile(
+                    client, rule, local, passphrase, fileNameKey, folderNameKey,
+                    listing, remoteDirCache, ensuredDirs,
+                )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri,
                     ruleId = rule.id,
@@ -457,9 +489,11 @@ class SyncEngine(private val deps: EngineDeps) {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
+                    folderNameKey = folderNameKey,
+                    listing = listing,
                     expectedRemoteSize = remoteByPath[relativePath],
-                    remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    remoteDirCache = remoteDirCache,
                     resumeEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
@@ -501,7 +535,9 @@ class SyncEngine(private val deps: EngineDeps) {
                 if (etag == null) {
                     // Server did not provide an ETag: safe fallback is to move
                     // the old remote copy into trash, then create-only PUT.
-                    val rel = listing.remotePaths[relativePath] ?: relativePath
+                    val rel = remotePathFor(
+                        rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
+                    )
                     val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
                     moveRemoteToTrash(
                         client, rule, full, relativePath.substringAfterLast('/'),
@@ -509,7 +545,8 @@ class SyncEngine(private val deps: EngineDeps) {
                     )
                 }
                 val outcome = uploadFile(
-                    client, rule, local, passphrase, fileNameKey, ensuredDirs,
+                    client, rule, local, passphrase, fileNameKey, folderNameKey,
+                    listing, remoteDirCache, ensuredDirs,
                     replaceEtag = etag,
                 )
                 newRecords += SyncedFileRecord(
@@ -531,9 +568,11 @@ class SyncEngine(private val deps: EngineDeps) {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
+                    folderNameKey = folderNameKey,
+                    listing = listing,
                     expectedRemoteSize = remoteByPath[relativePath],
-                    remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    remoteDirCache = remoteDirCache,
                     replaceExisting = true,
                     ifMatchEtag = remoteEtagByPath[relativePath],
                     resumeEtag = remoteEtagByPath[relativePath],
@@ -555,7 +594,9 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         for (relativePath in plan.deleteRemotes) {
             try {
-                val rel = listing.remotePaths[relativePath] ?: relativePath
+                val rel = remotePathFor(
+                    rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
+                )
                 val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
                 moveRemoteToTrash(
                     client, rule, full, relativePath.substringAfterLast('/'),
@@ -608,7 +649,10 @@ class SyncEngine(private val deps: EngineDeps) {
                 val output = deps.fs.openOutput(copyNode, "wt") ?: throw IOException("Cannot write $copyRel")
                 input.use { inp -> output.use { out -> inp.copyTo(out) } }
                 val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified, parent)
-                val outcome = uploadFile(client, rule, copyLocal, passphrase, fileNameKey, ensuredDirs)
+                val outcome = uploadFile(
+                    client, rule, copyLocal, passphrase, fileNameKey, folderNameKey,
+                    listing, remoteDirCache, ensuredDirs,
+                )
                 newRecords += SyncedFileRecord(
                     localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
                     syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
@@ -622,9 +666,11 @@ class SyncEngine(private val deps: EngineDeps) {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
+                    folderNameKey = folderNameKey,
+                    listing = listing,
                     expectedRemoteSize = remoteByPath[relativePath],
-                    remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    remoteDirCache = remoteDirCache,
                     replaceExisting = true,
                     ifMatchEtag = remoteEtagByPath[relativePath],
                     resumeEtag = remoteEtagByPath[relativePath],
@@ -805,24 +851,124 @@ class SyncEngine(private val deps: EngineDeps) {
         val notes: List<String>,
         /** logical relative path -> actual remote path relative to the rule root */
         val remotePaths: Map<String, String>,
+        /**
+         * Logical directory path relative to the rule root ("" = root) ->
+         * actual remote directory path relative to the rule root. Lets uploads
+         * reuse existing legacy plaintext folders and existing token folders.
+         */
+        val remoteDirs: Map<String, String> = emptyMap(),
     )
 
-    private fun listRemoteFiles(client: RemoteApi, rule: FolderRule, fileNameKey: SecretKey?): RemoteListing {
+    private fun isReservedRemoteName(name: String): Boolean =
+        name == REMOTE_TRASH_DIR ||
+            name.startsWith(LOCAL_TRASH_PREFIX) ||
+            name.startsWith(".wds-old-") ||
+            name.startsWith(".wds-part-")
+
+    private fun validateLocalFolderNames(
+        rule: FolderRule,
+        locals: List<LocalFile>,
+        folderNameKey: SecretKey,
+    ) {
+        val checkedDirs = mutableSetOf<String>()
+        for (local in locals) {
+            val dirPart = WebDavPaths.normalizeRelativePath(local.relativePath.substringBeforeLast('/', ""))
+            if (dirPart.isEmpty() || !checkedDirs.add(dirPart)) continue
+            // Encodes every segment up front: throws IOException for a name
+            // whose token would exceed the limit before any MKCOL/PUT.
+            encodedRemoteDir(rule, dirPart, folderNameKey)
+        }
+    }
+
+    /**
+     * Encodes every segment of [logicalDir] as a folder token when folder-name
+     * encryption is enabled. All segments are encoded up front so a too-long
+     * folder name throws before any MKCOL/PUT; there is no plaintext fallback.
+     */
+    private fun encodedRemoteDir(rule: FolderRule, logicalDir: String, folderNameKey: SecretKey?): String {
+        val normalized = WebDavPaths.normalizeRelativePath(logicalDir)
+        if (normalized.isEmpty()) return ""
+        if (!rule.encryptionEnabled || !rule.encryptFolderNames || folderNameKey == null) return normalized
+        return normalized.split('/').joinToString("/") { segment ->
+            EncryptedNames.encryptFolderName(segment, folderNameKey)
+        }
+    }
+
+    /**
+     * Actual remote directory (relative to the rule root) for [logicalDir].
+     * Existing directories discovered in the current listing (legacy plaintext
+     * or previously encoded tokens) are reused; new segments are encoded with
+     * [folderNameKey] and cached in [cache] so MKCOL and PUT use the same token.
+     */
+    private fun actualRemoteDir(
+        rule: FolderRule,
+        logicalDir: String,
+        remoteDirs: Map<String, String>,
+        folderNameKey: SecretKey?,
+        cache: MutableMap<String, String>,
+    ): String {
+        val normalized = WebDavPaths.normalizeRelativePath(logicalDir)
+        if (normalized.isEmpty()) return ""
+        remoteDirs[normalized]?.let { return it }
+        if (!rule.encryptionEnabled || !rule.encryptFolderNames || folderNameKey == null) return normalized
+        cache[normalized]?.let { return it }
+        val slash = normalized.lastIndexOf('/')
+        val parentLogical = if (slash < 0) "" else normalized.substring(0, slash)
+        val segment = if (slash < 0) normalized else normalized.substring(slash + 1)
+        val parentActual = actualRemoteDir(rule, parentLogical, remoteDirs, folderNameKey, cache)
+        val token = EncryptedNames.encryptFolderName(segment, folderNameKey)
+        val actual = if (parentActual.isEmpty()) token else "$parentActual/$token"
+        cache[normalized] = actual
+        return actual
+    }
+
+    /**
+     * Actual remote path relative to the rule root for an upload/delete of
+     * [logicalRelativePath]: prefers the path discovered in [listing] (so
+     * existing legacy/token names are reused) and otherwise resolves the
+     * encoded directory plus the remote file name.
+     */
+    private fun remotePathFor(
+        rule: FolderRule,
+        listing: RemoteListing,
+        logicalRelativePath: String,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        dirCache: MutableMap<String, String>,
+    ): String {
+        listing.remotePaths[logicalRelativePath]?.let { return it }
+        val dirPart = logicalRelativePath.substringBeforeLast('/', "")
+        val baseName = logicalRelativePath.substringAfterLast('/')
+        val actualDir = actualRemoteDir(rule, dirPart, listing.remoteDirs, folderNameKey, dirCache)
+        return WebDavPaths.joinRelativePath(actualDir, remoteNameFor(baseName, rule, fileNameKey))
+    }
+
+    private fun displayRemoteDir(relativeDir: String): String =
+        if (relativeDir.isEmpty()) "/" else relativeDir
+
+    private fun listRemoteFiles(
+        client: RemoteApi,
+        rule: FolderRule,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+    ): RemoteListing {
         val files = mutableListOf<RemoteEntry>()
         val notes = mutableListOf<String>()
         val remotePaths = mutableMapOf<String, String>()
+        val remoteDirs = mutableMapOf<String, String>()
+        remoteDirs[""] = ""
         val seenDirs = mutableSetOf("")
         val seenFiles = mutableSetOf<String>()
-        val queue = ArrayDeque<String>()
-        queue.add("")
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.add("" to "")
         val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
         var ignoredPlaintext = 0
         while (queue.isNotEmpty()) {
-            val relativeDir = queue.removeFirst()
+            val (relativeDir, actualDir) = queue.removeFirst()
             if (relativeDir.count { it == '/' } >= MAX_REMOTE_DEPTH) {
                 throw IOException("Remote folder is nested too deeply (more than $MAX_REMOTE_DEPTH levels)")
             }
-            val requestedRemote = WebDavPaths.joinRelativePath(rootRemote, relativeDir)
+            val requestedRemote = WebDavPaths.joinRelativePath(rootRemote, actualDir)
             val selfPath = client.decodedServerPath(requestedRemote).trimEnd('/')
             for (entry in client.list(requestedRemote)) {
                 val entryPath = entry.decodedPath.trimEnd('/')
@@ -834,20 +980,38 @@ class SyncEngine(private val deps: EngineDeps) {
                 // Reserved engine names (trash + temp/backup prefixes) are
                 // never synced, even with includeHidden, and are filtered
                 // before any name decryption or directory traversal.
-                if (rawName == REMOTE_TRASH_DIR ||
-                    rawName.startsWith(LOCAL_TRASH_PREFIX) ||
-                    rawName.startsWith(".wds-old-") ||
-                    rawName.startsWith(".wds-part-")
-                ) {
-                    continue
-                }
+                if (isReservedRemoteName(rawName)) continue
                 if (rawName.startsWith(".") && !rule.includeHidden) continue
                 if (entry.isCollection) {
-                    // Directories are never encrypted: keep their real name.
-                    val relativePath = WebDavPaths.joinRelativePath(relativeDir, rawName)
-                    if (rule.recursive && seenDirs.add(relativePath)) {
-                        queue.add(relativePath)
+                    val logicalName = when {
+                        folderNameKey != null && EncryptedNames.isEncryptedFolderName(rawName) -> {
+                            EncryptedNames.decryptFolderName(rawName, folderNameKey)
+                                ?: throw IOException(
+                                    "Remote listing failed: cannot decrypt encrypted folder name '$rawName' " +
+                                        "in '${displayRemoteDir(relativeDir)}' — check the passphrase " +
+                                        "or resolve the folder on the server",
+                                )
+                        }
+                        else -> rawName
                     }
+                    if (logicalName.startsWith(".") && !rule.includeHidden) continue
+                    if (isReservedRemoteName(logicalName)) continue
+                    val logicalPath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
+                    if (logicalPath in seenFiles) {
+                        throw IOException(
+                            "Remote folder contains a file and a folder with the same logical name " +
+                                "'$logicalPath' — resolve it on the server first",
+                        )
+                    }
+                    if (!seenDirs.add(logicalPath)) {
+                        throw IOException(
+                            "Remote folder contains two folders for the same logical name '$logicalPath' " +
+                                "(e.g. plaintext and encrypted folder names) — resolve it on the server first",
+                        )
+                    }
+                    val actualPath = WebDavPaths.joinRelativePath(actualDir, rawName)
+                    remoteDirs[logicalPath] = actualPath
+                    if (rule.recursive) queue.add(logicalPath to actualPath)
                 } else {
                     if (rule.encryptionEnabled && !rawName.endsWith(".enc")) {
                         ignoredPlaintext++
@@ -861,7 +1025,15 @@ class SyncEngine(private val deps: EngineDeps) {
                         }
                         else -> WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
                     }
+                    if (logicalName.startsWith(".") && !rule.includeHidden) continue
+                    if (isReservedRemoteName(logicalName)) continue
                     val relativePath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
+                    if (relativePath in seenDirs) {
+                        throw IOException(
+                            "Remote folder contains a file and a folder with the same logical name " +
+                                "'$relativePath' — resolve it on the server first",
+                        )
+                    }
                     if (!seenFiles.add(relativePath)) {
                         throw IOException(
                             "Remote folder contains two files for the same name '$relativePath' " +
@@ -872,7 +1044,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
                     }
                     files += RemoteEntry(relativePath, entry.size, entry.lastModifiedEpochMs ?: 0L, entry.etag)
-                    remotePaths[relativePath] = WebDavPaths.joinRelativePath(relativeDir, rawName)
+                    remotePaths[relativePath] = WebDavPaths.joinRelativePath(actualDir, rawName)
                 }
             }
             if (files.size > MAX_REMOTE_FILES) {
@@ -882,7 +1054,7 @@ class SyncEngine(private val deps: EngineDeps) {
         if (ignoredPlaintext > 0) {
             notes += "${rule.name}: ignored $ignoredPlaintext remote file(s) without .enc (encryption is on for this rule)"
         }
-        return RemoteListing(files, notes, remotePaths)
+        return RemoteListing(files, notes, remotePaths, remoteDirs)
     }
 
     // -- transfers -----------------------------------------------------------
@@ -947,19 +1119,24 @@ class SyncEngine(private val deps: EngineDeps) {
         local: LocalFile,
         passphrase: String,
         fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        listing: RemoteListing,
+        remoteDirCache: MutableMap<String, String>,
         ensuredDirs: MutableSet<String>,
         replaceEtag: String? = null,
     ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
         val baseName = local.relativePath.substringAfterLast('/')
-        val remoteDir = WebDavPaths.joinRelativePath(
-            WebDavPaths.normalizeRemotePath(rule.remotePath), dirPart,
+        val relativeRemote = remotePathFor(
+            rule, listing, local.relativePath, fileNameKey, folderNameKey, remoteDirCache,
         )
+        val actualDir = actualRemoteDir(
+            rule, dirPart, listing.remoteDirs, folderNameKey, remoteDirCache,
+        )
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        val remoteDir = WebDavPaths.joinRelativePath(rootRemote, actualDir)
         ensureRemoteDir(client, remoteDir, ensuredDirs)
-        val remotePath = WebDavPaths.joinRelativePath(
-            remoteDir,
-            remoteNameFor(baseName, rule, fileNameKey),
-        )
+        val remotePath = WebDavPaths.joinRelativePath(rootRemote, relativeRemote)
 
         // Encrypted uploads always spool (known ciphertext length + snapshot);
         // plain uploads spool only when the provider does not report a size.
@@ -970,7 +1147,16 @@ class SyncEngine(private val deps: EngineDeps) {
                 val input = deps.fs.openInput(local.node)
                     ?: throw IOException("Cannot open ${local.relativePath}")
                 if (rule.encryptionEnabled) {
-                    input.use { inp -> tmp.outputStream().use { out -> FileCrypto.encrypt(inp, out, passphrase) } }
+                    val padSizes = rule.padEncryptedSizes && local.size in 0L..FileCrypto.MAX_PLAIN_SIZE
+                    input.use { inp ->
+                        tmp.outputStream().use { out ->
+                            if (padSizes) {
+                                FileCrypto.encryptPadded(inp, out, passphrase, local.size)
+                            } else {
+                                FileCrypto.encrypt(inp, out, passphrase)
+                            }
+                        }
+                    }
                 } else {
                     input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
                 }
@@ -1076,9 +1262,11 @@ class SyncEngine(private val deps: EngineDeps) {
         relativePath: String,
         passphrase: String,
         fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        listing: RemoteListing,
         expectedRemoteSize: Long?,
-        remoteRelativePath: String?,
         dirCache: MutableMap<String, FsNode>,
+        remoteDirCache: MutableMap<String, String>,
         replaceExisting: Boolean = false,
         ifMatchEtag: String? = null,
         resumeEtag: String? = null,
@@ -1087,9 +1275,8 @@ class SyncEngine(private val deps: EngineDeps) {
         val baseName = relativePath.substringAfterLast('/')
         val remotePath = WebDavPaths.joinRelativePath(
             WebDavPaths.normalizeRemotePath(rule.remotePath),
-            remoteRelativePath ?: WebDavPaths.joinRelativePath(
-                dirPart,
-                remoteNameFor(baseName, rule, fileNameKey),
+            remotePathFor(
+                rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
             ),
         )
         if (expectedRemoteSize != null && expectedRemoteSize > MAX_REMOTE_DOWNLOAD_BYTES) {
