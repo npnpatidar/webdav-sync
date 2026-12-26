@@ -95,9 +95,29 @@ class FakeLocalFs : LocalFs {
     var ignoreAppendMode = false
     /** Simulates a local disk/write failure when opening any `.wds-part-*` temp. */
     var failOpenOutputForTemp = false
+    /** Optional hook: return true to fail opening an output stream for (node, mode). */
+    var openOutputPredicate: ((Node, String) -> Boolean)? = null
+    /** Optional hook invoked after opening an input stream for [node]. */
+    var onOpenInput: ((Node) -> Unit)? = null
+    /** Simulates a provider that renames every newly created file to this non-temp prefix. */
+    var alwaysRenameCreatedFilesPrefix: String? = null
+    /** Simulates a provider reporting unknown (-1) size for newly created temps. */
+    var reportUnknownSizeForTemps = false
     val createdDirNames = mutableListOf<String>()
     /** Names passed to [createFile] that look like engine download temps. */
     val createdTempNames = mutableListOf<String>()
+    /** Node references returned by [createFile] for engine download temps. */
+    val createdTempNodes = mutableListOf<Node>()
+    private inner class TrackedInput(data: ByteArray) : ByteArrayInputStream(data) {
+        var closed = false
+            private set
+        override fun close() {
+            closed = true
+            super.close()
+        }
+    }
+    private val openedInputs = mutableListOf<TrackedInput>()
+    fun unclosedInputCount(): Int = openedInputs.count { !it.closed }
     private val tempDir: File = Files.createTempDirectory("wds-fake-fs").toFile().also { it.deleteOnExit() }
 
     fun treeUriFor(treeId: String): String =
@@ -161,7 +181,9 @@ class FakeLocalFs : LocalFs {
         val n = node as? Node ?: return null
         if (!n.existsFlag || n.isDirectoryFlag) return null
         if (n.name in failOpenInputForNames) return null
-        return ByteArrayInputStream(n.content)
+        val input = TrackedInput(n.content).also { openedInputs += it }
+        onOpenInput?.invoke(n)
+        return input
     }
 
     override fun openOutput(node: FsNode, mode: String): OutputStream? {
@@ -169,6 +191,7 @@ class FakeLocalFs : LocalFs {
         if (!n.existsFlag || n.isDirectoryFlag) return null
         if (n.name in failOpenOutputForNames) return null
         if (failOpenOutputForTemp && n.name?.startsWith(".wds-part-") == true) return null
+        if (openOutputPredicate?.invoke(n, mode) == true) return null
         val append = (mode == "wa" || mode == "a") && !ignoreAppendMode
         val initial = if (append) n.content else ByteArray(0)
         return object : ByteArrayOutputStream() {
@@ -186,11 +209,21 @@ class FakeLocalFs : LocalFs {
     override fun createFile(parent: FsNode, mime: String, name: String): FsNode? {
         val p = parent as? Node ?: return null
         if (name in createFileFailsForNames) return null
-        if (name.startsWith(".wds-part-")) createdTempNames += name
         val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
-        if (clash && !autoRenameOnClash) return null
-        val actual = if (clash) uniqueName(p, name) else name
-        return addFile(p, actual).also { it.content = ByteArray(0) }
+        if (clash && !autoRenameOnClash && alwaysRenameCreatedFilesPrefix == null) return null
+        val renamePrefix = alwaysRenameCreatedFilesPrefix
+        val actual = when {
+            renamePrefix != null -> uniqueName(p, "$renamePrefix-${allNodes.size + 1}")
+            clash -> uniqueName(p, name)
+            else -> name
+        }
+        val node = addFile(p, actual).also { it.content = ByteArray(0) }
+        if (name.startsWith(".wds-part-")) {
+            createdTempNames += name
+            createdTempNodes += node
+            if (reportUnknownSizeForTemps) node.reportedSize = -1L
+        }
+        return node
     }
 
     override fun createDirectory(parent: FsNode, name: String): FsNode? {
@@ -254,6 +287,7 @@ fun scriptedResponseBody(
     bytes: ByteArray,
     deliverBytes: Int = bytes.size,
     error: IOException? = null,
+    onRead: ((Long) -> Unit)? = null,
 ): ResponseBody = object : ResponseBody() {
     override fun contentType() = "application/octet-stream".toMediaType()
     override fun contentLength(): Long = bytes.size.toLong()
@@ -270,6 +304,7 @@ fun scriptedResponseBody(
                 val n = minOf(byteCount, (limit - position).toLong()).toInt()
                 sink.write(bytes, position, n)
                 position += n
+                onRead?.invoke(position.toLong())
                 return n.toLong()
             }
 
@@ -401,7 +436,10 @@ class FakeRemote : RemoteApi {
             return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
         }
         if (ifRangeEtag != null) {
-            val strong = !ifRangeEtag.startsWith("W/", ignoreCase = true)
+            val strong = ifRangeEtag.length >= 3 &&
+                ifRangeEtag.startsWith("\"") &&
+                ifRangeEtag.endsWith("\"") &&
+                ifRangeEtag.indexOf('"', 1) == ifRangeEtag.length - 1
             if (!strong || knownEtag != ifRangeEtag) {
                 return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
             }

@@ -1050,9 +1050,15 @@ class SyncEngine(private val deps: EngineDeps) {
 
     private data class WriteAttempt(val written: Long, val sourceError: IOException? = null)
 
+    private data class TempRef(val node: FsNode, val uri: String)
+
+    /** Strong entity-tag: a non-empty quoted `"..."` value (not weak/bare/`*`). */
     private fun isStrongEtag(etag: String?): Boolean {
         val value = etag?.trim() ?: return false
-        return value.isNotEmpty() && !value.startsWith("W/", ignoreCase = true)
+        return value.length >= 3 &&
+            value.startsWith("\"") &&
+            value.endsWith("\"") &&
+            value.indexOf('"', 1) == value.length - 1
     }
 
     /**
@@ -1100,41 +1106,58 @@ class SyncEngine(private val deps: EngineDeps) {
         } else {
             MAX_UNKNOWN_REMOTE_BYTES
         }
-        val hasIfMatch = !ifMatchEtag.isNullOrBlank()
-        val strongResumeEtag = if (isStrongEtag(resumeEtag)) resumeEtag else null
+        val strongResumeEtag = resumeEtag?.trim()?.takeIf { isStrongEtag(it) }
         val useIfRange = strongResumeEtag != null
-        // Never splice partial bytes without a validator: a strong ETag for
-        // If-Range, or an If-Match precondition on the replace path.
-        val canRangeResume = strongResumeEtag != null || hasIfMatch
+        // Never splice partial bytes without a strong resume validator: weak
+        // or missing listing ETags (including on replace paths) restart from 0
+        // in a fresh temp. The existing If-Match precondition is still sent on
+        // offset-0 replace requests exactly as before.
+        val canRangeResume = strongResumeEtag != null
 
-        val temps = mutableListOf<FsNode>()
+        var promotedNode: FsNode? = null
+        val temps = mutableListOf<TempRef>()
         val tempNames = mutableSetOf<String>()
         fun newTemp(): FsNode {
             val name = TEMP_PREFIX + randomHex(8)
             val node = deps.fs.createFile(parent, mime, name)
                 ?: throw IOException("Cannot create temp file for $baseName")
-            temps += node
+            val uri = runCatching { node.uri }.getOrDefault(name)
+            temps += TempRef(node, uri)
             tempNames += name
             return node
         }
         fun deleteTempNode(node: FsNode?) {
             if (node == null) return
+            if (node === promotedNode) return
             runCatching { deps.fs.delete(node) }
-            runCatching { deps.fs.single(node.uri)?.let { if (it.exists()) deps.fs.delete(it) } }
+            runCatching {
+                deps.fs.single(node.uri)?.let { if (it.exists() && it !== promotedNode) deps.fs.delete(it) }
+            }
         }
         fun cleanupTemps() {
-            for (node in temps) {
-                if (!node.exists()) continue
-                val currentName = node.name
-                if (currentName == null || currentName.startsWith(TEMP_PREFIX)) {
-                    runCatching { deps.fs.delete(node) }
+            // Delete every temp node we created regardless of its current
+            // name (providers may auto-rename at creation); skip only a node
+            // that was verified as promoted to the real target. Every provider
+            // call is isolated so cleanup cannot mask the original failure.
+            for (ref in temps) {
+                val node = ref.node
+                if (node === promotedNode) continue
+                runCatching { if (node.exists()) deps.fs.delete(node) }
+                runCatching {
+                    val byUri = deps.fs.single(ref.uri)
+                    if (byUri != null && byUri !== promotedNode && byUri.exists()) {
+                        deps.fs.delete(byUri)
+                    }
                 }
             }
             for (name in tempNames) {
-                runCatching {
-                    deps.fs.children(parent)
-                        .filter { it.isFile && it.name == name }
-                        .forEach { deps.fs.delete(it) }
+                val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+                for (child in children) {
+                    runCatching {
+                        if (child !== promotedNode && child.isFile && child.name == name) {
+                            deps.fs.delete(child)
+                        }
+                    }
                 }
             }
         }
@@ -1195,7 +1218,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 )
             }
 
-            fun writeRaw(
+            suspend fun writeRaw(
                 input: InputStream,
                 startOffset: Long,
                 maxResponseBytes: Long,
@@ -1213,6 +1236,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 return try {
                     output.use { out ->
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = try {
                                 input.read(buffer)
                             } catch (e: CancellationException) {
@@ -1254,7 +1278,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 }
             }
 
-            fun attemptOnce(): Boolean {
+            suspend fun attemptOnce(): Boolean {
                 if (offset > 0 && !canRangeResume) resetToZero()
                 val requestOffset = offset
                 val result: RangeGetResult = try {
@@ -1347,6 +1371,14 @@ class SyncEngine(private val deps: EngineDeps) {
                                     "malformed range response for $baseName (total ${result.total} <= end $end)",
                                 )
                             }
+                            // A wildcard complete-length cannot verify that a
+                            // 206 covers the whole file. Only accept it when the
+                            // listing gave a known size we can verify against.
+                            if (result.total == null && !knownExpected) {
+                                throw IOException(
+                                    "server did not report the total size for a ranged response for $baseName",
+                                )
+                            }
                             if (end >= capTotal) {
                                 throw IOException(
                                     "download size mismatch for $baseName (range end $end exceeds limit $capTotal)",
@@ -1417,8 +1449,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 } catch (e: RetryableDownloadException) {
                     lastError = (e.cause as? IOException) ?: IOException(e.message)
                     if (attempt >= MAX_DOWNLOAD_ATTEMPTS) throw lastError!!
-                    val backoff = e.retryAfterSeconds
-                        ?.let { minOf(it * 1000L, 2_000L) }
+                    val backoff = retryAfterDelayMs(e.retryAfterSeconds)
                         ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
                     delay(backoff)
                 }
@@ -1440,19 +1471,24 @@ class SyncEngine(private val deps: EngineDeps) {
 
             if (rule.encryptionEnabled) {
                 // Decrypt the complete ciphertext temp into a separate plain
-                // temp; always remove the ciphertext temp afterwards.
+                // temp; always remove the ciphertext temp afterwards. The
+                // cipher input stream stays open for exactly as long as the
+                // decrypt attempt (closing it even if the output cannot open).
                 val cipherTemp = temp
+                currentCoroutineContext().ensureActive()
                 val plainTemp = newTemp()
                 try {
+                    currentCoroutineContext().ensureActive()
                     val input = deps.fs.openInput(cipherTemp)
                         ?: throw IOException("Cannot read temp file for $baseName")
-                    val output = deps.fs.openOutput(plainTemp, "wt")
-                        ?: throw IOException("Cannot write temp file for $baseName")
                     input.use { inp ->
+                        val output = deps.fs.openOutput(plainTemp, "wt")
+                            ?: throw IOException("Cannot write temp file for $baseName")
                         output.use { out ->
                             FileCrypto.decrypt(inp, out, passphrase)
                         }
                     }
+                    currentCoroutineContext().ensureActive()
                 } finally {
                     deleteTempNode(cipherTemp)
                 }
@@ -1503,6 +1539,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 }
                 val replaced = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
                     ?: throw IOException("download of $baseName could not be verified after replace")
+                promotedNode = finalTemp
                 return DownloadedFile(
                     uri = replaced.uri,
                     localSize = localSize,
@@ -1514,6 +1551,7 @@ class SyncEngine(private val deps: EngineDeps) {
             if (renamed) {
                 val moved = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
                 if (moved != null) {
+                    promotedNode = finalTemp
                     return DownloadedFile(
                         uri = moved.uri,
                         localSize = localSize,
@@ -1529,6 +1567,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 if (node != null && node.exists() && node.isFile &&
                     (localSize < 0 || node.size == localSize)
                 ) {
+                    promotedNode = finalTemp
                     return DownloadedFile(
                         uri = node.uri,
                         localSize = localSize,
@@ -1554,13 +1593,23 @@ class SyncEngine(private val deps: EngineDeps) {
                     ?: throw IOException("Cannot read temp file for $baseName")
                 val out = deps.fs.openOutput(target, "wt")
                     ?: throw IOException("Cannot write local file $baseName")
-                input.use { inp -> out.use { inp.copyTo(it) } }
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                input.use { inp ->
+                    out.use { o ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = inp.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) o.write(buffer, 0, n)
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 // Never leave a partial file under the real name on failure.
                 runCatching { deps.fs.delete(target) }
                 throw e
             }
-            runCatching { deps.fs.delete(finalTemp) }
+            deleteTempNode(finalTemp)
             return DownloadedFile(
                 uri = target.uri,
                 localSize = localSize,
@@ -2049,8 +2098,11 @@ class SyncEngine(private val deps: EngineDeps) {
          */
         internal const val MAX_REMOTE_DOWNLOAD_BYTES = 8L * 1024 * 1024 * 1024
 
-        /** Total HTTP attempts per download invocation (Range resume / retries). */
+        /** Total attempts per download invocation (Range resume / retries). */
         internal const val MAX_DOWNLOAD_ATTEMPTS = 4
+
+        internal fun retryAfterDelayMs(seconds: Long?): Long? =
+            seconds?.let { minOf(maxOf(it, 0L), 2L) * 1_000L }
 
         private val runMutex = Mutex()
         private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L

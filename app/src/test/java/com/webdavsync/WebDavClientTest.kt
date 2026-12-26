@@ -959,4 +959,76 @@ class WebDavClientTest {
             assertEquals("identity", req.getHeader("Accept-Encoding"))
         }
     }
+
+    @Test
+    fun rangeGet206RejectsResponseEtagDifferentFromSentValidatorAndAcceptsMatchOrMissing() {
+        expectRequests(6)
+        // If-Range validator mismatch.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-12/20")
+                .setHeader("ETag", "\"r2\"")
+                .setBody("abc"),
+        )
+        var e = assertThrowsIo { client.openGetRange("a.bin", 10, null, "\"r1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("different ETag"))
+        assertEquals("\"r1\"", server.takeRequest().getHeader("If-Range"))
+
+        // If-Match validator mismatch (offset 0 still checks the sent validator).
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-2/20")
+                .setHeader("ETag", "\"m2\"")
+                .setBody("abc"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 0, "\"m1\"", null) }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("different ETag"))
+        assertEquals("\"m1\"", server.takeRequest().getHeader("If-Match"))
+
+        // Weak response ETag never strong-matches a strong validator.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-12/20")
+                .setHeader("ETag", "W/\"r1\"")
+                .setBody("abc"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 10, null, "\"r1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("different ETag"))
+        server.takeRequest()
+
+        // Matching response ETag is accepted.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-12/20")
+                .setHeader("ETag", " \"r1\" ")
+                .setBody("abc"),
+        )
+        val matched = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Partial
+        assertEquals("abc", matched.body.use { it.string() })
+        server.takeRequest()
+
+        // Missing ETag header cannot be compared and is accepted.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-12/20")
+                .setBody("xyz"),
+        )
+        val missing = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Partial
+        assertEquals("xyz", missing.body.use { it.string() })
+        server.takeRequest()
+
+        // No validator sent: any ETag is accepted.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-2/20")
+                .setHeader("ETag", "W/\"anything\"")
+                .setBody("qrs"),
+        )
+        val unchecked = client.openGetRange("a.bin", 0, null, null) as RangeGetResult.Partial
+        assertEquals("qrs", unchecked.body.use { it.string() })
+        server.takeRequest()
+    }
 }

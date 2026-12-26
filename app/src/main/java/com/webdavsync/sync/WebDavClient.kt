@@ -514,6 +514,21 @@ class WebDavClient(
                     "for requested offset $offset",
             )
         }
+        // A 206 must correspond to the validator we sent. When the server
+        // omits ETag we cannot compare and accept; when present, require a
+        // strong (quoted, exact) match with every sent validator.
+        val responseEtag = resp.header("ETag")
+        if (responseEtag != null) {
+            val sentValidators = ArrayList<String>(2)
+            if (offset > 0L && !ifRangeEtag.isNullOrBlank()) sentValidators += ifRangeEtag.trim()
+            if (!ifMatchEtag.isNullOrBlank()) sentValidators += ifMatchEtag.trim()
+            if (sentValidators.any { !strongEtagEquals(it, responseEtag) }) {
+                resp.close()
+                throw InvalidResponseException(
+                    "GET $remoteRelativePath: server returned a 206 for a different ETag",
+                )
+            }
+        }
         val body = resp.body ?: run {
             resp.close()
             throw InvalidResponseException("GET $remoteRelativePath: empty response body")
@@ -618,6 +633,21 @@ class WebDavClient(
             val match = UNSATISFIED_RANGE_REGEX.matchEntire(value) ?: return null
             val raw = match.groupValues[1]
             return if (raw == "*") null else raw.toLongOrNull()
+        }
+
+        /** Strong entity-tag: a non-empty quoted `"..."` value (not weak/bare/`*`). */
+        private fun isStrongEntityTag(value: String?): Boolean {
+            val v = value?.trim() ?: return false
+            return v.length >= 3 &&
+                v.startsWith("\"") &&
+                v.endsWith("\"") &&
+                v.indexOf('"', 1) == v.length - 1
+        }
+
+        private fun strongEtagEquals(sent: String, response: String): Boolean {
+            val a = sent.trim()
+            val b = response.trim()
+            return isStrongEntityTag(a) && isStrongEntityTag(b) && a == b
         }
 
         private fun parseDigestParams(input: String): Map<String, String> {
@@ -753,7 +783,8 @@ class WebDavClient(
                     val retryable = code == 429 || code == 502 || code == 503 || code == 504
                     if (!retryable || attempt >= maxAttempts) return response
                     val delay = response.header("Retry-After")?.trim()?.toLongOrNull()
-                        ?.let { minOf(it * 1000L, 2000L) }
+                        ?.takeIf { it >= 0L }
+                        ?.let { minOf(it, 2L) * 1_000L }
                         ?: (300L * attempt)
                     response.close()
                     try {

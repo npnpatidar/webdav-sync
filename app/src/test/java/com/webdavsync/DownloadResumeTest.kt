@@ -7,7 +7,9 @@ import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.InvalidResponseException
 import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.SyncEngine
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -813,5 +815,432 @@ class DownloadResumeTest {
         assertTrue("no temp may survive cancellation", noExistingTemps(f))
         assertTrue("no target may be created on cancellation", f.fs.children(root).isEmpty())
         assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    // ---- P0/P1 follow-up regression tests -----------------------------------
+
+    @Test
+    fun wildcardTotalOnUnknownSizeListingFailsWithoutPromotingPartial() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "abcde".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.listedSizes["sync/a.bin"] = -1L
+        f.remote.openGetRangeHandler = { _, _ ->
+            partialBytes(content, start = 0, endInclusive = 4, total = null)
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertEquals(1, f.remote.rangeGetCalls.size)
+        assertTrue("no target may be promoted", f.fs.children(root).isEmpty())
+        assertTrue(noExistingTemps(f))
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("did not report the total size for a ranged response"))
+    }
+
+    @Test
+    fun numericTotalOnUnknownSizeListingCanResumeAndComplete() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.listedSizes["sync/a.bin"] = -1L
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        var calls = 0
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (calls++ == 0) {
+                RangeGetResult.Partial(
+                    body = scriptedResponseBody(content, deliverBytes = 5),
+                    start = call.offset,
+                    endInclusive = 4,
+                    total = 10,
+                )
+            } else {
+                null
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        assertEquals(listOf(0L, 5L), f.remote.rangeGetCalls.map { it.offset })
+        assertEquals("\"e1\"", f.remote.rangeGetCalls[1].ifRangeEtag)
+        val local = f.fs.children(root).single { it.isFile }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertTrue(noExistingTemps(f))
+    }
+
+    @Test
+    fun weakEtagOnReplacePathRestartsFromZeroWithoutSplicing() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        val newContent = "0123456789abcdef".toByteArray()
+        f.remote.addFile("sync/a.txt", newContent)
+        f.remote.etags["sync/a.txt"] = "W/\"e1\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (call.offset == 0L && f.remote.rangeGetCalls.size == 1) {
+                RangeGetResult.Full(
+                    scriptedResponseBody(newContent, deliverBytes = 6, error = IOException("reset")),
+                )
+            } else {
+                null
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        assertEquals(2, f.remote.rangeGetCalls.size)
+        assertEquals(listOf(0L, 0L), f.remote.rangeGetCalls.map { it.offset })
+        assertNull(f.remote.rangeGetCalls[1].ifRangeEtag)
+        assertEquals("existing If-Match precondition kept on fresh offset-0 replace request", "W/\"e1\"", f.remote.rangeGetCalls[1].ifMatchEtag)
+        val current = f.fs.children(root).single { it.name == "a.txt" }
+        assertArrayEquals(newContent, (current as FakeLocalFs.Node).content)
+        val trashed = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("abc".toByteArray(), (trashed as FakeLocalFs.Node).content)
+        assertTrue(noExistingTemps(f))
+    }
+
+    @Test
+    fun malformedOrUnquotedEtagsAreNotStrongResumeValidators() {
+        for (etag in listOf("e1", "*", "\"\"", "W/\"e1\"", "\"e1", "e1\"", "\"bad\"tag\"")) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            val content = "0123456789".toByteArray()
+            f.remote.addFile("sync/a.bin", content)
+            f.remote.etags["sync/a.bin"] = etag
+            f.remote.openGetRangeHandler = { call, _ ->
+                if (call.offset == 0L && f.remote.rangeGetCalls.size == 1) {
+                    RangeGetResult.Full(
+                        scriptedResponseBody(content, deliverBytes = 5, error = IOException("reset")),
+                    )
+                } else {
+                    null
+                }
+            }
+
+            val s = sync(f.engine)
+            assertEquals("etag=$etag", 0, s.errors)
+            assertEquals("etag=$etag", 1, s.downloaded)
+            assertEquals("etag=$etag", listOf(0L, 0L), f.remote.rangeGetCalls.map { it.offset })
+            assertNull("etag=$etag", f.remote.rangeGetCalls[1].ifRangeEtag)
+            val local = f.fs.children(root).single { it.isFile }
+            assertArrayEquals("etag=$etag", content, (local as FakeLocalFs.Node).content)
+            assertTrue("etag=$etag", noExistingTemps(f))
+        }
+    }
+
+    @Test
+    fun providerRenamedTempsAreCleanedOnDecryptFailure() {
+        val plain = "top-secret-data-".repeat(20).toByteArray()
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, passphrase = "wrong long passphrase",
+        )
+        f.setState(listOf(rule))
+        f.remote.addFile(
+            "vault/a.txt.enc",
+            encryptBytes(plain, "correct horse battery staple", "WDS3"),
+        )
+        f.fs.alwaysRenameCreatedFilesPrefix = "provider-renamed"
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertEquals("cipher + plain temps created", 2, f.fs.createdTempNodes.size)
+        assertTrue(f.fs.createdTempNodes.none { it.existsFlag })
+        assertTrue("no stray provider-renamed temp may remain", f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertEquals(0, f.fs.unclosedInputCount())
+    }
+
+    @Test
+    fun providerRenamedTempIsCleanedOnCancellation() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        f.fs.alwaysRenameCreatedFilesPrefix = "provider-renamed"
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.remote.beforeGet = {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        }
+        val job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        assertEquals(1, f.fs.createdTempNodes.size)
+        job.cancel()
+        release.countDown()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(f.fs.createdTempNodes.none { it.existsFlag })
+        assertTrue("no stray provider-renamed temp may remain", f.fs.children(root).isEmpty())
+    }
+
+    @Test
+    fun encryptedDecryptOutputOpenFailureClosesCipherInputAndCleansTemps() {
+        val pass = "correct horse battery staple"
+        val plain = "secret payload ".repeat(30).toByteArray()
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/a.txt.enc", encryptBytes(plain, pass, "WDS3"))
+        f.fs.openOutputPredicate = { node, _ ->
+            f.fs.createdTempNodes.size >= 2 && node === f.fs.createdTempNodes[1]
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertEquals(2, f.fs.createdTempNodes.size)
+        assertTrue(f.fs.createdTempNodes.none { it.existsFlag })
+        assertTrue(f.fs.children(root).isEmpty())
+        assertTrue("cipher input must be closed even when plain output fails to open", f.fs.unclosedInputCount() == 0)
+        assertTrue(f.store.state.logs.single().message.contains("Cannot write temp file"))
+    }
+
+    @Test
+    fun encryptedCancellationAfterDecryptCleansBothTempsAndRethrows() = runBlocking {
+        val pass = "correct horse battery staple"
+        val plain = "secret payload ".repeat(30).toByteArray()
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+            encryption = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/a.txt.enc", encryptBytes(plain, pass, "WDS3"))
+        lateinit var job: Job
+        f.fs.onOpenInput = { job.cancel() }
+        job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(2, f.fs.createdTempNodes.size)
+        assertTrue(f.fs.createdTempNodes.none { it.existsFlag })
+        assertTrue(f.fs.children(root).isEmpty())
+        assertEquals(0, f.fs.unclosedInputCount())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun cancellationInsideRawWriteLoopCleansTempAndRethrows() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = ByteArray(256 * 1024) { (it % 251).toByte() }
+        f.remote.addFile("sync/a.bin", content)
+        val entered = CountDownLatch(1)
+        lateinit var job: Job
+        f.remote.openGetRangeHandler = { _, _ ->
+            RangeGetResult.Full(
+                scriptedResponseBody(
+                    content,
+                    onRead = { read ->
+                        if (read >= 64 * 1024) {
+                            entered.countDown()
+                            job.cancel()
+                        }
+                    },
+                ),
+            )
+        }
+        job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(noExistingTemps(f))
+        assertTrue(f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun cancellationDuringCopyFallbackCleansTargetAndTemp() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.fs.renameSupported = false
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.bin", "0123456789".toByteArray())
+        lateinit var job: Job
+        f.fs.openOutputPredicate = { node, mode ->
+            if (node.name == "a.bin" && mode == "wt") job.cancel()
+            false
+        }
+        job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(noExistingTemps(f))
+        assertTrue("partial target must be removed on cancellation", f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun cancellationDuringRetryDelayCleansTempAndRethrows() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val entered = CountDownLatch(1)
+        f.remote.openGetRangeHandler = { _, _ ->
+            entered.countDown()
+            throw HttpStatusException(429, "GET sync/a.txt: rate limited (429)", retryAfterSeconds = 60L)
+        }
+        val job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(noExistingTemps(f))
+        assertTrue(f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun retryAfterDelayClampsHugeValuesWithoutOverflow() {
+        assertNull(SyncEngine.retryAfterDelayMs(null))
+        assertEquals(0L, SyncEngine.retryAfterDelayMs(-5L))
+        assertEquals(1_000L, SyncEngine.retryAfterDelayMs(1L))
+        assertEquals(2_000L, SyncEngine.retryAfterDelayMs(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun unsatisfiable416AtOffsetZeroFailsWithoutRetry() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.bin", "0123456789".toByteArray())
+        f.remote.openGetRangeHandler = { _, _ ->
+            RangeGetResult.Unsatisfiable(10, "GET sync/a.bin: requested range is not satisfiable (416)")
+        }
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertEquals(1, f.remote.rangeGetCalls.size)
+        assertTrue(f.fs.children(root).isEmpty())
+        assertTrue(noExistingTemps(f))
+        assertTrue(f.store.state.logs.single().message.contains("416"))
+    }
+
+    @Test
+    fun partialResponseReachingKnownListingSizeFinalizes() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "abcdefgh".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        f.remote.openGetRangeHandler = { _, _ ->
+            partialBytes(content, start = 0, endInclusive = 7, total = 8)
+        }
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        assertEquals(1, f.remote.rangeGetCalls.size)
+        val local = f.fs.children(root).single { it.isFile }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertTrue(noExistingTemps(f))
+    }
+
+    @Test
+    fun zeroLengthFileDownloadSucceedsAndIsVerified() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/empty.bin", ByteArray(0))
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        val local = f.fs.children(root).single { it.isFile && it.name == "empty.bin" }
+        assertEquals(0L, local.size)
+        assertEquals(0, (local as FakeLocalFs.Node).content.size)
+        assertEquals(0L, f.store.state.syncedFiles.single().remoteSize)
+        assertTrue(noExistingTemps(f))
+    }
+
+    @Test
+    fun unknownTempSizeFailsSafelyWithoutPromotingFile() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        f.fs.reportUnknownSizeForTemps = true
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertTrue("target must not be promoted when temp size is unknown", f.fs.children(root).isEmpty())
+        assertTrue(noExistingTemps(f))
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("Cannot write temp file"))
+    }
+
+    @Test
+    fun conflictCopyConditionalRestoreResumesAndKeepsBothSides() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true)
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        val serverContent = "server version 1234".toByteArray()
+        f.remote.addFile("sync/c.txt", serverContent)
+        f.remote.etags["sync/c.txt"] = "\"e1\""
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (call.offset == 0L && f.remote.rangeGetCalls.size == 1) {
+                RangeGetResult.Full(
+                    scriptedResponseBody(serverContent, deliverBytes = 5, error = IOException("reset")),
+                )
+            } else {
+                null
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.downloaded)
+        assertEquals(listOf(0L, 5L), f.remote.rangeGetCalls.map { it.offset })
+        assertEquals("\"e1\"", f.remote.rangeGetCalls[0].ifMatchEtag)
+        assertEquals("\"e1\"", f.remote.rangeGetCalls[1].ifMatchEtag)
+        assertEquals("\"e1\"", f.remote.rangeGetCalls[1].ifRangeEtag)
+        val restored = f.fs.children(root).single { it.isFile && it.name == "c.txt" }
+        assertArrayEquals(serverContent, (restored as FakeLocalFs.Node).content)
+        val phoneRemote = f.remote.files.keys.single { it.startsWith("sync/c.conflict-phone-") && it.endsWith(".txt") }
+        assertArrayEquals("phone".toByteArray(), f.remote.files[phoneRemote])
+        assertTrue(noExistingTemps(f))
     }
 }
