@@ -330,6 +330,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
         val tombstones = recordSynced.filter { it.tombstone }.associate { it.relativePath to it.remoteSize }
         val remoteModifiedByPath = remotes.associate { it.relativePath to it.lastModifiedMs }
+        val remoteEtagByPath = remotes.associate { it.relativePath to it.etag }
         val plan = Planner.plan(
             mode = rule.mode,
             locals = locals.map { LocalEntry(it.relativePath, it.size, it.lastModified) },
@@ -427,11 +428,18 @@ class SyncEngine(private val deps: EngineDeps) {
 
         for (relativePath in plan.replaceUploads) {
             try {
-                val rel = listing.remotePaths[relativePath] ?: relativePath
-                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                if (!client.deleteRemote(full)) throw IOException("could not replace remote copy (delete failed)")
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
-                val outcome = uploadFile(client, rule, local, passphrase, fileNameKey, ensuredDirs)
+                val etag = remoteEtagByPath[relativePath]
+                if (etag == null) {
+                    // Server did not provide an ETag: fall back to delete-then-create.
+                    val rel = listing.remotePaths[relativePath] ?: relativePath
+                    val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                    if (!client.deleteRemote(full)) throw IOException("could not replace remote copy")
+                }
+                val outcome = uploadFile(
+                    client, rule, local, passphrase, fileNameKey, ensuredDirs,
+                    replaceEtag = etag,
+                )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
@@ -474,7 +482,9 @@ class SyncEngine(private val deps: EngineDeps) {
             try {
                 val rel = listing.remotePaths[relativePath] ?: relativePath
                 val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                if (!client.deleteRemote(full)) throw IOException("delete failed")
+                if (!client.deleteRemoteConditional(full, remoteEtagByPath[relativePath])) {
+                    throw IOException("remote file changed since listing (412) — deletion not propagated")
+                }
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -512,7 +522,7 @@ class SyncEngine(private val deps: EngineDeps) {
             mergeRuleRecords(
                 rule, profile, newRecords, pruneKeys,
                 expiry.removedKeys, expiry.tombstoneKeys,
-                remoteModifiedByPath, removedRelativePaths,
+                remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
             )
         }
 
@@ -691,7 +701,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     if (files.size >= MAX_REMOTE_FILES) {
                         throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
                     }
-                    files += RemoteEntry(relativePath, entry.size, entry.lastModifiedEpochMs ?: 0L)
+                    files += RemoteEntry(relativePath, entry.size, entry.lastModifiedEpochMs ?: 0L, entry.etag)
                     remotePaths[relativePath] = WebDavPaths.joinRelativePath(relativeDir, rawName)
                 }
             }
@@ -768,6 +778,7 @@ class SyncEngine(private val deps: EngineDeps) {
         passphrase: String,
         fileNameKey: SecretKey?,
         ensuredDirs: MutableSet<String>,
+        replaceEtag: String? = null,
     ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
         val baseName = local.relativePath.substringAfterLast('/')
@@ -794,11 +805,14 @@ class SyncEngine(private val deps: EngineDeps) {
                     input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
                 }
                 expectedRemoteSize = tmp.length()
-                putWithRecovery(
-                    client, remotePath,
-                    tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull()),
-                    expectedRemoteSize, baseName,
-                )
+                val tmpBody = tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull())
+                if (replaceEtag != null) {
+                    if (!client.putReplace(remotePath, tmpBody, replaceEtag)) {
+                        throw IOException("remote file changed since listing (412) — upload not replaced")
+                    }
+                } else {
+                    putWithRecovery(client, remotePath, tmpBody, expectedRemoteSize, baseName)
+                }
             } finally {
                 tmp.delete()
             }
@@ -813,7 +827,13 @@ class SyncEngine(private val deps: EngineDeps) {
                     input.use { it.copyTo(sink.outputStream()) }
                 }
             }
-            putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName)
+            if (replaceEtag != null) {
+                if (!client.putReplace(remotePath, body, replaceEtag)) {
+                    throw IOException("remote file changed since listing (412) — upload not replaced")
+                }
+            } else {
+                putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName)
+            }
         }
 
         // Verify after PUT. A mismatch must not be recorded as synced; the
@@ -1028,6 +1048,7 @@ class SyncEngine(private val deps: EngineDeps) {
         tombstoneKeys: Set<String>,
         remoteBaselines: Map<String, Long> = emptyMap(),
         removedRelativePaths: Set<String> = emptySet(),
+        remoteEtags: Map<String, String?> = emptyMap(),
     ): Boolean = deps.store.updateSyncedIfRule(
         ruleId = rule.id,
         ruleMatches = { fresh, profiles ->
@@ -1047,6 +1068,9 @@ class SyncEngine(private val deps: EngineDeps) {
                 val baseline = remoteBaselines[copy.relativePath]
                 if (copy.ruleId == rule.id && !copy.tombstone && baseline != null && baseline > 0L) {
                     copy = copy.copy(remoteModified = baseline)
+                }
+                if (copy.ruleId == rule.id && !copy.tombstone && remoteEtags.containsKey(copy.relativePath)) {
+                    copy = copy.copy(remoteEtag = remoteEtags[copy.relativePath])
                 }
                 copy
             }

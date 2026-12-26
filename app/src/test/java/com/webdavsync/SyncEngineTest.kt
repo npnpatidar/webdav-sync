@@ -1127,4 +1127,53 @@ class SyncEngineTest {
         assertFalse(localNode2.exists())
         assertTrue(f.store.state.syncedFiles.isEmpty())
     }
+
+    @Test
+    fun editPropagationUsesConditionalReplaceWithBaselineEtag() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray())
+        f.remote.etags["sync/a.txt"] = "\"etag-1\""
+        val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 6, localSize = 6, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        node.content = "ABCDEF".toByteArray(); node.modified = 900L
+        assertEquals(0, sync(f.engine).errors)
+        assertEquals("sync/a.txt" to "\"etag-1\"", f.remote.putReplaceCalls.single())
+        assertArrayEquals("ABCDEF".toByteArray(), f.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun editPropagationStopsOn412WithoutOverwritingRemote() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray())
+        f.remote.etags["sync/a.txt"] = "\"etag-1\""
+        val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 6, localSize = 6, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        node.content = "ABCDEF".toByteArray(); node.modified = 900L
+        f.remote.putReplaceResult = false // another device changed remote since listing
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.logs.single().message.contains("412"))
+        assertArrayEquals("abcdef".toByteArray(), f.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun deletionPropagationUsesConditionalDelete() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "old".toByteArray())
+        f.remote.etags["sync/gone.txt"] = "\"etag-del\""
+        val rec = f.record(rule, node, relativePath = "gone.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+        assertEquals(0, sync(f.engine).errors)
+        assertEquals("sync/gone.txt" to "\"etag-del\"", f.remote.deleteConditionalCalls.single())
+    }
 }

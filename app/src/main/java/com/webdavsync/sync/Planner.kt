@@ -6,7 +6,7 @@ import com.webdavsync.data.SyncedFileRecord
 /** size < 0 means "unknown" (SAF -1 or a server omitting getcontentlength). */
 data class LocalEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L)
 
-data class RemoteEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L)
+data class RemoteEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L, val etag: String? = null)
 
 data class SyncPlan(
     val uploads: List<String> = emptyList(),

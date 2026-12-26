@@ -374,6 +374,30 @@ class WebDavClient(
     override fun deleteRemote(remoteRelativePath: String): Boolean =
         runCatching { delete(remoteRelativePath); true }.getOrDefault(false)
 
+    override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
+        val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
+        val builder = request(url, "PUT", body).newBuilder()
+        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        client.newCall(builder.build()).execute().use { resp ->
+            if (resp.code == 412) return false
+            if (!resp.isSuccessful) throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
+            return true
+        }
+    }
+
+    override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean {
+        val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
+        val builder = request(url, "DELETE", null).newBuilder()
+        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        client.newCall(builder.build()).execute().use { resp ->
+            if (resp.code == 412) return false
+            if (!resp.isSuccessful && resp.code != 404) {
+                throw httpFailure("DELETE", remoteRelativePath, resp.code, retryAfter(resp))
+            }
+            return true
+        }
+    }
+
     override fun decodedServerPath(remoteRelativePath: String): String {
         val basePath = parsedBase?.encodedPath?.let { PropfindParser.percentDecode(it) }?.trimEnd('/')
             ?: runCatching { java.net.URI(normalizedBase).path }.getOrNull()?.trimEnd('/')
@@ -399,7 +423,7 @@ class WebDavClient(
         }
 
         private val PROPFIND_BODY =
-            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/></prop></propfind>"""
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
 
@@ -572,4 +596,10 @@ interface RemoteApi {
     fun decodedServerPath(remoteRelativePath: String): String
     /** Explicit user-approved deletion of a remote file; returns true on success. */
     fun deleteRemote(remoteRelativePath: String): Boolean = false
+    /** Conditional replace PUT; returns false on 412 precondition failure (never overwrites). */
+    fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean =
+        throw IOException("replace not supported by this remote implementation")
+    /** Conditional DELETE; returns false on 412 precondition failure. */
+    fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean =
+        deleteRemote(remoteRelativePath)
 }

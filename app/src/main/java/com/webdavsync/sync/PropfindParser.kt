@@ -15,6 +15,7 @@ data class PropfindEntry(
     val size: Long,
     val lastModifiedEpochMs: Long? = null,
     val isCollection: Boolean = false,
+    val etag: String? = null,
 ) {
     val isDirectory: Boolean get() = isCollection
     val fileName: String get() = decodedPath.trimEnd('/').substringAfterLast('/')
@@ -209,6 +210,7 @@ object PropfindParser {
             var size: Long? = null
             var isCollection = false
             var modifiedRaw: String? = null
+            var etagRaw: String? = null
             for (prop in okPropBlocks) {
                 prop.child("getcontentlength")?.textValue()?.toLongOrNull()?.let { if (size == null) size = it }
                 val resType = prop.child("resourcetype")
@@ -216,12 +218,16 @@ object PropfindParser {
                 prop.child("getlastmodified")?.textValue()?.takeIf { it.isNotEmpty() }?.let {
                     if (modifiedRaw == null) modifiedRaw = it
                 }
+                prop.child("getetag")?.textValue()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    if (etagRaw == null) etagRaw = it
+                }
             }
             entries += PropfindEntry(
                 decodedPath = normalizeDecodedHref(href),
                 size = size ?: -1L,
                 lastModifiedEpochMs = modifiedRaw?.let { parseHttpDate(it) },
                 isCollection = isCollection,
+                etag = etagRaw,
             )
         }
         return entries

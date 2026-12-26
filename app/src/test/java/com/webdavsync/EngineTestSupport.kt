@@ -219,6 +219,7 @@ class FakeRemote : RemoteApi {
     val listErrors = mutableMapOf<String, Exception>()
     val getErrors = mutableMapOf<String, Exception>()
     val headOverrides = mutableMapOf<String, HeadResult>()
+    val etags = mutableMapOf<String, String>()
     var failPut: ((String) -> Exception?)? = null
     var beforePut: ((String) -> Unit)? = null
     var beforeGet: ((String) -> Unit)? = null
@@ -249,7 +250,11 @@ class FakeRemote : RemoteApi {
             if ('/' in rest) {
                 dirs += first
             } else {
-                entries += PropfindEntry("/$path", listedSizes[path] ?: files[path]!!.size.toLong())
+                entries += PropfindEntry(
+                    "/$path",
+                    listedSizes[path] ?: files[path]!!.size.toLong(),
+                    etag = etags[path],
+                )
             }
         }
         for (d in dirs) entries += PropfindEntry("/$prefix$d/", -1L, isCollection = true)
@@ -294,6 +299,24 @@ class FakeRemote : RemoteApi {
 
     override fun deleteRemote(remoteRelativePath: String): Boolean {
         val path = norm(remoteRelativePath)
+        return files.remove(path) != null
+    }
+
+    var putReplaceResult: Boolean? = null
+    val putReplaceCalls = mutableListOf<Pair<String, String?>>()
+    val deleteConditionalCalls = mutableListOf<Pair<String, String?>>()
+
+    override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
+        val path = norm(remoteRelativePath)
+        putReplaceCalls += path to ifMatchEtag
+        putReplaceResult?.let { if (!it) return false }
+        val buffer = Buffer(); body.writeTo(buffer); files[path] = buffer.readByteArray()
+        return true
+    }
+
+    override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean {
+        val path = norm(remoteRelativePath)
+        deleteConditionalCalls += path to ifMatchEtag
         return files.remove(path) != null
     }
 }

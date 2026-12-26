@@ -112,6 +112,8 @@ data class SyncedFileRecord(
     val tombstone: Boolean = false,
     /** Remote last-modified baseline captured at sync time (0 = unknown). */
     val remoteModified: Long = 0L,
+    /** Strong/weak ETag returned by the server at sync time (null = unknown). */
+    val remoteEtag: String? = null,
 )
 
 /** Log outcome values (kept as strings for forward-compatible serialization). */

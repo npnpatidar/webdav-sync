@@ -625,4 +625,27 @@ class WebDavClientTest {
         assertEquals("HEAD", server.takeRequest().method)
         assertEquals("HEAD", server.takeRequest().method)
     }
+
+    @Test
+    fun conditionalReplaceAndDeleteSendIfMatchAndHonour412() {
+        expectRequests(4)
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(MockResponse().setResponseCode(412))
+        server.enqueue(MockResponse().setResponseCode(204))
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertTrue(client.putReplace("a.txt", "new".toRequestBody(null), "\"e1\""))
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals("\"e1\"", put.getHeader("If-Match"))
+        assertNull(put.getHeader("If-None-Match"))
+        assertFalse(client.putReplace("a.txt", "new".toRequestBody(null), "\"e2\""))
+        val put412 = server.takeRequest()
+        assertEquals("\"e2\"", put412.getHeader("If-Match"))
+        assertTrue(client.deleteRemoteConditional("a.txt", "\"e1\""))
+        val del = server.takeRequest()
+        assertEquals("DELETE", del.method)
+        assertEquals("\"e1\"", del.getHeader("If-Match"))
+        assertFalse(client.deleteRemoteConditional("a.txt", "\"e2\""))
+        assertEquals("\"e2\"", server.takeRequest().getHeader("If-Match"))
+    }
 }
