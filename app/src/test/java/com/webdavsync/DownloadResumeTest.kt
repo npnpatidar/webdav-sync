@@ -6,6 +6,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.InvalidResponseException
 import com.webdavsync.sync.RangeGetResult
+import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.SyncEngine
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -1242,5 +1243,23 @@ class DownloadResumeTest {
         val phoneRemote = f.remote.files.keys.single { it.startsWith("sync/c.conflict-phone-") && it.endsWith(".txt") }
         assertArrayEquals("phone".toByteArray(), f.remote.files[phoneRemote])
         assertTrue(noExistingTemps(f))
+    }
+
+    @Test
+    fun fakeRemoteStatReportsBaselinesAndSupportsOverrides() {
+        val f = EngineFixture()
+        f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 1234L)
+        f.remote.etags["sync/a.txt"] = "\"e1\""
+        assertEquals(
+            RemoteStat(size = 5L, lastModifiedEpochMs = 1234L, etag = "\"e1\""),
+            f.remote.stat("sync/a.txt"),
+        )
+        assertEquals(RemoteStat(5L, 1234L, "\"e1\""), f.remote.stat("/sync/a.txt/"))
+        assertNull(f.remote.stat("sync/missing.txt"))
+        f.remote.statOverrides["sync/a.txt"] = null
+        assertNull(f.remote.stat("sync/a.txt"))
+        f.remote.statOverrides["sync/a.txt"] = RemoteStat(99L, 77L, "\"override\"")
+        assertEquals(RemoteStat(99L, 77L, "\"override\""), f.remote.stat("sync/a.txt"))
+        assertEquals(listOf("sync/a.txt", "sync/a.txt", "sync/missing.txt", "sync/a.txt", "sync/a.txt"), f.remote.statCalls)
     }
 }

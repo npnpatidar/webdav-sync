@@ -17,6 +17,7 @@ import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.RemoteApi
+import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.SecretCrypto
 import com.webdavsync.sync.WebDavPaths
 import okhttp3.MediaType.Companion.toMediaType
@@ -343,6 +344,13 @@ class FakeRemote : RemoteApi {
     val rangeGetCalls = mutableListOf<RangeGetCall>()
     /** Scripted per-request response; return null to fall back to default range behavior. */
     var openGetRangeHandler: ((RangeGetCall, ByteArray?) -> RangeGetResult?)? = null
+    /** Recorded [stat] paths in call order. */
+    val statCalls = mutableListOf<String>()
+    /**
+     * Explicit [stat] outcomes by normalized path. `containsKey` means even a
+     * null override is returned (simulating a missing/unsupported stat).
+     */
+    val statOverrides = mutableMapOf<String, RemoteStat?>()
 
     fun addFile(path: String, content: ByteArray, modified: Long? = null, modifiedMs: Long? = null) {
         val p = WebDavPaths.normalizeRelativePath(path)
@@ -405,6 +413,18 @@ class FakeRemote : RemoteApi {
         headOverrides[path]?.let { return it }
         val bytes = files[path] ?: return HeadResult.Failed(404, "HTTP 404")
         return HeadResult.Size(bytes.size.toLong())
+    }
+
+    override fun stat(remoteRelativePath: String): RemoteStat? {
+        val path = norm(remoteRelativePath)
+        statCalls += path
+        if (statOverrides.containsKey(path)) return statOverrides[path]
+        val bytes = files[path] ?: return null
+        return RemoteStat(
+            size = bytes.size.toLong(),
+            lastModifiedEpochMs = lastModified[path],
+            etag = etags[path],
+        )
     }
 
     override fun openGet(remoteRelativePath: String): ResponseBody {

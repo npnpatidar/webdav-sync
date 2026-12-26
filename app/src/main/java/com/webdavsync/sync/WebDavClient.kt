@@ -59,6 +59,17 @@ sealed class RangeGetResult {
     data class Unsatisfiable(val total: Long?, val message: String) : RangeGetResult()
 }
 
+/**
+ * Post-upload / post-listing remote file metadata. Fields are null when the
+ * server omitted the corresponding property. [size] is the reported
+ * Content-Length (null when unknown).
+ */
+data class RemoteStat(
+    val size: Long?,
+    val lastModifiedEpochMs: Long?,
+    val etag: String?,
+)
+
 /** Mapped HTTP error status; still an IOException so existing callers keep working. */
 class HttpStatusException(
     val code: Int,
@@ -305,7 +316,9 @@ class WebDavClient(
      * Only when the collection truly does not exist is an error raised.
      */
     override fun ensureCollection(remoteRelativePath: String) {
-        val normalized = WebDavPaths.normalizeRemotePath(remoteRelativePath)
+        // Preserve segment whitespace (leading/trailing spaces in folder
+        // names are valid); callers already trim user-entered rule roots.
+        val normalized = WebDavPaths.normalizeRelativePath(remoteRelativePath)
         if (normalized.isEmpty()) return
         val segments = normalized.split('/')
         var cumulative = ""
@@ -324,6 +337,37 @@ class WebDavClient(
             }
             if (collectionExists(cumulative)) continue
             throw mkcolFailure(cumulative, code)
+        }
+    }
+
+    /**
+     * WebDAV PROPFIND Depth 0 metadata probe for a single file. Returns null
+     * for non-207 responses (including redirects, which are never followed),
+     * malformed/missing entries, collections, and mapped I/O/protocol
+     * failures; Errors and cancellation are not swallowed.
+     */
+    override fun stat(remoteRelativePath: String): RemoteStat? {
+        val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
+        val req = request(url, "PROPFIND", PROPFIND_BODY)
+            .newBuilder().header("Depth", "0").build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (resp.code != 207) return@use null
+                val text = readBodyCapped(resp, "PROPFIND stat $remoteRelativePath")
+                if (!PropfindParser.isMultistatus(text)) return@use null
+                val self = decodedServerPath(remoteRelativePath).trimEnd('/')
+                val entry = PropfindParser.parse(text)
+                    .firstOrNull { it.decodedPath.trimEnd('/') == self }
+                    ?: return@use null
+                if (entry.isCollection) return@use null
+                RemoteStat(
+                    size = entry.size.takeIf { it >= 0L },
+                    lastModifiedEpochMs = entry.lastModifiedEpochMs,
+                    etag = entry.etag,
+                )
+            }
+        } catch (e: IOException) {
+            null
         }
     }
 
@@ -414,9 +458,10 @@ class WebDavClient(
      * itself in PROPFIND replies.
      */
     override fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody {
+        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "GET $remoteRelativePath")
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "GET", null).newBuilder()
-        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         val resp = client.newCall(builder.build()).execute()
         if (resp.code == 412) {
             resp.close()
@@ -453,13 +498,21 @@ class WebDavClient(
         ifRangeEtag: String?,
     ): RangeGetResult {
         require(offset >= 0L) { "offset must be >= 0" }
+        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "GET $remoteRelativePath")
+        // Only send a valid quoted strong entity-tag as If-Range; weak or
+        // malformed values are ignored defensively (never used as validator).
+        val sentIfRange = if (offset > 0L) {
+            ifRangeEtag?.trim()?.takeIf { isStrongEntityTag(it) }
+        } else {
+            null
+        }
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "GET", null).newBuilder()
         if (offset > 0L) {
             builder.header("Range", "bytes=$offset-")
-            if (!ifRangeEtag.isNullOrBlank()) builder.header("If-Range", ifRangeEtag)
+            if (sentIfRange != null) builder.header("If-Range", sentIfRange)
         }
-        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         val resp = client.newCall(builder.build()).execute()
         val code = resp.code
         if (code == 412) {
@@ -493,6 +546,16 @@ class WebDavClient(
             )
         }
         if (code == 200) {
+            // A conditional GET must prove the server honoured If-Match.
+            if (sentIfMatch != null) {
+                val responseEtag = resp.header("ETag")
+                if (responseEtag == null || !strongEtagEquals(sentIfMatch, responseEtag)) {
+                    resp.close()
+                    throw InvalidResponseException(
+                        "GET $remoteRelativePath: 200 response cannot be verified against the sent If-Match ETag",
+                    )
+                }
+            }
             val body = resp.body ?: run {
                 resp.close()
                 throw InvalidResponseException("GET $remoteRelativePath: empty response body")
@@ -514,18 +577,17 @@ class WebDavClient(
                     "for requested offset $offset",
             )
         }
-        // A 206 must correspond to the validator we sent. When the server
-        // omits ETag we cannot compare and accept; when present, require a
-        // strong (quoted, exact) match with every sent validator.
-        val responseEtag = resp.header("ETag")
-        if (responseEtag != null) {
-            val sentValidators = ArrayList<String>(2)
-            if (offset > 0L && !ifRangeEtag.isNullOrBlank()) sentValidators += ifRangeEtag.trim()
-            if (!ifMatchEtag.isNullOrBlank()) sentValidators += ifMatchEtag.trim()
-            if (sentValidators.any { !strongEtagEquals(it, responseEtag) }) {
+        // A 206 must carry a response ETag that strongly matches every
+        // validator we sent; missing or differing ETag cannot be trusted.
+        val sentValidators = ArrayList<String>(2)
+        if (sentIfRange != null) sentValidators += sentIfRange
+        if (sentIfMatch != null) sentValidators += sentIfMatch
+        if (sentValidators.isNotEmpty()) {
+            val responseEtag = resp.header("ETag")
+            if (responseEtag == null || sentValidators.any { !strongEtagEquals(it, responseEtag) }) {
                 resp.close()
                 throw InvalidResponseException(
-                    "GET $remoteRelativePath: server returned a 206 for a different ETag",
+                    "GET $remoteRelativePath: 206 response cannot be verified against the sent ETag",
                 )
             }
         }
@@ -537,9 +599,10 @@ class WebDavClient(
     }
 
     override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
+        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "PUT $remoteRelativePath")
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "PUT", body).newBuilder()
-        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         client.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 412) return false
             if (!resp.isSuccessful) throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
@@ -548,9 +611,10 @@ class WebDavClient(
     }
 
     override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean {
+        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "DELETE $remoteRelativePath")
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "DELETE", null).newBuilder()
-        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         client.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 412) return false
             if (!resp.isSuccessful && resp.code != 404) {
@@ -569,12 +633,13 @@ class WebDavClient(
      * -> false; 207 and all other statuses throw mapped errors.
      */
     override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
+        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "MOVE $fromRelative")
         val fromUrl = WebDavPaths.joinUrl(normalizedBase, fromRelative)
         val destination = WebDavPaths.joinUrl(normalizedBase, toRelative)
         val builder = request(fromUrl, "MOVE", null).newBuilder()
             .header("Destination", destination)
             .header("Overwrite", "F")
-        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         client.newCall(builder.build()).execute().use { resp ->
             return when (resp.code) {
                 201, 204 -> true
@@ -648,6 +713,28 @@ class WebDavClient(
             val a = sent.trim()
             val b = response.trim()
             return isStrongEntityTag(a) && isStrongEntityTag(b) && a == b
+        }
+
+        /**
+         * Validates an If-Match header value before sending it. Null/blank
+         * omits the header as before; wildcard `*`, whitespace/control
+         * characters and malformed tokens are rejected. Weak quoted tags
+         * (`W/"..."`) are allowed through (RFC servers reject them with 412).
+         */
+        private fun requireValidIfMatchHeader(ifMatchEtag: String?, what: String): String? {
+            if (ifMatchEtag == null || ifMatchEtag.isEmpty()) return null
+            if (ifMatchEtag == "*") throw IOException("$what: refusing wildcard If-Match (*)")
+            if (ifMatchEtag.any { it.isISOControl() }) {
+                throw IOException("$what: invalid If-Match header (control characters)")
+            }
+            if (ifMatchEtag.isBlank()) return null
+            if (ifMatchEtag.any { it.isWhitespace() }) {
+                throw IOException("$what: invalid If-Match header (whitespace characters)")
+            }
+            val strong = isStrongEntityTag(ifMatchEtag)
+            val weak = ifMatchEtag.startsWith("W/") && isStrongEntityTag(ifMatchEtag.substring(2))
+            if (!strong && !weak) throw IOException("$what: invalid If-Match entity-tag")
+            return ifMatchEtag
         }
 
         private fun parseDigestParams(input: String): Map<String, String> {
@@ -819,6 +906,11 @@ interface RemoteApi {
     fun openGet(remoteRelativePath: String): ResponseBody
     /** GET with optional If-Match precondition; 412 throws (never replaces stale local data). */
     fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody = openGet(remoteRelativePath)
+    /**
+     * PROPFIND Depth 0 metadata probe (size/lastModified/ETag). Default null
+     * so existing remote fakes/implementations keep compiling.
+     */
+    fun stat(remoteRelativePath: String): RemoteStat? = null
     /**
      * GET with Range/If-Range/If-Match support. Implementations without range
      * support fall back to a full GET so the engine restarts safely from 0.

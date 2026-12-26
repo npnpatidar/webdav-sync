@@ -5,6 +5,7 @@ import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.InvalidResponseException
 import com.webdavsync.sync.RangeGetResult
+import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.WebDavClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,6 +22,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.IOException
+import java.time.Instant
 import java.util.Base64
 
 /**
@@ -67,6 +69,10 @@ class WebDavClientTest {
     private fun fileEntry(href: String, size: Long) =
         "<d:response><d:href>$href</d:href><d:propstat><d:prop>" +
             "<d:resourcetype/><d:getcontentlength>$size</d:getcontentlength></d:prop>" +
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+
+    private fun statEntry(href: String, props: String) =
+        "<d:response><d:href>$href</d:href><d:propstat><d:prop>$props</d:prop>" +
             "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
 
     private fun multistatus(vararg entries: String) =
@@ -358,6 +364,27 @@ class WebDavClientTest {
         expectRequests(0)
         client.ensureCollection("")
         client.ensureCollection("///")
+    }
+
+    @Test
+    fun ensureCollectionPreservesSegmentWhitespaceAndEncodesPaths() {
+        expectRequests(6)
+        repeat(6) { server.enqueue(MockResponse().setResponseCode(201)) }
+        client.ensureCollection("sync/Docs ")
+        client.ensureCollection("sync/ Leading ")
+        client.ensureCollection("plain/child")
+
+        val requests = (1..6).map { server.takeRequest() }
+        assertEquals(
+            listOf(
+                "/dav/sync/", "/dav/sync/Docs%20/",
+                "/dav/sync/", "/dav/sync/%20Leading%20/",
+                "/dav/plain/", "/dav/plain/child/",
+            ),
+            requests.map { it.path },
+        )
+        assertTrue(requests.all { it.method == "MKCOL" })
+        assertTrue(requests.all { it.getHeader("Accept-Encoding") == "identity" })
     }
 
     @Test
@@ -739,6 +766,159 @@ class WebDavClientTest {
         assertTrue(e.message!!.contains("503"))
     }
 
+    // ---- PROPFIND stat ------------------------------------------------------
+
+    @Test
+    fun statParsesDepth0PropertiesAndEncodesPath() {
+        expectRequests(2)
+        server.enqueue(
+            multistatus(
+                statEntry(
+                    "/dav/sync/a%20b.txt",
+                    "<d:resourcetype/><d:getcontentlength>42</d:getcontentlength>" +
+                        "<d:getlastmodified>Sat, 26 Dec 2026 12:34:56 GMT</d:getlastmodified>" +
+                        "<d:getetag>\"e1\"</d:getetag>",
+                ),
+            ),
+        )
+        val stat = client.stat("sync/a b.txt")
+        assertNotNull(stat)
+        assertEquals(42L, stat!!.size)
+        assertEquals(Instant.parse("2026-12-26T12:34:56Z").toEpochMilli(), stat.lastModifiedEpochMs)
+        assertEquals("\"e1\"", stat.etag)
+        val first = server.takeRequest()
+        assertEquals("PROPFIND", first.method)
+        assertEquals("0", first.getHeader("Depth"))
+        assertEquals("/dav/sync/a%20b.txt", first.path)
+        assertEquals("identity", first.getHeader("Accept-Encoding"))
+        assertTrue(first.getHeader("Authorization")!!.startsWith("Basic "))
+        val body = first.body.readUtf8()
+        assertTrue(body.contains("getetag"))
+        assertTrue(body.contains("getcontentlength"))
+        assertTrue(body.contains("getlastmodified"))
+        assertTrue(body.contains("resourcetype"))
+
+        // Encrypted token / space path is percent-encoded without trimming.
+        server.enqueue(
+            multistatus(
+                statEntry(
+                    "/dav/sync/wds1-a%20b.enc",
+                    "<d:resourcetype/><d:getcontentlength>7</d:getcontentlength>" +
+                        "<d:getetag>\"tok\"</d:getetag>",
+                ),
+            ),
+        )
+        val tokenStat = client.stat("sync/wds1-a b.enc")
+        assertNotNull(tokenStat)
+        assertEquals(7L, tokenStat!!.size)
+        assertNull(tokenStat.lastModifiedEpochMs)
+        assertEquals("\"tok\"", tokenStat.etag)
+        assertEquals("/dav/sync/wds1-a%20b.enc", server.takeRequest().path)
+    }
+
+    @Test
+    fun statReturnsNullForMissingPropsBadResponsesCollectionsAndRedirects() {
+        expectRequests(7)
+        // Missing optional props -> null fields (but entry exists).
+        server.enqueue(multistatus(statEntry("/dav/sync/empty.txt", "<d:resourcetype/>")))
+        val missingProps = client.stat("sync/empty.txt")
+        assertNotNull(missingProps)
+        assertNull(missingProps!!.size)
+        assertNull(missingProps.lastModifiedEpochMs)
+        assertNull(missingProps.etag)
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertNull(client.stat("sync/missing.txt"))
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(405))
+        assertNull(client.stat("sync/a.txt"))
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(207)
+                .setHeader("Content-Type", "application/xml")
+                .setBody("<html>not xml</html>"),
+        )
+        assertNull(client.stat("sync/a.txt"))
+        server.takeRequest()
+
+        // Collection entry is rejected even if a size/etag were present.
+        server.enqueue(
+            multistatus(
+                statEntry(
+                    "/dav/sync/dir/",
+                    "<d:resourcetype><d:collection/></d:resourcetype>" +
+                        "<d:getcontentlength>9</d:getcontentlength><d:getetag>\"d\"</d:getetag>",
+                ),
+            ),
+        )
+        assertNull(client.stat("sync/dir"))
+        server.takeRequest()
+
+        // Multistatus without the requested self entry -> null.
+        server.enqueue(multistatus(fileEntry("/dav/sync/other.txt", 5)))
+        assertNull(client.stat("sync/a.txt"))
+        server.takeRequest()
+
+        // Redirects are not followed; non-207 -> null.
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere"))
+        assertNull(client.stat("sync/a.txt"))
+        val redirectReq = server.takeRequest()
+        assertEquals("PROPFIND", redirectReq.method)
+        assertEquals("/dav/sync/a.txt", redirectReq.path)
+    }
+
+    // ---- If-Match sanity ----------------------------------------------------
+
+    @Test
+    fun wildcardAndMalformedIfMatchAreRejectedWithoutSendingRequest() {
+        expectRequests(0)
+        val badValues = listOf(
+            "*",
+            "\"e1\" ",
+            " \"e1\"",
+            "\"e 1\"",
+            "\"e1\"\n",
+            "\"e1\"\r",
+            "\t\"e1\"",
+            "e1",
+            "W/*",
+            "\"bad\"tag\"",
+        )
+        for (bad in badValues) {
+            val put = assertThrowsIo {
+                client.putReplace("a.txt", "new".toRequestBody(null), bad)
+            }
+            assertTrue("putReplace($bad): ${put.message}", put.message!!.contains("If-Match"))
+            val del = assertThrowsIo { client.deleteRemoteConditional("a.txt", bad) }
+            assertTrue("delete($bad): ${del.message}", del.message!!.contains("If-Match"))
+            val move = assertThrowsIo { client.moveRemote("a.txt", "b.txt", bad) }
+            assertTrue("move($bad): ${move.message}", move.message!!.contains("If-Match"))
+            val get = assertThrowsIo { client.openGetRange("a.txt", 0, bad, null) }
+            assertTrue("get($bad): ${get.message}", get.message!!.contains("If-Match"))
+            val checked = assertThrowsIo { client.openGetChecked("a.txt", bad) }
+            assertTrue("checked($bad): ${checked.message}", checked.message!!.contains("If-Match"))
+        }
+        val wildcard = assertThrowsIo {
+            client.putReplace("a.txt", "new".toRequestBody(null), "*")
+        }
+        assertTrue(wildcard.message!!.contains("wildcard"))
+    }
+
+    @Test
+    fun weakIfMatchIsSentAsHeaderSoServerCanRejectAndBlankIsOmitted() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertFalse(client.putReplace("a.txt", "new".toRequestBody(null), "W/\"e1\""))
+        assertEquals("W/\"e1\"", server.takeRequest().getHeader("If-Match"))
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.putReplace("a.txt", "new".toRequestBody(null), null))
+        assertNull(server.takeRequest().getHeader("If-Match"))
+    }
+
     // ---- range-resume GET ---------------------------------------------------
 
     @Test
@@ -747,9 +927,10 @@ class WebDavClientTest {
         server.enqueue(
             MockResponse().setResponseCode(206)
                 .setHeader("Content-Range", "bytes 100-103/200")
+                .setHeader("ETag", "\"e1\"")
                 .setBody("abcd"),
         )
-        val result = client.openGetRange("a.bin", 100, "\"m1\"", "\"r1\"")
+        val result = client.openGetRange("a.bin", 100, "\"e1\"", "\"e1\"")
         val partial = result as RangeGetResult.Partial
         assertEquals(100L, partial.start)
         assertEquals(103L, partial.endInclusive)
@@ -759,8 +940,8 @@ class WebDavClientTest {
         assertEquals("GET", req.method)
         assertEquals("/dav/a.bin", req.path)
         assertEquals("bytes=100-", req.getHeader("Range"))
-        assertEquals("\"r1\"", req.getHeader("If-Range"))
-        assertEquals("\"m1\"", req.getHeader("If-Match"))
+        assertEquals("\"e1\"", req.getHeader("If-Range"))
+        assertEquals("\"e1\"", req.getHeader("If-Match"))
         assertEquals("identity", req.getHeader("Accept-Encoding"))
         assertTrue(req.getHeader("Authorization")!!.startsWith("Basic "))
     }
@@ -792,7 +973,11 @@ class WebDavClientTest {
         assertNull(first.getHeader("If-Match"))
         assertEquals("identity", first.getHeader("Accept-Encoding"))
 
-        server.enqueue(MockResponse().setResponseCode(200).setBody("fresh"))
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("ETag", "\"m1\"")
+                .setBody("fresh"),
+        )
         val checked = client.openGetRange("a.txt", 0, "\"m1\"", null) as RangeGetResult.Full
         assertEquals("fresh", checked.body.use { it.string() })
         val second = server.takeRequest()
@@ -811,6 +996,79 @@ class WebDavClientTest {
         val req = server.takeRequest()
         assertEquals("bytes=42-", req.getHeader("Range"))
         assertEquals("\"r1\"", req.getHeader("If-Range"))
+    }
+
+    @Test
+    fun rangeGet200WithIfMatchRequiresPresentMatchingResponseEtag() {
+        expectRequests(4)
+        // Missing ETag on a conditional 200 is untrusted.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("untrusted"))
+        var e = assertThrowsIo { client.openGetRange("a.txt", 0, "\"m1\"", null) }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("cannot be verified"))
+        assertEquals("\"m1\"", server.takeRequest().getHeader("If-Match"))
+
+        // Different ETag on a conditional 200 is rejected.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"m2\"").setBody("stale"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.txt", 0, "\"m1\"", null) }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("cannot be verified"))
+        server.takeRequest()
+
+        // Matching ETag is accepted.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"m1\"").setBody("fresh"),
+        )
+        val full = client.openGetRange("a.txt", 0, "\"m1\"", null) as RangeGetResult.Full
+        assertEquals("fresh", full.body.use { it.string() })
+        server.takeRequest()
+
+        // If-Range only (no If-Match) on 200 ignored-Range response has no ETag requirement.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("whole-new"))
+        val ignoredRange = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Full
+        assertEquals("whole-new", ignoredRange.body.use { it.string() })
+        server.takeRequest()
+    }
+
+    @Test
+    fun rangeGetOmitsWeakOrMalformedIfRangeAndAcceptsOnlyValidStrong() {
+        expectRequests(3)
+        // Weak If-Range is omitted; response 206 has no validator to match.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-6/10")
+                .setBody("ab"),
+        )
+        val weak = client.openGetRange("a.bin", 5, null, "W/\"e1\"") as RangeGetResult.Partial
+        assertEquals("ab", weak.body.use { it.string() })
+        val weakReq = server.takeRequest()
+        assertEquals("bytes=5-", weakReq.getHeader("Range"))
+        assertNull(weakReq.getHeader("If-Range"))
+
+        // Malformed If-Range is omitted too.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-6/10")
+                .setBody("cd"),
+        )
+        val malformed = client.openGetRange("a.bin", 5, null, "e1") as RangeGetResult.Partial
+        assertEquals("cd", malformed.body.use { it.string() })
+        val malformedReq = server.takeRequest()
+        assertEquals("bytes=5-", malformedReq.getHeader("Range"))
+        assertNull(malformedReq.getHeader("If-Range"))
+
+        // Valid strong If-Range is sent and requires matching response ETag.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-6/10")
+                .setHeader("ETag", "\"e1\"")
+                .setBody("ef"),
+        )
+        val valid = client.openGetRange("a.bin", 5, null, "\"e1\"") as RangeGetResult.Partial
+        assertEquals("ef", valid.body.use { it.string() })
+        assertEquals("\"e1\"", server.takeRequest().getHeader("If-Range"))
     }
 
     @Test
@@ -944,6 +1202,7 @@ class WebDavClientTest {
         server.enqueue(
             MockResponse().setResponseCode(206)
                 .setHeader("Content-Range", "bytes 4-6/7")
+                .setHeader("ETag", "\"e1\"")
                 .setBody("def"),
         )
         val partial = retryClient.openGetRange("a.bin", 4, null, "\"e1\"") as RangeGetResult.Partial
@@ -961,8 +1220,8 @@ class WebDavClientTest {
     }
 
     @Test
-    fun rangeGet206RejectsResponseEtagDifferentFromSentValidatorAndAcceptsMatchOrMissing() {
-        expectRequests(6)
+    fun rangeGet206RequiresMatchingResponseEtagWhenAValidatorWasSent() {
+        expectRequests(7)
         // If-Range validator mismatch.
         server.enqueue(
             MockResponse().setResponseCode(206)
@@ -972,7 +1231,7 @@ class WebDavClientTest {
         )
         var e = assertThrowsIo { client.openGetRange("a.bin", 10, null, "\"r1\"") }
         assertTrue(e is InvalidResponseException)
-        assertTrue(e.message!!.contains("different ETag"))
+        assertTrue(e.message!!.contains("cannot be verified"))
         assertEquals("\"r1\"", server.takeRequest().getHeader("If-Range"))
 
         // If-Match validator mismatch (offset 0 still checks the sent validator).
@@ -984,7 +1243,7 @@ class WebDavClientTest {
         )
         e = assertThrowsIo { client.openGetRange("a.bin", 0, "\"m1\"", null) }
         assertTrue(e is InvalidResponseException)
-        assertTrue(e.message!!.contains("different ETag"))
+        assertTrue(e.message!!.contains("cannot be verified"))
         assertEquals("\"m1\"", server.takeRequest().getHeader("If-Match"))
 
         // Weak response ETag never strong-matches a strong validator.
@@ -996,7 +1255,18 @@ class WebDavClientTest {
         )
         e = assertThrowsIo { client.openGetRange("a.bin", 10, null, "\"r1\"") }
         assertTrue(e is InvalidResponseException)
-        assertTrue(e.message!!.contains("different ETag"))
+        assertTrue(e.message!!.contains("cannot be verified"))
+        server.takeRequest()
+
+        // Missing ETag header is rejected when a validator was sent.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 10-12/20")
+                .setBody("xyz"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 10, null, "\"r1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("cannot be verified"))
         server.takeRequest()
 
         // Matching response ETag is accepted.
@@ -1010,14 +1280,15 @@ class WebDavClientTest {
         assertEquals("abc", matched.body.use { it.string() })
         server.takeRequest()
 
-        // Missing ETag header cannot be compared and is accepted.
+        // No validator sent: missing ETag is accepted.
         server.enqueue(
             MockResponse().setResponseCode(206)
                 .setHeader("Content-Range", "bytes 10-12/20")
                 .setBody("xyz"),
         )
-        val missing = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Partial
-        assertEquals("xyz", missing.body.use { it.string() })
+        val missingWithoutValidator = client.openGetRange("a.bin", 10, null, null)
+            as RangeGetResult.Partial
+        assertEquals("xyz", missingWithoutValidator.body.use { it.string() })
         server.takeRequest()
 
         // No validator sent: any ETag is accepted.
