@@ -107,6 +107,9 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
+- **ETag-safe propagation**: edit/delete propagation uses `If-Match` ETags;
+  a 412 means the server changed since listing and the operation stops
+  instead of overwriting.
 - By default sync is missing-files only. Opt-in **Propagate edits** applies
   one-sided edits when the other side is unchanged since the last sync
   (two-sided edits stay conflicts); opt-in **Propagate deletions & renames**

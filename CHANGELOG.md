@@ -4,6 +4,16 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- ETag baselines (`DAV:getetag`) and conditional WebDAV replace (`PUT If-Match`,
+  412 stops without overwriting) and conditional delete propagation
+  (`DELETE If-Match`).
+- Opt-in Keep-both conflict copies: on a two-sided conflict the phone version
+  is saved as a synced `<name>.conflict-phone-<UTC timestamp>.<ext>` copy and
+  the server version is restored at the original name. 225 tests.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

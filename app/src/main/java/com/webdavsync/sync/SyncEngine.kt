@@ -502,7 +502,68 @@ class SyncEngine(private val deps: EngineDeps) {
             }
         }
 
-        for (relativePath in plan.conflicts) {
+        val unresolvedConflicts = plan.conflicts.filter { relativePath ->
+            if (!rule.keepBothConflictCopies) return@filter true
+            try {
+                val local = localByPath[relativePath] ?: return@filter true
+                val dirPart = relativePath.substringBeforeLast('/', "")
+                val baseName = relativePath.substringAfterLast('/')
+                val dot = baseName.lastIndexOf('.')
+                val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+                val ext = if (dot > 0) baseName.substring(dot) else ""
+                val stamp = java.time.Instant.ofEpochMilli(now)
+                    .atZone(java.time.ZoneOffset.UTC)
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                var copyRel = WebDavPaths.joinRelativePath(dirPart, "$stem.conflict-phone-$stamp$ext")
+                if (localByPath.containsKey(copyRel)) copyRel = "$copyRel-" + randomHex(3)
+                val copyName = copyRel.substringAfterLast('/')
+                val parent = ensureLocalDir(root, dirPart, dirCache)
+                val copyNode = deps.fs.createFile(parent, MimeTypes.of(copyName), copyName)
+                    ?: throw IOException("Cannot create conflict copy $copyRel")
+                if (copyNode.name != null && copyNode.name != copyName) {
+                    runCatching { deps.fs.delete(copyNode) }
+                    throw IOException("Provider renamed conflict copy $copyRel")
+                }
+                val input = deps.fs.openInput(local.node) ?: throw IOException("Cannot read $relativePath")
+                val output = deps.fs.openOutput(copyNode, "wt") ?: throw IOException("Cannot write $copyRel")
+                input.use { inp -> output.use { out -> inp.copyTo(out) } }
+                val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified)
+                val outcome = uploadFile(client, rule, copyLocal, passphrase, fileNameKey, ensuredDirs)
+                newRecords += SyncedFileRecord(
+                    localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
+                    syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
+                    localSize = outcome.localSize, localModified = outcome.localModified,
+                    remoteSize = outcome.remoteSize, tombstone = false,
+                )
+                uploaded++
+                // Restore remote canonical at the original path (local edited copy moved aside).
+                if (!deps.fs.delete(local.node)) throw IOException("Could not move local conflict copy aside")
+                val result = downloadFile(
+                    client, rule, root, relativePath, passphrase,
+                    fileNameKey = fileNameKey,
+                    expectedRemoteSize = remoteByPath[relativePath],
+                    remoteRelativePath = listing.remotePaths[relativePath],
+                    dirCache = dirCache,
+                )
+                newRecords += SyncedFileRecord(
+                    localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
+                    localSize = result.localSize, localModified = result.localModified,
+                    remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
+                )
+                downloaded++
+                messages += "${rule.name}: conflict kept both — phone copy saved as $copyRel"
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors++
+                messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
+                true
+            }
+        }
+        for (relativePath in unresolvedConflicts) {
             messages += "${rule.name}: conflict (kept both sides) $relativePath"
         }
 
@@ -529,17 +590,17 @@ class SyncEngine(private val deps: EngineDeps) {
         val summary = RunSummary(
             uploaded = uploaded,
             downloaded = downloaded,
-            conflicts = plan.conflicts.size,
+            conflicts = unresolvedConflicts.size,
             deletedExpired = expiry.deleted,
             errors = errors,
             messages = messages,
         )
         val outcome = when {
             errors > 0 -> LogOutcome.ERROR
-            plan.conflicts.isNotEmpty() -> LogOutcome.CONFLICTS
+            unresolvedConflicts.isNotEmpty() -> LogOutcome.CONFLICTS
             else -> LogOutcome.SUCCESS
         }
-        val conflictDetails = plan.conflicts.map { path ->
+        val conflictDetails = unresolvedConflicts.map { path ->
             ConflictInfo(
                 relativePath = path,
                 localSize = localByPath[path]?.size ?: -1L,
@@ -548,7 +609,7 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         val message = buildString {
             append("Uploaded $uploaded, downloaded $downloaded, ")
-            append("conflicts ${plan.conflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
+            append("conflicts ${unresolvedConflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
             val shown = messages.take(LOG_MESSAGE_LIMIT)
             shown.forEach { append("\n• $it") }
             if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")

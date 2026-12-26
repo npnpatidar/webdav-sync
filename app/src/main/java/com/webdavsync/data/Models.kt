@@ -50,6 +50,8 @@ data class FolderRule(
     val propagateEdits: Boolean = false,
     /** Opt-in: propagate deletions/renames of unchanged files. */
     val propagateDeletions: Boolean = false,
+    /** Opt-in: on a two-sided conflict keep both versions as conflict copies. */
+    val keepBothConflictCopies: Boolean = false,
     /** Sync dot-prefixed files/folders instead of skipping them. */
     val includeHidden: Boolean = false,
     /** When true, use the per-folder schedule/connection/notification fields below. */

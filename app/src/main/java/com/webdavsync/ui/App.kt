@@ -1497,6 +1497,13 @@ private fun FolderCard(
                         contentColor = colors.onSecondaryContainer,
                     )
                 }
+                if (rule.keepBothConflictCopies) {
+                    StatusChip(
+                        text = "Conflict copies",
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 if (!rule.enabled) {
                     StatusChip(
                         text = "Disabled",
@@ -2718,6 +2725,7 @@ private fun FolderForm(
     var includeHidden by rememberSaveable { mutableStateOf(existing?.includeHidden ?: false) }
     var propagateEdits by rememberSaveable { mutableStateOf(existing?.propagateEdits ?: false) }
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
+    var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
     var encryptFilenames by rememberSaveable { mutableStateOf(existing?.encryptFilenames ?: false) }
@@ -2909,6 +2917,7 @@ private fun FolderForm(
         val hiddenV = includeHidden
         val propagateEditsV = propagateEdits
         val propagateDeletionsV = propagateDeletions
+        val keepBothV = keepBothConflictCopies
         val daysV = deleteDays
         val encV = encryption
         val encryptNamesV = encryptFilenames && encV
@@ -2967,6 +2976,7 @@ private fun FolderForm(
             includeHidden = hiddenV,
             propagateEdits = propagateEditsV,
             propagateDeletions = propagateDeletionsV,
+            keepBothConflictCopies = keepBothV,
             deleteAfterDays = daysV,
             encryptionEnabled = encV,
             encryptFilenames = encryptNamesV,
@@ -3091,6 +3101,7 @@ private fun FolderForm(
         if (includeHidden) append(" · hidden files included")
         if (propagateEdits) append(" · edit propagation on")
         if (propagateDeletions) append(" · deletion propagation on")
+        if (keepBothConflictCopies) append(" · conflict copies on")
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
         if (encryption) {
@@ -3396,6 +3407,13 @@ private fun FolderForm(
                 checked = propagateDeletions,
                 enabled = !busy && !saving,
                 onCheckedChange = { propagateDeletions = it },
+            )
+            SwitchRow(
+                title = "Keep both sides on conflicts (opt-in)",
+                subtitle = "Save the phone version as a synced conflict copy and restore the server version at the original name",
+                checked = keepBothConflictCopies,
+                enabled = !busy && !saving,
+                onCheckedChange = { keepBothConflictCopies = it },
             )
             SwitchRow(
                 title = "Rule enabled",

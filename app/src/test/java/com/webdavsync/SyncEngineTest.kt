@@ -1176,4 +1176,25 @@ class SyncEngineTest {
         assertEquals(0, sync(f.engine).errors)
         assertEquals("sync/gone.txt" to "\"etag-del\"", f.remote.deleteConditionalCalls.single())
     }
+
+    @Test
+    fun keepBothConflictCopiesMovesPhoneEditAsideAndRestoresServerCopy() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true)
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server version".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.conflicts)
+        // Original name now holds the server copy locally and remotely.
+        assertArrayEquals("server version".toByteArray(), f.fs.allNodes.first { it.name == "c.txt" && it.exists() && !it.isDirectory }.content)
+        assertArrayEquals("server version".toByteArray(), f.remote.files["sync/c.txt"])
+        // Phone version is preserved as a synced conflict copy.
+        val conflictRemote = f.remote.files.keys.single { it.startsWith("sync/c.conflict-phone-") && it.endsWith(".txt") }
+        assertArrayEquals("phone".toByteArray(), f.remote.files[conflictRemote])
+        assertTrue(f.fs.allNodes.any { it.name?.startsWith("c.conflict-phone-") == true && it.exists() })
+    }
 }
