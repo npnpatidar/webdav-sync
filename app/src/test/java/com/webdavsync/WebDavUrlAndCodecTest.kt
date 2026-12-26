@@ -152,7 +152,8 @@ class WebDavUrlAndCodecTest {
             FolderRule(
                 id = "r1", profileId = "p1", name = "Hidden", localTreeUri = "content://tree/x",
                 localLabel = "X", remotePath = "sync", encryptionEnabled = true,
-                encryptFilenames = true, includeHidden = true, encryptedPassphrase = "enc",
+                encryptFilenames = true, padEncryptedSizes = true, encryptFolderNames = true,
+                includeHidden = true, encryptedPassphrase = "enc",
                 perFolderConditions = true, scheduleHours = 6, networkMode = NetworkMode.ANY_NETWORK,
                 allowedWifiNames = listOf("HomeNet"), syncOnRoaming = true, chargingOnly = true,
                 minBatteryPercent = 30, notifySuccess = false, notifyChanges = true, notifyErrors = false,
@@ -163,12 +164,18 @@ class WebDavUrlAndCodecTest {
         assertTrue(decodedRules.ok)
         assertEquals(rules, decodedRules.value)
         assertEquals(7, decodedRules.value.single().trashRetentionDays)
-        // Old rule JSON without trashRetentionDays keeps the safe default of 30.
+        assertTrue(decodedRules.value.single().padEncryptedSizes)
+        assertTrue(decodedRules.value.single().encryptFolderNames)
+        // Old rule JSON without trashRetentionDays (or the later padding/folder-name
+        // flags) keeps safe defaults: 30 days trash, no padding, visible folders.
         val legacyRules = StateCodec.decodeRules(
             """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
         )
         assertTrue(legacyRules.ok)
         assertEquals(30, legacyRules.value.single().trashRetentionDays)
+        assertFalse(legacyRules.value.single().padEncryptedSizes)
+        assertFalse(legacyRules.value.single().encryptFolderNames)
+        assertFalse(legacyRules.value.single().encryptFilenames)
         // 0 (keep trash forever) round-trips explicitly.
         val forever = rules.single().copy(trashRetentionDays = 0)
         assertEquals(forever, StateCodec.decodeRules(StateCodec.encodeRules(listOf(forever))).value.single())

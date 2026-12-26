@@ -1,10 +1,12 @@
 package com.webdavsync
 
+import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.LocalEntry
 import com.webdavsync.sync.Planner
 import com.webdavsync.sync.RemoteEntry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class PlannerTest {
@@ -153,6 +155,75 @@ class PlannerTest {
         )
         assertEquals(emptyList<String>(), plan.conflicts)
         assertEquals(2, v3.size)
+    }
+
+    @Test
+    fun expectedEncryptedSizesBoundariesAndPaddingVariants() {
+        assertNull(Planner.expectedEncryptedSizes(-1L, padded = false))
+        assertNull(Planner.expectedEncryptedSizes(-1L, padded = true))
+
+        val sizes = listOf(0L, 1L, 4095L, 4096L, 4097L, 1_000_000_000L)
+        for (size in sizes) {
+            val unpadded = requireNotNull(Planner.expectedEncryptedSizes(size, padded = false))
+            assertEquals(
+                "size=$size unpadded accepts WDS3 and legacy WDS2 only",
+                listOf(FileCrypto.encryptedSize(size), FileCrypto.encryptedSizes(size, padded = false)[1]),
+                unpadded,
+            )
+
+            val padded = requireNotNull(Planner.expectedEncryptedSizes(size, padded = true))
+            assertEquals("size=$size padded has three distinct sizes", 3, padded.size)
+            assertEquals("size=$size WDS4+WDS3+WDS2 are distinct", 3, padded.distinct().size)
+            assertEquals("size=$size starts with WDS4", FileCrypto.encryptedSizePadded(size), padded[0])
+            assertEquals("size=$size keeps legacy sizes", unpadded, padded.drop(1))
+        }
+
+        // Deterministic 4 KiB buckets: 1 and 4096 share a padded size, 4097 moves to the next bucket.
+        assertEquals(
+            FileCrypto.encryptedSizePadded(1),
+            Planner.expectedEncryptedSizes(1, padded = true)!![0],
+        )
+        assertEquals(
+            Planner.expectedEncryptedSizes(1, padded = true)!![0],
+            Planner.expectedEncryptedSizes(4096, padded = true)!![0],
+        )
+        assertEquals(
+            FileCrypto.encryptedSizePadded(4097),
+            Planner.expectedEncryptedSizes(4097, padded = true)!![0],
+        )
+        assertEquals(
+            FileCrypto.encryptedSizePadded(4097) - FileCrypto.PADDING_BUCKET,
+            Planner.expectedEncryptedSizes(4096, padded = true)!![0],
+        )
+    }
+
+    @Test
+    fun expectedEncryptedSizesOverMaxPlainSizeFallsBackToUnpadded() {
+        val over = FileCrypto.MAX_PLAIN_SIZE + 1
+        val unpadded = FileCrypto.encryptedSizes(over, padded = false)
+        assertEquals(2, unpadded.size)
+        assertEquals(unpadded, Planner.expectedEncryptedSizes(over, padded = false))
+        assertEquals(unpadded, Planner.expectedEncryptedSizes(over, padded = true))
+    }
+
+    @Test
+    fun paddedExpectedSizesAcceptWds4AndLegacyWds3Remotes() {
+        val expected = mapOf("a.jpg" to Planner.expectedEncryptedSizes(1000L, padded = true)!!)
+        val wds4 = expected.getValue("a.jpg").first()
+        val wds3 = expected.getValue("a.jpg")[1]
+        for (remoteSize in listOf(wds4, wds3)) {
+            val plan = Planner.plan(
+                SyncMode.TWO_WAY,
+                locals = local("a.jpg" to 1000L),
+                remotes = remote("a.jpg" to remoteSize),
+                includeExtensions = emptyList(), excludeExtensions = emptyList(),
+                encrypted = true,
+                expectedRemoteSizes = expected,
+            )
+            assertEquals("remote=$remoteSize", emptyList<String>(), plan.conflicts)
+            assertEquals(emptyList<String>(), plan.uploads)
+            assertEquals(emptyList<String>(), plan.downloads)
+        }
     }
 
     @Test

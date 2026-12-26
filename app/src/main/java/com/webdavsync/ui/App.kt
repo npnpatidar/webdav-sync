@@ -1441,11 +1441,32 @@ private fun FolderCard(
                 )
                 if (rule.encryptionEnabled) {
                     StatusChip(
-                        text = if (rule.encryptFilenames) "Encrypted names" else "Encrypted",
+                        text = "Encrypted",
                         containerColor = colors.primaryContainer,
                         contentColor = colors.onPrimaryContainer,
                         icon = Icons.Filled.Lock,
                     )
+                    if (rule.encryptFilenames) {
+                        StatusChip(
+                            text = "Hidden file names",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (rule.encryptFolderNames) {
+                        StatusChip(
+                            text = "Hidden folder names",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (rule.padEncryptedSizes) {
+                        StatusChip(
+                            text = "Padded sizes",
+                            containerColor = colors.surfaceContainerHighest,
+                            contentColor = colors.onSurfaceVariant,
+                        )
+                    }
                 }
                 if (rule.perFolderConditions) {
                     StatusChip(
@@ -2667,7 +2688,12 @@ private fun InspectorRules(rule: FolderRule, profileName: String) {
         "Subfolders" to if (rule.recursive) "Included" else "Not included",
         "Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never",
         "Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever",
-        "Encryption" to if (rule.encryptionEnabled) "On (.enc files, AES-256-GCM)" else "Off",
+        "Encryption" to if (rule.encryptionEnabled) buildString {
+            append("On (.enc files, AES-256-GCM)")
+            if (rule.encryptFilenames) append(" · hidden file names")
+            if (rule.encryptFolderNames) append(" · hidden folder names")
+            if (rule.padEncryptedSizes) append(" · padded sizes")
+        } else "Off",
         "Rule state" to if (rule.enabled) "Enabled" else "Disabled",
     )
     Card(
@@ -2736,6 +2762,8 @@ private fun FolderForm(
     var trashDaysText by rememberSaveable { mutableStateOf((existing?.trashRetentionDays ?: 30).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
     var encryptFilenames by rememberSaveable { mutableStateOf(existing?.encryptFilenames ?: false) }
+    var padEncryptedSizes by rememberSaveable { mutableStateOf(existing?.padEncryptedSizes ?: false) }
+    var encryptFolderNames by rememberSaveable { mutableStateOf(existing?.encryptFolderNames ?: false) }
     var perFolderConditions by rememberSaveable { mutableStateOf(existing?.perFolderConditions ?: false) }
     var ruleScheduleHours by rememberSaveable { mutableStateOf(existing?.scheduleHours ?: 0) }
     var ruleNetworkMode by rememberSaveable {
@@ -2934,6 +2962,8 @@ private fun FolderForm(
         val trashDaysV = trashDays
         val encV = encryption
         val encryptNamesV = encryptFilenames && encV
+        val padSizesV = padEncryptedSizes && encV
+        val encryptFoldersV = encryptFolderNames && encV
         val perFolderV = perFolderConditions
         val scheduleV = ruleScheduleHours
         val networkV = ruleNetworkMode
@@ -2998,6 +3028,8 @@ private fun FolderForm(
             trashRetentionDays = trashDaysV,
             encryptionEnabled = encV,
             encryptFilenames = encryptNamesV,
+            padEncryptedSizes = padSizesV,
+            encryptFolderNames = encryptFoldersV,
             perFolderConditions = perFolderV,
             scheduleHours = scheduleV,
             networkMode = networkV,
@@ -3129,6 +3161,8 @@ private fun FolderForm(
         if (encryption) {
             append(" · encrypted")
             if (encryptFilenames) append(" with hidden names")
+            if (encryptFolderNames) append(" · hidden folder names")
+            if (padEncryptedSizes) append(" · padded sizes")
         }
         if (perFolderConditions) {
             append(" · folder schedule: ")
@@ -3543,6 +3577,8 @@ private fun FolderForm(
                             passphrase = ""
                             passphraseConfirm = ""
                             encryptFilenames = false
+                            padEncryptedSizes = false
+                            encryptFolderNames = false
                         }
                     }
                 },
@@ -3580,10 +3616,24 @@ private fun FolderForm(
                     enabled = !busy && !saving,
                     onCheckedChange = { encryptFilenames = it },
                 )
+                SwitchRow(
+                    title = "Pad encrypted sizes",
+                    subtitle = "Round encrypted size up to 4 KiB so the exact file size is hidden (slightly larger uploads)",
+                    checked = padEncryptedSizes,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { padEncryptedSizes = it },
+                )
+                SwitchRow(
+                    title = "Hide folder names on server",
+                    subtitle = "Upload subfolder names as encrypted tokens; the rule's remote root stays visible",
+                    checked = encryptFolderNames,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { encryptFolderNames = it },
+                )
                 WarningCard(
-                    if (encryptFilenames) {
+                    (if (encryptFilenames) {
                         "Files are uploaded with encrypted names and encrypted contents (<token>.enc); " +
-                            "folder names stay visible. Legacy <name>.enc files remain readable. " +
+                            "folder names stay visible unless folder-name hiding is on. Legacy <name>.enc files remain readable. " +
                             "If the passphrase is lost the files can never be decrypted. Enable this on a rule " +
                             "with an empty or new remote directory; existing plaintext files there show up as " +
                             "conflicts, and remote files without .enc are ignored while encryption is on."
@@ -3594,7 +3644,13 @@ private fun FolderForm(
                             "Enable this on a rule with an empty or new remote directory: " +
                             "existing plaintext files there show up as conflicts, and remote files " +
                             "without .enc are ignored while encryption is on."
-                    },
+                    }) +
+                        " All devices syncing this rule need an updated app and the same passphrase. " +
+                        "Legacy WDS3/WDS2 files and plaintext folders stay readable. Turning off size padding " +
+                        "later makes existing padded files show up as conflicts; turning off folder-name hiding " +
+                        "exposes existing token folders under their encrypted names. Folder or file tokens longer " +
+                        "than 240 characters fail with an error and never fall back to plaintext. The rule's " +
+                        "remote root folder stays plaintext.",
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -3737,8 +3793,8 @@ private fun FolderForm(
             if (existing != null) {
                 Spacer(Modifier.height(8.dp))
                 WarningCard(
-                    "Changing the folder, remote directory, filters, hidden-file option or encryption " +
-                        "resets this rule's sync records and delete-after timers.",
+                    "Changing the folder, remote directory, filters, hidden-file option, encryption, " +
+                        "size padding or folder-name hiding resets this rule's sync records and delete-after timers.",
                     isError = false,
                 )
             }
@@ -3809,6 +3865,9 @@ private fun FolderForm(
                     encryption = false
                     passphrase = ""
                     passphraseConfirm = ""
+                    encryptFilenames = false
+                    padEncryptedSizes = false
+                    encryptFolderNames = false
                     // Stays cleared even if encryption is toggled back on
                     // before saving, so a new passphrase is required.
                     passphraseCleared = true

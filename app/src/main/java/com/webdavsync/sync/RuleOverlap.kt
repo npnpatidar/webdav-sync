@@ -156,5 +156,7 @@ object RuleIdentity {
             a.includeHidden == b.includeHidden &&
             a.encryptionEnabled == b.encryptionEnabled &&
             a.encryptFilenames == b.encryptFilenames &&
+            a.padEncryptedSizes == b.padEncryptedSizes &&
+            a.encryptFolderNames == b.encryptFolderNames &&
             a.encryptedPassphrase == b.encryptedPassphrase
 }

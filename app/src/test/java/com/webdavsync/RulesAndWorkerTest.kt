@@ -83,6 +83,35 @@ class RulesAndWorkerTest {
         assertTrue(RuleIdentity.sameIdentity(base.copy(remotePath = " sync "), base.copy(remotePath = "sync")))
     }
 
+    @Test
+    fun ruleIdentityIncludesSizePaddingAndFolderNameEncryptionFlags() {
+        val encrypted = rule(encryption = true)
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                encrypted.copy(padEncryptedSizes = false),
+                encrypted.copy(padEncryptedSizes = true),
+            ),
+        )
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                encrypted.copy(encryptFolderNames = false),
+                encrypted.copy(encryptFolderNames = true),
+            ),
+        )
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                encrypted.copy(padEncryptedSizes = true, encryptFolderNames = true),
+                encrypted.copy(padEncryptedSizes = true, encryptFolderNames = true),
+            ),
+        )
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                encrypted.copy(padEncryptedSizes = false, encryptFolderNames = false),
+                encrypted.copy(padEncryptedSizes = false, encryptFolderNames = false),
+            ),
+        )
+    }
+
     // ---- overlap with duplicate profiles --------------------------------------
 
     @Test

@@ -48,6 +48,18 @@ data class FolderRule(
     val encryptionEnabled: Boolean = false,
     /** Encrypt base file names on the server (content encryption must be on too). */
     val encryptFilenames: Boolean = false,
+    /**
+     * Encrypt uploads in the length-padded WDS4 format when the local file size
+     * is known (content encryption must be on too). Padded files of unknown
+     * local size fall back to the unpadded WDS3 format.
+     */
+    val padEncryptedSizes: Boolean = false,
+    /**
+     * Encode remote subfolder names below the plaintext [remotePath] root as
+     * `wdsd1-` tokens (content encryption must be on too). The rule's remote
+     * root folder itself stays visible.
+     */
+    val encryptFolderNames: Boolean = false,
     /** Opt-in: propagate one-sided edits when the other side is unchanged since last sync. */
     val propagateEdits: Boolean = false,
     /** Opt-in: propagate deletions/renames of unchanged files. */

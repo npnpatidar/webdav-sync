@@ -1,5 +1,6 @@
 package com.webdavsync.sync
 
+import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 
@@ -33,13 +34,31 @@ data class SyncPlan(
  * lose someone's edit. Unknown sizes (negative) never create a conflict.
  *
  * Encrypted rules compare the remote size against the set of acceptable
- * on-wire sizes ([FileCrypto.encryptedSizes] — current WDS3 and legacy
- * WDS2) when the local size is known; otherwise presence alone counts as
- * in sync. For tombstones (local copy expired-deleted) the download is
- * suppressed only while the remote size is unknown-or-equal to the size
- * recorded at deletion; a changed remote size re-downloads.
+ * on-wire sizes (built with [expectedEncryptedSizes] — current WDS3, legacy
+ * WDS2, plus WDS4 when size padding is enabled by the engine) when the local
+ * size is known; otherwise presence alone counts as in sync. For tombstones
+ * (local copy expired-deleted) the download is suppressed only while the
+ * remote size is unknown-or-equal to the size recorded at deletion; a changed
+ * remote size re-downloads.
  */
 object Planner {
+
+    /**
+     * Acceptable on-wire sizes for an encrypted file of [plainSize] bytes, or
+     * null when the size is unknown (negative) — unknown sizes never conflict.
+     * With [padded] true and a size within [FileCrypto.MAX_PLAIN_SIZE] the list
+     * is `[WDS4, WDS3, WDS2]` so legacy files uploaded without padding stay
+     * accepted; otherwise (padding off or size over the WDS4 limit) it is
+     * `[WDS3, WDS2]`. Engine uploads should use WDS4 only when [padded] is
+     * true and the local size is known and within [FileCrypto.MAX_PLAIN_SIZE],
+     * falling back to WDS3 otherwise.
+     */
+    fun expectedEncryptedSizes(plainSize: Long, padded: Boolean): List<Long>? = when {
+        plainSize < 0 -> null
+        padded && plainSize <= FileCrypto.MAX_PLAIN_SIZE ->
+            FileCrypto.encryptedSizes(plainSize, padded = true)
+        else -> FileCrypto.encryptedSizes(plainSize, padded = false)
+    }
 
     fun plan(
         mode: SyncMode,
@@ -51,9 +70,10 @@ object Planner {
         /** relativePath -> remote size when the local copy was expired-deleted. */
         tombstones: Map<String, Long> = emptyMap(),
         /**
-         * Encrypted rules: acceptable on-wire sizes per local path (WDS3 and
-         * legacy WDS2). A remote file whose known size is not acceptable is
-         * a conflict (edited since upload).
+         * Encrypted rules: acceptable on-wire sizes per local path (build with
+         * [expectedEncryptedSizes]; includes WDS3 and legacy WDS2, plus WDS4
+         * when padding is enabled). A remote file whose known size is not
+         * acceptable is a conflict (edited since upload).
          */
         expectedRemoteSizes: Map<String, List<Long>> = emptyMap(),
         /** Last synced records (non-tombstone) by logical relative path. */
