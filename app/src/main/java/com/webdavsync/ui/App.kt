@@ -1523,7 +1523,7 @@ private fun FolderCard(
                         contentColor = colors.onSecondaryContainer,
                     )
                 }
-                if (rule.keepBothConflictCopies) {
+                if (rule.keepBothConflictCopies && rule.mode == SyncMode.TWO_WAY) {
                     StatusChip(
                         text = "Conflict copies",
                         containerColor = colors.secondaryContainer,
@@ -2957,7 +2957,7 @@ private fun FolderForm(
         val hiddenV = includeHidden
         val propagateEditsV = propagateEdits
         val propagateDeletionsV = propagateDeletions
-        val keepBothV = keepBothConflictCopies
+        val keepBothV = keepBothConflictCopies && modeV == SyncMode.TWO_WAY
         val daysV = deleteDays
         val trashDaysV = trashDays
         val encV = encryption
@@ -3151,7 +3151,7 @@ private fun FolderForm(
         if (includeHidden) append(" · hidden files included")
         if (propagateEdits) append(" · edit propagation on")
         if (propagateDeletions) append(" · deletion propagation on")
-        if (keepBothConflictCopies) append(" · conflict copies on")
+        if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
         append(" · ")
@@ -3372,7 +3372,10 @@ private fun FolderForm(
                         subtitle = subtitle,
                         selected = mode == value,
                         enabled = !busy && !saving,
-                        onClick = { mode = value },
+                        onClick = {
+                            mode = value
+                            if (value != SyncMode.TWO_WAY) keepBothConflictCopies = false
+                        },
                     )
                 }
             }
@@ -3464,13 +3467,15 @@ private fun FolderForm(
                 enabled = !busy && !saving,
                 onCheckedChange = { propagateDeletions = it },
             )
-            SwitchRow(
-                title = "Keep both sides on conflicts (opt-in)",
-                subtitle = "Save the phone version as a synced conflict copy and restore the server version at the original name",
-                checked = keepBothConflictCopies,
-                enabled = !busy && !saving,
-                onCheckedChange = { keepBothConflictCopies = it },
-            )
+            if (mode == SyncMode.TWO_WAY) {
+                SwitchRow(
+                    title = "Keep both sides on conflicts (opt-in)",
+                    subtitle = "Save the phone version as a synced conflict copy and restore the server version at the original name; two-way rules only",
+                    checked = keepBothConflictCopies,
+                    enabled = !busy && !saving,
+                    onCheckedChange = { keepBothConflictCopies = it },
+                )
+            }
             SwitchRow(
                 title = "Rule enabled",
                 checked = enabled,
@@ -3555,10 +3560,14 @@ private fun FolderForm(
                 },
             ) { trashDaysText = it }
             WarningCard(
-                "Files removed by conflict resolution, deletion propagation or replacement are " +
-                    "moved into a hidden trash first (.wds-trash on the server, .wds-trash-* beside " +
-                    "the local file) instead of being deleted outright. Trash entries older than " +
-                    "this are cleaned up during a sync; 0 keeps trashed files forever.",
+                "Files removed by conflict resolution, deletion/rename propagation, or an edit propagated to " +
+                    "the server without a usable ETag are moved into a hidden trash first (.wds-trash on " +
+                    "the server, .wds-trash-* beside the local file) instead of being deleted outright; if a " +
+                    "trash move fails nothing is deleted and an error is shown. A remote edit propagated to " +
+                    "the phone moves the old local file to trash first. When the server provides a usable " +
+                    "ETag, an edit propagated to the server replaces the remote file in place with a " +
+                    "conditional PUT (If-Match) and does not use trash. Trash entries older than this are " +
+                    "cleaned up during a sync; 0 keeps trashed files forever.",
                 isError = false,
             )
 
@@ -3611,14 +3620,14 @@ private fun FolderForm(
                 }
                 SwitchRow(
                     title = "Hide file names on server",
-                    subtitle = "Upload names as encrypted tokens; folder names stay visible",
+                    subtitle = "Upload file names as encrypted tokens; subfolders stay visible unless folder-name hiding is on",
                     checked = encryptFilenames,
                     enabled = !busy && !saving,
                     onCheckedChange = { encryptFilenames = it },
                 )
                 SwitchRow(
                     title = "Pad encrypted sizes",
-                    subtitle = "Round encrypted size up to 4 KiB so the exact file size is hidden (slightly larger uploads)",
+                    subtitle = "Use WDS4 4 KiB padding to hide the exact file size when possible; unknown or very large files upload unpadded (WDS3)",
                     checked = padEncryptedSizes,
                     enabled = !busy && !saving,
                     onCheckedChange = { padEncryptedSizes = it },
@@ -3632,25 +3641,29 @@ private fun FolderForm(
                 )
                 WarningCard(
                     (if (encryptFilenames) {
-                        "Files are uploaded with encrypted names and encrypted contents (<token>.enc); " +
-                            "folder names stay visible unless folder-name hiding is on. Legacy <name>.enc files remain readable. " +
-                            "If the passphrase is lost the files can never be decrypted. Enable this on a rule " +
-                            "with an empty or new remote directory; existing plaintext files there show up as " +
-                            "conflicts, and remote files without .enc are ignored while encryption is on."
+                        "Files are uploaded with encrypted names and encrypted contents (wds1-*.enc); " +
+                            "file names are hidden. Legacy <name>.enc files remain readable. " +
+                            "If the passphrase is lost the files can never be decrypted. " +
+                            "Other WebDAV apps cannot read encrypted files. "
                     } else {
                         "Files are uploaded as <name>.enc; file names stay visible. " +
                             "If the passphrase is lost the files can never be decrypted. " +
-                            "Other WebDAV apps cannot read encrypted folders. " +
-                            "Enable this on a rule with an empty or new remote directory: " +
-                            "existing plaintext files there show up as conflicts, and remote files " +
-                            "without .enc are ignored while encryption is on."
+                            "Other WebDAV apps cannot read encrypted files. "
                     }) +
-                        " All devices syncing this rule need an updated app and the same passphrase. " +
-                        "Legacy WDS3/WDS2 files and plaintext folders stay readable. Turning off size padding " +
-                        "later makes existing padded files show up as conflicts; turning off folder-name hiding " +
-                        "exposes existing token folders under their encrypted names. Folder or file tokens longer " +
-                        "than 240 characters fail with an error and never fall back to plaintext. The rule's " +
-                        "remote root folder stays plaintext.",
+                        "With encryption on, remote files without .enc are ignored and reported in the log, " +
+                        "not shown as size conflicts; legacy plaintext folders remain readable and are reused " +
+                        "for uploads. Enable this on a rule with an empty or new remote directory. " +
+                        "All devices syncing this rule need an updated app and the same passphrase. " +
+                        "Legacy WDS3/WDS2 files remain readable. " +
+                        "Size padding hides the exact file size only when it succeeds: files whose local size " +
+                        "is unknown or larger than the padding limit are uploaded unpadded (WDS3) and reveal " +
+                        "their approximate size. Turning off size padding makes existing padded files show up " +
+                        "as conflicts. Folder-name hiding encodes subfolders below the rule root; the remote " +
+                        "root folder stays plaintext and legacy plaintext folders remain readable and reused. " +
+                        "Turning off folder-name hiding exposes existing token folders under their encrypted " +
+                        "names. Turning off file-name hiding exposes existing wds1-* token files as literal " +
+                        "names and resets sync records. Folder or file tokens longer than 240 characters fail " +
+                        "with an error and never fall back to plaintext.",
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -5036,6 +5049,7 @@ private fun LogsScreen(
     reviewLog?.let { log ->
         ConflictReviewDialog(
             log = log,
+            encrypted = log.ruleId?.let { id -> state.rules.firstOrNull { it.id == id }?.encryptionEnabled } == true,
             resolving = resolveBusy,
             error = resolveError,
             onClose = {
@@ -5455,6 +5469,7 @@ private fun formatTime(epochMs: Long): String =
 @Composable
 private fun ConflictReviewDialog(
     log: com.webdavsync.data.SyncLogEntry,
+    encrypted: Boolean,
     resolving: Boolean,
     error: String?,
     onClose: () -> Unit,
@@ -5489,6 +5504,14 @@ private fun ConflictReviewDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (encrypted) {
+                    Text(
+                        "This rule encrypts files, so the server sizes shown below are encrypted on-wire " +
+                            "sizes, not plaintext sizes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 log.conflicts.forEach { conflict ->
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -5504,8 +5527,14 @@ private fun ConflictReviewDialog(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "Local Folder copy: ${SyncPresentation.formatBytes(conflict.localSize)} · " +
-                                    "Remote Folder copy: ${SyncPresentation.formatBytes(conflict.remoteSize)}",
+                                if (encrypted) {
+                                    "Local Folder copy: ${SyncPresentation.formatBytes(conflict.localSize)} · " +
+                                        "Server copy size (encrypted on-wire): " +
+                                        SyncPresentation.formatBytes(conflict.remoteSize)
+                                } else {
+                                    "Local Folder copy: ${SyncPresentation.formatBytes(conflict.localSize)} · " +
+                                        "Remote Folder copy: ${SyncPresentation.formatBytes(conflict.remoteSize)}"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
