@@ -589,7 +589,7 @@ on-device follow-ups, not JVM-unit-tested (see TESTING.md).
   retries are not implemented (plain PUT streams the whole object; a
   failed large upload restarts from zero).
 - Dependency verification metadata (`gradle/verification-metadata.xml`) is
-  still absent; wrapper checksum + SHA-pinned CI actions are present.
+  now committed and verified in local builds.
 - SAF providers that cannot rename: copy fallback writes the verified temp
   content to the final name directly (a crash between copy and cleanup can
   leave a duplicate temp file; target race is still checked before promote).

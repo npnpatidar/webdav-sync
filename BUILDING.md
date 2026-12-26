@@ -63,9 +63,9 @@ subject must contain `CN=WebDAV Sync` (the release workflow checks this and
 fails if the APK is signed with `CN=Android Debug`); update both the
 certificate and the workflow guard if the key is rotated.
 
-**Known follow-up:** dependency verification metadata
-(`gradle/verification-metadata.xml`) is not generated yet; the wrapper
-checksum and SHA-pinned actions are in place.
+Dependency verification metadata (`gradle/verification-metadata.xml`) is
+committed; Gradle verifies SHA-256 checksums of downloaded artifacts. The
+wrapper checksum and SHA-pinned CI actions are also in place.
 
 ## CI and releases
 
