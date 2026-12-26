@@ -636,7 +636,7 @@ class SyncEngineTest {
         val downloaded = b.fs.allNodes.single { it.name == "secret.txt" }
         assertArrayEquals(plain, downloaded.content)
         assertEquals(cipher.size.toLong(), b.store.state.syncedFiles.single().remoteSize)
-        assertTrue(b.fs.allNodes.none { (it.name ?: "").startsWith(".wds-part-") })
+        assertTrue(b.fs.allNodes.none { it.existsFlag && (it.name ?: "").startsWith(".wds-part-") })
         assertTrue(rootB.exists())
     }
 

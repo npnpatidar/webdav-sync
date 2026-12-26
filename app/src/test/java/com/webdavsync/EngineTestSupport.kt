@@ -11,8 +11,10 @@ import com.webdavsync.sync.EngineClock
 import com.webdavsync.sync.EngineDeps
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
+import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.RemoteApi
 import com.webdavsync.sync.SecretCrypto
 import com.webdavsync.sync.WebDavPaths
@@ -21,6 +23,7 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.buffer
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -85,9 +88,16 @@ class FakeLocalFs : LocalFs {
     var deleteFailsForNames = mutableSetOf<String>()
     var createFileFailsForNames = mutableSetOf<String>()
     var failOpenInputForNames = mutableSetOf<String>()
+    var failOpenOutputForNames = mutableSetOf<String>()
     var renameOverride: ((FsNode, String) -> Boolean?)? = null
     var treeAvailable = true
-    var createdDirNames = mutableListOf<String>()
+    /** Simulates a SAF provider that ignores "wa" and always truncates on write. */
+    var ignoreAppendMode = false
+    /** Simulates a local disk/write failure when opening any `.wds-part-*` temp. */
+    var failOpenOutputForTemp = false
+    val createdDirNames = mutableListOf<String>()
+    /** Names passed to [createFile] that look like engine download temps. */
+    val createdTempNames = mutableListOf<String>()
     private val tempDir: File = Files.createTempDirectory("wds-fake-fs").toFile().also { it.deleteOnExit() }
 
     fun treeUriFor(treeId: String): String =
@@ -157,7 +167,15 @@ class FakeLocalFs : LocalFs {
     override fun openOutput(node: FsNode, mode: String): OutputStream? {
         val n = node as? Node ?: return null
         if (!n.existsFlag || n.isDirectoryFlag) return null
+        if (n.name in failOpenOutputForNames) return null
+        if (failOpenOutputForTemp && n.name?.startsWith(".wds-part-") == true) return null
+        val append = (mode == "wa" || mode == "a") && !ignoreAppendMode
+        val initial = if (append) n.content else ByteArray(0)
         return object : ByteArrayOutputStream() {
+            init {
+                if (initial.isNotEmpty()) write(initial, 0, initial.size)
+            }
+
             override fun close() {
                 super.close()
                 n.content = toByteArray()
@@ -168,6 +186,7 @@ class FakeLocalFs : LocalFs {
     override fun createFile(parent: FsNode, mime: String, name: String): FsNode? {
         val p = parent as? Node ?: return null
         if (name in createFileFailsForNames) return null
+        if (name.startsWith(".wds-part-")) createdTempNames += name
         val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
         if (clash && !autoRenameOnClash) return null
         val actual = if (clash) uniqueName(p, name) else name
@@ -219,6 +238,49 @@ class FakeLocalFs : LocalFs {
 
 data class MoveCall(val from: String, val to: String, val ifMatchEtag: String?)
 
+/** Recorded openGetRange invocation by [FakeRemote]. */
+data class RangeGetCall(
+    val path: String,
+    val offset: Long,
+    val ifMatchEtag: String?,
+    val ifRangeEtag: String?,
+)
+
+/**
+ * ResponseBody that delivers [deliverBytes] bytes of [bytes]; afterwards it
+ * throws [error] (mid-stream reset) or returns EOF (clean short stream).
+ */
+fun scriptedResponseBody(
+    bytes: ByteArray,
+    deliverBytes: Int = bytes.size,
+    error: IOException? = null,
+): ResponseBody = object : ResponseBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+    override fun contentLength(): Long = bytes.size.toLong()
+    override fun source(): okio.BufferedSource {
+        val limit = minOf(deliverBytes, bytes.size)
+        val source = object : okio.Source {
+            private var position = 0
+
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (position >= limit) {
+                    if (error != null) throw error
+                    return -1L
+                }
+                val n = minOf(byteCount, (limit - position).toLong()).toInt()
+                sink.write(bytes, position, n)
+                position += n
+                return n.toLong()
+            }
+
+            override fun timeout(): okio.Timeout = okio.Timeout()
+
+            override fun close() {}
+        }
+        return source.buffer()
+    }
+}
+
 /** In-memory WebDAV server fake implementing the RemoteApi the engine uses. */
 class FakeRemote : RemoteApi {
     val files = LinkedHashMap<String, ByteArray>() // relative to base, e.g. "photos/a.txt"
@@ -238,6 +300,10 @@ class FakeRemote : RemoteApi {
     var onMove: ((String, String) -> Unit)? = null
     var failMove: ((String, String) -> Exception?)? = null
     var moveResultOverride: Boolean? = null
+
+    val rangeGetCalls = mutableListOf<RangeGetCall>()
+    /** Scripted per-request response; return null to fall back to default range behavior. */
+    var openGetRangeHandler: ((RangeGetCall, ByteArray?) -> RangeGetResult?)? = null
 
     fun addFile(path: String, content: ByteArray, modified: Long? = null, modifiedMs: Long? = null) {
         val p = WebDavPaths.normalizeRelativePath(path)
@@ -307,6 +373,50 @@ class FakeRemote : RemoteApi {
         getErrors[path]?.let { throw it }
         val bytes = files[path] ?: throw IOException("GET 404 for $path")
         return bytes.toResponseBody("application/octet-stream".toMediaType())
+    }
+
+    override fun openGetRange(
+        remoteRelativePath: String,
+        offset: Long,
+        ifMatchEtag: String?,
+        ifRangeEtag: String?,
+    ): RangeGetResult {
+        require(offset >= 0L) { "offset must be >= 0" }
+        val path = norm(remoteRelativePath)
+        val call = RangeGetCall(path, offset, ifMatchEtag, ifRangeEtag)
+        rangeGetCalls += call
+        beforeGet?.invoke(path)
+        val bytesAtCall = files[path]
+        openGetRangeHandler?.invoke(call, bytesAtCall)?.let { return it }
+        getErrors[path]?.let { throw it }
+        val bytes = files[path]
+        if (bytes == null) throw HttpStatusException(404, "GET 404 for $path")
+        val knownEtag = etags[path]
+        if (!ifMatchEtag.isNullOrBlank() && knownEtag != null && knownEtag != ifMatchEtag) {
+            return RangeGetResult.PreconditionFailed("GET $path: remote file changed since listing (412)")
+        }
+        if (offset == 0L) {
+            return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
+        }
+        if (ifRangeEtag != null) {
+            val strong = !ifRangeEtag.startsWith("W/", ignoreCase = true)
+            if (!strong || knownEtag != ifRangeEtag) {
+                return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
+            }
+        }
+        if (offset >= bytes.size) {
+            return RangeGetResult.Unsatisfiable(
+                total = bytes.size.toLong(),
+                message = "GET $path: requested range is not satisfiable (416)",
+            )
+        }
+        val slice = bytes.copyOfRange(offset.toInt(), bytes.size)
+        return RangeGetResult.Partial(
+            body = slice.toResponseBody("application/octet-stream".toMediaType()),
+            start = offset,
+            endInclusive = bytes.size - 1L,
+            total = bytes.size.toLong(),
+        )
     }
 
     override fun decodedServerPath(remoteRelativePath: String): String {

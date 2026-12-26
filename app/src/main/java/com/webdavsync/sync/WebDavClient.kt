@@ -35,6 +35,44 @@ sealed class HeadResult {
     data class Failed(val code: Int, val reason: String) : HeadResult()
 }
 
+/** Result of a (possibly resumed) GET request. */
+sealed class RangeGetResult {
+    /**
+     * HTTP 206 partial content. [start]..[endInclusive] describe the bytes in
+     * [body]; [total] is the complete resource size when the server sent a
+     * numeric total (null for `*`).
+     */
+    data class Partial(
+        val body: ResponseBody,
+        val start: Long,
+        val endInclusive: Long,
+        val total: Long?,
+    ) : RangeGetResult()
+
+    /** HTTP 200 full resource (including when the server ignored Range). */
+    data class Full(val body: ResponseBody) : RangeGetResult()
+
+    /** HTTP 412 precondition failed (If-Match). */
+    data class PreconditionFailed(val message: String) : RangeGetResult()
+
+    /** HTTP 416 requested range not satisfiable; [total] parsed from Content-Range when present. */
+    data class Unsatisfiable(val total: Long?, val message: String) : RangeGetResult()
+}
+
+/** Mapped HTTP error status; still an IOException so existing callers keep working. */
+class HttpStatusException(
+    val code: Int,
+    message: String,
+    val retryAfterSeconds: Long? = null,
+) : IOException(message)
+
+/**
+ * Non-retryable protocol violation from the server (malformed Content-Range,
+ * forced Content-Encoding, unexpected status/empty body). Subclass of
+ * IOException so callers that catch IOException still treat it as a failure.
+ */
+class InvalidResponseException(message: String) : IOException(message)
+
 /**
  * Minimal WebDAV client over OkHttp: PROPFIND (test/list), MKCOL, PUT,
  * HEAD, GET, DELETE. Basic auth (UTF-8, RFC 7617) is sent pre-emptively;
@@ -100,7 +138,7 @@ class WebDavClient(
     private fun retryAfter(resp: Response): String? = resp.header("Retry-After")
 
     /** Human-readable error for an HTTP status (shared by all methods). */
-    private fun httpFailure(method: String, path: String, code: Int, retryAfter: String?): IOException {
+    private fun httpFailure(method: String, path: String, code: Int, retryAfter: String?): HttpStatusException {
         val msg = when (code) {
             401 -> "$method $path: authentication failed (401) — check username/password. " +
                 "Nextcloud with 2FA needs an app password."
@@ -118,7 +156,11 @@ class WebDavClient(
             503 -> "$method $path: server unavailable or in maintenance mode (503)"
             else -> "$method $path: server answered HTTP $code"
         }
-        return IOException(msg)
+        return HttpStatusException(
+            code = code,
+            message = msg,
+            retryAfterSeconds = retryAfter?.trim()?.toLongOrNull()?.takeIf { it >= 0L },
+        )
     }
 
     /** Reads at most [MAX_BODY_BYTES]; larger (or endless) bodies are rejected. */
@@ -399,6 +441,86 @@ class WebDavClient(
     override fun deleteRemote(remoteRelativePath: String): Boolean =
         runCatching { delete(remoteRelativePath); true }.getOrDefault(false)
 
+    /**
+     * GET with optional Range/If-Range/If-Match. Offset 0 is a plain GET (no
+     * Range, no If-Range). 412 and 416 are returned as sealed results; other
+     * failures throw mapped errors with the HTTP status preserved.
+     */
+    override fun openGetRange(
+        remoteRelativePath: String,
+        offset: Long,
+        ifMatchEtag: String?,
+        ifRangeEtag: String?,
+    ): RangeGetResult {
+        require(offset >= 0L) { "offset must be >= 0" }
+        val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
+        val builder = request(url, "GET", null).newBuilder()
+        if (offset > 0L) {
+            builder.header("Range", "bytes=$offset-")
+            if (!ifRangeEtag.isNullOrBlank()) builder.header("If-Range", ifRangeEtag)
+        }
+        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        val resp = client.newCall(builder.build()).execute()
+        val code = resp.code
+        if (code == 412) {
+            resp.close()
+            return RangeGetResult.PreconditionFailed(
+                "GET $remoteRelativePath: remote file changed since listing (412)",
+            )
+        }
+        if (code == 416) {
+            val total = parseUnsatisfiedRangeTotal(resp.header("Content-Range"))
+            resp.close()
+            return RangeGetResult.Unsatisfiable(
+                total = total,
+                message = "GET $remoteRelativePath: requested range is not satisfiable (416)",
+            )
+        }
+        if (!resp.isSuccessful) {
+            val failure = httpFailure("GET", remoteRelativePath, code, retryAfter(resp))
+            resp.close()
+            throw failure
+        }
+        if (code != 200 && code != 206) {
+            resp.close()
+            throw InvalidResponseException("GET $remoteRelativePath: unexpected HTTP $code response")
+        }
+        val encoding = resp.header("Content-Encoding")
+        if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+            resp.close()
+            throw InvalidResponseException(
+                "GET $remoteRelativePath: server forced Content-Encoding: $encoding — cannot save raw file",
+            )
+        }
+        if (code == 200) {
+            val body = resp.body ?: run {
+                resp.close()
+                throw InvalidResponseException("GET $remoteRelativePath: empty response body")
+            }
+            return RangeGetResult.Full(body)
+        }
+        val parsed = parseContentRange(resp.header("Content-Range"))
+        if (parsed == null) {
+            resp.close()
+            throw InvalidResponseException(
+                "GET $remoteRelativePath: invalid or missing Content-Range header on 206 response",
+            )
+        }
+        val (start, end, total) = parsed
+        if (start != offset || end < start || (total != null && total <= end)) {
+            resp.close()
+            throw InvalidResponseException(
+                "GET $remoteRelativePath: invalid Content-Range bytes $start-$end/${total ?: "*"} " +
+                    "for requested offset $offset",
+            )
+        }
+        val body = resp.body ?: run {
+            resp.close()
+            throw InvalidResponseException("GET $remoteRelativePath: empty response body")
+        }
+        return RangeGetResult.Partial(body = body, start = start, endInclusive = end, total = total)
+    }
+
     override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "PUT", body).newBuilder()
@@ -473,6 +595,28 @@ class WebDavClient(
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
+
+        private val CONTENT_RANGE_REGEX = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
+        private val UNSATISFIED_RANGE_REGEX = Regex("""^bytes \*/(\d+|\*)$""", RegexOption.IGNORE_CASE)
+
+        /** Parses `Content-Range: bytes <start>-<end>/<total|*>`; null when malformed. */
+        private fun parseContentRange(header: String?): Triple<Long, Long, Long?>? {
+            val value = header?.trim() ?: return null
+            val match = CONTENT_RANGE_REGEX.matchEntire(value) ?: return null
+            val start = match.groupValues[1].toLongOrNull() ?: return null
+            val end = match.groupValues[2].toLongOrNull() ?: return null
+            val totalRaw = match.groupValues[3]
+            val total = if (totalRaw == "*") null else totalRaw.toLongOrNull() ?: return null
+            return Triple(start, end, total)
+        }
+
+        /** Parses a 416 `Content-Range` with unsatisfied-range form (`bytes` `*` slash total/`*`); null when missing/malformed. */
+        private fun parseUnsatisfiedRangeTotal(header: String?): Long? {
+            val value = header?.trim() ?: return null
+            val match = UNSATISFIED_RANGE_REGEX.matchEntire(value) ?: return null
+            val raw = match.groupValues[1]
+            return if (raw == "*") null else raw.toLongOrNull()
+        }
 
         private fun parseDigestParams(input: String): Map<String, String> {
             val out = LinkedHashMap<String, String>()
@@ -642,6 +786,24 @@ interface RemoteApi {
     fun openGet(remoteRelativePath: String): ResponseBody
     /** GET with optional If-Match precondition; 412 throws (never replaces stale local data). */
     fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody = openGet(remoteRelativePath)
+    /**
+     * GET with Range/If-Range/If-Match support. Implementations without range
+     * support fall back to a full GET so the engine restarts safely from 0.
+     */
+    fun openGetRange(
+        remoteRelativePath: String,
+        offset: Long,
+        ifMatchEtag: String?,
+        ifRangeEtag: String?,
+    ): RangeGetResult {
+        require(offset >= 0L) { "offset must be >= 0" }
+        val body = if (ifMatchEtag != null) {
+            openGetChecked(remoteRelativePath, ifMatchEtag)
+        } else {
+            openGet(remoteRelativePath)
+        }
+        return RangeGetResult.Full(body)
+    }
     fun decodedServerPath(remoteRelativePath: String): String
     /** Explicit user-approved deletion of a remote file; returns true on success. */
     fun deleteRemote(remoteRelativePath: String): Boolean = false

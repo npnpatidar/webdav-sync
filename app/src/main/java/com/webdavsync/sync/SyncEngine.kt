@@ -15,6 +15,9 @@ import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -24,7 +27,6 @@ import okio.BufferedSink
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneOffset
@@ -458,6 +460,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     expectedRemoteSize = remoteByPath[relativePath],
                     remoteRelativePath = listing.remotePaths[relativePath],
                     dirCache = dirCache,
+                    resumeEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri,
@@ -532,6 +535,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     dirCache = dirCache,
                     replaceExisting = true,
                     ifMatchEtag = remoteEtagByPath[relativePath],
+                    resumeEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -621,6 +625,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     dirCache = dirCache,
                     replaceExisting = true,
                     ifMatchEtag = remoteEtagByPath[relativePath],
+                    resumeEtag = remoteEtagByPath[relativePath],
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -1031,7 +1036,22 @@ class SyncEngine(private val deps: EngineDeps) {
         val remoteSize: Long,
     )
 
-    private fun downloadFile(
+    private data class WriteAttempt(val written: Long, val sourceError: IOException? = null)
+
+    private fun isStrongEtag(etag: String?): Boolean {
+        val value = etag?.trim() ?: return false
+        return value.isNotEmpty() && !value.startsWith("W/", ignoreCase = true)
+    }
+
+    /**
+     * Downloads one file with within-run Range resume. Raw bytes always land
+     * in a single hidden `.wds-part-*` temp (created once per invocation and
+     * kept across retries); encrypted downloads keep ciphertext in one temp,
+     * then decrypt into a second plain temp, always deleting the cipher temp
+     * before promoting the plain temp (peak disk = ciphertext + plaintext).
+     * The final promote/replace flow preserves local trash backup semantics.
+     */
+    private suspend fun downloadFile(
         client: RemoteApi,
         rule: FolderRule,
         root: FsNode,
@@ -1043,6 +1063,7 @@ class SyncEngine(private val deps: EngineDeps) {
         dirCache: MutableMap<String, FsNode>,
         replaceExisting: Boolean = false,
         ifMatchEtag: String? = null,
+        resumeEtag: String? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -1061,52 +1082,375 @@ class SyncEngine(private val deps: EngineDeps) {
         val parent = ensureLocalDir(root, dirPart, dirCache)
         val mime = MimeTypes.of(baseName)
 
-        // Unique hidden temp sibling: never touches a pre-existing file.
-        val tempName = ".wds-part-" + randomHex(8)
-        val temp = deps.fs.createFile(parent, mime, tempName)
-            ?: throw IOException("Cannot create temp file for $baseName")
-        val ownTempName = temp.name ?: tempName
-        try {
-            val body = if (ifMatchEtag != null) {
-                client.openGetChecked(remotePath, ifMatchEtag)
-            } else {
-                client.openGet(remotePath)
+        val knownExpected = expectedRemoteSize != null && expectedRemoteSize >= 0
+        val capTotal = if (knownExpected) {
+            minOf(expectedRemoteSize!!, MAX_REMOTE_DOWNLOAD_BYTES)
+        } else {
+            MAX_UNKNOWN_REMOTE_BYTES
+        }
+        val hasIfMatch = !ifMatchEtag.isNullOrBlank()
+        val strongResumeEtag = if (isStrongEtag(resumeEtag)) resumeEtag else null
+        val useIfRange = strongResumeEtag != null
+        // Never splice partial bytes without a validator: a strong ETag for
+        // If-Range, or an If-Match precondition on the replace path.
+        val canRangeResume = strongResumeEtag != null || hasIfMatch
+
+        val temps = mutableListOf<FsNode>()
+        val tempNames = mutableSetOf<String>()
+        fun newTemp(): FsNode {
+            val name = TEMP_PREFIX + randomHex(8)
+            val node = deps.fs.createFile(parent, mime, name)
+                ?: throw IOException("Cannot create temp file for $baseName")
+            temps += node
+            tempNames += name
+            return node
+        }
+        fun deleteTempNode(node: FsNode?) {
+            if (node == null) return
+            runCatching { deps.fs.delete(node) }
+            runCatching { deps.fs.single(node.uri)?.let { if (it.exists()) deps.fs.delete(it) } }
+        }
+        fun cleanupTemps() {
+            for (node in temps) {
+                if (!node.exists()) continue
+                val currentName = node.name
+                if (currentName == null || currentName.startsWith(TEMP_PREFIX)) {
+                    runCatching { deps.fs.delete(node) }
+                }
             }
-            try {
-                val output: OutputStream = deps.fs.openOutput(temp, "wt")
-                    ?: throw IOException("Cannot write temp file for $baseName")
-                // Bound the wire stream so a misbehaving/hostile server cannot
-                // fill local storage by streaming more than the listing size
-                // (or an unbounded body when the size is unknown).
-                val knownSize = expectedRemoteSize != null && expectedRemoteSize >= 0
-                val cap = if (knownSize) {
-                    minOf(expectedRemoteSize!!, MAX_REMOTE_DOWNLOAD_BYTES)
-                } else {
-                    MAX_UNKNOWN_REMOTE_BYTES
+            for (name in tempNames) {
+                runCatching {
+                    deps.fs.children(parent)
+                        .filter { it.isFile && it.name == name }
+                        .forEach { deps.fs.delete(it) }
                 }
-                val limited = SizeLimitedInputStream(body.byteStream(), cap, baseName)
-                output.use { out ->
-                    if (rule.encryptionEnabled) {
-                        // GCM tag verification happens chunk-by-chunk before
-                        // any plaintext is written.
-                        FileCrypto.decrypt(limited, out, passphrase)
-                    } else {
-                        limited.copyTo(out)
-                    }
-                }
-            } finally {
-                body.close()
+            }
+        }
+
+        try {
+            var temp: FsNode = newTemp()
+            var offset = 0L
+            var observedTotal: Long? = null
+            var appendRestarts = 0
+            var unsatisfiableRestarts = 0
+            var attempt = 0
+            var lastError: IOException? = null
+            var completed = false
+
+            fun resetToZero() {
+                deleteTempNode(temp)
+                temp = newTemp()
+                offset = 0L
+                observedTotal = null
             }
 
-            // Unknown remote size (-1) is not verifiable; encrypted files
-            // are verified by their GCM tags/terminal chunk instead.
-            if (!rule.encryptionEnabled && expectedRemoteSize != null &&
-                expectedRemoteSize >= 0 && temp.size != expectedRemoteSize
-            ) {
-                throw IOException("download size mismatch for $baseName (got ${temp.size}, expected $expectedRemoteSize)")
+            fun validateResumeTotal(total: Long?) {
+                if (total == null) return
+                if (knownExpected && total != expectedRemoteSize) {
+                    throw IOException(
+                        "download size mismatch for $baseName (server total $total, expected $expectedRemoteSize)",
+                    )
+                }
+                if (total > capTotal) {
+                    throw IOException(
+                        "remote file $baseName is larger than the download limit ($total bytes)",
+                    )
+                }
+                val previous = observedTotal
+                if (previous != null && previous != total) {
+                    throw IOException(
+                        "remote file size changed during resumed download for $baseName ($previous -> $total)",
+                    )
+                }
+                observedTotal = total
             }
-            val localSize = temp.size
-            val localModified = temp.lastModified
+
+            fun verifyTempSize(expected: Long, startOffset: Long): Boolean {
+                val actual = temp.size
+                if (actual == expected) return true
+                if (startOffset > 0) {
+                    if (appendRestarts < 1) {
+                        appendRestarts++
+                        resetToZero()
+                        return false
+                    }
+                    throw IOException(
+                        "download temp file $baseName was not appended correctly ($actual bytes, expected $expected)",
+                    )
+                }
+                throw LocalWriteException(
+                    "Cannot write temp file for $baseName (got $actual bytes, expected $expected)",
+                )
+            }
+
+            fun writeRaw(
+                input: InputStream,
+                startOffset: Long,
+                maxResponseBytes: Long,
+            ): WriteAttempt {
+                val mode = if (startOffset > 0) "wa" else "wt"
+                val output = try {
+                    deps.fs.openOutput(temp, mode)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
+                } ?: throw LocalWriteException("Cannot write temp file for $baseName")
+                var written = 0L
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                return try {
+                    output.use { out ->
+                        while (true) {
+                            val n = try {
+                                input.read(buffer)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: DownloadSizeLimitException) {
+                                throw e
+                            } catch (e: IOException) {
+                                throw SourceReadException(e)
+                            }
+                            if (n < 0) break
+                            if (n > 0) {
+                                if (written + n > maxResponseBytes) {
+                                    throw InvalidResponseException(
+                                        "download range length mismatch for $baseName (more than $maxResponseBytes bytes)",
+                                    )
+                                }
+                                try {
+                                    out.write(buffer, 0, n)
+                                } catch (e: IOException) {
+                                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
+                                }
+                                written += n
+                            }
+                        }
+                    }
+                    WriteAttempt(written)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SourceReadException) {
+                    WriteAttempt(written, e.error)
+                } catch (e: DownloadSizeLimitException) {
+                    throw e
+                } catch (e: InvalidResponseException) {
+                    throw e
+                } catch (e: LocalWriteException) {
+                    throw e
+                } catch (e: IOException) {
+                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
+                }
+            }
+
+            fun attemptOnce(): Boolean {
+                if (offset > 0 && !canRangeResume) resetToZero()
+                val requestOffset = offset
+                val result: RangeGetResult = try {
+                    client.openGetRange(
+                        remotePath,
+                        requestOffset,
+                        ifMatchEtag,
+                        if (requestOffset > 0 && useIfRange) strongResumeEtag else null,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: InvalidResponseException) {
+                    throw e
+                } catch (e: HttpStatusException) {
+                    if (e.code in RETRYABLE_DOWNLOAD_HTTP_CODES) {
+                        throw RetryableDownloadException(
+                            "download $baseName failed (HTTP ${e.code})",
+                            e,
+                            e.retryAfterSeconds,
+                        )
+                    }
+                    throw e
+                } catch (e: IOException) {
+                    throw RetryableDownloadException(
+                        "download $baseName failed: ${e.message ?: "network error"}",
+                        e,
+                    )
+                }
+                return when (result) {
+                    is RangeGetResult.PreconditionFailed -> throw IOException(result.message)
+                    is RangeGetResult.Unsatisfiable -> {
+                        validateResumeTotal(result.total)
+                        val failure = IOException(result.message)
+                        if (offset > 0 && unsatisfiableRestarts < 1) {
+                            unsatisfiableRestarts++
+                            lastError = failure
+                            resetToZero()
+                            false
+                        } else {
+                            throw failure
+                        }
+                    }
+                    is RangeGetResult.Full -> {
+                        val body = result.body
+                        try {
+                            if (offset > 0 || temp.size != 0L) resetToZero()
+                            val limited = SizeLimitedInputStream(body.byteStream(), capTotal, baseName)
+                            val w = writeRaw(limited, 0L, capTotal)
+                            if (!verifyTempSize(w.written, 0L)) return false
+                            offset = w.written
+                            if (w.sourceError != null) {
+                                throw RetryableDownloadException(
+                                    "download $baseName interrupted: ${w.sourceError.message ?: "read error"}",
+                                    w.sourceError,
+                                )
+                            }
+                            if (knownExpected && offset != expectedRemoteSize) {
+                                if (offset > expectedRemoteSize) {
+                                    throw IOException(
+                                        "download size mismatch for $baseName (got $offset, expected $expectedRemoteSize)",
+                                    )
+                                }
+                                throw RetryableDownloadException(
+                                    "download $baseName incomplete (got $offset of $expectedRemoteSize bytes)",
+                                )
+                            }
+                            true
+                        } finally {
+                            runCatching { body.close() }
+                        }
+                    }
+                    is RangeGetResult.Partial -> {
+                        val body = result.body
+                        try {
+                            val start = result.start
+                            val end = result.endInclusive
+                            if (start != offset) {
+                                throw InvalidResponseException(
+                                    "malformed range response for $baseName (starts at $start, expected $offset)",
+                                )
+                            }
+                            if (end < start) {
+                                throw InvalidResponseException(
+                                    "malformed range response for $baseName (end $end before start $start)",
+                                )
+                            }
+                            validateResumeTotal(result.total)
+                            if (result.total != null && result.total <= end) {
+                                throw InvalidResponseException(
+                                    "malformed range response for $baseName (total ${result.total} <= end $end)",
+                                )
+                            }
+                            if (end >= capTotal) {
+                                throw IOException(
+                                    "download size mismatch for $baseName (range end $end exceeds limit $capTotal)",
+                                )
+                            }
+                            val rangeLen = end - start + 1
+                            val remaining = capTotal - offset
+                            if (rangeLen > remaining) {
+                                throw IOException(
+                                    "download size mismatch for $baseName (range $rangeLen bytes exceeds remaining $remaining)",
+                                )
+                            }
+                            // Bound each response so resumed attempts can never
+                            // exceed the total cap, and reject bytes beyond the
+                            // advertised Content-Range length.
+                            val limited = SizeLimitedInputStream(body.byteStream(), remaining, baseName)
+                            val startOffset = offset
+                            val w = writeRaw(limited, startOffset, rangeLen)
+                            val newOffset = startOffset + w.written
+                            if (!verifyTempSize(newOffset, startOffset)) {
+                                if (w.sourceError != null) {
+                                    throw RetryableDownloadException(
+                                        "download $baseName interrupted: ${w.sourceError.message ?: "read error"}",
+                                        w.sourceError,
+                                    )
+                                }
+                                return false
+                            }
+                            offset = newOffset
+                            if (w.sourceError != null) {
+                                throw RetryableDownloadException(
+                                    "download $baseName interrupted: ${w.sourceError.message ?: "read error"}",
+                                    w.sourceError,
+                                )
+                            }
+                            if (w.written < rangeLen) {
+                                throw RetryableDownloadException(
+                                    "download $baseName incomplete (range ${w.written} of $rangeLen bytes)",
+                                )
+                            }
+                            val targetTotal = if (knownExpected) expectedRemoteSize else observedTotal
+                            if (targetTotal != null) {
+                                if (offset > targetTotal) {
+                                    throw IOException(
+                                        "download size mismatch for $baseName (got $offset, expected $targetTotal)",
+                                    )
+                                }
+                                if (offset < targetTotal) return false
+                            }
+                            true
+                        } finally {
+                            runCatching { body.close() }
+                        }
+                    }
+                }
+            }
+
+            while (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                currentCoroutineContext().ensureActive()
+                attempt++
+                try {
+                    if (attemptOnce()) {
+                        completed = true
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: RetryableDownloadException) {
+                    lastError = (e.cause as? IOException) ?: IOException(e.message)
+                    if (attempt >= MAX_DOWNLOAD_ATTEMPTS) throw lastError!!
+                    val backoff = e.retryAfterSeconds
+                        ?.let { minOf(it * 1000L, 2_000L) }
+                        ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
+                    delay(backoff)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!completed) {
+                throw lastError ?: IOException(
+                    "download $baseName did not complete within $MAX_DOWNLOAD_ATTEMPTS attempts",
+                )
+            }
+
+            // Final size verification: known listing size must match the raw
+            // wire bytes exactly (ciphertext size for encrypted downloads).
+            if (knownExpected && temp.size != expectedRemoteSize) {
+                throw IOException(
+                    "download size mismatch for $baseName (got ${temp.size}, expected $expectedRemoteSize)",
+                )
+            }
+
+            if (rule.encryptionEnabled) {
+                // Decrypt the complete ciphertext temp into a separate plain
+                // temp; always remove the ciphertext temp afterwards.
+                val cipherTemp = temp
+                val plainTemp = newTemp()
+                try {
+                    val input = deps.fs.openInput(cipherTemp)
+                        ?: throw IOException("Cannot read temp file for $baseName")
+                    val output = deps.fs.openOutput(plainTemp, "wt")
+                        ?: throw IOException("Cannot write temp file for $baseName")
+                    input.use { inp ->
+                        output.use { out ->
+                            FileCrypto.decrypt(inp, out, passphrase)
+                        }
+                    }
+                } finally {
+                    deleteTempNode(cipherTemp)
+                }
+                temp = plainTemp
+            }
+
+            currentCoroutineContext().ensureActive()
+            val finalTemp = temp
+            val localSize = finalTemp.size
+            val localModified = finalTemp.lastModified
 
             // Race guard: the planner only downloads absent files (unless an
             // explicit, conditional replace was requested). Never overwrite an
@@ -1131,7 +1475,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         e,
                     )
                 }
-                val promoted = deps.fs.rename(temp, baseName) &&
+                val promoted = deps.fs.rename(finalTemp, baseName) &&
                     deps.fs.children(parent).any { it.isFile && it.name == baseName }
                 if (!promoted) {
                     runCatching { deps.fs.rename(backup, baseName) }
@@ -1146,7 +1490,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     remoteSize = expectedRemoteSize ?: localSize,
                 )
             }
-            val renamed = deps.fs.rename(temp, baseName)
+            val renamed = deps.fs.rename(finalTemp, baseName)
             if (renamed) {
                 val moved = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
                 if (moved != null) {
@@ -1160,7 +1504,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 // The provider reported success but the file is not listed
                 // under the real name yet. Accept only a derived sibling URI
                 // that exists and matches the verified size exactly.
-                val derived = deps.fs.siblingUri(rule.localTreeUri, temp, baseName)
+                val derived = deps.fs.siblingUri(rule.localTreeUri, finalTemp, baseName)
                 val node = derived?.let { deps.fs.single(it) }
                 if (node != null && node.exists() && node.isFile &&
                     (localSize < 0 || node.size == localSize)
@@ -1186,7 +1530,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 throw IOException("target appeared during download, kept existing: $baseName")
             }
             try {
-                val input = deps.fs.openInput(temp)
+                val input = deps.fs.openInput(finalTemp)
                     ?: throw IOException("Cannot read temp file for $baseName")
                 val out = deps.fs.openOutput(target, "wt")
                     ?: throw IOException("Cannot write local file $baseName")
@@ -1196,18 +1540,18 @@ class SyncEngine(private val deps: EngineDeps) {
                 runCatching { deps.fs.delete(target) }
                 throw e
             }
-            runCatching { deps.fs.delete(temp) }
+            runCatching { deps.fs.delete(finalTemp) }
             return DownloadedFile(
                 uri = target.uri,
                 localSize = localSize,
                 localModified = target.lastModified,
                 remoteSize = expectedRemoteSize ?: localSize,
-                )
+            )
+        } catch (e: CancellationException) {
+            cleanupTemps()
+            throw e
         } catch (e: Exception) {
-            runCatching { deps.fs.single(temp.uri)?.let { deps.fs.delete(it) } }
-            runCatching {
-                deps.fs.children(parent).firstOrNull { it.name == ownTempName }?.let { deps.fs.delete(it) }
-            }
+            cleanupTemps()
             throw e
         }
     }
@@ -1654,8 +1998,15 @@ class SyncEngine(private val deps: EngineDeps) {
          */
         internal const val MAX_REMOTE_DOWNLOAD_BYTES = 8L * 1024 * 1024 * 1024
 
+        /** Total HTTP attempts per download invocation (Range resume / retries). */
+        internal const val MAX_DOWNLOAD_ATTEMPTS = 4
+
         private val runMutex = Mutex()
         private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L
+        private const val TEMP_PREFIX = ".wds-part-"
+        private const val COPY_BUFFER_SIZE = 64 * 1024
+        private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
+        private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)
         private const val LOG_MESSAGE_LIMIT = 8
         private const val MAX_REMOTE_FILES = 100_000
         private const val MAX_REMOTE_DEPTH = 32
@@ -1667,6 +2018,18 @@ class SyncEngine(private val deps: EngineDeps) {
         private val TRASH_STAMP_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US).withZone(ZoneOffset.UTC)
     }
+
+    private class LocalWriteException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    private class DownloadSizeLimitException(message: String) : IOException(message)
+
+    private class RetryableDownloadException(
+        message: String,
+        cause: Throwable? = null,
+        val retryAfterSeconds: Long? = null,
+    ) : Exception(message, cause)
+
+    private class SourceReadException(val error: IOException) : Exception(error.message, error)
 
     /** Throws as soon as more than [maxBytes] are read from [inner]. */
     private class SizeLimitedInputStream(
@@ -1680,7 +2043,7 @@ class SyncEngine(private val deps: EngineDeps) {
             val b = inner.read()
             if (b >= 0) {
                 total++
-                if (total > maxBytes) throw IOException("download size mismatch for $label (more than $maxBytes bytes)")
+                if (total > maxBytes) throw DownloadSizeLimitException("download size mismatch for $label (more than $maxBytes bytes)")
             }
             return b
         }
@@ -1689,7 +2052,7 @@ class SyncEngine(private val deps: EngineDeps) {
             val n = inner.read(b, off, len)
             if (n > 0) {
                 total += n
-                if (total > maxBytes) throw IOException("download size mismatch for $label (more than $maxBytes bytes)")
+                if (total > maxBytes) throw DownloadSizeLimitException("download size mismatch for $label (more than $maxBytes bytes)")
             }
             return n
         }

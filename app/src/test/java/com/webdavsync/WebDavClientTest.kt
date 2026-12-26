@@ -2,6 +2,9 @@ package com.webdavsync
 
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.InvalidResponseException
+import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.WebDavClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -726,5 +729,226 @@ class WebDavClientTest {
         server.enqueue(MockResponse().setResponseCode(503))
         val e = assertThrowsIo { retryClient.moveRemote("sync/a.txt", "sync/.wds-trash/x-a.txt") }
         assertTrue(e.message!!.contains("503"))
+    }
+
+    // ---- range-resume GET ---------------------------------------------------
+
+    @Test
+    fun rangeGetSendsRangeIfRangeIdentityAndIfMatch() {
+        expectRequests(1)
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 100-103/200")
+                .setBody("abcd"),
+        )
+        val result = client.openGetRange("a.bin", 100, "\"m1\"", "\"r1\"")
+        val partial = result as RangeGetResult.Partial
+        assertEquals(100L, partial.start)
+        assertEquals(103L, partial.endInclusive)
+        assertEquals(200L, partial.total)
+        assertEquals("abcd", partial.body.use { it.string() })
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/dav/a.bin", req.path)
+        assertEquals("bytes=100-", req.getHeader("Range"))
+        assertEquals("\"r1\"", req.getHeader("If-Range"))
+        assertEquals("\"m1\"", req.getHeader("If-Match"))
+        assertEquals("identity", req.getHeader("Accept-Encoding"))
+        assertTrue(req.getHeader("Authorization")!!.startsWith("Basic "))
+    }
+
+    @Test
+    fun rangeGetValidatesWildcardTotalAndAcceptsBytesRange() {
+        expectRequests(1)
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-9/*")
+                .setBody("fghij"),
+        )
+        val partial = client.openGetRange("a.bin", 5, null, null) as RangeGetResult.Partial
+        assertEquals(5L, partial.start)
+        assertEquals(9L, partial.endInclusive)
+        assertNull(partial.total)
+        assertEquals("fghij", partial.body.use { it.string() })
+    }
+
+    @Test
+    fun rangeGetAtOffsetZeroIsPlainGetAndStillSendsIfMatch() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(200).setBody("hello"))
+        val full = client.openGetRange("a.txt", 0, null, "\"ignored-if-range\"") as RangeGetResult.Full
+        assertEquals("hello", full.body.use { it.string() })
+        val first = server.takeRequest()
+        assertNull(first.getHeader("Range"))
+        assertNull(first.getHeader("If-Range"))
+        assertNull(first.getHeader("If-Match"))
+        assertEquals("identity", first.getHeader("Accept-Encoding"))
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("fresh"))
+        val checked = client.openGetRange("a.txt", 0, "\"m1\"", null) as RangeGetResult.Full
+        assertEquals("fresh", checked.body.use { it.string() })
+        val second = server.takeRequest()
+        assertNull(second.getHeader("Range"))
+        assertNull(second.getHeader("If-Range"))
+        assertEquals("\"m1\"", second.getHeader("If-Match"))
+    }
+
+    @Test
+    fun rangeGet200ReturnsFullWhenServerIgnoresRange() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(200).setBody("whole-file"))
+        val result = client.openGetRange("a.bin", 42, null, "\"r1\"")
+        val full = result as RangeGetResult.Full
+        assertEquals("whole-file", full.body.use { it.string() })
+        val req = server.takeRequest()
+        assertEquals("bytes=42-", req.getHeader("Range"))
+        assertEquals("\"r1\"", req.getHeader("If-Range"))
+    }
+
+    @Test
+    fun rangeGet412ReturnsPreconditionFailedAnd416ParsesTotal() {
+        expectRequests(4)
+        server.enqueue(MockResponse().setResponseCode(412).setBody("changed"))
+        val precondition = client.openGetRange("a.bin", 10, "\"old\"", null)
+            as RangeGetResult.PreconditionFailed
+        assertTrue(precondition.message.contains("412"))
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */1234"),
+        )
+        val numeric = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Unsatisfiable
+        assertEquals(1234L, numeric.total)
+        assertTrue(numeric.message.contains("416"))
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */*"),
+        )
+        val wildcard = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Unsatisfiable
+        assertNull(wildcard.total)
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(416))
+        val missing = client.openGetRange("a.bin", 10, null, "\"r1\"") as RangeGetResult.Unsatisfiable
+        assertNull(missing.total)
+        server.takeRequest()
+    }
+
+    @Test
+    fun rangeGetRejectsMalformedOrMismatchedContentRange() {
+        val cases = listOf(
+            null to "missing",
+            "bytes 10-19/100" to "wrong start",
+            "bytes 5-4/100" to "end before start",
+            "bytes 5-19/19" to "total not greater than end",
+            "items 5-9/20" to "bad unit",
+            "bytes 5-9" to "no total",
+        )
+        expectRequests(cases.size)
+        for ((header, label) in cases) {
+            val response = MockResponse().setResponseCode(206).setBody("0123")
+            if (header != null) response.setHeader("Content-Range", header)
+            server.enqueue(response)
+            val e = assertThrowsIo { client.openGetRange("a.bin", 5, null, "\"r1\"") }
+            assertTrue("$label: ${e.message}", e is InvalidResponseException)
+            assertTrue("$label: ${e.message}", e.message!!.contains("Content-Range"))
+            server.takeRequest()
+        }
+    }
+
+    @Test
+    fun rangeGetRejectsForcedContentEncodingOn200And206() {
+        expectRequests(2)
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Encoding", "gzip")
+                .setBody("compressed"),
+        )
+        var e = assertThrowsIo { client.openGetRange("a.bin", 0, null, null) }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("Content-Encoding"))
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-3/4")
+                .setHeader("Content-Encoding", "gzip")
+                .setBody("comp"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 0, null, null) }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("Content-Encoding"))
+        server.takeRequest()
+    }
+
+    @Test
+    fun rangeGetErrorMappingPreservesHttpStatusAndNeverFollowsRedirects() {
+        expectRequests(4)
+        server.enqueue(MockResponse().setResponseCode(404))
+        var e = assertThrowsIo { client.openGetRange("missing.bin", 3, null, "\"r1\"") }
+        val notFound = e as HttpStatusException
+        assertEquals(404, notFound.code)
+        assertNull(notFound.retryAfterSeconds)
+        assertTrue(e.message!!.contains("GET"))
+        assertTrue(e.message!!.contains("not found (404)"))
+        server.takeRequest()
+
+        server.enqueue(
+            MockResponse().setResponseCode(429).setHeader("Retry-After", "17"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 3, null, "\"r1\"") }
+        val limited = e as HttpStatusException
+        assertEquals(429, limited.code)
+        assertEquals(17L, limited.retryAfterSeconds)
+        assertTrue(e.message!!.contains("rate limited (429)"))
+        assertTrue(e.message!!.contains("17s"))
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(500))
+        e = assertThrowsIo { client.openGetRange("a.bin", 3, null, "\"r1\"") }
+        assertEquals(500, (e as HttpStatusException).code)
+        assertEquals("GET", server.takeRequest().method)
+
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere"))
+        e = assertThrowsIo { client.openGetRange("a.bin", 3, null, "\"r1\"") }
+        val redirect = e as HttpStatusException
+        assertEquals(302, redirect.code)
+        assertTrue(e.message!!.contains("302"))
+        assertEquals("GET", server.takeRequest().method)
+    }
+
+    @Test
+    fun rangeGetRejectsNegativeOffsetWithoutSendingRequest() {
+        expectRequests(0)
+        assertThrows(IllegalArgumentException::class.java) {
+            client.openGetRange("a.bin", -1, null, null)
+        }
+    }
+
+    @Test
+    fun retryInterceptorReplaysRangeAndIfRangeOn503Then206() {
+        expectRequests(2)
+        val retryClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret", retries = 2,
+        )
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 4-6/7")
+                .setBody("def"),
+        )
+        val partial = retryClient.openGetRange("a.bin", 4, null, "\"e1\"") as RangeGetResult.Partial
+        assertEquals(4L, partial.start)
+        assertEquals(6L, partial.endInclusive)
+        assertEquals(7L, partial.total)
+        assertEquals("def", partial.body.use { it.string() })
+        repeat(2) {
+            val req = server.takeRequest()
+            assertEquals("GET", req.method)
+            assertEquals("bytes=4-", req.getHeader("Range"))
+            assertEquals("\"e1\"", req.getHeader("If-Range"))
+            assertEquals("identity", req.getHeader("Accept-Encoding"))
+        }
     }
 }
