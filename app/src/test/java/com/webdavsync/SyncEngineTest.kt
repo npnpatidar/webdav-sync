@@ -1,0 +1,832 @@
+package com.webdavsync
+
+import com.webdavsync.crypto.FileCrypto
+import com.webdavsync.data.AppState
+import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.SyncMode
+import com.webdavsync.sync.EngineDeps
+import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.SyncEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * End-to-end tests for SyncEngine's data path (uploads, downloads, expiry,
+ * tombstones, record merging, rule edits mid-run, encryption) against an
+ * in-memory SAF-like filesystem and WebDAV fake. Pure JVM, no Android.
+ */
+class SyncEngineTest {
+
+    private val day = 24L * 60 * 60 * 1000
+
+    private fun sync(engine: SyncEngine) = runBlocking { engine.runAll() }
+
+    // ---- basic transfer modes ------------------------------------------------
+
+    @Test
+    fun uploadOnlyUploadsRecordsAndCachesEnsuredDirectories() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "photos")
+        f.setState(listOf(rule))
+        val a = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "b.txt", "world!".toByteArray(), modified = 600L)
+
+        val s = sync(f.engine)
+        assertEquals(2, s.uploaded)
+        assertEquals(0, s.errors)
+        assertArrayEquals("hello".toByteArray(), f.remote.files["photos/a.txt"])
+        assertArrayEquals("world!".toByteArray(), f.remote.files["photos/b.txt"])
+        // The remote directory is ensured once per rule, not once per file.
+        assertEquals(listOf("photos"), f.remote.ensuredCalls)
+
+        val records = f.store.state.syncedFiles.associateBy { it.relativePath }
+        assertEquals(2, records.size)
+        val recA = records.getValue("a.txt")
+        assertEquals(a.uri, recA.localUri)
+        assertEquals("UPLOAD", recA.direction)
+        assertEquals(5L, recA.localSize)
+        assertEquals(500L, recA.localModified)
+        assertEquals(5L, recA.remoteSize)
+        assertFalse(recA.tombstone)
+        assertEquals(rule.id, recA.ruleId)
+
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.SUCCESS, log.outcome)
+        assertTrue(log.success)
+        assertEquals(rule.id, log.ruleId)
+        assertEquals("Sync: Rule", log.title)
+    }
+
+    @Test
+    fun downloadOnlyDownloadsNestedFilesAndNeverCallsEnsureCollection() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "docs")
+        f.setState(listOf(rule))
+        f.remote.addFile("docs/sub/b.txt", "abc".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.errors)
+        assertTrue("download-only rules must not MKCOL", f.remote.ensuredCalls.isEmpty())
+
+        val sub = f.fs.allNodes.single { it.name == "sub" }
+        assertTrue(sub.isDirectory)
+        val b = f.fs.allNodes.single { it.name == "b.txt" }
+        assertArrayEquals("abc".toByteArray(), b.content)
+        val rec = f.store.state.syncedFiles.single()
+        assertEquals("sub/b.txt", rec.relativePath)
+        assertEquals("DOWNLOAD", rec.direction)
+        assertEquals(3L, rec.localSize)
+        assertEquals(3L, rec.remoteSize)
+        assertEquals(b.uri, rec.localUri)
+    }
+
+    @Test
+    fun twoWayUploadsAndDownloadsMissingFilesAndKeepsConflicts() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "12345".toByteArray(), modified = 500L) // same size as remote -> in sync
+        f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L) // conflict with remote 10-byte copy
+        f.remote.addFile("sync/a.txt", "12345".toByteArray())
+        f.remote.addFile("sync/b.txt", "wxyz".toByteArray())
+        f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.errors)
+        assertArrayEquals("wxyz".toByteArray(), f.fs.allNodes.single { it.name == "b.txt" }.content)
+        // Conflict: neither side overwritten.
+        assertArrayEquals("abc".toByteArray(), f.fs.allNodes.single { it.name == "c.txt" }.content)
+        assertArrayEquals("0123456789".toByteArray(), f.remote.files["sync/c.txt"])
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.CONFLICTS, log.outcome)
+        assertFalse(log.success)
+        assertEquals("Needs attention: Rule", log.title)
+        assertTrue(log.message.contains("conflict"))
+    }
+
+    @Test
+    fun uploadRejectedByCreateOnlyGuardKeepsTheOtherDevicesCopy() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "x.txt", "mine".toByteArray(), modified = 500L)
+        f.remote.beforePut = { path -> f.remote.files[path] = "other device".toByteArray() }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertArrayEquals("other device".toByteArray(), f.remote.files["sync/x.txt"])
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("412"))
+    }
+
+    @Test
+    fun uploadHeadSizeMismatchFailsWithoutRecordingOrDeletingRemote() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.headOverrides["sync/a.txt"] = HeadResult.Size(999L)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        // The remote object is NOT deleted (it could be another device's copy).
+        assertNotNull(f.remote.files["sync/a.txt"])
+        assertTrue(f.store.state.logs.single().message.contains("upload verification failed"))
+    }
+
+    @Test
+    fun uploadHeadUnsupportedAndEncodedAreTolerated() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "b.txt", "world".toByteArray(), modified = 500L)
+        f.remote.headOverrides["sync/a.txt"] = HeadResult.Unsupported(405)
+        f.remote.headOverrides["sync/b.txt"] = HeadResult.Encoded
+
+        val s = sync(f.engine)
+        assertEquals(2, s.uploaded)
+        assertEquals(0, s.errors)
+        assertEquals(2, f.store.state.syncedFiles.size)
+    }
+
+    @Test
+    fun uploadHeadFailureLike403FailsVerification() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.headOverrides["sync/a.txt"] = HeadResult.Failed(403, "HEAD sync/a.txt: forbidden (403)")
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("forbidden (403)"))
+    }
+
+    @Test
+    fun unknownLocalSizeIsSpooledWithRealLengthAndRecordedUnknown() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val node = f.fs.addFile(root, "big.bin", "12345".toByteArray(), modified = 500L)
+        node.sizeUnknown = true
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertArrayEquals("12345".toByteArray(), f.remote.files["sync/big.bin"])
+        val rec = f.store.state.syncedFiles.single()
+        assertEquals(5L, rec.remoteSize)
+        assertEquals(-1L, rec.localSize) // unknown size is recorded as-is and never auto-deleted
+    }
+
+    @Test
+    fun leadingAndTrailingWhitespaceInNamesIsPreservedBothWays() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, " a.txt", "aaa".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/ b.txt", "bbb".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.errors)
+        assertArrayEquals("aaa".toByteArray(), f.remote.files["sync/ a.txt"])
+        assertArrayEquals("bbb".toByteArray(), f.fs.allNodes.single { it.name == " b.txt" }.content)
+
+        // Second run: nothing left to do (names round-trip exactly).
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.uploaded)
+        assertEquals(0, s2.downloaded)
+        assertEquals(0, s2.errors)
+        assertEquals(0, s2.conflicts)
+    }
+
+    // ---- expiry / tombstones ---------------------------------------------------
+
+    @Test
+    fun expiredDownloadIsDeletedTombstonedNotReDownloadedAndRefreshedOnRemoteChange() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", deleteAfterDays = 7)
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+
+        assertEquals(1, sync(f.engine).downloaded)
+        val node = f.fs.allNodes.single { it.name == "a.txt" }
+        assertTrue(node.exists())
+
+        // 8 days later.
+        f.now += 8 * day
+        val s2 = sync(f.engine)
+        assertEquals(1, s2.deletedExpired)
+        assertEquals(0, s2.errors)
+        assertFalse("local file must be deleted after deleteAfterDays", node.exists())
+        assertArrayEquals("remote copy must be untouched", "hello".toByteArray(), f.remote.files["sync/a.txt"])
+        val rec = f.store.state.syncedFiles.single()
+        assertTrue(rec.tombstone)
+        assertEquals(5L, rec.remoteSize)
+
+        // Next run: tombstone suppresses re-download while remote is unchanged.
+        val s3 = sync(f.engine)
+        assertEquals(0, s3.downloaded)
+        assertFalse(node.exists())
+
+        // Another device replaces the remote file with a bigger version.
+        f.remote.files["sync/a.txt"] = "new version!".toByteArray()
+        val s4 = sync(f.engine)
+        assertEquals(1, s4.downloaded)
+        val fresh = f.fs.allNodes.last { it.name == "a.txt" && it.exists() }
+        assertArrayEquals("new version!".toByteArray(), fresh.content)
+        assertFalse(f.store.state.syncedFiles.single().tombstone)
+    }
+
+    @Test
+    fun expiryKeptWhenRemoteCopyMissingAndUploadFailsThisRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        // Remote copy vanished; the re-upload fails (network down).
+        f.remote.failPut = { IOException("network down") }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("local file must be kept when this run failed", node.exists())
+        assertFalse(f.store.state.syncedFiles.single().tombstone)
+        assertTrue(f.store.state.logs.single().message.contains("not cleanly synced this run"))
+    }
+
+    @Test
+    fun expiryKeptWhenFileIsInConflictThisRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "0123456789".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.deletedExpired)
+        assertTrue(node.exists())
+        assertFalse(f.store.state.syncedFiles.single().tombstone)
+        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.single().outcome)
+        assertTrue(f.store.state.logs.single().message.contains("not cleanly synced this run"))
+    }
+
+    @Test
+    fun expiryKeptWhenRemoteIsNoLongerListed() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        // No remote file exists any more.
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue(node.exists())
+        assertFalse(f.store.state.syncedFiles.single().tombstone)
+        assertTrue(f.store.state.logs.single().message.contains("remote copy not confirmed"))
+    }
+
+    @Test
+    fun expiryKeepsSameSizeEditAndDropsItsRecord() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        node.modified = 600L // same size, edited locally
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue(node.exists())
+        assertTrue("edited file's record is dropped", f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("kept edited file"))
+    }
+
+    @Test
+    fun expiryKeepsFilesWhenProviderReportsNoMtime() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        node.reportedModified = 0L // provider does not report mtime
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("unknown mtime must never cause auto-deletion", node.exists())
+    }
+
+    @Test
+    fun expiryNeverDeletesADirectoryAtTheRecordsUri() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val dir = f.fs.addDir(root, "a.txt")
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val rec = f.record(rule, dir, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 0, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("a directory must never be deleted as if it were the file", dir.exists())
+        assertTrue(dir.isDirectory)
+        assertTrue(f.store.state.logs.single().message.contains("not the expected file"))
+    }
+
+    @Test
+    fun expiryStopsWhenTheRuleIsDisabledDuringTheRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val node = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - 8 * day, remoteSize = 5, localSize = 5, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        // User disables the rule while the run is listing the remote folder.
+        f.remote.onList = { f.store.setRules(listOf(rule.copy(enabled = false))) }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue(node.exists())
+        assertFalse(f.store.state.syncedFiles.single().tombstone)
+        assertTrue(f.store.state.logs.single().message.contains("expiry stopped"))
+    }
+
+    @Test
+    fun expiryOtherRuleGuardUsesDocumentIdentityNotRelativePath() {
+        val f = EngineFixture()
+        val rootA = f.tree("primary:A")
+        val rootB = f.tree("primary:B")
+        val ruleA = f.rule(id = "rA", name = "A", treeId = "primary:A", remotePath = "backupA", deleteAfterDays = 7)
+        val ruleB = f.rule(id = "rB", name = "B", treeId = "primary:B", remotePath = "backupB", deleteAfterDays = 0)
+        val nodeA = f.fs.addFile(rootA, "IMG_0001.jpg", "aaaa".toByteArray(), modified = 500L)
+        val nodeB = f.fs.addFile(rootB, "IMG_0001.jpg", "bbbb".toByteArray(), modified = 500L)
+        f.remote.addFile("backupA/IMG_0001.jpg", "aaaa".toByteArray())
+        f.remote.addFile("backupB/IMG_0001.jpg", "bbbb".toByteArray())
+        val recA = f.record(ruleA, nodeA, syncedAt = f.now - 8 * day, remoteSize = 4, localSize = 4, localModified = 500L)
+        val recB = f.record(ruleB, nodeB, syncedAt = f.now, remoteSize = 4, localSize = 4, localModified = 500L)
+        f.setState(listOf(ruleA, ruleB), listOf(recA, recB))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.deletedExpired)
+        // Unrelated rules with the same filename must NOT block each other's expiry.
+        assertFalse("A's expired file should be deleted", nodeA.exists())
+        assertTrue("B's file is a different document and must be kept", nodeB.exists())
+        val aRec = f.store.state.syncedFiles.single { it.ruleId == "rA" }
+        assertTrue(aRec.tombstone)
+    }
+
+    @Test
+    fun expiryBlockedWhenAnotherEnabledRuleStillNeedsTheSameDocument() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val ruleA = f.rule(id = "rA", name = "A", remotePath = "syncA", include = listOf("jpg"), deleteAfterDays = 7)
+        val ruleB = f.rule(id = "rB", name = "B", remotePath = "syncB", include = listOf("jpg"), deleteAfterDays = 0)
+        val node = f.fs.addFile(root, "a.jpg", "aaaa".toByteArray(), modified = 500L)
+        f.remote.addFile("syncA/a.jpg", "aaaa".toByteArray())
+        f.remote.addFile("syncB/a.jpg", "aaaa".toByteArray())
+        val recA = f.record(ruleA, node, syncedAt = f.now - 8 * day, remoteSize = 4, localSize = 4, localModified = 500L)
+        val recB = f.record(ruleB, node, syncedAt = f.now, remoteSize = 4, localSize = 4, localModified = 500L)
+        f.setState(listOf(ruleA, ruleB), listOf(recA, recB))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("another enabled rule needs this document", node.exists())
+        assertFalse(f.store.state.syncedFiles.single { it.ruleId == "rA" }.tombstone)
+
+        // Once the other rule is disabled, expiry proceeds.
+        f.store.setRules(listOf(ruleA, ruleB.copy(enabled = false)))
+        val s2 = sync(f.engine)
+        assertEquals(1, s2.deletedExpired)
+        assertFalse(node.exists())
+    }
+
+    // ---- mid-run rule edits / concurrency --------------------------------------
+
+    @Test
+    fun ruleEditedMidRunDoesNotResurrectClearedRecords() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        // While the upload is in flight the user edits the rule (UI clears records).
+        f.remote.beforePut = {
+            f.store.setRules(listOf(rule.copy(remotePath = "newsync")))
+            f.store.setSynced(emptyList())
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        assertTrue("records of a rule whose identity changed mid-run must not be saved", f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun ruleDeletedMidRunDoesNotLeaveZombieRecords() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.beforePut = {
+            f.store.setRules(emptyList())
+            f.store.setSynced(emptyList())
+        }
+
+        sync(f.engine)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun multiRuleRunKeepsEveryRulesRecords() {
+        val f = EngineFixture()
+        val rootA = f.tree("primary:A")
+        val rootB = f.tree("primary:B")
+        val ruleA = f.rule(id = "rA", name = "A", treeId = "primary:A", remotePath = "ra")
+        val ruleB = f.rule(id = "rB", name = "B", treeId = "primary:B", remotePath = "rb")
+        f.fs.addFile(rootA, "a.txt", "111".toByteArray(), modified = 500L)
+        f.fs.addFile(rootB, "b.txt", "222".toByteArray(), modified = 500L)
+        f.fs.addFile(rootB, "c.txt", "333".toByteArray(), modified = 500L)
+        f.setState(listOf(ruleA, ruleB))
+
+        val s = sync(f.engine)
+        assertEquals(3, s.uploaded)
+        assertEquals(0, s.errors)
+        val records = f.store.state.syncedFiles
+        assertEquals(3, records.size)
+        assertEquals(1, records.count { it.ruleId == "rA" })
+        assertEquals(2, records.count { it.ruleId == "rB" })
+        assertEquals(2, f.store.state.logs.count { it.outcome == LogOutcome.SUCCESS })
+    }
+
+    @Test
+    fun staleRecordsNotMatchingCurrentFiltersArePruned() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", include = listOf("png"))
+        val oldJpg = f.fs.addFile(root, "old.jpg", "jpg".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "new.png", "png".toByteArray(), modified = 500L)
+        val stale = f.record(rule, oldJpg, syncedAt = f.now, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(stale))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.uploaded)
+        val records = f.store.state.syncedFiles
+        assertEquals(listOf("new.png"), records.map { it.relativePath })
+    }
+
+    @Test
+    fun earlyReturnFailuresAreLoggedWithRuleId() {
+        val f = EngineFixture()
+        val rule = f.rule(profileId = "missing-profile")
+        f.store.state = AppState(profiles = emptyList(), rules = listOf(rule))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertEquals(rule.id, log.ruleId)
+        assertTrue(log.message.contains("server profile is missing"))
+    }
+
+    @Test
+    fun unreadableStoredSecretsAreReportedClearly() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(remotePath = "sync")
+        f.setState(listOf(rule))
+        f.secrets.unreadable += f.profile.encryptedPassword
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        val msg = f.store.state.logs.single().message
+        assertTrue(msg.contains("cannot be read on this device"))
+        assertTrue(msg.contains("re-enter the password"))
+    }
+
+    @Test
+    fun unreadableStoredPassphraseIsReportedClearly() {
+        val f = EngineFixture()
+        f.tree()
+        val pass = "correct horse battery staple"
+        val rule = f.rule(remotePath = "sync", encryption = true, passphrase = pass)
+        f.setState(listOf(rule))
+        f.secrets.unreadable += pass
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        val msg = f.store.state.logs.single().message
+        assertTrue(msg.contains("passphrase cannot be read"))
+        assertTrue(msg.contains("re-enter the passphrase"))
+    }
+
+    @Test
+    fun concurrentRunAllIsSkippedAsBusy() = runBlocking {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        f.remote.beforeGet = {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        }
+
+        val first = async(Dispatchers.Default) { f.engine.runAll() }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        val second = f.engine.runAll()
+        assertTrue("a concurrent run must be skipped", second.skippedBusy)
+        assertTrue(second.messages.single().contains("already running"))
+        release.countDown()
+        val summary = first.await()
+        assertEquals(1, summary.downloaded)
+        assertFalse(summary.skippedBusy)
+    }
+
+    // ---- encryption -------------------------------------------------------------
+
+    private fun encrypt(plain: ByteArray, passphrase: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        FileCrypto.encrypt(ByteArrayInputStream(plain), out, passphrase)
+        return out.toByteArray()
+    }
+
+    private fun decrypt(cipher: ByteArray, passphrase: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        FileCrypto.decrypt(ByteArrayInputStream(cipher), out, passphrase)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun encryptedUploadCanBeDecryptedAndDownloadedByAnotherDevice() {
+        val pass = "correct horse battery staple"
+        val plain = ByteArray(1000) { (it % 251).toByte() }
+        // Device A uploads.
+        val a = EngineFixture()
+        val rootA = a.tree()
+        val ruleA = a.rule(id = "rA", mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true, passphrase = pass)
+        a.setState(listOf(ruleA))
+        a.fs.addFile(rootA, "secret.txt", plain, modified = 500L)
+
+        val sA = sync(a.engine)
+        assertEquals(1, sA.uploaded)
+        val cipher = a.remote.files["vault/secret.txt.enc"]!!
+        assertFalse(cipher.contentEquals(plain))
+        assertArrayEquals(plain, decrypt(cipher, pass))
+        assertEquals(FileCrypto.encryptedSize(plain.size.toLong()), cipher.size.toLong())
+        assertEquals(cipher.size.toLong(), a.store.state.syncedFiles.single().remoteSize)
+
+        // Device B (fresh empty local folder) downloads the same rule.
+        val b = EngineFixture(remote = a.remote)
+        val rootB = b.tree("primary:DeviceB")
+        val ruleB = b.rule(id = "rB", treeId = "primary:DeviceB", mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault", encryption = true, passphrase = pass)
+        b.store.state = AppState(profiles = listOf(b.profile), rules = listOf(ruleB))
+        val sB = sync(b.engine)
+        assertEquals(1, sB.downloaded)
+        assertEquals(0, sB.errors)
+        val downloaded = b.fs.allNodes.single { it.name == "secret.txt" }
+        assertArrayEquals(plain, downloaded.content)
+        assertEquals(cipher.size.toLong(), b.store.state.syncedFiles.single().remoteSize)
+        assertTrue(b.fs.allNodes.none { (it.name ?: "").startsWith(".wds-part-") })
+        assertTrue(rootB.exists())
+    }
+
+    @Test
+    fun encryptedRuleIgnoresPlaintextRemoteFilesAndReportsIt() {
+        val pass = "correct horse battery staple"
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault", encryption = true, passphrase = pass)
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/plain.txt", "not encrypted".toByteArray())
+        f.remote.addFile("vault/real.txt.enc", encrypt("hello".toByteArray(), pass))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.errors)
+        assertArrayEquals("hello".toByteArray(), f.fs.allNodes.single { it.name == "real.txt" }.content)
+        assertNull(f.fs.allNodes.firstOrNull { it.name == "plain.txt" })
+        assertTrue(f.store.state.logs.single().message.contains("ignored 1 remote file(s) without .enc"))
+    }
+
+    @Test
+    fun wrongPassphraseDownloadFailsAndLeavesNoTargetOrTempBehind() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault", encryption = true, passphrase = "correct horse battery staple")
+        f.setState(listOf(rule))
+        f.remote.addFile("vault/x.txt.enc", encrypt("secret".toByteArray(), "another long passphrase"))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertTrue("no file may appear under the real or temp name", f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("download x.txt failed"))
+    }
+
+    // ---- download safety -----------------------------------------------------------
+
+    @Test
+    fun downloadSizeMismatchFailsWithoutCreatingTargetOrTemp() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "1234567890".toByteArray())
+        f.remote.listedSizes["sync/a.txt"] = 5L // listing lies / file changed mid-transfer
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.fs.children(root).isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("size mismatch"))
+    }
+
+    @Test
+    fun downloadTargetRaceAbortsKeepingTheExistingFile() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "remote-data".toByteArray())
+        f.remote.beforeGet = { path ->
+            if (path == "sync/a.txt") f.fs.addFile(root, "a.txt", "my local edit".toByteArray(), modified = 700L)
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        val existing = f.fs.allNodes.single { it.name == "a.txt" }
+        assertArrayEquals("somebody else's file must be kept", "my local edit".toByteArray(), existing.content)
+        assertTrue("temp file must be removed", f.fs.children(root).none { (it.name ?: "").startsWith(".wds-part-") })
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("target appeared during download"))
+    }
+
+    @Test
+    fun downloadFallsBackToCopyWhenProviderCannotRename() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.fs.renameSupported = false
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.errors)
+        val node = f.fs.allNodes.single { it.name == "a.txt" }
+        assertArrayEquals("hello".toByteArray(), node.content)
+        assertEquals(node.uri, f.store.state.syncedFiles.single().localUri)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-part-") })
+    }
+
+    @Test
+    fun providerAutoRenamedDirectoryAbortsSafelyInsteadOfMisplacingFiles() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.fs.autoRenameOnClash = true
+        val blocker = f.fs.addFile(root, "photos", "i am a file".toByteArray(), modified = 500L)
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/photos/x.txt", "hi".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(0, s.downloaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.logs.single().message.contains("Cannot create local folder 'photos'"))
+        assertArrayEquals("the blocking file must be untouched", "i am a file".toByteArray(), blocker.content)
+        assertTrue("no file may land in an auto-renamed folder", f.fs.allNodes.none { it.name == "x.txt" })
+        assertTrue(f.fs.allNodes.none { it.name == "photos (1)" && it.exists() })
+    }
+
+    @Test
+    fun staleHiddenTempFilesAreSweptButFreshOnesAreKept() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = 5_000_000_000L
+        val oldTemp = f.fs.addFile(root, ".wds-part-old", "x".toByteArray(), modified = f.now - 2 * 60 * 60 * 1000)
+        val freshTemp = f.fs.addFile(root, ".wds-part-fresh", "y".toByteArray(), modified = f.now)
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertFalse("stale temp file should be swept", oldTemp.exists())
+        assertTrue("fresh temp file must be kept", freshTemp.exists())
+        assertTrue(f.remote.files.isEmpty())
+    }
+
+    // ---- discovery ---------------------------------------------------------------
+
+    @Test
+    fun remoteListingFailureAbortsTheRule() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.failList = { dir -> if (dir == "sync") IOException("boom") else null }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.logs.single().message.contains("boom"))
+    }
+
+    @Test
+    fun downloadsIntoTwoSiblingNestedDirectoriesReuseTheCachedAncestor() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/docs/2025/a.txt", "aaa".toByteArray())
+        f.remote.addFile("sync/docs/2026/b.txt", "bbb".toByteArray())
+
+        val s = sync(f.engine)
+        assertEquals(2, s.downloaded)
+        assertEquals(0, s.errors)
+        val dirs = f.fs.allNodes.filter { it.isDirectory }.map { it.name }
+        assertEquals(1, dirs.count { it == "docs" })
+        assertEquals(1, dirs.count { it == "2025" })
+        assertEquals(1, dirs.count { it == "2026" })
+        // Second run sees everything in sync (no duplicate docs/docs tree).
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.downloaded)
+        assertEquals(0, s2.uploaded)
+        assertEquals(0, s2.errors)
+        assertTrue(f.fs.allNodes.none { it.name == "docs" && it.parent?.name == "docs" })
+    }
+
+    @Test
+    fun encryptedFileEditedDuringSpooledUploadIsRejectedAndNotRecorded() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val pass = "correct horse battery staple"
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true, passphrase = pass)
+        f.setState(listOf(rule))
+        val node = f.fs.addFile(root, "secret.txt", "original".toByteArray(), modified = 500L)
+        // Edit in place (same size, new mtime) after the ciphertext was spooled
+        // but before the post-upload stat.
+        f.remote.beforePut = {
+            node.content = "modified".toByteArray()
+            node.modified = 900L
+        }
+
+        val s = sync(f.engine)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.single().message.contains("changed during upload"))
+    }
+}

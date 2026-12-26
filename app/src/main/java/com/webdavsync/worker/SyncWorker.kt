@@ -2,25 +2,61 @@ package com.webdavsync.worker
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.os.BatteryManager
+import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.webdavsync.MainActivity
+import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
+import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
+/** Pure worker result mapping (unit-testable on the JVM). */
+object WorkerDecision {
+    enum class Outcome { SUCCESS, RETRY, FAILURE }
+
+    fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
+        summary.skippedBusy -> if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.SUCCESS
+        summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 ->
+            if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
+        else -> Outcome.SUCCESS
+    }
+
+    /** Battery gate deferral: retry twice with backoff, then let the next period run. */
+    fun decideDeferred(runAttemptCount: Int): Outcome =
+        if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
+
+    const val MAX_DEFERRALS = 2
+}
 
 /**
  * Periodic background sync, run as a long-running foreground worker so a
  * large transfer is not killed at WorkManager's ~10 minute non-foreground
- * limit. Network/charging constraints are enforced by WorkManager; the
- * custom minimum-battery-% rule is checked here (WorkManager only offers
- * the binary requiresBatteryNotLow flag) and a deferral is Result.retry()
- * (bounded attempts, then failure; the next period still runs).
+ * limit.
+ *
+ * - Network/charging constraints are enforced by WorkManager; the custom
+ *   minimum-battery-% rule is checked here BEFORE foreground promotion.
+ * - The runtime foreground service type is passed explicitly
+ *   (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`); omitting it (default 0) crashes
+ *   the process on Android 14+ with InvalidForegroundServiceTypeException.
+ * - Foreground promotion can be refused by the OS (Android 12+ background
+ *   FGS-start restrictions, Android 15 dataSync budget, Android 16 quota).
+ *   WorkManager tolerates that, so the run continues without foreground
+ *   status and may be cut at ~10 minutes; we log a visible warning.
  */
 class SyncWorker(
     appContext: Context,
@@ -28,51 +64,193 @@ class SyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        setForeground(createForegroundInfo())
         val store = Store(applicationContext)
-        val state = store.load()
+        val state = try {
+            store.load()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return Result.failure()
+        }
         val settings = state.settings
+        // Manual "Sync now" (user-initiated) bypasses battery/network gates;
+        // scheduled runs enforce them.
+        val manual = inputData.getBoolean(KEY_MANUAL, false)
 
-        val battery = readBattery()
-        val shouldRun = SyncConstraints.shouldRunNow(
-            batteryPercent = battery.percent,
-            isCharging = battery.isCharging,
-            minBatteryPercent = settings.minBatteryPercent,
-            chargingOnly = settings.chargingOnly,
-        )
-        if (!shouldRun) {
-            return if (runAttemptCount < 2) Result.retry() else Result.failure()
+        if (!manual) {
+            val battery = readBattery()
+            val shouldRun = SyncConstraints.shouldRunNow(
+                batteryPercent = battery.percent,
+                isCharging = battery.isCharging,
+                minBatteryPercent = settings.minBatteryPercent,
+                chargingOnly = settings.chargingOnly,
+            )
+            if (!shouldRun) {
+                val decision = WorkerDecision.decideDeferred(runAttemptCount)
+                // Deferrals must be visible in Logs (the Settings screen
+                // promises deferred runs are recorded).
+                runCatching {
+                    withContext(NonCancellable) {
+                        val reason = when {
+                            settings.chargingOnly && !battery.isCharging ->
+                                "waiting for charging (battery ${battery.percent}%)"
+                            settings.minBatteryPercent > 0 && !battery.isCharging ->
+                                "battery ${battery.percent}% is below the minimum ${settings.minBatteryPercent}%"
+                            else -> "battery ${battery.percent}%, charging ${battery.isCharging}"
+                        }
+                        val next = when (decision) {
+                            WorkerDecision.Outcome.RETRY -> "Will retry with backoff (attempt ${runAttemptCount + 1})."
+                            else -> "Skipped for this period; the next scheduled run will try again."
+                        }
+                        store.addLog(
+                            store.newLog(
+                                title = "Sync deferred",
+                                message = "Scheduled sync postponed: $reason. $next",
+                                success = false,
+                                outcome = LogOutcome.DEFERRED,
+                            ),
+                        )
+                    }
+                }
+                return when (decision) {
+                    WorkerDecision.Outcome.RETRY -> Result.retry()
+                    else -> Result.failure()
+                }
+            }
         }
 
-        return runCatching {
-            val summary = SyncEngine(applicationContext, store).runAll()
-            if (summary.skippedBusy) {
-                if (runAttemptCount < 2) Result.retry() else Result.success()
-            } else if (summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0) {
-                Result.failure()
-            } else {
-                Result.success()
+        ensureChannels()
+        var foreground = true
+        try {
+            setForeground(createForegroundInfo())
+        } catch (e: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException / start restrictions:
+            // keep syncing without foreground status (10-minute job limit).
+            foreground = false
+        } catch (e: SecurityException) {
+            foreground = false
+        }
+        if (!foreground) {
+            withContext(NonCancellable) {
+                runCatching {
+                    store.addLog(
+                        store.newLog(
+                            title = "Background sync without foreground service",
+                            message = "Android did not allow a foreground service (background restrictions, " +
+                                "dataSync time budget or battery optimisation). Long transfers may be cut " +
+                                "at ~10 minutes. Allow unrestricted battery usage for this app.",
+                            success = false,
+                            outcome = LogOutcome.ERROR,
+                        ),
+                    )
+                }
             }
-        }.getOrElse { Result.failure() }
+        }
+
+        return try {
+            val summary = SyncEngine(applicationContext, store).runAll()
+            if (!manual) notifyResult(store, summary)
+            when (WorkerDecision.decide(summary, runAttemptCount)) {
+                WorkerDecision.Outcome.SUCCESS -> Result.success()
+                WorkerDecision.Outcome.RETRY -> Result.retry()
+                WorkerDecision.Outcome.FAILURE -> Result.failure()
+            }
+        } catch (e: CancellationException) {
+            // System stopped the worker (timeout, quota, constraints lost).
+            withContext(NonCancellable) {
+                runCatching {
+                    store.addLog(
+                        store.newLog(
+                            title = "Background sync stopped by the system",
+                            message = "The run was interrupted before finishing (time limit, quota or " +
+                                "constraint change). Files already transferred in finished rules are recorded; " +
+                                "unfinished rules will run again next time.",
+                            success = false,
+                            outcome = LogOutcome.ERROR,
+                        ),
+                    )
+                }
+            }
+            throw e
+        } catch (e: Exception) {
+            withContext(NonCancellable) {
+                runCatching {
+                    store.addLog(
+                        store.newLog(
+                            title = "Background sync failed",
+                            message = e.message ?: e.toString(),
+                            success = false,
+                            outcome = LogOutcome.ERROR,
+                        ),
+                    )
+                }
+            }
+            Result.failure()
+        }
+    }
+
+    private fun ensureChannels() {
+        val manager = applicationContext.getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Background sync", NotificationManager.IMPORTANCE_LOW),
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(STATUS_CHANNEL_ID, "Sync results", NotificationManager.IMPORTANCE_DEFAULT),
+        )
+    }
+
+    private fun contentIntent(): PendingIntent {
+        val intent = Intent(applicationContext, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(
+            applicationContext, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun createForegroundInfo(): ForegroundInfo {
-        val manager = applicationContext.getSystemService(NotificationManager::class.java)
-        manager?.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_ID,
-                "Background sync",
-                NotificationManager.IMPORTANCE_LOW,
-            ),
-        )
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("WebDAV Sync")
             .setContentText("Syncing files in the background…")
+            .setContentIntent(contentIntent())
             .setOngoing(true)
             .setSilent(true)
             .build()
-        return ForegroundInfo(NOTIFICATION_ID, notification)
+        // Runtime FGS type is REQUIRED on Android 14+ (default 0 crashes);
+        // the type parameter only exists from Android 10 (API 29).
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private suspend fun notifyResult(store: Store, summary: RunSummary) {
+        if (summary.skippedBusy) return
+        runCatching {
+            val text = "Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}" +
+                (if (summary.conflicts > 0) ", conflicts ${summary.conflicts}" else "") +
+                (if (summary.errors > 0) ", errors ${summary.errors}" else "") +
+                (if (summary.deletedExpired > 0) ", expired-deleted ${summary.deletedExpired}" else "")
+            val clean = summary.errors == 0 && summary.conflicts == 0
+            val notification = NotificationCompat.Builder(applicationContext, STATUS_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentTitle(if (clean) "WebDAV Sync finished" else "WebDAV Sync needs attention")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(contentIntent())
+                .setAutoCancel(true)
+                .build()
+            val manager = NotificationManagerCompat.from(applicationContext)
+            if (manager.areNotificationsEnabled()) {
+                manager.notify(STATUS_NOTIFICATION_ID, notification)
+            }
+        }
     }
 
     private data class Battery(val percent: Int, val isCharging: Boolean)
@@ -81,19 +259,26 @@ class SyncWorker(
         val sticky = applicationContext.registerReceiver(
             null,
             IntentFilter(Intent.ACTION_BATTERY_CHANGED),
-        )
-        if (sticky == null) return Battery(100, false)
+        ) ?: return Battery(percent = 0, isCharging = false)
         val level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-        val percent = if (level >= 0 && scale > 0) level * 100 / scale else 100
+        val percent = if (level >= 0 && scale > 0) level * 100 / scale else 0
         val status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
+        val plugged = sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val isCharging = SyncConstraints.isCharging(
+            plugged = plugged,
+            status = status,
+            statusCharging = BatteryManager.BATTERY_STATUS_CHARGING,
+            statusFull = BatteryManager.BATTERY_STATUS_FULL,
+        )
         return Battery(percent, isCharging)
     }
 
     companion object {
-        private const val CHANNEL_ID = "background_sync"
-        private const val NOTIFICATION_ID = 1001
+        const val KEY_MANUAL = "manual"
+        const val CHANNEL_ID = "background_sync"
+        const val STATUS_CHANNEL_ID = "sync_status"
+        const val NOTIFICATION_ID = 1001
+        private const val STATUS_NOTIFICATION_ID = 1002
     }
 }

@@ -38,18 +38,26 @@ class LiveWebDavTest {
     @Before
     fun setUp() {
         val url = System.getenv("WEBDAV_TEST_URL")
-        assumeTrue("WEBDAV_TEST_URL not set — live test skipped", !url.isNullOrBlank())
-        val user = System.getenv("WEBDAV_TEST_USER") ?: "testuser"
-        val password = System.getenv("WEBDAV_TEST_PASSWORD") ?: "testpass"
-        client = WebDavClient(url!!.trimEnd('/'), user, password)
+        val user = System.getenv("WEBDAV_TEST_USER")
+        val password = System.getenv("WEBDAV_TEST_PASSWORD")
+        assumeTrue(
+            "live WebDAV test skipped: set WEBDAV_TEST_URL, WEBDAV_TEST_USER and WEBDAV_TEST_PASSWORD",
+            !url.isNullOrBlank() && !user.isNullOrBlank() && !password.isNullOrBlank(),
+        )
+        client = WebDavClient(url!!.trimEnd('/'), user!!, password!!)
         folder = "wds-live-test-${System.currentTimeMillis()}"
     }
 
     @After
     fun cleanup() {
-        // Best-effort: collection DELETE first, then tracked paths deepest-first.
-        runCatching { client.delete(folder) }
-        created.asReversed().forEach { runCatching { client.delete(it) } }
+        // JUnit 4 still runs @After after an assumption failure in @Before,
+        // when client/folder are not initialised; don't touch them then.
+        if (!::client.isInitialized || !::folder.isInitialized) return
+        // Best-effort cleanup, deepest paths first so parents become empty;
+        // the top folder is removed last by its reverse-depth ordering below.
+        val ordered = (created + folder).distinct()
+            .sortedByDescending { it.count { c -> c == '/' } }
+        ordered.forEach { runCatching { client.delete(it) } }
     }
 
     private fun putBytes(remotePath: String, bytes: ByteArray) {
@@ -98,8 +106,8 @@ class LiveWebDavTest {
 
         // A second client (another device) reads the same bytes.
         val url = System.getenv("WEBDAV_TEST_URL")!!.trimEnd('/')
-        val user = System.getenv("WEBDAV_TEST_USER") ?: "testuser"
-        val password = System.getenv("WEBDAV_TEST_PASSWORD") ?: "testpass"
+        val user = System.getenv("WEBDAV_TEST_USER")!!
+        val password = System.getenv("WEBDAV_TEST_PASSWORD")!!
         val otherDevice = WebDavClient(url, user, password)
         assertArrayEquals(
             photo,
@@ -155,6 +163,26 @@ class LiveWebDavTest {
         val url = System.getenv("WEBDAV_TEST_URL")!!.trimEnd('/')
         val bad = WebDavClient(url, "testuser", "definitely-wrong-password")
         assertEquals(false, bad.testConnection())
+    }
+
+    @Test
+    fun putRefusesToOverwriteAnExistingRemoteFileWhenServerEnforcesPreconditions() {
+        ensure(folder)
+        putBytes("$folder/race.txt", "first device".toByteArray())
+        val err = runCatching {
+            client.put(
+                "$folder/race.txt",
+                "second device".toRequestBody("application/octet-stream".toMediaType()),
+            )
+        }.exceptionOrNull()
+        if (err == null) {
+            // rclone serve webdav ignores If-None-Match; Nextcloud enforces it.
+            // The header + 412 handling itself is covered by WebDavClientTest.
+            assumeTrue("server does not enforce If-None-Match on PUT", false)
+        }
+        val message = err!!.message.orEmpty()
+        assertTrue("unexpected message: $message", message.contains("412"))
+        assertArrayEquals("first device".toByteArray(), getBytes("$folder/race.txt"))
     }
 
     @Test

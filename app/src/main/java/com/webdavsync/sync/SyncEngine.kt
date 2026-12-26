@@ -1,17 +1,18 @@
 package com.webdavsync.sync
 
 import android.content.Context
-import android.net.Uri
-import android.provider.DocumentsContract
-import android.webkit.MimeTypeMap
-import androidx.documentfile.provider.DocumentFile
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
+import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -20,8 +21,11 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okio.BufferedSink
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.SecureRandom
+import java.util.UUID
 
 data class RunSummary(
     val uploaded: Int = 0,
@@ -34,156 +38,206 @@ data class RunSummary(
     val messages: List<String> = emptyList(),
 )
 
+/** Decrypts stored secrets; tests inject a plaintext fake. */
+fun interface SecretCrypto {
+    fun decrypt(encoded: String, context: String): String
+}
+
+/** Creates a WebDAV client for a profile; tests inject fakes. */
+fun interface RemoteFactory {
+    fun create(profile: ServerProfile, password: String): RemoteApi
+}
+
+fun interface EngineClock {
+    fun now(): Long
+}
+
+data class EngineDeps(
+    val store: SyncStore,
+    val fs: LocalFs,
+    val remotes: RemoteFactory,
+    val secrets: SecretCrypto,
+    val clock: EngineClock,
+)
+
 /**
  * Executes folder rules against WebDAV. Transfers stream (never whole files
  * in memory); encrypted and unknown-length uploads spool to a cache temp
- * file. Downloads land in a temp SAF file, are size/tag-verified, then
- * moved into place, so an interrupted transfer never leaves a partial file
- * under the real name. Records are written only after a verified transfer.
+ * file. Downloads land in a unique hidden temp SAF file, are size/tag-
+ * verified, then moved into place (provider auto-renames and races abort
+ * safely). Records are written only after a verified transfer. No remote
+ * file is ever deleted by the engine.
  *
- * No remote file is ever deleted by the engine — a failed upload's partial
- * is left for the next run to surface as a logged conflict, because it
- * might be another device's complete copy.
+ * Concurrency: one run at a time (process-wide [runMutex]). Rule definitions
+ * are re-loaded fresh before each rule; synced-file records are merged
+ * atomically into the freshest store inside [SyncStore.updateSynced], so UI
+ * edits during a run (delete/edit/disable a rule) are never clobbered with a
+ * stale snapshot. If a rule was deleted or its identity changed mid-run, its
+ * records are not written back; expiry re-checks the fresh rule before every
+ * deletion.
  *
- * Delete-after-sync is deliberately conservative; the local file is
- * deleted only when ALL hold:
- * - the rule's deleteAfterDays > 0 and the record is old enough,
- * - no other enabled rule still needs the document,
+ * Delete-after-sync is conservative; the local file is deleted only when:
+ * - the rule (freshly loaded) still exists, is enabled, has the same
+ *   identity and deleteAfterDays as when the rule started, and > 0,
+ * - the document is still a regular file with the expected name,
  * - this run did not fail, conflict or skip (protected path) on the file,
  * - the remote listing still contains the file with exactly the remote
- *   size recorded at sync time (remote copy confirmed intact),
- * - the local file still matches the size + mtime recorded at sync time.
+ *   size recorded at sync time,
+ * - no other enabled rule still needs the same physical document,
+ * - local size AND mtime still match the values recorded at sync time
+ *   (strict: unknown mtime never auto-deletes).
  * On success the record is kept as a tombstone so download modes do not
- * pull the just-deleted file straight back while the remote is unchanged.
+ * pull the just-deleted file back while the remote is unchanged.
  */
-class SyncEngine(
-    context: Context,
-    private val store: Store,
-) {
+class SyncEngine(private val deps: EngineDeps) {
 
-    private val appContext = context.applicationContext
+    constructor(context: Context, store: Store) : this(
+        EngineDeps(
+            store = store,
+            fs = SafLocalFs(context.applicationContext),
+            remotes = { profile, password -> WebDavClient(profile.baseUrl, profile.username, password) },
+            secrets = { encoded, context -> KeystoreCrypto.decrypt(encoded, context) },
+            clock = { System.currentTimeMillis() },
+        ),
+    )
 
-    /**
-     * [ignoredState] is accepted for call-site convenience but deliberately
-     * not used: state is reloaded under the single-flight lock, so a manual
-     * run can never overwrite records written by a just-finished worker run
-     * (or vice versa) with a stale UI snapshot.
-     *
-     * One shared [SyncedFileRecord] list is carried across all rules of the
-     * run and saved after every rule — a per-rule copy of the same snapshot
-     * would let a later rule clobber earlier rules' records/tombstones.
-     */
-    suspend fun runAll(ignoredState: AppState? = null): RunSummary =
-        withContext(Dispatchers.IO) {
-            if (!runMutex.tryLock()) {
-                return@withContext RunSummary(
-                    skippedBusy = true,
-                    messages = listOf("A sync is already running — this run was skipped."),
-                )
-            }
-            try {
-                val state = store.load()
-                val synced = state.syncedFiles.toMutableList()
-                var total = RunSummary()
-                for (rule in state.rules.filter { it.enabled }) {
-                    val result = runCatching { runRule(rule, state, synced) }
-                        .getOrElse { e ->
-                            store.addLog(
-                                store.newLog(
-                                    title = "Sync failed: ${rule.name}",
-                                    message = e.message ?: e.toString(),
-                                    success = false,
-                                ),
-                            )
-                            RunSummary(errors = 1, messages = listOf("${rule.name}: ${e.message}"))
-                        }
-                    total = total.copy(
-                        uploaded = total.uploaded + result.uploaded,
-                        downloaded = total.downloaded + result.downloaded,
-                        conflicts = total.conflicts + result.conflicts,
-                        deletedExpired = total.deletedExpired + result.deletedExpired,
-                        errors = total.errors + result.errors,
-                        messages = total.messages + result.messages,
-                    )
-                }
-                total
-            } finally {
-                runMutex.unlock()
-            }
+    private val random = SecureRandom()
+
+    suspend fun runAll(): RunSummary = withContext(Dispatchers.IO) {
+        if (!runMutex.tryLock()) {
+            return@withContext RunSummary(
+                skippedBusy = true,
+                messages = listOf("A sync is already running — this run was skipped."),
+            )
         }
+        try {
+            // Only rule ids are taken from the initial snapshot; each rule's
+            // definition and the record list are re-loaded fresh when it runs.
+            val initial = deps.store.load()
+            val enabledIds = initial.rules.filter { it.enabled }.map { it.id }
+            var total = RunSummary()
+            for (ruleId in enabledIds) {
+                val fresh = deps.store.load()
+                val rule = fresh.rules.firstOrNull { it.id == ruleId } ?: continue
+                if (!rule.enabled) continue
+                val result = try {
+                    runRule(rule, fresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message ?: e.toString()
+                    logError("Sync failed: ${rule.name}", msg, rule.id)
+                    RunSummary(errors = 1, messages = listOf("${rule.name}: $msg"))
+                }
+                total = total.plus(result)
+            }
+            total
+        } finally {
+            runMutex.unlock()
+        }
+    }
+
+    private fun RunSummary.plus(other: RunSummary) = RunSummary(
+        uploaded = uploaded + other.uploaded,
+        downloaded = downloaded + other.downloaded,
+        conflicts = conflicts + other.conflicts,
+        deletedExpired = deletedExpired + other.deletedExpired,
+        errors = errors + other.errors,
+        skippedBusy = skippedBusy || other.skippedBusy,
+        messages = messages + other.messages,
+    )
 
     private data class LocalFile(
         val relativePath: String,
+        val node: FsNode,
         val size: Long,
-        val uri: Uri,
-        val lastModified: Long = 0L,
+        val lastModified: Long,
     )
 
-    /**
-     * Defensive pruning of records that no longer belong to the rule's
-     * current folder/filters (rule edits also clear records in the UI).
-     * Only drops when a mismatch can actually be determined.
-     */
-    private fun recordBelongsToRule(record: SyncedFileRecord, rule: FolderRule): Boolean {
-        if (!ExtensionFilter.matches(
-                record.relativePath, rule.includeExtensions, rule.excludeExtensions,
-            )
-        ) {
-            return false
-        }
-        if (!rule.recursive && record.relativePath.contains('/')) return false
-        if (record.localUri == rule.localTreeUri) return true
-        val docId = Uri.parse(record.localUri).lastPathSegment
-        val treeId = RuleOverlap.treeId(rule.localTreeUri)
-        if (docId != null && treeId != null && rule.localTreeUri.contains("/tree/") &&
-            (treeId.contains(':') || treeId.contains('/'))
-        ) {
-            // Path-like SAF ids (e.g. "primary:DCIM/photo.jpg"): must sit under the tree.
-            return docId == treeId || docId.startsWith("$treeId/")
-        }
-        // Opaque provider: cannot tell — keep the record.
-        return true
+    private suspend fun logError(title: String, message: String, ruleId: String? = null) {
+        deps.store.appendLog(newLog(title, message, success = false, outcome = LogOutcome.ERROR, ruleId = ruleId))
     }
 
-    private suspend fun runRule(
-        rule: FolderRule,
-        state: AppState,
-        synced: MutableList<SyncedFileRecord>,
-    ): RunSummary {
+    private fun newLog(
+        title: String,
+        message: String,
+        success: Boolean,
+        outcome: String,
+        ruleId: String? = null,
+    ) = SyncLogEntry(
+        id = UUID.randomUUID().toString(),
+        timestampEpochMs = deps.clock.now(),
+        title = title,
+        message = message,
+        success = success,
+        outcome = outcome,
+        ruleId = ruleId,
+    )
+
+    private suspend fun runRule(rule: FolderRule, state: AppState): RunSummary {
         val profile = state.profiles.firstOrNull { it.id == rule.profileId }
-            ?: return RunSummary(errors = 1, messages = listOf("${rule.name}: server profile missing"))
-        val password = KeystoreCrypto.decrypt(profile.encryptedPassword)
+        if (profile == null) {
+            val msg = "${rule.name}: server profile is missing — recreate the server or fix the rule"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
+        val password = try {
+            deps.secrets.decrypt(profile.encryptedPassword, "profile:${profile.id}:password")
+        } catch (e: Exception) {
+            val msg = "${rule.name}: stored server password for '${profile.name}' cannot be read on this device " +
+                "(Android Keystore key lost or data restored from another device) — edit the server and re-enter the password"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
         val passphrase = if (rule.encryptionEnabled) {
-            KeystoreCrypto.decrypt(rule.encryptedPassphrase)
+            try {
+                deps.secrets.decrypt(rule.encryptedPassphrase, "rule:${rule.id}:passphrase")
+            } catch (e: Exception) {
+                val msg = "${rule.name}: stored encryption passphrase cannot be read on this device — " +
+                    "edit the rule and re-enter the passphrase"
+                logError("Sync failed: ${rule.name}", msg, rule.id)
+                return RunSummary(errors = 1, messages = listOf(msg))
+            }
         } else ""
         if (rule.encryptionEnabled && passphrase.isBlank()) {
-            return RunSummary(errors = 1, messages = listOf("${rule.name}: encryption passphrase missing"))
+            val msg = "${rule.name}: encryption passphrase is missing — edit the rule and re-enter it"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
         }
 
-        // Drop records that no longer belong to this rule before doing anything.
-        synced.removeAll { it.ruleId == rule.id && !recordBelongsToRule(it, rule) }
+        // Drop records that no longer belong to this rule (filters/recursion/tree).
+        deps.store.updateSynced { current ->
+            current.filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
+        }
 
-        val client = WebDavClient(profile.baseUrl, profile.username, password)
+        val client = deps.remotes.create(profile, password)
+        val ensuredDirs = mutableSetOf<String>()
         // Never MKCOL for download-only rules: the share may be read-only.
         if (rule.mode != SyncMode.DOWNLOAD_ONLY) {
-            client.ensureCollection(rule.remotePath)
+            ensureRemoteDir(client, WebDavPaths.normalizeRemotePath(rule.remotePath), ensuredDirs)
         }
 
-        val root = DocumentFile.fromTreeUri(appContext, Uri.parse(rule.localTreeUri))
-            ?: return RunSummary(errors = 1, messages = listOf("${rule.name}: local folder unavailable"))
-        if (!root.canRead()) {
-            return RunSummary(
-                errors = 1,
-                messages = listOf("${rule.name}: local folder not readable (re-pick it)"),
-            )
+        val root = deps.fs.tree(rule.localTreeUri)
+        if (root == null || !root.exists()) {
+            val msg = "${rule.name}: local folder is unavailable — re-pick it in the rule"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
+        if (!deps.fs.canRead(root)) {
+            val msg = "${rule.name}: local folder is not readable (permission revoked?) — re-pick it"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
         }
 
-        val locals = collectLocalFiles(root, rule.recursive)
-        val remotes = listRemoteFiles(client, rule)
+        val messages = mutableListOf<String>()
+        val locals = collectLocalFiles(root, rule.recursive, messages)
+        val listing = listRemoteFiles(client, rule)
+        messages += listing.notes
+        val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
-        val tombstones = synced
-            .filter { it.ruleId == rule.id && it.tombstone }
-            .associate { it.relativePath to it.remoteSize }
+
+        val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
+        val tombstones = recordSynced.filter { it.tombstone }.associate { it.relativePath to it.remoteSize }
         val plan = Planner.plan(
             mode = rule.mode,
             locals = locals.map { LocalEntry(it.relativePath, it.size) },
@@ -193,39 +247,41 @@ class SyncEngine(
             encrypted = rule.encryptionEnabled,
             tombstones = tombstones,
             expectedRemoteSizes = if (rule.encryptionEnabled) {
-                locals.filter { it.size >= 0 }
-                    .associate { it.relativePath to FileCrypto.encryptedSize(it.size) }
+                locals.filter { it.size >= 0 }.associate { it.relativePath to FileCrypto.encryptedSizes(it.size) }
             } else {
                 emptyMap()
             },
         )
 
         val localByPath = locals.associateBy { it.relativePath }
-        // Prune tombstones whose remote file is gone in this full listing:
-        // they no longer need to suppress a re-download.
-        val remotePaths = remoteByPath.keys
-        synced.removeAll { record ->
-            record.ruleId == rule.id && record.tombstone && record.relativePath !in remotePaths
-        }
-
+        val protectedPaths = mutableSetOf<String>()
+        protectedPaths += plan.conflicts
+        val newRecords = mutableListOf<SyncedFileRecord>()
+        val dirCache = mutableMapOf<String, FsNode>()
         var uploaded = 0
         var downloaded = 0
         var errors = 0
-        val messages = mutableListOf<String>()
-        // Paths that must NOT be expiry-deleted after this run.
-        val protectedPaths = mutableSetOf<String>()
-        protectedPaths += plan.conflicts
+        val now = deps.clock.now()
 
+        try {
         for (relativePath in plan.uploads) {
             val local = localByPath[relativePath] ?: continue
             try {
-                val remoteSize = uploadFile(client, rule, local, passphrase)
-                upsertSynced(
-                    synced, rule, local.relativePath, local.uri.toString(), "UPLOAD",
-                    localSize = local.size, localModified = local.lastModified,
-                    remoteSize = remoteSize,
+                val outcome = uploadFile(client, rule, local, passphrase, ensuredDirs)
+                newRecords += SyncedFileRecord(
+                    localUri = local.node.uri,
+                    ruleId = rule.id,
+                    relativePath = relativePath,
+                    syncedAtEpochMs = now,
+                    direction = "UPLOAD",
+                    localSize = outcome.localSize,
+                    localModified = outcome.localModified,
+                    remoteSize = outcome.remoteSize,
+                    tombstone = false,
                 )
                 uploaded++
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 errors++
                 protectedPaths += relativePath
@@ -238,13 +294,22 @@ class SyncEngine(
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     expectedRemoteSize = remoteByPath[relativePath],
+                    dirCache = dirCache,
                 )
-                upsertSynced(
-                    synced, rule, relativePath, result.uri.toString(), "DOWNLOAD",
-                    localSize = result.localSize, localModified = result.localModified,
+                newRecords += SyncedFileRecord(
+                    localUri = result.uri,
+                    ruleId = rule.id,
+                    relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(),
+                    direction = "DOWNLOAD",
+                    localSize = result.localSize,
+                    localModified = result.localModified,
                     remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    tombstone = false,
                 )
                 downloaded++
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 errors++
                 protectedPaths += relativePath
@@ -252,34 +317,62 @@ class SyncEngine(
             }
         }
 
+        } catch (e: CancellationException) {
+            // Persist completed transfers on cancellation so bookkeeping is
+            // not lost and delete-after-sync timers stay accurate.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                mergeRuleRecords(rule, newRecords, emptySet(), emptySet(), emptySet())
+            }
+            throw e
+        }
+
         for (relativePath in plan.conflicts) {
             messages += "${rule.name}: conflict (kept both sides) $relativePath"
         }
 
-        val deletedExpired = deleteExpiredLocalFiles(
-            rule, synced, messages, state.rules, remoteByPath, protectedPaths,
-        )
-        store.saveSyncedFiles(synced.toList())
+        // Tombstones whose remote file is gone in this full listing no longer
+        // suppress anything and can be pruned.
+        val pruneKeys = recordSynced
+            .filter { it.tombstone && it.relativePath !in remoteByPath.keys }
+            .map { recordKey(it) }
+            .toSet()
+
+        val expiry = applyExpiry(rule, remoteByPath, protectedPaths, messages)
+
+        // Persist: merge into the freshest list atomically; the store checks
+        // rule identity inside the same DataStore edit (no zombie records if
+        // the rule is edited/deleted between check and write).
+        withContext(kotlinx.coroutines.NonCancellable) {
+            mergeRuleRecords(rule, newRecords, pruneKeys, expiry.removedKeys, expiry.tombstoneKeys)
+        }
 
         val summary = RunSummary(
             uploaded = uploaded,
             downloaded = downloaded,
             conflicts = plan.conflicts.size,
-            deletedExpired = deletedExpired,
+            deletedExpired = expiry.deleted,
             errors = errors,
             messages = messages,
         )
-        store.addLog(
-            store.newLog(
-                title = "Sync: ${rule.name}",
-                message = buildString {
-                    append("Uploaded $uploaded, downloaded $downloaded, ")
-                    append("conflicts ${plan.conflicts.size}, expired-deleted $deletedExpired, errors $errors")
-                    messages.take(5).forEach { append("\n• $it") }
-                },
-                // Conflicts are surfaced as failures in the log so the
-                // Errors filter shows them — they need the user's attention.
-                success = errors == 0 && plan.conflicts.isEmpty(),
+        val outcome = when {
+            errors > 0 -> LogOutcome.ERROR
+            plan.conflicts.isNotEmpty() -> LogOutcome.CONFLICTS
+            else -> LogOutcome.SUCCESS
+        }
+        val message = buildString {
+            append("Uploaded $uploaded, downloaded $downloaded, ")
+            append("conflicts ${plan.conflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
+            val shown = messages.take(LOG_MESSAGE_LIMIT)
+            shown.forEach { append("\n• $it") }
+            if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")
+        }
+        deps.store.appendLog(
+            newLog(
+                title = if (outcome == LogOutcome.CONFLICTS) "Needs attention: ${rule.name}" else "Sync: ${rule.name}",
+                message = message,
+                success = outcome == LogOutcome.SUCCESS,
+                outcome = outcome,
+                ruleId = rule.id,
             ),
         )
         return summary
@@ -287,49 +380,94 @@ class SyncEngine(
 
     // -- local -------------------------------------------------------------
 
-    private fun collectLocalFiles(root: DocumentFile, recursive: Boolean): List<LocalFile> {
+    private fun recordKey(r: SyncedFileRecord): String = "${r.ruleId}|${r.localUri}"
+
+    private fun collectLocalFiles(
+        root: FsNode,
+        recursive: Boolean,
+        messages: MutableList<String>,
+    ): List<LocalFile> {
         val out = mutableListOf<LocalFile>()
-        fun walk(dir: DocumentFile, prefix: String) {
-            for (child in dir.listFiles()) {
+        val now = deps.clock.now()
+        fun walk(dir: FsNode, prefix: String) {
+            for (child in deps.fs.children(dir)) {
                 val name = child.name ?: continue
-                if (name.startsWith(".")) continue // skip hidden files/dirs (same on remote)
+                if (name.startsWith(".wds-part-")) {
+                    // Our own temp download file: never sync it. Sweep residue
+                    // left by a crashed run once it is older than an hour.
+                    if (child.isFile && now - child.lastModified > TEMP_MAX_AGE_MS) {
+                        deps.fs.delete(child)
+                    }
+                    continue
+                }
+                if (name.startsWith(".")) continue // hidden files/dirs are not synced (both sides)
                 val relative = prefix + name
                 when {
                     child.isDirectory -> if (recursive) walk(child, "$relative/")
-                    child.isFile -> out += LocalFile(
-                        relative, child.length(), child.uri, child.lastModified(),
-                    )
+                    child.isFile -> out += LocalFile(relative, child, child.size, child.lastModified)
                 }
             }
         }
         walk(root, "")
+        if (out.any { it.size < 0 }) {
+            messages += "Some local files report an unknown size — they are uploaded via a temp copy and never auto-deleted"
+        }
         return out
     }
 
-    private fun ensureLocalDir(root: DocumentFile, relativeDir: String): DocumentFile {
+    private fun ensureLocalDir(root: FsNode, relativeDir: String, cache: MutableMap<String, FsNode>): FsNode {
+        val normalized = WebDavPaths.normalizeRelativePath(relativeDir)
+        if (normalized.isEmpty()) return root
+        cache[normalized]?.let { return it }
         var current = root
-        val normalized = WebDavPaths.normalizeRemotePath(relativeDir)
-        if (normalized.isEmpty()) return current
+        var cumulative = ""
         for (segment in normalized.split('/')) {
-            val existing = current.listFiles().firstOrNull {
-                it.isDirectory && it.name == segment
+            cumulative = if (cumulative.isEmpty()) segment else "$cumulative/$segment"
+            val cached = cache[cumulative]
+            if (cached != null) {
+                current = cached
+                continue
             }
-            current = existing ?: current.createDirectory(segment)
-                ?: throw IOException("Cannot create local folder $segment")
+            val children = deps.fs.children(current)
+            val existing = children.firstOrNull { it.isDirectory && it.name == segment }
+            if (existing != null) {
+                current = existing
+                cache[cumulative] = current
+                continue
+            }
+            val created = deps.fs.createDirectory(current, segment)
+                ?: throw IOException("Cannot create local folder '$segment'")
+            if (created.name != null && created.name != segment) {
+                // Provider auto-renamed to avoid a clash: using it would put
+                // files in the wrong folder and re-download them every run.
+                runCatching { deps.fs.delete(created) }
+                throw IOException("Cannot create local folder '$segment' (name already used or renamed by provider)")
+            }
+            current = created
+            cache[cumulative] = current
         }
         return current
     }
 
-    // -- remote --------------------------------------------------------------
+    // -- remote listing ------------------------------------------------------
 
-    private fun listRemoteFiles(client: WebDavClient, rule: FolderRule): List<RemoteEntry> {
+    private data class RemoteListing(val files: List<RemoteEntry>, val notes: List<String>)
+
+    private fun listRemoteFiles(client: RemoteApi, rule: FolderRule): RemoteListing {
         val files = mutableListOf<RemoteEntry>()
+        val notes = mutableListOf<String>()
         val seenDirs = mutableSetOf("")
+        val seenFiles = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
         queue.add("")
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        var ignoredPlaintext = 0
         while (queue.isNotEmpty()) {
             val relativeDir = queue.removeFirst()
-            val requestedRemote = joinPaths(rule.remotePath, relativeDir)
+            if (relativeDir.count { it == '/' } >= MAX_REMOTE_DEPTH) {
+                throw IOException("Remote folder is nested too deeply (more than $MAX_REMOTE_DEPTH levels)")
+            }
+            val requestedRemote = WebDavPaths.joinRelativePath(rootRemote, relativeDir)
             val selfPath = client.decodedServerPath(requestedRemote).trimEnd('/')
             for (entry in client.list(requestedRemote)) {
                 val entryPath = entry.decodedPath.trimEnd('/')
@@ -338,51 +476,84 @@ class SyncEngine(
                 if (entryPath == selfPath) continue
                 val rawName = entry.fileName
                 if (rawName.isEmpty() || rawName.startsWith(".")) continue
-                val logicalName = WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
-                val relativePath = if (relativeDir.isEmpty()) logicalName else "$relativeDir/$logicalName"
                 if (entry.isCollection) {
-                    if (rule.recursive && relativePath !in seenDirs) {
-                        seenDirs += relativePath
+                    // Directories are never encrypted: keep their real name.
+                    val relativePath = WebDavPaths.joinRelativePath(relativeDir, rawName)
+                    if (rule.recursive && seenDirs.add(relativePath)) {
                         queue.add(relativePath)
                     }
                 } else {
+                    if (rule.encryptionEnabled && !rawName.endsWith(".enc")) {
+                        ignoredPlaintext++
+                        continue
+                    }
+                    val logicalName = WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
+                    val relativePath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
+                    if (!seenFiles.add(relativePath)) {
+                        throw IOException(
+                            "Remote folder contains two files for the same name '$relativePath' " +
+                                "(e.g. plaintext and .enc) — resolve it on the server first",
+                        )
+                    }
+                    if (files.size >= MAX_REMOTE_FILES) {
+                        throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
+                    }
                     files += RemoteEntry(relativePath, entry.size)
                 }
             }
+            if (files.size > MAX_REMOTE_FILES) {
+                throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
+            }
         }
-        return files.distinctBy { it.relativePath }
+        if (ignoredPlaintext > 0) {
+            notes += "${rule.name}: ignored $ignoredPlaintext remote file(s) without .enc (encryption is on for this rule)"
+        }
+        return RemoteListing(files, notes)
     }
 
     // -- transfers -----------------------------------------------------------
 
-    /** Returns the remote (on-wire) size, after verifying it where possible. */
+    private data class UploadOutcome(val remoteSize: Long, val localSize: Long, val localModified: Long)
+
+    private fun ensureRemoteDir(client: RemoteApi, remoteDir: String, ensured: MutableSet<String>) {
+        // Preserve segment whitespace: this path is derived from real folder
+        // names (only the user-entered rule root is trimmed by callers).
+        val normalized = WebDavPaths.normalizeRelativePath(remoteDir)
+        if (normalized.isEmpty() || normalized in ensured) return
+        client.ensureCollection(normalized)
+        ensured += normalized
+    }
+
     private fun uploadFile(
-        client: WebDavClient,
+        client: RemoteApi,
         rule: FolderRule,
         local: LocalFile,
         passphrase: String,
-    ): Long {
+        ensuredDirs: MutableSet<String>,
+    ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
         val baseName = local.relativePath.substringAfterLast('/')
-        val remoteDir = joinPaths(rule.remotePath, dirPart)
-        client.ensureCollection(remoteDir)
-        val remotePath = joinPaths(
+        val remoteDir = WebDavPaths.joinRelativePath(
+            WebDavPaths.normalizeRemotePath(rule.remotePath), dirPart,
+        )
+        ensureRemoteDir(client, remoteDir, ensuredDirs)
+        val remotePath = WebDavPaths.joinRelativePath(
             remoteDir,
             WebDavPaths.remoteFileName(baseName, rule.encryptionEnabled),
         )
 
-        // Encrypted uploads always spool (known ciphertext length); plain
-        // uploads spool only when the provider does not report a size.
+        // Encrypted uploads always spool (known ciphertext length + snapshot);
+        // plain uploads spool only when the provider does not report a size.
         val expectedRemoteSize: Long
         if (rule.encryptionEnabled || local.size < 0) {
-            val tmp = File.createTempFile("wds-upload-", if (rule.encryptionEnabled) ".enc" else ".bin", appContext.cacheDir)
+            val tmp: File = deps.fs.spoolFile("wds-upload-", if (rule.encryptionEnabled) ".enc" else ".bin")
             try {
-                val input = appContext.contentResolver.openInputStream(local.uri)
+                val input = deps.fs.openInput(local.node)
                     ?: throw IOException("Cannot open ${local.relativePath}")
                 if (rule.encryptionEnabled) {
-                    input.use { FileOutputStream(tmp).use { out -> FileCrypto.encrypt(it, out, passphrase) } }
+                    input.use { inp -> tmp.outputStream().use { out -> FileCrypto.encrypt(inp, out, passphrase) } }
                 } else {
-                    input.use { inp -> FileOutputStream(tmp).use { out -> inp.copyTo(out) } }
+                    input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
                 }
                 expectedRemoteSize = tmp.length()
                 client.put(remotePath, tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull()))
@@ -395,7 +566,7 @@ class SyncEngine(
                 override fun contentType() = "application/octet-stream".toMediaTypeOrNull()
                 override fun contentLength(): Long = local.size
                 override fun writeTo(sink: BufferedSink) {
-                    val input = appContext.contentResolver.openInputStream(local.uri)
+                    val input = deps.fs.openInput(local.node)
                         ?: throw IOException("Cannot open ${local.relativePath}")
                     input.use { it.copyTo(sink.outputStream()) }
                 }
@@ -405,7 +576,7 @@ class SyncEngine(
 
         // Verify after PUT. A mismatch must not be recorded as synced; the
         // remote object is deliberately NOT deleted (it may be another
-        // device's complete copy that landed after our PUT).
+        // device's complete copy).
         when (val head = client.head(remotePath)) {
             is HeadResult.Size -> if (head.bytes != expectedRemoteSize) {
                 throw IOException(
@@ -413,75 +584,80 @@ class SyncEngine(
                 )
             }
             is HeadResult.Encoded -> Unit // size untrusted but object is there
-            is HeadResult.Unsupported -> Unit // server does not implement HEAD
-            is HeadResult.Failed -> throw IOException(
-                "upload verification failed (${head.reason})",
-            )
+            is HeadResult.Unsupported -> Unit // HEAD not supported / no Content-Length
+            is HeadResult.Failed -> throw IOException("upload verification failed (${head.reason})")
         }
 
-        // Changed-during-upload guard: if the file was edited while we were
-        // reading it, the remote copy may be a torn mix — don't record it as
-        // synced (next run surfaces a conflict). Only possible when the
-        // provider reported a size up front (spooled reads are a snapshot).
-        if (!rule.encryptionEnabled && local.size >= 0) {
-            val after = runCatching {
-                DocumentFile.fromSingleUri(appContext, local.uri)
-            }.getOrNull()
-            if (after == null || !SyncConstraints.isUnchanged(
-                    local.size, after.length(), local.lastModified, after.lastModified(),
-                )
-            ) {
-                throw IOException("file changed during upload: ${local.relativePath}")
-            }
+        // Stat the local file again: a changed-during-upload file must never
+        // be recorded against remote content that came from the older bytes
+        // (applies to encrypted/spooled uploads too). Record the pre-upload
+        // snapshot fingerprint so delete-after-sync stays safe.
+        val after = deps.fs.single(local.node.uri)
+        if (after == null || !after.exists()) {
+            throw IOException("file disappeared during upload: ${local.relativePath}")
         }
-        return expectedRemoteSize
+        val sizeSame = local.size < 0 || after.size == local.size
+        val mtimeSame = local.lastModified <= 0 || after.lastModified <= 0 ||
+            local.lastModified == after.lastModified
+        if (!sizeSame || !mtimeSame) {
+            throw IOException("file changed during upload: ${local.relativePath}")
+        }
+        return UploadOutcome(
+            remoteSize = expectedRemoteSize,
+            localSize = local.size,
+            localModified = if (local.lastModified > 0) local.lastModified else after.lastModified,
+        )
     }
 
     private data class DownloadedFile(
-        val uri: Uri,
+        val uri: String,
         val localSize: Long,
-        val localModified: Long = 0L,
+        val localModified: Long,
         val remoteSize: Long,
     )
 
     private fun downloadFile(
-        client: WebDavClient,
+        client: RemoteApi,
         rule: FolderRule,
-        root: DocumentFile,
+        root: FsNode,
         relativePath: String,
         passphrase: String,
         expectedRemoteSize: Long?,
+        dirCache: MutableMap<String, FsNode>,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
-        val remotePath = joinPaths(
-            rule.remotePath,
+        val remotePath = WebDavPaths.joinRelativePath(
+            WebDavPaths.normalizeRemotePath(rule.remotePath),
             dirPart,
             WebDavPaths.remoteFileName(baseName, rule.encryptionEnabled),
         )
-        val parent = ensureLocalDir(root, dirPart)
-        val mime = MimeTypeMap.getSingleton()
-            .getMimeTypeFromExtension(ExtensionFilter.extensionOf(baseName))
-            ?: "application/octet-stream"
+        val parent = ensureLocalDir(root, dirPart, dirCache)
+        val mime = MimeTypes.of(baseName)
 
-        // Land in a temp sibling first; only a verified complete file is
-        // moved under the real name.
-        val tempName = ".wds-part-$baseName"
-        parent.listFiles().firstOrNull { it.isFile && it.name == tempName }?.delete()
-        val temp = parent.createFile(mime, tempName)
+        // Unique hidden temp sibling: never touches a pre-existing file.
+        val tempName = ".wds-part-" + randomHex(8)
+        val temp = deps.fs.createFile(parent, mime, tempName)
             ?: throw IOException("Cannot create temp file for $baseName")
+        val ownTempName = temp.name ?: tempName
         try {
-            val output = appContext.contentResolver.openOutputStream(temp.uri, "wt")
-                ?: throw IOException("Cannot write temp file for $baseName")
             val body = client.openGet(remotePath)
             try {
+                val output: OutputStream = deps.fs.openOutput(temp, "wt")
+                    ?: throw IOException("Cannot write temp file for $baseName")
+                // Bound the wire stream so a misbehaving/hostile server cannot
+                // fill local storage by streaming more than the listing size
+                // (or an unbounded body when the size is unknown).
+                val knownSize = expectedRemoteSize != null && expectedRemoteSize >= 0
+                val cap = if (knownSize) expectedRemoteSize!! else MAX_UNKNOWN_REMOTE_BYTES
+                val limited = SizeLimitedInputStream(body.byteStream(), cap, baseName)
                 output.use { out ->
                     if (rule.encryptionEnabled) {
                         // GCM tag verification happens chunk-by-chunk before
                         // any plaintext is written.
-                        FileCrypto.decrypt(body.byteStream(), out, passphrase)
+                        FileCrypto.decrypt(limited, out, passphrase)
                     } else {
-                        body.byteStream().copyTo(out)
+                        limited.copyTo(out)
                     }
                 }
             } finally {
@@ -491,184 +667,273 @@ class SyncEngine(
             // Unknown remote size (-1) is not verifiable; encrypted files
             // are verified by their GCM tags/terminal chunk instead.
             if (!rule.encryptionEnabled && expectedRemoteSize != null &&
-                expectedRemoteSize >= 0 && temp.length() != expectedRemoteSize
+                expectedRemoteSize >= 0 && temp.size != expectedRemoteSize
             ) {
-                throw IOException("download size mismatch for $baseName")
+                throw IOException("download size mismatch for $baseName (got ${temp.size}, expected $expectedRemoteSize)")
             }
-            val localSize = temp.length()
+            val localSize = temp.size
+            val localModified = temp.lastModified
 
             // Race guard: the planner only downloads absent files, so a file
             // with the real name appearing now is somebody else's new data.
-            // Never delete/overwrite it — abort; temp is removed in catch.
-            if (parent.listFiles().any { it.isFile && it.name == baseName }) {
+            // Never delete/overwrite it — abort; temp is removed below.
+            if (deps.fs.children(parent).any { it.isFile && it.name == baseName }) {
                 throw IOException("target appeared during download, kept existing: $baseName")
             }
-            val renamed = runCatching { temp.renameTo(baseName) }.getOrDefault(false)
+            val renamed = deps.fs.rename(temp, baseName)
             if (renamed) {
-                val moved = parent.listFiles().firstOrNull { it.isFile && it.name == baseName }
-                val uri = moved?.uri ?: deriveSiblingUri(rule, temp.uri, baseName)
-                return DownloadedFile(
-                    uri, localSize, moved?.lastModified() ?: 0L,
-                    remoteSize = expectedRemoteSize ?: localSize,
-                )
+                val moved = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
+                if (moved != null) {
+                    return DownloadedFile(
+                        uri = moved.uri,
+                        localSize = localSize,
+                        localModified = moved.lastModified,
+                        remoteSize = expectedRemoteSize ?: localSize,
+                    )
+                }
+                // The provider reported success but the file is not listed
+                // under the real name yet. Accept only a derived sibling URI
+                // that exists and matches the verified size exactly.
+                val derived = deps.fs.siblingUri(rule.localTreeUri, temp, baseName)
+                val node = derived?.let { deps.fs.single(it) }
+                if (node != null && node.exists() && node.isFile &&
+                    (localSize < 0 || node.size == localSize)
+                ) {
+                    return DownloadedFile(
+                        uri = node.uri,
+                        localSize = localSize,
+                        localModified = node.lastModified,
+                        remoteSize = expectedRemoteSize ?: localSize,
+                    )
+                }
+                throw IOException("download of $baseName could not be verified after rename — it will be retried")
             }
-            // Provider refused rename: copy temp -> target, then drop temp.
-            val target = parent.createFile(mime, baseName)
+
+            // Provider refused rename: copy temp -> target (non-atomic; a
+            // process kill mid-copy is cleaned up on the next successful run
+            // as a size conflict, never silently treated as complete).
+            val target = deps.fs.createFile(parent, mime, baseName)
                 ?: throw IOException("Cannot create local file $baseName")
-            if (target.name != baseName) {
-                // Provider auto-renamed our just-created empty file to avoid
-                // a clash; it is ours and empty — remove it and abort safely.
-                runCatching { target.delete() }
+            val targetName = target.name
+            if (targetName != null && targetName != baseName) {
+                runCatching { deps.fs.delete(target) }
                 throw IOException("target appeared during download, kept existing: $baseName")
             }
             try {
-                val input = appContext.contentResolver.openInputStream(temp.uri)
+                val input = deps.fs.openInput(temp)
                     ?: throw IOException("Cannot read temp file for $baseName")
-                val out = appContext.contentResolver.openOutputStream(target.uri, "wt")
+                val out = deps.fs.openOutput(target, "wt")
                     ?: throw IOException("Cannot write local file $baseName")
                 input.use { inp -> out.use { inp.copyTo(it) } }
             } catch (e: Exception) {
-                // Never leave a partial file under the real name.
-                runCatching { target.delete() }
+                // Never leave a partial file under the real name on failure.
+                runCatching { deps.fs.delete(target) }
                 throw e
             }
-            temp.delete()
+            runCatching { deps.fs.delete(temp) }
             return DownloadedFile(
-                target.uri, localSize, target.lastModified(),
+                uri = target.uri,
+                localSize = localSize,
+                localModified = target.lastModified,
                 remoteSize = expectedRemoteSize ?: localSize,
-            )
+                )
         } catch (e: Exception) {
-            runCatching { temp.delete() }
+            runCatching { deps.fs.single(temp.uri)?.let { deps.fs.delete(it) } }
+            runCatching {
+                deps.fs.children(parent).firstOrNull { it.name == ownTempName }?.let { deps.fs.delete(it) }
+            }
             throw e
         }
     }
 
-    /** Best-effort URI for the renamed sibling when the provider's re-list misses it. */
-    private fun deriveSiblingUri(rule: FolderRule, tempUri: Uri, baseName: String): Uri =
-        runCatching {
-            val tempDocId = DocumentsContract.getDocumentId(tempUri)
-            val parentDocId = tempDocId.substringBeforeLast('/', "")
-            val newDocId = if (parentDocId.isEmpty()) baseName else "$parentDocId/$baseName"
-            DocumentsContract.buildDocumentUriUsingTree(Uri.parse(rule.localTreeUri), newDocId)
-        }.getOrDefault(tempUri)
-
-    // -- records / expiry -----------------------------------------------------
-
-    private fun upsertSynced(
-        synced: MutableList<SyncedFileRecord>,
-        rule: FolderRule,
-        relativePath: String,
-        localUri: String,
-        direction: String,
-        localSize: Long,
-        localModified: Long = 0L,
-        remoteSize: Long,
-    ) {
-        val index = synced.indexOfFirst {
-            it.ruleId == rule.id && (it.localUri == localUri || it.relativePath == relativePath)
-        }
-        val record = SyncedFileRecord(
-            localUri = localUri,
-            ruleId = rule.id,
-            relativePath = relativePath,
-            syncedAtEpochMs = System.currentTimeMillis(),
-            direction = direction,
-            localSize = localSize,
-            localModified = localModified,
-            remoteSize = remoteSize,
-            tombstone = false,
-        )
-        if (index >= 0) synced[index] = record else synced += record
+    private fun randomHex(bytes: Int): String {
+        val b = ByteArray(bytes).also { random.nextBytes(it) }
+        return b.joinToString("") { "%02x".format(it) }
     }
+
+    // -- expiry ----------------------------------------------------------------
+
+    private data class ExpiryOutcome(
+        val deleted: Int,
+        val removedKeys: Set<String>,
+        val tombstoneKeys: Set<String>,
+    )
 
     /**
-     * See the class comment for the full deletion preconditions. Runs after
-     * every transfer of the rule, with the remote listing of this run.
+     * Applies delete-after-sync for [rule]. Uses a fresh state snapshot and
+     * re-validates the rule before each deletion, so disabling/deleting or
+     * editing the rule while a sync is running prevents deletion.
      */
-    private fun deleteExpiredLocalFiles(
+    /**
+     * Atomically merges this rule's completed records/prunes/tombstones,
+     * writing nothing when the rule was deleted or its identity (including
+     * encryption passphrase) changed mid-run.
+     */
+    private suspend fun mergeRuleRecords(
         rule: FolderRule,
-        synced: MutableList<SyncedFileRecord>,
-        messages: MutableList<String>,
-        allRules: List<FolderRule>,
-        remoteByPath: Map<String, Long>,
-        protectedPaths: Set<String>,
-    ): Int {
-        if (rule.deleteAfterDays <= 0) return 0
-        val now = System.currentTimeMillis()
-        var deleted = 0
-        for (i in synced.indices.reversed()) {
-            val record = synced[i]
-            if (record.ruleId != rule.id || record.tombstone) continue
-            if (!SyncConstraints.isExpired(record.syncedAtEpochMs, rule.deleteAfterDays, now)) continue
-
-            val doc = runCatching {
-                DocumentFile.fromSingleUri(appContext, Uri.parse(record.localUri))
-            }.getOrNull()
-            try {
-                if (doc == null || !doc.exists()) {
-                    // Already gone (user deleted it): keep it tombstoned so
-                    // download modes don't resurrect it while remote is unchanged.
-                    synced[i] = record.copy(tombstone = true)
-                    continue
-                }
-
-                // Another enabled rule also tracks this document and has
-                // not expired it (or never deletes): deleting would break it.
-                val blockedByOtherRule = synced.any { other ->
-                    other.ruleId != rule.id &&
-                        (other.localUri == record.localUri || other.relativePath == record.relativePath) &&
-                        run {
-                            val otherRule = allRules.firstOrNull { it.id == other.ruleId }
-                            otherRule != null && otherRule.enabled &&
-                                (otherRule.deleteAfterDays <= 0 ||
-                                    !SyncConstraints.isExpired(
-                                        other.syncedAtEpochMs, otherRule.deleteAfterDays, now,
-                                    ))
-                        }
-                }
-                val decision = SyncConstraints.expiryDecision(
-                    remoteListingSize = remoteByPath[record.relativePath],
-                    recordedRemoteSize = record.remoteSize,
-                    protectedThisRun = record.relativePath in protectedPaths,
-                    blockedByOtherRule = blockedByOtherRule,
-                    localUnchanged = SyncConstraints.isUnchanged(
-                        record.localSize, doc.length(),
-                        record.localModified, doc.lastModified(),
-                    ),
-                )
-                when (decision) {
-                    ExpiryDecision.KEEP_PROTECTED -> {
-                        messages += "${rule.name}: kept ${record.relativePath} (not cleanly synced this run)"
-                        continue
-                    }
-                    ExpiryDecision.KEEP_REMOTE_UNCONFIRMED -> {
-                        messages += "${rule.name}: kept ${record.relativePath} (remote copy not confirmed unchanged)"
-                        continue
-                    }
-                    ExpiryDecision.KEEP_OTHER_RULE -> continue
-                    ExpiryDecision.KEEP_EDITED -> {
-                        messages += "${rule.name}: kept edited file ${record.relativePath} (delete-after-sync skipped)"
-                        synced.removeAt(i)
-                        continue
-                    }
-                    ExpiryDecision.DELETE -> Unit
-                }
-                if (doc.delete()) {
-                    deleted++
-                    synced[i] = record.copy(tombstone = true)
-                }
-                // On delete failure keep the record untouched; next run retries.
-            } catch (e: Exception) {
-                messages += "${rule.name}: expiry delete failed for ${record.relativePath}: ${e.message}"
+        newRecords: List<SyncedFileRecord>,
+        pruneKeys: Set<String>,
+        removedKeys: Set<String>,
+        tombstoneKeys: Set<String>,
+    ): Boolean = deps.store.updateSyncedIfRule(
+        ruleId = rule.id,
+        ruleMatches = { fresh -> fresh != null && RuleIdentity.sameIdentity(fresh, rule) },
+    ) { current ->
+        val merged = current
+            .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
+            .filter { recordKey(it) !in pruneKeys && recordKey(it) !in removedKeys }
+            .map { rec ->
+                if (recordKey(rec) in tombstoneKeys) rec.copy(tombstone = true) else rec
             }
+            .toMutableList()
+        for (rec in newRecords) {
+            merged.removeAll {
+                it.ruleId == rec.ruleId &&
+                    (it.localUri == rec.localUri || it.relativePath == rec.relativePath)
+            }
+            merged += rec
         }
-        return deleted
+        merged
     }
 
-    private fun joinPaths(vararg parts: String): String =
-        WebDavPaths.normalizeRemotePath(parts.joinToString("/") { it.trim('/') })
+    private suspend fun applyExpiry(
+        rule: FolderRule,
+        remoteByPath: Map<String, Long>,
+        protectedPaths: Set<String>,
+        messages: MutableList<String>,
+    ): ExpiryOutcome {
+        if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
+
+        suspend fun ruleStillValid(): Boolean {
+            val fresh = deps.store.load().rules.firstOrNull { it.id == rule.id } ?: return false
+            return fresh.enabled && fresh.deleteAfterDays == rule.deleteAfterDays &&
+                fresh.deleteAfterDays > 0 && RuleIdentity.sameIdentity(fresh, rule)
+        }
+
+        var deleted = 0
+        val removedKeys = mutableSetOf<String>()
+        val tombstoneKeys = mutableSetOf<String>()
+        val now = deps.clock.now()
+        // Snapshot of records for this rule; applied atomically at the end.
+        val snapshotState = deps.store.load()
+        val records = snapshotState.syncedFiles.filter { it.ruleId == rule.id && !it.tombstone }
+        val freshRules = snapshotState.rules
+
+        try {
+        for (record in records) {
+            if (!SyncConstraints.isExpired(record.syncedAtEpochMs, rule.deleteAfterDays, now)) continue
+            // Re-check the freshest persisted rule before every deletion:
+            // disabling, deleting or editing the rule mid-run stops expiry.
+            if (!ruleStillValid()) {
+                messages += "${rule.name}: expiry stopped (rule was changed, disabled or deleted during the sync)"
+                break
+            }
+
+            val doc = deps.fs.single(record.localUri)
+            if (doc == null || !doc.exists()) {
+                // Already gone (user deleted it): keep it tombstoned so
+                // download modes don't resurrect it while remote is unchanged.
+                tombstoneKeys += recordKey(record)
+                continue
+            }
+
+            // Never delete/replace anything that is not the expected file.
+            val baseName = record.relativePath.substringAfterLast('/')
+            if (!doc.isFile || (doc.name != null && doc.name != baseName)) {
+                messages += "${rule.name}: kept ${record.relativePath} (not the expected file any more)"
+                continue
+            }
+
+            val protectedThisRun = record.relativePath in protectedPaths
+            val blockedByOtherRule = EngineRules.otherRuleNeedsDocument(
+                record = record,
+                ruleId = rule.id,
+                synced = snapshotState.syncedFiles,
+                allRules = freshRules,
+                nowMs = now,
+            )
+            val decision = SyncConstraints.expiryDecision(
+                remoteListingSize = remoteByPath[record.relativePath],
+                recordedRemoteSize = record.remoteSize,
+                protectedThisRun = protectedThisRun,
+                blockedByOtherRule = blockedByOtherRule,
+                localUnchanged = SyncConstraints.isUnchanged(
+                    record.localSize, doc.size, record.localModified, doc.lastModified,
+                ),
+            )
+            when (decision) {
+                ExpiryDecision.KEEP_PROTECTED -> {
+                    messages += "${rule.name}: kept ${record.relativePath} (not cleanly synced this run)"
+                }
+                ExpiryDecision.KEEP_REMOTE_UNCONFIRMED -> {
+                    messages += "${rule.name}: kept ${record.relativePath} (remote copy not confirmed unchanged)"
+                }
+                ExpiryDecision.KEEP_OTHER_RULE -> Unit
+                ExpiryDecision.KEEP_EDITED -> {
+                    messages += "${rule.name}: kept edited file ${record.relativePath} (delete-after-sync skipped)"
+                    removedKeys += recordKey(record)
+                }
+                ExpiryDecision.DELETE -> {
+                    if (deps.fs.delete(doc)) {
+                        deleted++
+                        tombstoneKeys += recordKey(record)
+                    }
+                    // On delete failure keep the record untouched; next run retries.
+                }
+            }
+        }
+        } catch (e: CancellationException) {
+            // Persist tombstones/removals for files already deleted before
+            // rethrowing, so cancellation never resurrects expired files.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                mergeRuleRecords(rule, emptyList(), emptySet(), removedKeys, tombstoneKeys)
+            }
+            throw e
+        }
+        return ExpiryOutcome(deleted, removedKeys, tombstoneKeys)
+    }
 
     companion object {
+        /**
+         * Upper bound for a download whose remote size is unknown (-1, server
+         * omitted getcontentlength). Known-size downloads are capped at the
+         * listing size (including encrypted ciphertext size).
+         */
+        internal const val MAX_UNKNOWN_REMOTE_BYTES = 512L * 1024 * 1024
+
         private val runMutex = Mutex()
+        private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L
+        private const val LOG_MESSAGE_LIMIT = 8
+        private const val MAX_REMOTE_FILES = 100_000
+        private const val MAX_REMOTE_DEPTH = 32
+    }
+
+    /** Throws as soon as more than [maxBytes] are read from [inner]. */
+    private class SizeLimitedInputStream(
+        private val inner: InputStream,
+        private val maxBytes: Long,
+        private val label: String,
+    ) : InputStream() {
+        private var total = 0L
+
+        override fun read(): Int {
+            val b = inner.read()
+            if (b >= 0) {
+                total++
+                if (total > maxBytes) throw IOException("download size mismatch for $label (more than $maxBytes bytes)")
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = inner.read(b, off, len)
+            if (n > 0) {
+                total += n
+                if (total > maxBytes) throw IOException("download size mismatch for $label (more than $maxBytes bytes)")
+            }
+            return n
+        }
+
+        override fun close() = inner.close()
     }
 }

@@ -1,11 +1,13 @@
-name: Build APK
+name: Build & Test
 
 on:
   push:
     branches: [main]
+    tags-ignore: ['v*'] # release tags are handled by release.yml
   pull_request:
   workflow_dispatch:
 
+# Least privilege: this workflow only reads code and uploads artifacts.
 permissions:
   contents: read
 
@@ -16,30 +18,136 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Gradle (wrapper validation + cache)
+        uses: gradle/actions/setup-gradle@d9d69bd53b82c40a04b07db222e699e178d0a04e # v6.5.0
+        with:
+          validate-wrappers: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: platform-tools
 
       - name: Install Android platform and build tools
-        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0"
+        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
 
-      - name: Test, lint and assemble debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
+      - name: Unit tests, debug + release lint, debug APK and R8 release smoke build
+        # assembleRelease runs without signing secrets here: R8/resource
+        # shrinking and the release manifest are still fully exercised,
+        # and lintRelease covers release-only lint checks.
+        run: >-
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease
+          --no-daemon --console=plain
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+      - name: Prepare debug APK and checksum
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/webdav-sync-debug.apk
+          (cd dist && sha256sum webdav-sync-debug.apk > SHA256SUMS)
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: webdav-sync-debug
+          path: |
+            dist/webdav-sync-debug.apk
+            dist/SHA256SUMS
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.*
+          if-no-files-found: warn
+          retention-days: 14
+
+  live-webdav:
+    # Runs the opt-in LiveWebDavTest against a throwaway rclone WebDAV server.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (wrapper validation + cache)
+        uses: gradle/actions/setup-gradle@d9d69bd53b82c40a04b07db222e699e178d0a04e # v6.5.0
+        with:
+          validate-wrappers: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Install rclone
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone
+
+      - name: Start throwaway WebDAV server
+        run: |
+          mkdir -p "$RUNNER_TEMP/webdav-root"
+          rclone serve webdav "$RUNNER_TEMP/webdav-root" \
+            --addr 127.0.0.1:18080 --user testuser --pass testpass \
+            > "$RUNNER_TEMP/rclone.log" 2>&1 &
+          for _ in $(seq 1 30); do
+            if curl -s -o /dev/null -u testuser:testpass \
+              -X PROPFIND -H "Depth: 0" http://127.0.0.1:18080/; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "rclone WebDAV server did not start" >&2
+          cat "$RUNNER_TEMP/rclone.log" >&2
+          exit 1
+
+      - name: Run live WebDAV integration tests
+        env:
+          WEBDAV_TEST_URL: http://127.0.0.1:18080
+          WEBDAV_TEST_USER: testuser
+          WEBDAV_TEST_PASSWORD: testpass
+        run: >-
+          ./gradlew :app:testDebugUnitTest --tests 'com.webdavsync.LiveWebDavTest'
+          --no-daemon --console=plain
+
+      - name: Upload live test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-webdav-reports
+          path: app/build/reports/tests/
+          if-no-files-found: warn
+          retention-days: 14

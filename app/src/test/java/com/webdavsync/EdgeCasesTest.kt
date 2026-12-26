@@ -18,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 
 /** Additional edge-case coverage across the pure modules. */
 class EdgeCasesTest {
@@ -190,7 +191,7 @@ class EdgeCasesTest {
             remotes = listOf(RemoteEntry("a.jpg", -1)),
             includeExtensions = emptyList(), excludeExtensions = emptyList(),
             encrypted = true,
-            expectedRemoteSizes = mapOf("a.jpg" to 120L),
+            expectedRemoteSizes = mapOf("a.jpg" to listOf(120L)),
         )
         assertEquals(emptyList<String>(), encryptedUnknown.conflicts)
         // Tombstone with unknown remote size: stay suppressed (cannot tell).
@@ -209,7 +210,7 @@ class EdgeCasesTest {
         assertFalse(PropfindParser.isMultistatus("<html><body>Login</body></html>"))
         assertTrue(PropfindParser.isMultistatus("<D:multistatus xmlns:D=\"DAV:\"/>"))
         assertTrue(PropfindParser.isMultistatus("<multistatus/>"))
-        assertEquals("/dav/a%20b".let { "/dav/a b" }, PropfindParser.normalizeHref("https://h/dav/a%20b"))
+        assertEquals("/dav/a b", PropfindParser.normalizeHref("https://h/dav/a%20b"))
         assertEquals("/dav/x", PropfindParser.normalizeHref("/dav/x"))
         assertEquals("/", PropfindParser.normalizeHref("https://h"))
     }
@@ -310,7 +311,7 @@ class EdgeCasesTest {
 
     @Test
     fun cryptoRejectsPlaintextAndMiddleChunkTampering() {
-        assertThrows(Exception::class.java) {
+        assertThrows(IOException::class.java) {
             FileCrypto.decrypt(
                 ByteArrayInputStream("not encrypted at all".toByteArray()),
                 ByteArrayOutputStream(), "pw",
@@ -321,7 +322,7 @@ class EdgeCasesTest {
         FileCrypto.encrypt(ByteArrayInputStream(plain), encrypted, "pw")
         val bytes = encrypted.toByteArray()
         bytes[bytes.size / 2] = (bytes[bytes.size / 2].toInt() xor 1).toByte()
-        assertThrows(Exception::class.java) {
+        assertThrows(IOException::class.java) {
             FileCrypto.decrypt(ByteArrayInputStream(bytes), ByteArrayOutputStream(), "pw")
         }
     }

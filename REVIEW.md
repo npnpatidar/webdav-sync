@@ -437,3 +437,132 @@ rule; observe WorkInfo/log state in the UI.
 
 ## 6. Source reports
 Per-reviewer notes saved at `/tmp/opencode/webdav-sync-review-notes.md`.
+
+
+---
+
+## 7. Resolution status — v0.2.0 working tree (2026-12-26)
+
+This tree addresses **all P0 findings and most P1 findings** in the v0.2.0
+working tree (tests, lint clean, R8 release build verified). The remaining
+P1/deferred items and second-round findings are listed below and in the
+second review pass notes. Some UI/worker glue paths are review-verified or
+on-device follow-ups, not JVM-unit-tested (see TESTING.md).
+
+### P0 — all fixed
+
+- **P0-1 (Android 14+ FGS crash):** `SyncWorker` now creates
+  `ForegroundInfo` with `ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC` on
+  API 29+ (and the type-less constructor on 26–28), catches
+  `IllegalStateException`/`SecurityException` around `setForeground`, and
+  checks battery before promoting the worker. Tests: `RulesAndWorkerTest`.
+- **P0-2 (snackbar never shown):** `StatusEvent` pipeline clears the
+  status after showing (with `finally`), keeps long messages visible
+  longer; manual-sync results flow through `SyncViewModel` messages.
+- **P0-3 (passphrase change deletes decryptable copy):** changing the
+  passphrase/identity requires explicit confirmation and clears that
+  rule's records atomically (`RuleIdentity`, `updateRulesAndSynced`);
+  in-flight runs cannot resurrect records (`SyncEngineTest`).
+- **P0-4 (UI mutations race running sync):** `Store` edits are atomic
+  (`updateRulesAndSynced`, `updateProfiles`, `updateSynced`); the engine
+  reloads fresh state per rule, merges records atomically, skips
+  writing when a rule is edited/deleted/disabled mid-run, and re-checks
+  fresh rule state before every expiry delete (see `SyncEngineTest`
+  mid-run tests).
+- **P0-5 (manual sync tied to Activity):** manual "Sync now" is a unique
+  one-time foreground WorkManager job (`SyncViewModel`), surviving
+  rotation/background/process death, with single-flight semantics in the
+  engine.
+
+### P1 — fixed (highlights)
+
+- **Data safety:** corrupt JSON backed up + reported (`StateCodec`,
+  `Store`); strict size+mtime fingerprint (both > 0); expiry requires a
+  clean run, confirmed remote, known mtime, matching file at URI, rule
+  still enabled and no other enabled rule needing the document; unique
+  temp downloads + target-race abort + rename fallback; provider
+  auto-rename abort; unknown local size spooling; duplicate logical remote
+  names fail; stale temp sweep; rule identity / overlap checks include
+  duplicate accounts.
+- **WebDAV/Nextcloud:** UTF-8 Basic auth, URL validation/normalisation,
+  redirect diagnostics (no auto-follow), 8 MiB body cap, linear-time
+  PROPFIND parser with caps/status-awareness/self-entry requirement,
+  explicit `HeadResult` (403 is failure, 405/501 unsupported, encoded or
+  missing-length not trusted), MKCOL probe-before-405 and slash retry,
+  explicit HTTP error mapping (401/403/404/409/413/423/429+Retry-After/
+  503/507), GET rejects forced Content-Encoding, listing failures abort
+  rules, shared OkHttp client.
+- **Android platform:** API-guarded FGS type, battery gate before
+  foreground, POST_NOTIFICATIONS request flow, storage-not-low
+  constraint, battery-optimisation shortcut, completion notification
+  channel + content intent, `FLAG_SECURE`, backup/data-extraction rules,
+  adaptive launcher icon + themes.
+- **Security/crypto:** WDS3 (600k PBKDF2, random base nonce,
+  authenticated header) with legacy WDS2 decrypt, `PassphrasePolicy`,
+  password/key zeroing, versioned Keystore blobs with context AAD and
+  legacy fallback, clear unreadable-secret messages, release signing from
+  secrets (never debug key), ProGuard rules, release R8 verified.
+- **UI/UX/a11y:** snackbar fixed, FilterChip selected states, outcome-
+  aware logs, unambiguous empty states, form discard guards, snapshot
+  saves, read-only SAF picker warning + pending grant release, stored
+  password unreadable flow, inline connection-test errors, duplicate
+  account warning, atomic toggle/delete with fresh overlap check,
+  large-font action bar stacking, 760 dp content width, IME/insets
+  handling, per-rule health badges, inspector sheet, Logs search/filters,
+  accessibility roles/state descriptions/live regions, animations.
+- **Tests/build/CI/release:** 180 tests incl. 36 client + 36 engine tests
+  and live suite; lint `abortOnError` + `warningsAsErrors`; Gradle wrapper
+  checksum; SHA-pinned CI actions with wrapper validation/cache; live
+  rclone job; tag-version consistency gate; signed release workflow with
+  SHA256SUMS; dependabot; `.editorconfig`; CHANGELOG.
+
+### Round 2 review fixes (second pass)
+
+- Keystore legacy blobs whose random IV begins with the version byte 0x01
+  now fall back to legacy layout on versioned-auth failure; framing logic
+  covered by new JVM `KeystoreCryptoTest`.
+- DataStore file corruption handler now writes a reset sentinel (so the
+  "data was reset" warning is reachable) and copies the raw corrupt
+  preferences file to `datastore/webdav_sync_corrupt_backup.preferences_pb`;
+  a consistent single DataStore instance per process is used.
+- PROPFIND hrefs are XML-unescaped exactly once (no double decoding of
+  literal `&amp;lt;` / `&amp;#x2F;` names).
+- Downloads are bounded while streaming: known sizes are capped at the
+  listed size, unknown sizes at `MAX_UNKNOWN_REMOTE_BYTES` (512 MiB), so a
+  misbehaving server cannot fill storage before the post-copy check.
+- Legacy profiles with credentials embedded in `baseUrl` are migrated on
+  `Store.load()` (username/password moved into proper fields, password
+  encrypted with Keystore), and `WebDavClient` rejects userinfo URLs.
+- FolderForm: newly picked grants are released only on deliberate discard
+  (not on rotation or after save); local `saving` guard prevents double
+  saves and disables inputs; persistent inline warning for read-only /
+  non-persisted folder picks; Settings dirty guard now also covers system
+  Back and keeps the apply dialog open with progress while saving;
+  SyncViewModel completion message uses retained StateFlow (not lost during
+  rotation); disabled rules no longer show "Syncing"; scrollable inspector
+  tabs; snackbar lifted above sticky action bars; splash icon background
+  contrast; accessibility labels/headings; Logs now uses attention strip,
+  day groups and "Show older runs" pagination; blank CI secrets handled;
+  `lintRelease` runs in CI; unused coroutines-test dependency and test
+  tautologies removed; `dist/` ignored; live test `@After` guard fixed.
+
+### Still open / deferred
+
+- On-device verification (SAF grant across reboot, WorkManager/Doze,
+  AndroidKeyStore.provider encryption, UI at 360/600/840 dp, 200% font,
+  dark mode) — no emulator/KVM on the build host. UI-only paths (snackbar
+  pipeline, passphrase-change confirm, settings apply/discard dialogs,
+  pending-grant disposal, WorkManager/FGS wiring) are review-verified only.
+- Large-file hardening: Nextcloud chunked upload / Range resume / request
+  retries are not implemented (plain PUT streams the whole object; a
+  failed large upload restarts from zero).
+- Dependency verification metadata (`gradle/verification-metadata.xml`) is
+  still absent; wrapper checksum + SHA-pinned CI actions are present.
+- SAF providers that cannot rename: copy fallback writes the verified temp
+  content to the final name directly (a crash between copy and cleanup can
+  leave a duplicate temp file; target race is still checked before promote).
+- Guided Add-folder wizard, token/theme extraction and reduced-motion
+  provider (Obiente-inspired, deferred); Settings dirty/apply guard and
+  Logs attention/day-grouping were added in round 2.
+- Interactive conflict resolution UI (deliberately not built; policy
+  stays non-destructive).

@@ -1,9 +1,11 @@
 # WebDAV Sync for Android
 
-Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server.
-Each folder rule has its own direction, file-type filter, remote directory,
-expiry and encryption settings — the same local folder can feed several
-rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
+Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
+(built for Nextcloud). Each folder rule has its own direction, file-type
+filter, remote directory, expiry and encryption settings — the same local
+folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
+
+**Current version:** 0.2.0 (versionCode 3) — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -11,39 +13,60 @@ rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
   (home NAS, office Nextcloud, …). Every folder rule chooses its own
   account, and one sync run covers enabled rules across *all* accounts.
 - **Per-folder direction**: upload only, download only, or two-way
-  (uploads missing local files, downloads missing remote files).
+  (uploads missing local files, downloads missing remote files; files on
+  both sides are never overwritten).
 - **File-type filter** per rule (include/exclude extensions), plus
   recursive on/off. Overlapping rules on one folder are rejected at save
-  time unless their filters are disjoint.
+  time unless their filters are disjoint; duplicate accounts for the same
+  server URL + username are treated as one account for overlap checks.
 - **Delete local after sync**: 0 = never, or N days counted from each
-  file's successful, verified sync. Edited files are never deleted, and
-  expired downloads are not pulled straight back (tombstones).
+  file's successful, verified sync. Deletion happens only after a clean
+  run with the remote copy confirmed unchanged; edited files are never
+  deleted, and expired downloads are not pulled straight back
+  (tombstones) unless the remote changes.
 - **Background auto-sync** (WorkManager, foreground worker): manual only,
   every 1 / 4 / 6 / 12 / 24 hours. Global gates: unmetered-network-only or
-  any network, charging-only, minimum battery %. **Sync now** (insta-sync)
-  always runs immediately.
+  any network, charging-only, minimum battery %. **Sync now** always runs
+  immediately, bypassing schedule/battery/network gates, and keeps running
+  through rotation or app switching as a unique foreground WorkManager job.
 - **Optional client-side encryption** per rule: chunked AES-256-GCM
-  (64 KiB chunks), files uploaded as `<name>.enc`. Same passphrase needed
-  on every device. Server passwords are stored with an Android-Keystore
-  AES-GCM key.
+  (64 KiB chunks, WDS3 format: PBKDF2-SHA256 600k iterations, random base
+  nonce, authenticated header), files uploaded as `<name>.enc`. Legacy
+  WDS2 files remain decryptable. Same passphrase needed on every device.
+  Server passwords and passphrases are stored with an Android-Keystore
+  AES-GCM key bound to their purpose (AAD context).
 - **Safe by default**: a file present on both sides is never overwritten
-  (size conflicts are logged), uploads use `If-None-Match: *` (honoured by
-  compliant servers), no deletion is ever propagated to the server,
-  delete-after-sync only deletes when the remote copy is confirmed intact
-  and the local file is unedited, downloads are size/tag-verified before
-  they appear under their real name, and manual + scheduled runs never
-  overlap.
-- **Server compatibility**: HTTPS or plain HTTP (LAN warning), Basic auth,
-  redirects refused, gzip-safe HEAD, MKCOL tolerance for 403-on-existing
-  and trailing-slash quirks, non-multistatus responses (e.g. a login page
-  returned with 200) treated as errors rather than an empty folder.
-- In-app sync log with All / Errors filter.
-- **Modern adaptive UI** (Material 3, teal theme with light/dark and
-  edge-to-edge): bottom navigation bar on phones, a navigation rail on
-  mid-size screens, and a permanent **sidebar** on tablets/wide screens
-  with account summary; dashboard cards, status chips, empty states,
-  FABs, detail forms with sticky Save/Cancel bars, confirmation dialogs
-  for destructive actions, test-before-save for servers.
+  (size conflicts are logged as "Needs attention"), uploads use
+  `If-None-Match: *` (honoured by Nextcloud), no deletion is ever
+  propagated to the server, downloads write to a hidden temp file, verify
+  size, and never clobber a target that appeared mid-transfer, and
+  manual + scheduled runs never overlap. Corrupt stored data is backed up
+  and recovered instead of crashing.
+- **Server compatibility**: HTTPS or plain HTTP (LAN warning), Basic auth
+  (UTF-8), redirects refused with diagnostics, gzip-safe HEAD,
+  status-aware PROPFIND parsing with size/node limits, MKCOL tolerance
+  for 403-on-existing and trailing-slash quirks, non-multistatus responses
+  (e.g. a login page returned with 200) treated as errors rather than an
+  empty folder.
+- **Activity log** with search, counted outcome filters (All / Issues /
+  Failed / Conflicts / Success), outcome-aware icons, expandable cards,
+  and per-folder attribution (each entry records its rule and outcome).
+- **Per-folder health** — every folder card shows a badge (Not synced yet
+  / Syncing / Last run clean / Needs review / Disabled) and its last-run
+  time. Home has a status headline, a "Needs attention" summary and a
+  setup checklist.
+- **Folder inspector** — tap a folder card to open a read-only sheet with
+  Overview (local ↔ remote mapping, direction, last run), Activity (last
+  10 runs for that folder) and Rules tabs, plus Sync now, Edit rule and
+  Delete actions. Editing stays behind the explicit Edit action.
+- **Modern adaptive UI** (Material 3, teal "Tidal" theme with light/dark,
+  adaptive launcher icon, edge-to-edge): bottom navigation bar on phones,
+  a navigation rail on mid-size screens, and a permanent **sidebar** on
+  tablets/wide screens with account summary; dashboard cards, status
+  chips, animated list items, scrollable empty states, FABs, detail forms
+  with sticky Save/Cancel bars that stack at large font sizes, discard
+  confirmations for unsaved forms, test-before-save for servers, and a
+  battery-optimisation shortcut for reliable background sync.
 
 ## Nextcloud setup (important)
 
@@ -58,22 +81,52 @@ The **Remote directory** is then a folder *inside* your account, e.g.
 `Photos` or `Remote_xyz` (the app creates it with MKCOL; you can also
 create it in Nextcloud Files first). If the Base URL is missing
 `files/<username>`, Nextcloud answers `MKCOL /files/xyz/` with **403**
-(it reads `xyz` as a username) — "Test connection" now explains this
-inline. Accounts with 2FA need a Nextcloud **app password**, not the
-login password.
+(it reads `xyz` as a username) — "Test connection" explains this inline.
+Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
-## v1 limitations (by design)
+## Known limitations (by design)
 
 - Missing-files sync, not edit propagation: a file on both sides is left
-  alone even if edited (same-size edits are undetectable — documented).
+  alone even if edited (same-size edits are undetectable).
 - Renames/deletions are not propagated: a vanished side may be re-created
   by the next sync and renames orphan the old remote copy.
 - Basic auth over HTTPS (system-trusted certs). Digest-only and
   self-signed servers are not supported yet; plain HTTP works (LAN) with a
   warning.
 - Local folders are chosen with the Android folder picker (SAF) — there is
-  no typing `/sdcard/...` paths.
-- Encrypted rules: file names/extensions remain visible on the server.
+  no typing `/sdcard/...` paths. Read-only picks can still be used for
+  download-only rules; uploads need write access.
+- Encrypted rules: file names/extensions remain visible on the server,
+  plaintext lengths are inferable from the `.enc` size, and non-`.enc`
+  remote files in an encrypted rule's directory are ignored (and reported
+  in the log). There is no encrypted-filename support yet.
+- Large encrypted uploads spool to the app cache directory before sending.
+- Downloads are bounded against misbehaving servers: known remote sizes are
+  capped at the listed size, and files whose size the server omits
+  (`getcontentlength` missing) are capped at 512 MiB. Nextcloud reports
+  sizes, so this only affects unusual servers.
+- Uploads are plain `PUT`s (no Nextcloud chunked-upload API / Range resume);
+  a failed large upload restarts from zero on the next run.
+- Manual "Sync now" and periodic runs are best-effort background work:
+  exempt the app from battery optimisation for reliable scheduled runs.
+- Hidden (dot-prefixed) files are skipped.
+- A file that is in conflict, or whose remote copy is missing/unconfirmed,
+  is never expired/deleted; the log explains why. There is no per-conflict
+  interactive resolution UI yet.
+
+## Install
+
+Pre-built APKs are attached to [GitHub Releases](https://github.com/npnpatidar/webdav-sync/releases):
+
+- **Release APK** (`webdav-sync-vX.Y.Z.apk`): signed with a private release
+  key, R8-minified, for normal installs. Verify with the attached
+  `SHA256SUMS` (`sha256sum -c SHA256SUMS`).
+- **Debug APK** (CI artifact `webdav-sync-debug`): signed with the public
+  debug key, for development only. Do not install it over a release build
+  (different signer) and never put real credentials in debug builds.
+
+The committed `apk-build/debug.keystore` is intentionally public and is
+never used for release builds.
 
 ## Build
 
@@ -90,12 +143,19 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 - [REQUIREMENTS.md](REQUIREMENTS.md) — refined requirements
 - [PLAN.md](PLAN.md) — architecture, review decisions, plan
 - [TESTING.md](TESTING.md) — test matrix, live server suite, data-loss cases
-- [BUILDING.md](BUILDING.md) — this machine's exact build path
+- [BUILDING.md](BUILDING.md) — this machine's exact build path and signing
+- [REVIEW.md](REVIEW.md) — consolidated 7-agent review + resolution status
+- [CHANGELOG.md](CHANGELOG.md) — release history
 
 ## Testing status
 
-95 automated tests pass (pure-JVM logic, MockWebServer WebDAV client
-integration, and a live rclone WebDAV server suite) plus lint. The live
-suite caught and fixed a real gzip-HEAD size bug. On-device smoke tests
-(SAF grant across reboot, WorkManager constraints, Keystore) are still
-pending — see TESTING.md.
+**191 unit tests** (`./gradlew :app:testDebugUnitTest`): pure-JVM logic,
+MockWebServer WebDAV client tests, crypto/parser/codec tests, Keystore
+blob framing tests, presentation helpers, and end-to-end `SyncEngine` tests
+against in-memory SAF/WebDAV fakes. Five `LiveWebDavTest` tests are opt-in
+and run in CI against a throwaway rclone WebDAV server (one is skipped on
+rclone because it ignores `If-None-Match` on PUT; Nextcloud enforces it).
+Lint debug + release (`abortOnError`, `warningsAsErrors`) and R8 release
+builds run in CI. On-device smoke tests
+(SAF grant across reboot, WorkManager constraints, AndroidKeyStore) are
+still pending — see TESTING.md.

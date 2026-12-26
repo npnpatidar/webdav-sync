@@ -11,5 +11,12 @@ captures/
 .cxx/
 apk-debug/
 *.apk
+# All keystores are ignored except the intentionally public debug keystore
+# (debug builds only; releases use a private key held outside the repo).
+*.keystore
+*.jks
 !apk-build/debug.keystore
 .DS_Store
+
+# Local CI-style output directory
+dist/

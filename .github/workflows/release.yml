@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+# Required to create the GitHub release for the tag.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (wrapper validation + cache)
+        uses: gradle/actions/setup-gradle@d9d69bd53b82c40a04b07db222e699e178d0a04e # v6.5.0
+        with:
+          validate-wrappers: true
+          cache-read-only: true
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Verify tag matches app version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION="$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          CODE="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION" ] || [ "$TAG" != "$VERSION" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match versionName '${VERSION}' in app/build.gradle.kts"
+            exit 1
+          fi
+          echo "Releasing v${VERSION} (versionCode ${CODE})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate release secrets and decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.WEBDAV_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.WEBDAV_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.WEBDAV_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.WEBDAV_RELEASE_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$KEYSTORE_BASE64" ] || missing="$missing WEBDAV_RELEASE_KEYSTORE_BASE64"
+          [ -n "$STORE_PASSWORD" ] || missing="$missing WEBDAV_RELEASE_STORE_PASSWORD"
+          [ -n "$KEY_ALIAS" ] || missing="$missing WEBDAV_RELEASE_KEY_ALIAS"
+          [ -n "$KEY_PASSWORD" ] || missing="$missing WEBDAV_RELEASE_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing release secret(s):$missing"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+
+      - name: Test, lint and build signed release APK
+        env:
+          WEBDAV_RELEASE_STORE_FILE: ${{ runner.temp }}/release.keystore
+          WEBDAV_RELEASE_STORE_PASSWORD: ${{ secrets.WEBDAV_RELEASE_STORE_PASSWORD }}
+          WEBDAV_RELEASE_KEY_ALIAS: ${{ secrets.WEBDAV_RELEASE_KEY_ALIAS }}
+          WEBDAV_RELEASE_KEY_PASSWORD: ${{ secrets.WEBDAV_RELEASE_KEY_PASSWORD }}
+        run: >-
+          ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+          --no-daemon --console=plain
+
+      - name: Verify signature, rename APK and checksum
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/37.0.0/apksigner | head -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.txt"
+          # Hard guard against shipping a debug-signed or wrong-key artifact.
+          # The release certificate subject must carry CN=WebDAV Sync
+          # (see BUILDING.md); update both places if the key is rotated.
+          grep -q "CN=WebDAV Sync" "$RUNNER_TEMP/apksigner.txt"
+          if grep -q "CN=Android Debug" "$RUNNER_TEMP/apksigner.txt"; then
+            echo "::error::Release APK is signed with the debug key"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK" "dist/webdav-sync-${GITHUB_REF_NAME}.apk"
+          (cd dist && sha256sum "webdav-sync-${GITHUB_REF_NAME}.apk" > SHA256SUMS)
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/webdav-sync-${GITHUB_REF_NAME}.apk" \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "WebDAV Sync ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webdav-sync-release
+          path: |
+            dist/webdav-sync-${{ github.ref_name }}.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90

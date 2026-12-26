@@ -35,6 +35,8 @@ object SyncScheduler {
                 },
             )
             .setRequiresCharging(settings.chargingOnly)
+            // Don't start downloads/uploads when the device reports low storage.
+            .setRequiresStorageNotLow(true)
             .build()
         val request = PeriodicWorkRequestBuilder<SyncWorker>(
             settings.scheduleHours.toLong(), TimeUnit.HOURS,

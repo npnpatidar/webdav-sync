@@ -1,0 +1,191 @@
+package com.webdavsync
+
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.sync.EngineRules
+import com.webdavsync.sync.MimeTypes
+import com.webdavsync.sync.RuleIdentity
+import com.webdavsync.sync.RuleOverlap
+import com.webdavsync.sync.RunSummary
+import com.webdavsync.worker.WorkerDecision
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RulesAndWorkerTest {
+
+    private fun rule(
+        id: String = "r1",
+        treeUri: String = "content://com.android.externalstorage.documents/tree/primary%3ATest",
+        remote: String = "sync",
+        include: List<String> = emptyList(),
+        exclude: List<String> = emptyList(),
+        recursive: Boolean = true,
+        deleteAfter: Int = 0,
+        encryption: Boolean = false,
+        enabled: Boolean = true,
+        profileId: String = "p1",
+    ) = FolderRule(
+        id = id, profileId = profileId, name = "Rule $id", localTreeUri = treeUri, localLabel = "T",
+        remotePath = remote, mode = SyncMode.TWO_WAY, includeExtensions = include, excludeExtensions = exclude,
+        recursive = recursive, deleteAfterDays = deleteAfter, encryptionEnabled = encryption, enabled = enabled,
+    )
+
+    private fun record(ruleId: String, uri: String, relativePath: String = "a.jpg", tombstone: Boolean = false, syncedAt: Long = 1_000L) =
+        SyncedFileRecord(uri, ruleId, relativePath, syncedAt, "UPLOAD", 10, 20, 10, tombstone)
+
+    // ---- RuleIdentity -------------------------------------------------------
+
+    @Test
+    fun ruleIdentityIgnoresNameEnabledAndExpiryButNotBehaviour() {
+        val base = rule()
+        assertTrue(RuleIdentity.sameIdentity(base, base.copy(name = "Renamed", enabled = false, deleteAfterDays = 30)))
+        // Include lists compare as case-insensitive normalised sets.
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base.copy(includeExtensions = listOf("jpg", "PNG")),
+                base.copy(includeExtensions = listOf(".png", "jpg", "jpg")),
+            ),
+        )
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(includeExtensions = listOf("png"))))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(excludeExtensions = listOf("tmp"))))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(recursive = false)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(remotePath = "other")))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(encryptionEnabled = true)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(localTreeUri = "content://other/tree/x")))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(profileId = "p2")))
+        // Passphrase change is identity-defining for encrypted rules (engine
+        // must not keep/delete records written with the old passphrase).
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(encryptedPassphrase = "old-pass")))
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                base.copy(encryptionEnabled = true, encryptedPassphrase = "one"),
+                base.copy(encryptionEnabled = true, encryptedPassphrase = "two"),
+            ),
+        )
+        // Trailing/outer whitespace in remote path is irrelevant.
+        assertTrue(RuleIdentity.sameIdentity(base.copy(remotePath = " sync "), base.copy(remotePath = "sync")))
+    }
+
+    // ---- overlap with duplicate profiles --------------------------------------
+
+    @Test
+    fun duplicateProfilesForTheSameAccountAreTreatedAsTheSameAccount() {
+        val profileA = ServerProfile("p1", "A", "https://host/dav/", "me", "x")
+        val profileB = ServerProfile("p2", "B", "https://HOST/dav", "me", "y")
+        val other = ServerProfile("p3", "C", "https://host/dav", "other-user", "z")
+        fun tree(n: String) = "content://com.android.externalstorage.documents/tree/primary%3A$n"
+        val a = rule(id = "a", remote = "photos", profileId = "p1", treeUri = tree("One"))
+        val b = rule(id = "b", remote = "photos", profileId = "p2", treeUri = tree("Two"))
+        val c = rule(id = "c", remote = "photos", profileId = "p3", treeUri = tree("Three"))
+        assertTrue(RuleOverlap.rulesConflict(a, b, listOf(profileA, profileB, other)))
+        assertFalse(RuleOverlap.rulesConflict(a, c, listOf(profileA, profileB, other)))
+        // Without profile details only identical profileIds are comparable.
+        assertFalse(RuleOverlap.rulesConflict(a, b))
+    }
+
+    // ---- EngineRules ----------------------------------------------------------
+
+    @Test
+    fun docIdParsingDecodesPercentEncodedDocumentIds() {
+        val uri = "content://com.android.externalstorage.documents/tree/primary%3ATest/document/primary%3ATest%2Fsub%2Fmy%20file.jpg"
+        assertEquals("primary:Test/sub/my file.jpg", EngineRules.docIdOf(uri))
+        assertEquals("doc:primary:Test/sub/my file.jpg", EngineRules.docIdentity(uri))
+        // Same physical doc via a child-tree grant resolves to the SAME identity.
+        val childGrant = "content://com.android.externalstorage.documents/tree/primary%3ATest%2Fsub/document/primary%3ATest%2Fsub%2Fmy%20file.jpg"
+        assertEquals(EngineRules.docIdentity(uri), EngineRules.docIdentity(childGrant))
+        // Opaque provider ids use authority + document id (tree grant excluded),
+        // so the same document reached via nested grants has one identity.
+        val opaque = "content://com.example.cloud/tree/abc/document/opaque-123"
+        assertEquals("uri:com.example.cloud|opaque-123", EngineRules.docIdentity(opaque))
+        val nestedGrant = "content://com.example.cloud/tree/abc%2Fsub/document/opaque-123"
+        assertEquals(EngineRules.docIdentity(opaque), EngineRules.docIdentity(nestedGrant))
+    }
+
+    @Test
+    fun recordBelongsToRuleChecksTreeFiltersAndRecursion() {
+        val r = rule(include = listOf("jpg"), recursive = false)
+        val base = "content://com.android.externalstorage.documents/tree/primary%3ATest/document/primary%3ATest%2F"
+        assertTrue(EngineRules.recordBelongsToRule(record("r1", base + "a.jpg", "a.jpg"), r))
+        assertFalse("filter mismatch", EngineRules.recordBelongsToRule(record("r1", base + "a.png", "a.png"), r))
+        assertFalse("non-recursive rule", EngineRules.recordBelongsToRule(record("r1", base + "sub%2Fa.jpg", "sub/a.jpg"), r))
+        assertFalse("outside the tree", EngineRules.recordBelongsToRule(record("r1", "content://x/document/primary%3AOther%2Fa.jpg"), r))
+        assertTrue(
+            "recursive rule accepts nested files",
+            EngineRules.recordBelongsToRule(record("r1", base + "sub%2Fa.jpg", "sub/a.jpg"), r.copy(recursive = true)),
+        )
+        // Opaque provider ids cannot be compared — the record is kept.
+        val opaqueUri = "content://com.example.cloud/tree/abc/document/opaque-123"
+        val opaqueRule = r.copy(localTreeUri = "content://com.example.cloud/tree/abc")
+        assertTrue(EngineRules.recordBelongsToRule(record("r1", opaqueUri, "a.jpg"), opaqueRule))
+    }
+
+    @Test
+    fun otherRuleNeedsDocumentMatchesByPhysicalDocumentAndSkipsTombstonesAndDisabledRules() {
+        val uri = "content://com.android.externalstorage.documents/tree/primary%3ATest/document/primary%3ATest%2Fa.jpg"
+        val recA = record("rA", uri, syncedAt = 1_000L)
+        val recB = record("rB", uri, syncedAt = 9_000L)
+        val ruleA = rule(id = "rA", deleteAfter = 7)
+        val ruleB = rule(id = "rB", deleteAfter = 0)
+        val now = 30 * 24L * 60 * 60 * 1000
+
+        assertTrue(
+            "enabled non-expiring rule B protects the document",
+            EngineRules.otherRuleNeedsDocument(recA, "rA", listOf(recA, recB), listOf(ruleA, ruleB), now),
+        )
+        assertFalse(
+            "disabled rule B does not block",
+            EngineRules.otherRuleNeedsDocument(recA, "rA", listOf(recA, recB), listOf(ruleA, ruleB.copy(enabled = false)), now),
+        )
+        assertFalse(
+            "a tombstone of another rule does not block",
+            EngineRules.otherRuleNeedsDocument(recA, "rA", listOf(recA, recB.copy(tombstone = true)), listOf(ruleA, ruleB), now),
+        )
+        // Unrelated document with the same relative name must not block.
+        val otherUri = "content://com.android.externalstorage.documents/tree/primary%3AOther/document/primary%3AOther%2Fa.jpg"
+        assertFalse(
+            EngineRules.otherRuleNeedsDocument(recA, "rA", listOf(recA, record("rB", otherUri)), listOf(ruleA, ruleB), now),
+        )
+        // Expired record of another expiring rule does not block either.
+        val recBExpired = record("rB", uri, syncedAt = 1_000L)
+        assertFalse(
+            EngineRules.otherRuleNeedsDocument(recA, "rA", listOf(recA, recBExpired), listOf(ruleA, rule("rB", deleteAfter = 7)), now),
+        )
+    }
+
+    @Test
+    fun mimeTypesMapCommonExtensions() {
+        assertEquals("image/jpeg", MimeTypes.of("a.JPG"))
+        assertEquals("image/png", MimeTypes.of("b.png"))
+        assertEquals("application/pdf", MimeTypes.of("doc.pdf"))
+        assertEquals("application/octet-stream", MimeTypes.of("file.unknownext"))
+        assertEquals("application/octet-stream", MimeTypes.of("noext"))
+    }
+
+    // ---- worker decision mapping ---------------------------------------------------
+
+    @Test
+    fun workerDecisionMapsSummariesToWorkManagerResults() {
+        val clean = RunSummary(uploaded = 1)
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(clean, 0))
+        // Conflicts / partial success count as success for WorkManager (no retry storm).
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(RunSummary(conflicts = 1), 0))
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(RunSummary(uploaded = 1, errors = 1), 0))
+        // All-rules failure: retry bounded, then failure.
+        val failed = RunSummary(errors = 2)
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(failed, 0))
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(failed, 1))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(failed, 2))
+        // Busy skip: bounded retry, then success (another run is doing the work).
+        val busy = RunSummary(skippedBusy = true)
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(busy, 0))
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(busy, 2))
+        // Battery deferral: retry twice then let the next period run.
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(0))
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(1))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decideDeferred(2))
+    }
+}

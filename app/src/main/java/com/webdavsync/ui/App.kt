@@ -1,11 +1,21 @@
 package com.webdavsync.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.Uri
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,6 +42,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,10 +51,13 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -59,10 +74,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationDrawerItem
@@ -70,26 +87,34 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,10 +124,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -110,21 +139,30 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.webdavsync.crypto.KeystoreCrypto
+import com.webdavsync.crypto.PassphrasePolicy
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.ExtensionFilter
+import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.SyncEngine
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavPaths
+import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.worker.SyncScheduler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -168,66 +206,115 @@ private val FolderIcon: ImageVector by lazy {
     }.build()
 }
 
+private data class StatusEvent(val id: Long, val message: String)
+
 @Composable
 fun WebDavSyncApp() {
     val context = LocalContext.current
     val store = remember { Store(context) }
-    var state by remember { mutableStateOf<AppState?>(null) }
+    val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
+    val syncVm: SyncViewModel = viewModel()
+    val busy by syncVm.busy.collectAsStateWithLifecycle()
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
-    // Root-level scope: survives tab switches and adaptive-shell branch
-    // changes, so saves/refreshes started from a form are never cancelled
-    // just because the user navigated away.
+    var statusEvent by remember { mutableStateOf<StatusEvent?>(null) }
+    var statusSeq by remember { mutableLongStateOf(0L) }
+    fun setStatus(message: String) {
+        statusSeq += 1
+        statusEvent = StatusEvent(statusSeq, message)
+    }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val saveableStateHolder = rememberSaveableStateHolder()
+    var formOpen by remember { mutableStateOf(false) }
+    var pendingNav by remember { mutableStateOf<Screen?>(null) }
 
-    LaunchedEffect(Unit) { state = store.load() }
-    LaunchedEffect(status) {
-        val msg = status ?: return@LaunchedEffect
-        // Clear BEFORE showing: otherwise an identical status set while the
-        // snackbar is visible would not re-trigger this effect.
-        status = null
-        snackbarHostState.showSnackbar(msg)
+    // Self-heal the periodic schedule on app start (UPDATE is idempotent).
+    LaunchedEffect(Unit) {
+        runCatching {
+            val loaded = store.load()
+            SyncScheduler.schedule(context, loaded.settings)
+        }
     }
-
-    fun refresh() {
-        scope.launch { state = store.load() }
+    // Upgrading users with an existing background schedule never went
+    // through the Settings save path, so ask for notification permission once
+    // here (Android 13+); denying does not stop sync.
+    var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+    val startupNotificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+    LaunchedEffect(state?.settings?.scheduleHours) {
+        val hours = state?.settings?.scheduleHours ?: 0
+        if (!askedNotificationPermission && hours > 0 && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotificationPermission = true
+            runCatching { startupNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
     }
-
-    fun syncNow() {
-        if (busy) return
-        busy = true
-        scope.launch {
-            val summary = SyncEngine(context, store).runAll()
-            busy = false
-            status = buildString {
-                append(
-                    "Sync done: uploaded ${summary.uploaded}, downloaded ${summary.downloaded}, " +
-                        "conflicts ${summary.conflicts}, expired-deleted " +
-                        "${summary.deletedExpired}, errors ${summary.errors}",
-                )
-                if (summary.skippedBusy) append(" (another sync was already running)")
-                summary.messages.firstOrNull()?.let { append("\n$it") }
-            }
-            refresh()
+    LaunchedEffect(state?.corruptKeys, state?.storeReset) {
+        val loaded = state ?: return@LaunchedEffect
+        if (loaded.corruptKeys.isNotEmpty()) {
+            runCatching { store.preserveCorruptBackups() }
+            setStatus(
+                "Some saved data could not be read (${loaded.corruptKeys.joinToString(", ")}). " +
+                    "The original data was backed up and defaults are used for those items.",
+            )
+        } else if (loaded.storeReset) {
+            setStatus(
+                "Local app data was reset after a storage error. " +
+                    "Re-add servers and folder rules if they are missing.",
+            )
+            runCatching { store.acknowledgeStoreReset() }
+        }
+    }
+    // Snackbar pipeline: keyed on a unique event; statusEvent is cleared only
+    // AFTER showSnackbar returns (clearing before would cancel the effect).
+    LaunchedEffect(statusEvent) {
+        val ev = statusEvent ?: return@LaunchedEffect
+        try {
+            snackbarHostState.showSnackbar(
+                message = ev.message,
+                withDismissAction = true,
+                duration = if (ev.message.length > 70) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+        } finally {
+            if (statusEvent?.id == ev.id) statusEvent = null
         }
     }
 
-    val latestFailed = state?.logs?.lastOrNull()?.let { !it.success } == true
+    LaunchedEffect(syncVm) {
+        syncVm.message.collect { message ->
+            if (message != null) {
+                setStatus(message)
+                syncVm.clearMessage()
+            }
+        }
+    }
+    val onSyncNow: () -> Unit = { syncVm.syncNow() }
+
+    fun navigateTo(dest: Screen) {
+        if (dest == screen) return
+        if (formOpen) pendingNav = dest else screen = dest
+    }
+
+    val latestLog = state?.logs?.lastOrNull()
+    val latestIssue = latestLog != null && latestLog.outcome != LogOutcome.SUCCESS &&
+        latestLog.id != state?.lastSeenLogId
 
     val screenContent: @Composable (PaddingValues) -> Unit = { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
                 .imePadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
                     .widthIn(max = 760.dp)
+                    .fillMaxWidth()
                     .fillMaxHeight()
                     .padding(16.dp),
             ) {
@@ -239,33 +326,40 @@ fun WebDavSyncApp() {
                         Text("Loading…")
                     }
                 } else {
-                    when (screen) {
-                        Screen.HOME -> HomeScreen(
-                            state = loaded,
-                            busy = busy,
-                            onSyncNow = { syncNow() },
-                            onOpenTab = { screen = it },
-                        )
-                        Screen.SERVERS -> ServersScreen(
-                            store = store, state = loaded, scope = scope,
-                            onChanged = { refresh() },
-                            setStatus = { status = it },
-                        )
-                        Screen.FOLDERS -> FoldersScreen(
-                            store = store, state = loaded, scope = scope,
-                            onChanged = { refresh() },
-                            setStatus = { status = it },
-                            onOpenServers = { screen = Screen.SERVERS },
-                        )
-                        Screen.SETTINGS -> SettingsScreen(
-                            store = store, state = loaded, scope = scope,
-                            onChanged = { refresh() },
-                            setStatus = { status = it },
-                        )
-                        Screen.LOGS -> LogsScreen(
-                            store = store, state = loaded, scope = scope,
-                            onChanged = { refresh() },
-                        )
+                    // Saves/restores every destination's rememberSaveable state
+                    // across tab switches AND adaptive-branch changes, so open
+                    // forms keep their draft instead of being silently lost.
+                    saveableStateHolder.SaveableStateProvider(screen.name) {
+                        when (screen) {
+                            Screen.HOME -> HomeScreen(
+                                state = loaded,
+                                busy = busy,
+                                onSyncNow = onSyncNow,
+                                onOpenTab = { navigateTo(it) },
+                            )
+                            Screen.SERVERS -> ServersScreen(
+                                store = store, state = loaded, scope = scope, busy = busy,
+                                onChanged = {}, setStatus = { setStatus(it) },
+                                onFormOpenChange = { formOpen = it },
+                            )
+                            Screen.FOLDERS -> FoldersScreen(
+                                store = store, state = loaded, scope = scope, busy = busy,
+                                onChanged = {}, setStatus = { setStatus(it) },
+                                onOpenServers = { navigateTo(Screen.SERVERS) },
+                                onFormOpenChange = { formOpen = it },
+                                onSyncNow = onSyncNow,
+                                onOpenLogs = { navigateTo(Screen.LOGS) },
+                            )
+                            Screen.SETTINGS -> SettingsScreen(
+                                store = store, state = loaded, scope = scope, busy = busy,
+                                onChanged = {}, setStatus = { setStatus(it) },
+                                onFormOpenChange = { formOpen = it },
+                            )
+                            Screen.LOGS -> LogsScreen(
+                                store = store, state = loaded, scope = scope, onChanged = {},
+                                onSeen = { id -> scope.launch { store.markLogSeen(id) } },
+                            )
+                        }
                     }
                 }
             }
@@ -283,14 +377,14 @@ fun WebDavSyncApp() {
             maxWidth >= 840.dp -> PermanentNavigationDrawer(
                 drawerContent = {
                     SidebarContent(
-                        state = state, screen = screen, latestFailed = latestFailed,
-                        onSelect = { screen = it },
+                        state = state, screen = screen, latestIssue = latestIssue,
+                        onSelect = { navigateTo(it) },
                     )
                 },
             ) {
                 AppScaffold(
                     screen = screen, busy = busy, snackbarHostState = snackbarHostState,
-                    onSyncNow = { syncNow() },
+                    onSyncNow = onSyncNow, formOpen = formOpen,
                 ) { p -> screenContent(p) }
             }
 
@@ -307,19 +401,23 @@ fun WebDavSyncApp() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Screen.entries.forEach { dest ->
+                            val issue = dest == Screen.LOGS && latestIssue
                             NavigationRailItem(
                                 selected = screen == dest,
-                                onClick = { screen = dest },
+                                onClick = { navigateTo(dest) },
+                                modifier = Modifier.semantics {
+                                    if (issue) stateDescription = "Latest sync needs attention"
+                                },
                                 icon = {
                                     BadgedBox(
                                         badge = {
-                                            if (dest == Screen.LOGS && latestFailed) {
-                                                Badge { Text("!") }
-                                            }
+                                            if (issue) Badge { Text("!") }
                                         },
-                                    ) { Icon(dest.icon, contentDescription = dest.label) }
+                                    ) { Icon(dest.icon, contentDescription = null) }
                                 },
-                                label = { Text(dest.label) },
+                                label = {
+                                    Text(dest.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
                             )
                         }
                     }
@@ -327,29 +425,33 @@ fun WebDavSyncApp() {
                 AppScaffold(
                     modifier = Modifier.weight(1f),
                     screen = screen, busy = busy, snackbarHostState = snackbarHostState,
-                    onSyncNow = { syncNow() },
+                    onSyncNow = onSyncNow, formOpen = formOpen,
                 ) { p -> screenContent(p) }
             }
 
             else -> AppScaffold(
                 screen = screen, busy = busy, snackbarHostState = snackbarHostState,
-                onSyncNow = { syncNow() },
+                onSyncNow = onSyncNow, formOpen = formOpen,
                 bottomBar = {
                     NavigationBar {
                         Screen.entries.forEach { dest ->
+                            val issue = dest == Screen.LOGS && latestIssue
                             NavigationBarItem(
                                 selected = screen == dest,
-                                onClick = { screen = dest },
+                                onClick = { navigateTo(dest) },
+                                modifier = Modifier.semantics {
+                                    if (issue) stateDescription = "Latest sync needs attention"
+                                },
                                 icon = {
                                     BadgedBox(
                                         badge = {
-                                            if (dest == Screen.LOGS && latestFailed) {
-                                                Badge { Text("!") }
-                                            }
+                                            if (issue) Badge { Text("!") }
                                         },
-                                    ) { Icon(dest.icon, contentDescription = dest.label) }
+                                    ) { Icon(dest.icon, contentDescription = null) }
                                 },
-                                label = { Text(dest.label) },
+                                label = {
+                                    Text(dest.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
                             )
                         }
                     }
@@ -357,20 +459,52 @@ fun WebDavSyncApp() {
             ) { p -> screenContent(p) }
         }
     }
+
+    pendingNav?.let { dest ->
+        AlertDialog(
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("The form you are editing has not been saved. Leave it and go to ${dest.label}?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingNav = null
+                    formOpen = false
+                    // Drop the saved form state so the discarded draft does
+                    // not reappear the next time this tab is opened.
+                    saveableStateHolder.removeState(screen.name)
+                    screen = dest
+                }) { Text("Discard and leave", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingNav = null }) { Text("Keep editing") }
+            },
+            onDismissRequest = { pendingNav = null },
+        )
+    }
 }
 
 @Composable
-private fun BrandMark(modifier: Modifier = Modifier) {
+private fun BrandMark(
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.primaryContainer,
+    contentColor: Color = MaterialTheme.colorScheme.onPrimaryContainer,
+) {
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
+        color = containerColor,
         modifier = modifier.size(48.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 Icons.Filled.Refresh,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                tint = contentColor,
             )
         }
     }
@@ -379,11 +513,12 @@ private fun BrandMark(modifier: Modifier = Modifier) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppScaffold(
-    modifier: Modifier = Modifier,
     screen: Screen,
     busy: Boolean,
     snackbarHostState: SnackbarHostState,
     onSyncNow: () -> Unit,
+    modifier: Modifier = Modifier,
+    formOpen: Boolean = false,
     bottomBar: @Composable () -> Unit = {},
     content: @Composable (PaddingValues) -> Unit,
 ) {
@@ -393,7 +528,11 @@ private fun AppScaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(screen.label, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        screen.label,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 },
                 actions = {
                     IconButton(onClick = onSyncNow, enabled = !busy) {
@@ -401,7 +540,10 @@ private fun AppScaffold(
                             Box(
                                 modifier = Modifier
                                     .size(24.dp)
-                                    .semantics { contentDescription = "Syncing" },
+                                    .semantics {
+                                        contentDescription = "Syncing"
+                                        liveRegion = LiveRegionMode.Polite
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -417,7 +559,13 @@ private fun AppScaffold(
             )
         },
         bottomBar = bottomBar,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // Keep snackbars above the sticky Save/Cancel bar while a form is open.
+        snackbarHost = {
+            SnackbarHost(
+                snackbarHostState,
+                modifier = if (formOpen) Modifier.padding(bottom = 76.dp) else Modifier,
+            )
+        },
         content = content,
     )
 }
@@ -426,7 +574,7 @@ private fun AppScaffold(
 private fun SidebarContent(
     state: AppState?,
     screen: Screen,
-    latestFailed: Boolean,
+    latestIssue: Boolean,
     onSelect: (Screen) -> Unit,
 ) {
     PermanentDrawerSheet(modifier = Modifier.width(300.dp)) {
@@ -456,15 +604,17 @@ private fun SidebarContent(
                     .verticalScroll(rememberScrollState()),
             ) {
                 Screen.entries.forEach { dest ->
+                    val issue = dest == Screen.LOGS && latestIssue
                     NavigationDrawerItem(
                         selected = screen == dest,
                         onClick = { onSelect(dest) },
+                        modifier = Modifier.semantics {
+                            if (issue) stateDescription = "Latest sync needs attention"
+                        },
                         icon = {
                             BadgedBox(
                                 badge = {
-                                    if (dest == Screen.LOGS && latestFailed) {
-                                        Badge { Text("!") }
-                                    }
+                                    if (issue) Badge { Text("!") }
                                 },
                             ) { Icon(dest.icon, contentDescription = null) }
                         },
@@ -490,7 +640,7 @@ private fun AccountFooter(state: AppState?, onClick: () -> Unit) {
     val profiles = state?.profiles.orEmpty()
     val activeFolders = state?.rules?.count { it.enabled } ?: 0
     val title = when {
-        profiles.isEmpty() -> "No server added"
+        profiles.isEmpty() -> "No WebDAV account yet"
         profiles.size == 1 -> profiles[0].name
         else -> "${profiles.size} servers"
     }
@@ -511,9 +661,8 @@ private fun AccountFooter(state: AppState?, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 12.dp)
-            .semantics { contentDescription = "Servers: $title" },
+            .clickable(role = Role.Button, onClickLabel = "Open servers", onClick = onClick)
+            .padding(vertical = 12.dp),
     ) {
         Surface(
             shape = CircleShape,
@@ -581,7 +730,9 @@ private fun SectionHeader(title: String, actionLabel: String? = null, onAction: 
         Text(
             title,
             style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .semantics { heading() },
         )
         if (actionLabel != null && onAction != null) {
             TextButton(onClick = onAction) { Text(actionLabel) }
@@ -596,50 +747,75 @@ private fun EmptyState(
     message: String,
     ctaLabel: String? = null,
     onCta: (() -> Unit)? = null,
+    inline: Boolean = false,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
+    val card: @Composable () -> Unit = {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer) {
-                Box(
-                    Modifier
-                        .size(56.dp)
-                        .padding(14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(28.dp),
-                    )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+            ) {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer) {
+                    Box(
+                        Modifier
+                            .size(56.dp)
+                            .padding(14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.widthIn(max = 320.dp),
+                )
+                if (ctaLabel != null && onCta != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = onCta) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(ctaLabel)
+                    }
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.widthIn(max = 320.dp),
-            )
-            if (ctaLabel != null && onCta != null) {
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = onCta) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(ctaLabel)
-                }
-            }
+        }
+    }
+    if (inline) {
+        // Compact variant for use inside scrollable / lazy screens (no fillMaxSize).
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) { card() }
+    } else {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            // Scrollable so the CTA is never clipped at 200% font scale / small screens.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) { card() }
         }
     }
 }
@@ -659,100 +835,117 @@ private fun HomeScreen(
             if (state.settings.networkMode == NetworkMode.WIFI_ONLY) "Wi-Fi/unmetered only" else "any network"
     }
     val ready = state.profiles.isNotEmpty() && state.rules.isNotEmpty()
+    val headline = SyncPresentation.dashboardHeadline(state.profiles.size, state.rules, state.logs, busy)
+    val needsReview = SyncPresentation.rulesNeedingReview(state.rules, state.logs)
+    val lastSuccess = state.logs.lastOrNull { it.outcome == LogOutcome.SUCCESS }
 
-    Column(
-        modifier = Modifier
-            .verticalScroll(rememberScrollState()),
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         // Hero / readiness card
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-            ),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(20.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    BrandMark()
-                    Spacer(Modifier.width(12.dp))
+        item(key = "hero") {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(20.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Contrasting container: the hero card is already primaryContainer.
+                        BrandMark(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                headline,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                            if (lastSuccess != null) {
+                                Text(
+                                    "Last clean run ${SyncPresentation.relativeTime(System.currentTimeMillis(), lastSuccess.timestampEpochMs)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                     Text(
-                        when {
-                            state.profiles.isEmpty() -> "Add a server to get started"
-                            state.rules.isEmpty() -> "Add a folder to sync"
-                            else -> "Ready to sync"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
+                        scheduleText,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = onSyncNow,
+                        enabled = !busy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text("Syncing…")
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Sync now")
+                        }
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    scheduleText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Spacer(Modifier.height(16.dp))
-                Button(
-                    onClick = onSyncNow,
-                    enabled = !busy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 56.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
+            }
+        }
+
+        // Needs attention summary (replaces hunting through Logs)
+        if (needsReview.isNotEmpty()) {
+            item(key = "needs-review") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            "Needs attention (${needsReview.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Text("Syncing…")
-                    } else {
-                        Icon(Icons.Filled.Refresh, contentDescription = null)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Sync now")
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            needsReview.joinToString(", ") { it.name } +
+                                " — the last run had errors or conflicts. Open Folders for per-folder details or Logs for messages.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row {
+                            TextButton(onClick = { onOpenTab(Screen.FOLDERS) }) {
+                                Text("Open Folders", color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                            TextButton(onClick = { onOpenTab(Screen.LOGS) }) {
+                                Text("Open Logs", color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                        }
                     }
                 }
             }
         }
 
         // Overview
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                OverviewRow(
-                    icon = Icons.Filled.AccountCircle,
-                    label = "WebDAV accounts",
-                    value = state.profiles.size.toString(),
-                    onClick = { onOpenTab(Screen.SERVERS) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                OverviewRow(
-                    icon = FolderIcon,
-                    label = "Active folders",
-                    value = "$enabledRules/${state.rules.size}",
-                    onClick = { onOpenTab(Screen.FOLDERS) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                OverviewRow(
-                    icon = Icons.Filled.Settings,
-                    label = "Schedule",
-                    value = if (state.settings.scheduleHours <= 0) "Manual" else "Every ${state.settings.scheduleHours} h",
-                    onClick = { onOpenTab(Screen.SETTINGS) },
-                )
-            }
-        }
-
-        // Setup checklist (only while incomplete)
-        if (!ready) {
+        item(key = "overview") {
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -760,95 +953,163 @@ private fun HomeScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("Get started", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(12.dp))
-                    SetupStep(
-                        done = state.profiles.isNotEmpty(),
-                        label = "Add a WebDAV account",
-                        actionLabel = if (state.profiles.isEmpty()) "Add server" else null,
-                        onAction = { onOpenTab(Screen.SERVERS) },
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    OverviewRow(
+                        icon = Icons.Filled.AccountCircle,
+                        label = "WebDAV accounts",
+                        value = state.profiles.size.toString(),
+                        onClick = { onOpenTab(Screen.SERVERS) },
                     )
-                    Spacer(Modifier.height(8.dp))
-                    SetupStep(
-                        done = state.rules.isNotEmpty(),
-                        label = "Pick a folder to sync",
-                        actionLabel = if (state.profiles.isNotEmpty() && state.rules.isEmpty()) "Add folder" else null,
-                        onAction = { onOpenTab(Screen.FOLDERS) },
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OverviewRow(
+                        icon = FolderIcon,
+                        label = "Active folders",
+                        value = "$enabledRules/${state.rules.size}",
+                        onClick = { onOpenTab(Screen.FOLDERS) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OverviewRow(
+                        icon = Icons.Filled.Settings,
+                        label = "Schedule",
+                        value = if (state.settings.scheduleHours <= 0) "Manual" else "Every ${state.settings.scheduleHours} h",
+                        onClick = { onOpenTab(Screen.SETTINGS) },
                     )
                 }
             }
         }
 
+        // Setup checklist (only while incomplete)
+        if (!ready) {
+            item(key = "setup") {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Get started", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(12.dp))
+                        SetupStep(
+                            done = state.profiles.isNotEmpty(),
+                            label = "Add a WebDAV account",
+                            actionLabel = if (state.profiles.isEmpty()) "Add server" else null,
+                            onAction = { onOpenTab(Screen.SERVERS) },
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        SetupStep(
+                            done = state.rules.isNotEmpty(),
+                            label = "Pick a folder to sync",
+                            actionLabel = if (state.profiles.isNotEmpty() && state.rules.isEmpty()) "Add folder" else null,
+                            onAction = { onOpenTab(Screen.FOLDERS) },
+                        )
+                    }
+                }
+            }
+        }
+
         // Info card
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-            ),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
-                Icon(
-                    Icons.Filled.Info,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+        item(key = "info") {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+                    Icon(
+                        Icons.Filled.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        "Sync now runs immediately, bypassing schedule, network and battery settings. " +
+                            "Scheduled runs are best-effort — exempt this app from battery optimisation " +
+                            "(Settings → Battery → open battery optimisation settings) for reliable background runs.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                }
+            }
+        }
+
+        // Corrupt persisted data notice
+        if (state.corruptKeys.isNotEmpty()) {
+            item(key = "corrupt-keys") {
+                WarningCard(
+                    "Some saved data could not be read: ${state.corruptKeys.joinToString(", ")}. " +
+                        "Original data was kept as a backup; re-check your servers and folder rules.",
                 )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    "Sync now runs immediately, bypassing schedule, network and battery settings. " +
-                        "Scheduled runs are best-effort — exempt this app from battery optimisation " +
-                        "in system settings for reliable hourly runs.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+            }
+        }
+        if (state.storeReset) {
+            item(key = "corrupt-reset") {
+                WarningCard(
+                    "Local app data was reset after a storage error. Re-add servers and folder rules if they are missing.",
                 )
             }
         }
 
         // Folders preview
-        SectionHeader(
-            title = "Folders",
-            actionLabel = if (state.rules.size > 3) "View all" else null,
-            onAction = { onOpenTab(Screen.FOLDERS) },
-        )
-        if (state.rules.isEmpty()) {
-            EmptyState(
-                icon = FolderIcon,
-                title = "No folder rules yet",
-                message = "Pick a local folder and choose where it syncs on your server.",
-                ctaLabel = "Add folder",
-                onCta = { onOpenTab(Screen.FOLDERS) },
+        item(key = "folders-header") {
+            SectionHeader(
+                title = "Folders",
+                actionLabel = if (state.rules.isNotEmpty()) "View all" else null,
+                onAction = { onOpenTab(Screen.FOLDERS) },
             )
+        }
+        if (state.rules.isEmpty()) {
+            item(key = "folders-empty") {
+                EmptyState(
+                    icon = FolderIcon,
+                    title = "No folder rules yet",
+                    message = "Pick a local folder and choose where it syncs on your server.",
+                    ctaLabel = "Add folder",
+                    onCta = { onOpenTab(Screen.FOLDERS) },
+                    inline = true,
+                )
+            }
         } else {
-            state.rules.take(3).forEach { rule ->
+            items(state.rules.take(3), key = { "home-rule-${it.id}" }) { rule ->
                 val profileName = state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "?"
+                val (health, lastRun) = SyncPresentation.healthLastRun(rule, state.logs, busy)
                 FolderCard(
                     rule = rule,
                     profileName = profileName,
+                    health = health,
+                    lastRun = lastRun,
                     onClick = { onOpenTab(Screen.FOLDERS) },
+                    onClickLabel = "Open folders",
+                    modifier = Modifier.animateItem(),
                 )
-                Spacer(Modifier.height(8.dp))
             }
         }
 
         // Latest activity
-        SectionHeader(
-            title = "Latest activity",
-            actionLabel = if (state.logs.isNotEmpty()) "View all" else null,
-            onAction = { onOpenTab(Screen.LOGS) },
-        )
-        if (state.logs.isEmpty()) {
-            Text(
-                "No sync runs yet. Tap Sync now to run your first sync.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        item(key = "activity-header") {
+            SectionHeader(
+                title = "Latest activity",
+                actionLabel = if (state.logs.isNotEmpty()) "View all" else null,
+                onAction = { onOpenTab(Screen.LOGS) },
             )
+        }
+        if (state.logs.isEmpty()) {
+            item(key = "activity-empty") {
+                Text(
+                    "No sync runs yet. Tap Sync now to run your first sync.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         } else {
-            state.logs.takeLast(3).reversed().forEach { log ->
+            items(state.logs.takeLast(3).reversed(), key = { "home-log-${it.id}" }) { log ->
                 Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
-                        contentDescription = if (log.success) "Success" else "Failed",
+                        contentDescription = outcomeLabel(log.outcome),
                         tint = if (log.success) {
                             MaterialTheme.colorScheme.primary
                         } else {
@@ -871,10 +1132,8 @@ private fun HomeScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
             }
         }
-        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -890,7 +1149,7 @@ private fun OverviewRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClickLabel = "Open $label", onClick = onClick)
             .padding(vertical = 12.dp),
     ) {
         Icon(
@@ -957,21 +1216,68 @@ private fun SetupStep(
     }
 }
 
+@Composable
+private fun SyncBadge(health: SyncHealth, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    val (bg, fg) = when (health) {
+        SyncHealth.NEEDS_REVIEW -> c.errorContainer to c.onErrorContainer
+        SyncHealth.SYNCING -> c.primaryContainer to c.onPrimaryContainer
+        else -> c.surfaceContainerHighest to c.onSurfaceVariant
+    }
+    Surface(shape = RoundedCornerShape(8.dp), color = bg, modifier = modifier) {
+        Text(
+            health.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+        )
+    }
+}
+
+private fun outcomeLabel(outcome: String): String = when (outcome) {
+    LogOutcome.SUCCESS -> "Success"
+    LogOutcome.CONFLICTS -> "Needs attention"
+    LogOutcome.DEFERRED -> "Deferred"
+    else -> "Failed"
+}
+
+private fun typesSummary(include: List<String>, exclude: List<String>): String {
+    val parts = mutableListOf<String>()
+    if (include.isNotEmpty()) {
+        parts += include.take(4).joinToString(", ") { ".$it" } + if (include.size > 4) " +${include.size - 4}" else ""
+    } else {
+        parts += "all types"
+    }
+    if (exclude.isNotEmpty()) parts += "except " + exclude.take(3).joinToString(", ") { ".$it" }
+    return parts.joinToString(" · ")
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FolderCard(
     rule: FolderRule,
     profileName: String,
+    modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
+    health: SyncHealth = SyncHealth.NO_RUN,
+    lastRun: com.webdavsync.data.SyncLogEntry? = null,
+    nowMs: Long = System.currentTimeMillis(),
+    onClickLabel: String = "Open folder details",
 ) {
     val colors = MaterialTheme.colorScheme
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
@@ -992,19 +1298,34 @@ private fun FolderCard(
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    rule.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (rule.enabled) colors.onSurface else colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        rule.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (rule.enabled) colors.onSurface else colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    SyncBadge(health)
+                }
                 Text(
                     "${rule.localLabel} → $profileName:/${WebDavPaths.normalizeRemotePath(rule.remotePath)}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+                val runLine = when {
+                    health == SyncHealth.SYNCING -> "Syncing…"
+                    lastRun == null -> if (rule.enabled) "No run recorded yet" else "Disabled — not synced"
+                    else -> "Last run ${SyncPresentation.relativeTime(nowMs, lastRun.timestampEpochMs)} · ${outcomeLabel(lastRun.outcome)}"
+                }
+                Text(
+                    runLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (health == SyncHealth.NEEDS_REVIEW) colors.error else colors.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
                 FlowRow(
@@ -1044,21 +1365,15 @@ private fun FolderCard(
                             contentColor = colors.onSurfaceVariant,
                         )
                     }
-                    if (rule.includeExtensions.isNotEmpty()) {
-                        StatusChip(
-                            text = rule.includeExtensions.joinToString(", "),
-                            containerColor = colors.surfaceContainerHighest,
-                            contentColor = colors.onSurfaceVariant,
-                        )
-                    }
-                    if (!rule.enabled) {
-                        StatusChip(
-                            text = "Disabled",
-                            containerColor = colors.surfaceContainerHighest,
-                            contentColor = colors.onSurfaceVariant,
-                        )
-                    }
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Types: ${typesSummary(rule.includeExtensions, rule.excludeExtensions)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (trailing != null) {
                 Spacer(Modifier.width(8.dp))
@@ -1086,7 +1401,7 @@ private fun ServerCard(
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onEdit),
+            .clickable(role = Role.Button, onClickLabel = "Edit server", onClick = onEdit),
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
@@ -1149,7 +1464,7 @@ private fun ServerCard(
             }
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "Server actions")
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Actions for server ${profile.name}")
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
@@ -1187,66 +1502,92 @@ private fun ServersScreen(
     store: Store,
     state: AppState,
     scope: CoroutineScope,
+    busy: Boolean,
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
+    onFormOpenChange: (Boolean) -> Unit,
 ) {
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ServerProfile?>(null) }
+    var confirmDiscard by remember { mutableStateOf(false) }
 
     val editing = state.profiles.firstOrNull { it.id == editingId }
-    BackHandler(enabled = adding || editing != null) {
-        adding = false
-        editingId = null
-    }
+    val formOpen = adding || editing != null
+    LaunchedEffect(formOpen) { onFormOpenChange(formOpen) }
+    BackHandler(enabled = formOpen) { confirmDiscard = true }
+
     if (adding) {
         key("new-server") {
-            ServerForm(store, null, scope, onDone = { adding = false; onChanged() }, setStatus)
-        }
-        return
-    }
-    if (editing != null) {
-        key(editing.id) {
-            ServerForm(store, editing, scope, onDone = { editingId = null; onChanged() }, setStatus)
-        }
-        return
-    }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (state.profiles.isEmpty()) {
-            EmptyState(
-                icon = Icons.Filled.AccountCircle,
-                title = "No WebDAV accounts yet",
-                message = "Add your private or self-hosted WebDAV server. You can add several accounts and choose one per folder rule.",
-                ctaLabel = "Add server",
-                onCta = { adding = true },
+            ServerForm(
+                store = store, existing = null, profiles = state.profiles, scope = scope,
+                onDone = { adding = false; onChanged() }, setStatus = setStatus,
             )
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 88.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(state.profiles, key = { it.id }) { profile ->
-                    ServerCard(
-                        profile = profile,
-                        ruleCount = state.rules.count { it.profileId == profile.id },
-                        onEdit = { editingId = profile.id },
-                        onDeleteRequest = { pendingDelete = profile },
-                    )
+        }
+    } else if (editing != null) {
+        key(editing.id) {
+            ServerForm(
+                store = store, existing = editing, profiles = state.profiles, scope = scope,
+                onDone = { editingId = null; onChanged() }, setStatus = setStatus,
+            )
+        }
+    } else {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (state.profiles.isEmpty()) {
+                EmptyState(
+                    icon = Icons.Filled.AccountCircle,
+                    title = "No WebDAV accounts yet",
+                    message = "Add your private or self-hosted WebDAV server. You can add several accounts and choose one per folder rule.",
+                    ctaLabel = "Add server",
+                    onCta = { adding = true },
+                )
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    items(state.profiles, key = { it.id }) { profile ->
+                        ServerCard(
+                            profile = profile,
+                            ruleCount = state.rules.count { it.profileId == profile.id },
+                            onEdit = { editingId = profile.id },
+                            onDeleteRequest = { pendingDelete = profile },
+                        )
+                    }
                 }
             }
+            ExtendedFloatingActionButton(
+                onClick = { adding = true },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Add server")
+            }
         }
-        ExtendedFloatingActionButton(
-            onClick = { adding = true },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp),
-        ) {
-            Icon(Icons.Filled.Add, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("Add server")
-        }
+    }
+
+    if (confirmDiscard) {
+        AlertDialog(
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("The server form has not been saved. Discard it?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDiscard = false
+                        adding = false
+                        editingId = null
+                        onFormOpenChange(false)
+                    },
+                ) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } },
+            onDismissRequest = { confirmDiscard = false },
+        )
     }
 
     pendingDelete?.let { profile ->
@@ -1276,30 +1617,43 @@ private fun ServersScreen(
                     TextButton(onClick = {
                         pendingDelete = null
                         scope.launch {
-                            store.saveProfiles(state.profiles.filter { it.id != profile.id })
-                            setStatus("Server deleted.")
-                            onChanged()
+                            try {
+                                store.updateProfiles { list -> list.filter { it.id != profile.id } }
+                                setStatus("Server deleted.")
+                                onChanged()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                setStatus("Could not delete the server: ${e.message}")
+                            }
                         }
                     }) {
-                        Text(
-                            "Delete server",
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                        Text("Delete server", color = MaterialTheme.colorScheme.error)
                     }
+                } else {
+                    TextButton(onClick = { pendingDelete = null }) { Text("OK") }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+                if (referencing.isEmpty()) {
+                    TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+                }
             },
             onDismissRequest = { pendingDelete = null },
         )
     }
 }
 
+private fun normalizedBaseForCompare(raw: String): String {
+    val parsed = WebDavUrl.validateAndNormalize(raw)
+    return parsed.normalized ?: raw.trim().trimEnd('/')
+}
+
 @Composable
 private fun ServerForm(
     store: Store,
     existing: ServerProfile?,
+    profiles: List<ServerProfile>,
     scope: CoroutineScope,
     onDone: () -> Unit,
     setStatus: (String) -> Unit,
@@ -1310,19 +1664,27 @@ private fun ServerForm(
     // Password is deliberately NOT saveable (never put secrets in the saved-state Bundle).
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    val trustedExistingKey = if (existing != null && existing.encryptedPassword.isNotBlank()) {
-        TRUSTED_EXISTING_KEY
-    } else {
-        null
+    var urlError by remember { mutableStateOf<String?>(null) }
+    // Failure text is persisted across rotation; testedKey is NOT saveable
+    // because it contains the typed password.
+    var testFailure by rememberSaveable { mutableStateOf<String?>(null) }
+    // Android Keystore keys are device-bound: after a restore/reset the stored
+    // ciphertext exists but cannot be decrypted. Detect that and ask for the
+    // password again instead of testing/saving with an empty password.
+    val storedDecryptable = remember(existing?.id, existing?.encryptedPassword) {
+        when {
+            existing == null || existing.encryptedPassword.isEmpty() -> null
+            else -> KeystoreCrypto.tryDecrypt(existing.encryptedPassword, "profile:${existing.id}:password").getOrNull()
+        }
     }
-    // Untouched existing connection with a stored password counts as already
-    // verified; any edit to URL/user/password invalidates it until
-    // "Test connection" passes on exactly those values again.
+    val storedUnreadable = existing != null && existing.encryptedPassword.isNotEmpty() && storedDecryptable == null
+    val storedReadable = !storedUnreadable
+    val trustedExistingKey = if (existing != null && storedDecryptable != null) TRUSTED_EXISTING_KEY else null
     var testedKey by remember { mutableStateOf(trustedExistingKey) }
 
     fun currentKey(urlV: String, userV: String, pwV: String): String =
-        if (existing != null && pwV.isBlank() && existing.encryptedPassword.isNotBlank() &&
-            urlV.trim().trimEnd('/') == existing.baseUrl.trim().trimEnd('/') &&
+        if (existing != null && pwV.isBlank() && existing.encryptedPassword.isNotEmpty() && storedReadable &&
+            normalizedBaseForCompare(urlV) == normalizedBaseForCompare(existing.baseUrl) &&
             userV.trim() == existing.username
         ) {
             TRUSTED_EXISTING_KEY
@@ -1337,46 +1699,63 @@ private fun ServerForm(
         val urlV = url.trim()
         val userV = username.trim()
         val pwV = password
-        if (nameV.isBlank() || userV.isBlank() ||
-            !(urlV.startsWith("https://", true) || urlV.startsWith("http://", true))
-        ) {
-            setStatus("Enter a name, username and an http(s) URL.")
+        val parsedUrl = WebDavUrl.validateAndNormalize(urlV)
+        if (parsedUrl.error != null || parsedUrl.normalized == null) {
+            urlError = parsedUrl.error
+            setStatus(parsedUrl.error ?: "Enter a valid Base URL.")
             return
         }
-        if (pwV.isBlank() && existing?.encryptedPassword.isNullOrEmpty()) {
+        urlError = null
+        if (nameV.isBlank() || userV.isBlank()) {
+            setStatus("Enter a name and username.")
+            return
+        }
+        val needsPassword = existing == null || existing.encryptedPassword.isEmpty() || storedUnreadable
+        if (pwV.isBlank() && needsPassword) {
             setStatus("Enter the server password.")
             return
         }
-        if (busy || testedKey != currentKey(urlV, userV, pwV)) {
+        if (busy || testedKey == null || testedKey != currentKey(urlV, userV, pwV)) {
             setStatus("Test the connection with the current values before saving.")
             return
         }
         busy = true
         scope.launch {
-            withContext(Dispatchers.IO) {
-                val state = store.load()
-                val profile = ServerProfile(
-                    id = existing?.id ?: UUID.randomUUID().toString(),
-                    name = nameV,
-                    baseUrl = urlV.trimEnd('/'),
-                    username = userV,
-                    encryptedPassword = if (pwV.isNotBlank()) {
-                        KeystoreCrypto.encrypt(pwV)
-                    } else {
-                        existing?.encryptedPassword ?: ""
-                    },
-                )
-                val updated = if (existing == null) {
-                    state.profiles + profile
-                } else {
-                    state.profiles.map { if (it.id == profile.id) profile else it }
+            try {
+                withContext(Dispatchers.IO) {
+                    val id = existing?.id ?: UUID.randomUUID().toString()
+                    val profile = ServerProfile(
+                        id = id,
+                        name = nameV,
+                        baseUrl = parsedUrl.normalized,
+                        username = userV,
+                        encryptedPassword = if (pwV.isNotBlank()) {
+                            KeystoreCrypto.encrypt(pwV, "profile:$id:password")
+                        } else {
+                            existing?.encryptedPassword ?: ""
+                        },
+                    )
+                    val accountChanged = existing != null &&
+                        (normalizedBaseForCompare(existing.baseUrl) != profile.baseUrl ||
+                            existing.username != profile.username)
+                    store.saveProfile(profile, clearRecordsForProfile = accountChanged)
                 }
-                store.saveProfiles(updated)
+                setStatus("Server saved.")
+                onDone()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setStatus("Could not save the server: ${e.message}")
+            } finally {
+                busy = false
             }
-            busy = false
-            setStatus("Server saved.")
-            onDone()
         }
+    }
+
+    val duplicate = profiles.firstOrNull {
+        it.id != existing?.id &&
+            normalizedBaseForCompare(it.baseUrl) == normalizedBaseForCompare(url) &&
+            it.username.trim() == username.trim() && url.isNotBlank() && username.isNotBlank()
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1389,15 +1768,32 @@ private fun ServerForm(
                 if (existing == null) "New server" else "Edit server",
                 style = MaterialTheme.typography.titleMedium,
             )
+            if (storedUnreadable) {
+                Spacer(Modifier.height(8.dp))
+                WarningCard(
+                    "The saved password for this server cannot be read on this device " +
+                        "(Android Keystore keys are device-bound). Enter the password again.",
+                )
+            }
+            if (duplicate != null) {
+                Spacer(Modifier.height(8.dp))
+                WarningCard(
+                    "\"${duplicate.name}\" already uses this URL and username. " +
+                        "Overlap checks treat them as the same account, so rules using two profiles for it " +
+                        "still cannot target the same remote folder.",
+                    isError = false,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Field("Name (e.g. Home NAS)", name, enabled = !busy) { name = it }
             Field(
                 "Base URL", url,
                 keyboardType = KeyboardType.Uri,
                 enabled = !busy,
-                supportingText = "Nextcloud: https://host/remote.php/dav/files/<username> " +
+                isError = urlError != null,
+                supportingText = urlError ?: "Nextcloud: https://host/remote.php/dav/files/<username> " +
                     "(or https://host/remote.php/webdav/)",
-            ) { url = it }
+            ) { url = it; if (urlError != null) urlError = null }
             if (url.startsWith("http://", ignoreCase = true)) {
                 WarningCard(
                     "Plain HTTP: your password and files travel unencrypted. " +
@@ -1407,8 +1803,9 @@ private fun ServerForm(
             }
             Field("Username", username, enabled = !busy) { username = it }
             Field(
-                if (existing == null) "Password" else "Password (blank = keep current)",
+                if (existing == null || storedUnreadable) "Password" else "Password (blank = keep current)",
                 password, password = true, enabled = !busy,
+                supportingText = "Nextcloud with 2FA needs an app password (Settings → Security → App passwords).",
             ) { password = it }
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
@@ -1419,29 +1816,43 @@ private fun ServerForm(
                     val urlV = url.trim()
                     val userV = username.trim()
                     val pwV = password
-                    val keyAtStart = currentKey(urlV, userV, pwV)
-                    val pwForTest = pwV.ifBlank {
-                        if (existing != null) {
-                            runCatching { KeystoreCrypto.decrypt(existing.encryptedPassword) }
-                                .getOrDefault("")
-                        } else ""
-                    }
-                    if (urlV.isBlank() || !(urlV.startsWith("https://", true) || urlV.startsWith("http://", true))) {
-                        setStatus("Enter an http(s) URL first.")
+                    val parsedUrl = WebDavUrl.validateAndNormalize(urlV)
+                    if (parsedUrl.error != null || parsedUrl.normalized == null) {
+                        urlError = parsedUrl.error
+                        setStatus(parsedUrl.error ?: "Enter a valid Base URL.")
                         return@OutlinedButton
                     }
+                    urlError = null
+                    if (userV.isBlank()) {
+                        setStatus("Enter the username.")
+                        return@OutlinedButton
+                    }
+                    val pwForTest = pwV.ifBlank { storedDecryptable ?: "" }
+                    if (pwForTest.isEmpty()) {
+                        setStatus("Enter the server password.")
+                        return@OutlinedButton
+                    }
+                    val keyAtStart = currentKey(urlV, userV, pwV)
                     busy = true
+                    testFailure = null
                     scope.launch {
-                        val detail = withContext(Dispatchers.IO) {
-                            WebDavClient(urlV, userV, pwForTest).testConnectionDetailed()
+                        val detail = try {
+                            withContext(Dispatchers.IO) {
+                                WebDavClient(parsedUrl.normalized, userV, pwForTest).testConnectionDetailed()
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            "Connection failed: ${e.message ?: e::class.java.simpleName}"
                         }
                         busy = false
                         if (detail == null) {
                             testedKey = keyAtStart
+                            testFailure = null
                             setStatus("Connection OK — you can save.")
                         } else {
                             testedKey = null
-                            setStatus(detail)
+                            testFailure = detail
                         }
                     }
                 },
@@ -1449,6 +1860,18 @@ private fun ServerForm(
                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Test connection")
+            }
+            if (busy) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Testing connection…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            testFailure?.let { detail ->
+                Spacer(Modifier.height(8.dp))
+                WarningCard(detail)
             }
             if (!busy && testedKey != null && testedKey == currentKey(url, username, password)) {
                 Spacer(Modifier.height(8.dp))
@@ -1472,6 +1895,7 @@ private fun ServerForm(
         StickyActionBar(
             saveLabel = "Save server",
             saveEnabled = !busy,
+            cancelEnabled = !busy,
             onCancel = onDone,
             onSave = { save() },
         )
@@ -1487,157 +1911,202 @@ private fun FoldersScreen(
     store: Store,
     state: AppState,
     scope: CoroutineScope,
+    busy: Boolean,
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
     onOpenServers: () -> Unit,
+    onFormOpenChange: (Boolean) -> Unit,
+    onSyncNow: () -> Unit,
+    onOpenLogs: () -> Unit,
 ) {
     val context = LocalContext.current
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    var inspectingId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<FolderRule?>(null) }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    var formSaving by remember { mutableStateOf(false) }
     val hasServer = state.profiles.isNotEmpty()
 
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
-        if (enabled) {
-            val candidate = rule.copy(enabled = true)
-            val clashes = RuleOverlap.conflictsWith(candidate, state.rules)
-            if (clashes.isNotEmpty()) {
-                setStatus(
-                    "Cannot enable: overlaps enabled rule(s) ${clashes.joinToString(", ")}. " +
-                        "Use disjoint file types for the same folder.",
-                )
-                return
-            }
-        }
         scope.launch {
-            val current = store.load()
-            store.saveRules(
-                current.rules.map { if (it.id == rule.id) it.copy(enabled = enabled) else it },
-            )
-            setStatus(if (enabled) "Folder rule enabled." else "Folder rule disabled.")
-            onChanged()
+            var clashMessage: String? = null
+            try {
+                store.updateRulesAndSynced { rules, synced, profiles ->
+                    val latest = rules.firstOrNull { it.id == rule.id }
+                    if (latest == null) return@updateRulesAndSynced rules to synced
+                    val candidate = latest.copy(enabled = enabled)
+                    if (enabled) {
+                        val clashes = RuleOverlap.conflictsWith(candidate, rules, profiles)
+                        if (clashes.isNotEmpty()) {
+                            clashMessage = "Cannot enable: overlaps enabled rule(s) ${clashes.joinToString(", ")}. " +
+                                "Use disjoint file types for the same folder."
+                            return@updateRulesAndSynced rules to synced
+                        }
+                    }
+                    rules.map { if (it.id == rule.id) candidate else it } to synced
+                }
+                setStatus(
+                    clashMessage ?: if (enabled) "Folder rule enabled." else "Folder rule disabled.",
+                )
+                onChanged()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setStatus("Could not update the rule: ${e.message}")
+            }
         }
     }
 
     val editing = state.rules.firstOrNull { it.id == editingId }
-    BackHandler(enabled = adding || editing != null) {
-        adding = false
-        editingId = null
-    }
+    val formOpen = (adding && hasServer) || editing != null
+    LaunchedEffect(formOpen) { onFormOpenChange(formOpen) }
+    BackHandler(enabled = formOpen) { if (!formSaving) confirmDiscard = true }
+
     if (adding && hasServer) {
         key("new-rule") {
-            FolderForm(store, state, null, scope, onDone = { adding = false; onChanged() }, setStatus)
+            FolderForm(
+                store = store, state = state, existing = null, scope = scope, busy = busy,
+                onSavingChange = { formSaving = it },
+                onDone = { adding = false; formSaving = false; onChanged() }, setStatus = setStatus,
+            )
         }
-        return
-    }
-    if (editing != null) {
+    } else if (editing != null) {
         key(editing.id) {
-            FolderForm(store, state, editing, scope, onDone = { editingId = null; onChanged() }, setStatus)
+            FolderForm(
+                store = store, state = state, existing = editing, scope = scope, busy = busy,
+                onSavingChange = { formSaving = it },
+                onDone = { editingId = null; formSaving = false; onChanged() }, setStatus = setStatus,
+            )
         }
-        return
-    }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (state.rules.isEmpty()) {
-            if (!hasServer) {
-                // No dead end: without an account a rule could never save.
-                EmptyState(
-                    icon = Icons.Filled.AccountCircle,
-                    title = "Add a server first",
-                    message = "Folder rules sync to a WebDAV account. Add your first account, then come back and pick a folder.",
-                    ctaLabel = "Go to Servers",
-                    onCta = onOpenServers,
-                )
+    } else {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (state.rules.isEmpty()) {
+                if (!hasServer) {
+                    // No dead end: without an account a rule could never save.
+                    EmptyState(
+                        icon = Icons.Filled.AccountCircle,
+                        title = "Add a server first",
+                        message = "Folder rules sync to a WebDAV account. Add your first account, then come back and pick a folder.",
+                        ctaLabel = "Go to Servers",
+                        onCta = onOpenServers,
+                    )
+                } else {
+                    EmptyState(
+                        icon = FolderIcon,
+                        title = "No folder rules yet",
+                        message = "Pick a local folder, choose an account and direction — upload only, download only, or two-way.",
+                        ctaLabel = "Add folder rule",
+                        onCta = { adding = true },
+                    )
+                }
             } else {
-                EmptyState(
-                    icon = FolderIcon,
-                    title = "No folder rules yet",
-                    message = "Pick a local folder, choose an account and direction — upload only, download only, or two-way.",
-                    ctaLabel = "Add folder rule",
-                    onCta = { adding = true },
-                )
-            }
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 88.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(state.rules, key = { it.id }) { rule ->
-                    var menuExpanded by remember(rule.id) { mutableStateOf(false) }
-                    val profileName =
-                        state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "?"
-                    FolderCard(
-                        rule = rule,
-                        profileName = profileName,
-                        onClick = { editingId = rule.id },
-                        trailing = {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Switch(
-                                    checked = rule.enabled,
-                                    onCheckedChange = { toggleEnabled(rule, it) },
-                                    modifier = Modifier.semantics {
-                                        contentDescription =
-                                            "Rule ${rule.name} ${if (rule.enabled) "enabled" else "disabled"}"
-                                    },
-                                )
-                                Box {
-                                    IconButton(onClick = { menuExpanded = true }) {
-                                        Icon(Icons.Filled.MoreVert, contentDescription = "Rule actions")
-                                    }
-                                    DropdownMenu(
-                                        expanded = menuExpanded,
-                                        onDismissRequest = { menuExpanded = false },
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("Edit") },
-                                            leadingIcon = {
-                                                Icon(Icons.Filled.Edit, contentDescription = null)
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                editingId = rule.id
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    "Delete",
-                                                    color = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Filled.Delete,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                pendingDelete = rule
-                                            },
-                                        )
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 88.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    items(state.rules, key = { it.id }) { rule ->
+                        var menuExpanded by remember(rule.id) { mutableStateOf(false) }
+                        val profileName =
+                            state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "(missing server)"
+                        val (health, lastRun) = SyncPresentation.healthLastRun(rule, state.logs, busy)
+                        FolderCard(
+                            rule = rule,
+                            profileName = profileName,
+                            modifier = Modifier.animateItem(),
+                            health = health,
+                            lastRun = lastRun,
+                            onClick = { inspectingId = rule.id },
+                            trailing = {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Switch(
+                                        checked = rule.enabled,
+                                        enabled = !busy,
+                                        onCheckedChange = { toggleEnabled(rule, it) },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "Rule ${rule.name}"
+                                        },
+                                    )
+                                    Box {
+                                        IconButton(enabled = !busy, onClick = { menuExpanded = true }) {
+                                            Icon(Icons.Filled.MoreVert, contentDescription = "Actions for folder rule ${rule.name}")
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuExpanded,
+                                            onDismissRequest = { menuExpanded = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Edit") },
+                                                leadingIcon = {
+                                                    Icon(Icons.Filled.Edit, contentDescription = null)
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    editingId = rule.id
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        "Delete",
+                                                        color = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Filled.Delete,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    pendingDelete = rule
+                                                },
+                                            )
+                                        }
                                     }
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
+                }
+            }
+            if (hasServer) {
+                ExtendedFloatingActionButton(
+                    onClick = { adding = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp),
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add folder")
                 }
             }
         }
-        if (hasServer) {
-            ExtendedFloatingActionButton(
-                onClick = { adding = true },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp),
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Add folder")
-            }
-        }
+    }
+
+    if (confirmDiscard) {
+        AlertDialog(
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("The folder rule form has not been saved. Discard it?") },
+            confirmButton = {
+                TextButton(
+                    enabled = !formSaving,
+                    onClick = {
+                        confirmDiscard = false
+                        adding = false
+                        editingId = null
+                        onFormOpenChange(false)
+                    },
+                ) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } },
+            onDismissRequest = { confirmDiscard = false },
+        )
     }
 
     pendingDelete?.let { rule ->
@@ -1659,27 +2128,25 @@ private fun FoldersScreen(
                 TextButton(onClick = {
                     pendingDelete = null
                     scope.launch {
-                        val latest = store.load()
-                        val remaining = latest.rules.filter { it.id != rule.id }
-                        store.saveRules(remaining)
-                        // A deleted rule's synced-file records/tombstones are
-                        // useless and could only confuse later expiry runs.
-                        store.saveSyncedFiles(
-                            latest.syncedFiles.filter { it.ruleId != rule.id },
-                        )
-                        // Release the SAF grant only when no surviving rule
-                        // still references the same folder tree.
-                        if (remaining.none { it.localTreeUri == rule.localTreeUri }) {
-                            runCatching {
-                                context.contentResolver.releasePersistableUriPermission(
-                                    Uri.parse(rule.localTreeUri),
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                                )
+                        try {
+                            var releaseGrant = false
+                            store.updateRulesAndSynced { rules, synced, _ ->
+                                val remaining = rules.filter { it.id != rule.id }
+                                releaseGrant = remaining.none { it.localTreeUri == rule.localTreeUri }
+                                // A deleted rule's synced-file records/tombstones are
+                                // removed in the same atomic edit as the rule itself.
+                                remaining to synced.filter { it.ruleId != rule.id }
                             }
+                            if (releaseGrant) {
+                                releasePersistedGrant(context, rule.localTreeUri)
+                            }
+                            setStatus("Folder rule deleted.")
+                            onChanged()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            setStatus("Could not delete the rule: ${e.message}")
                         }
-                        setStatus("Folder rule deleted.")
-                        onChanged()
                     }
                 }) {
                     Text("Delete rule", color = MaterialTheme.colorScheme.error)
@@ -1691,6 +2158,285 @@ private fun FoldersScreen(
             onDismissRequest = { pendingDelete = null },
         )
     }
+
+    // Read-only inspector sheet: primary tap on a rule opens status/activity/
+    // rules here; editing stays behind the explicit "Edit rule" action.
+    val inspected = state.rules.firstOrNull { it.id == inspectingId }
+    if (inspected != null && !formOpen) {
+        val profileName = state.profiles.firstOrNull { it.id == inspected.profileId }?.name ?: "(missing server)"
+        FolderInspectorSheet(
+            rule = inspected,
+            profileName = profileName,
+            logs = state.logs,
+            busy = busy,
+            onClose = { inspectingId = null },
+            onEdit = { inspectingId = null; editingId = inspected.id },
+            onDelete = { inspectingId = null; pendingDelete = inspected },
+            onSyncNow = onSyncNow,
+            onOpenLogs = { inspectingId = null; onOpenLogs() },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FolderInspectorSheet(
+    rule: FolderRule,
+    profileName: String,
+    logs: List<com.webdavsync.data.SyncLogEntry>,
+    busy: Boolean,
+    onClose: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onSyncNow: () -> Unit,
+    onOpenLogs: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState) {
+        var tab by rememberSaveable(rule.id) { mutableStateOf(0) }
+        val (health, lastRun) = SyncPresentation.healthLastRun(rule, logs, busy)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.86f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        rule.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    SyncBadge(health)
+                }
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close folder details")
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
+                listOf("Overview", "Activity", "Rules").forEachIndexed { index, title ->
+                    Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (tab) {
+                    0 -> InspectorOverview(rule, profileName, lastRun, busy, onSyncNow, onEdit, onDelete)
+                    1 -> InspectorActivity(
+                        logs.filter { it.ruleId == rule.id }.takeLast(10).reversed(),
+                        onOpenLogs,
+                    )
+                    else -> InspectorRules(rule, profileName)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorMappingRow(label: String, value: String, icon: ImageVector) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.size(36.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun InspectorOverview(
+    rule: FolderRule,
+    profileName: String,
+    lastRun: com.webdavsync.data.SyncLogEntry?,
+    busy: Boolean,
+    onSyncNow: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Mapping", style = MaterialTheme.typography.titleSmall)
+            InspectorMappingRow("Local folder", rule.localLabel, FolderIcon)
+            InspectorMappingRow("Remote folder", "$profileName:/${WebDavPaths.normalizeRemotePath(rule.remotePath)}", Icons.Filled.AccountCircle)
+            Text(
+                when (rule.mode) {
+                    SyncMode.UPLOAD_ONLY -> "Phone → server · new local files are uploaded; nothing is downloaded."
+                    SyncMode.DOWNLOAD_ONLY -> "Server → phone · new remote files are downloaded; nothing is uploaded."
+                    SyncMode.TWO_WAY -> "Both ways · missing files are uploaded and downloaded; files on both sides are never overwritten."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Activity", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            if (lastRun == null) {
+                Text(
+                    if (rule.enabled) "No run recorded for this folder yet." else "This rule is disabled.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    "Last run ${SyncPresentation.relativeTime(System.currentTimeMillis(), lastRun.timestampEpochMs)} · ${outcomeLabel(lastRun.outcome)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    lastRun.message.lineSequence().firstOrNull().orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+    Button(onClick = onSyncNow, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+        if (busy) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+            Spacer(Modifier.width(8.dp))
+            Text("Syncing…")
+        } else {
+            Icon(Icons.Filled.Refresh, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Sync now")
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = onEdit, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Edit rule")
+        }
+        TextButton(onClick = onDelete, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+            Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Delete", color = MaterialTheme.colorScheme.error)
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun InspectorActivity(
+    logs: List<com.webdavsync.data.SyncLogEntry>,
+    onOpenLogs: () -> Unit,
+) {
+    if (logs.isEmpty()) {
+        Text(
+            "No runs recorded for this folder yet. Results from manual and scheduled syncs appear here.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        logs.forEach { log ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = if (log.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "${formatTime(log.timestampEpochMs)} · ${outcomeLabel(log.outcome)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (log.success) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        log.message.lineSequence().firstOrNull().orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
+    }
+    TextButton(onClick = onOpenLogs) { Text("Open full log") }
+}
+
+@Composable
+private fun InspectorRules(rule: FolderRule, profileName: String) {
+    val rows = listOf(
+        "Direction" to modeLabel(rule.mode),
+        "Server" to profileName,
+        "Local folder" to rule.localLabel,
+        "Remote directory" to "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}",
+        "File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions),
+        "Subfolders" to if (rule.recursive) "Included" else "Not included",
+        "Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never",
+        "Encryption" to if (rule.encryptionEnabled) "On (.enc files, AES-256-GCM)" else "Off",
+        "Rule state" to if (rule.enabled) "Enabled" else "Disabled",
+    )
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            rows.forEachIndexed { index, (label, value) ->
+                Column {
+                    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(value, style = MaterialTheme.typography.bodyMedium)
+                    if (index != rows.lastIndex) Spacer(Modifier.height(10.dp))
+                }
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/** Releases a persisted SAF tree grant; safe to call when none exists. */
+private fun releasePersistedGrant(context: android.content.Context, treeUri: String) {
+    runCatching {
+        context.contentResolver.releasePersistableUriPermission(
+            treeUri.toUri(),
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1700,10 +2446,13 @@ private fun FolderForm(
     state: AppState,
     existing: FolderRule?,
     scope: CoroutineScope,
+    busy: Boolean,
     onDone: () -> Unit,
     setStatus: (String) -> Unit,
+    onSavingChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     var name by rememberSaveable { mutableStateOf(existing?.name ?: "") }
     var profileId by rememberSaveable {
         mutableStateOf(existing?.profileId ?: state.profiles.firstOrNull()?.id ?: "")
@@ -1727,142 +2476,237 @@ private fun FolderForm(
         mutableStateOf(existing?.encryptionEnabled == true && existing.encryptedPassphrase.isEmpty())
     }
     var enabled by rememberSaveable { mutableStateOf(existing?.enabled ?: true) }
-    var busy by remember { mutableStateOf(false) }
     var showDisableEncryptionConfirm by remember { mutableStateOf(false) }
+    var showPassphraseChangeConfirm by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var folderAccessWarning by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Stored secrets are device-bound; if the Keystore key was lost the old
+    // passphrase is unusable and a new one must be entered.
+    val storedPassphrase: String? = remember(existing?.id, existing?.encryptedPassphrase, existing?.encryptionEnabled) {
+        if (existing != null && existing.encryptionEnabled && existing.encryptedPassphrase.isNotEmpty()) {
+            KeystoreCrypto.tryDecrypt(existing.encryptedPassphrase, "rule:${existing.id}:passphrase").getOrNull()
+        } else null
+    }
+    val storedUnreadable = existing != null && existing.encryptionEnabled &&
+        existing.encryptedPassphrase.isNotEmpty() && storedPassphrase == null
     val hasStoredPassphrase = existing?.encryptionEnabled == true &&
-        existing.encryptedPassphrase.isNotEmpty() && !passphraseCleared
+        existing.encryptedPassphrase.isNotEmpty() && storedPassphrase != null && !passphraseCleared
+
+    LaunchedEffect(saving) { onSavingChange(saving) }
+
+    // Persisted SAF grants taken while editing are released on discard if no
+    // saved rule uses them (avoids leaking grants until the system cap). The
+    // list is saveable so rotation does not forget tracked grants; disposal
+    // during a configuration change must NOT release them.
+    var pendingGrants by rememberSaveable { mutableStateOf(listOf<String>()) }
+    val savedTrees by rememberUpdatedState(state.rules.map { it.localTreeUri }.toSet())
+    val hostActivity = context.findActivity()
+    fun releasePendingGrants() {
+        pendingGrants.forEach { uri ->
+            if (uri != existing?.localTreeUri && uri !in savedTrees) releasePersistedGrant(context, uri)
+        }
+        pendingGrants = emptyList()
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (hostActivity?.isChangingConfigurations != true) {
+                pendingGrants.forEach { uri ->
+                    if (uri != existing?.localTreeUri && uri !in savedTrees) {
+                        releasePersistedGrant(context, uri)
+                    }
+                }
+            }
+        }
+    }
 
     val pickFolder = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri: Uri? ->
         if (uri != null) {
-            val persisted = runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
+            val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            var readOnly = false
+            var persisted = runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, readWrite)
             }.isSuccess
             if (!persisted) {
-                setStatus(
-                    "Folder picked, but this provider would not grant lasting access — " +
-                        "it may stop working after a reboot; use storage/internal folders.",
-                )
+                persisted = runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }.isSuccess
+                readOnly = persisted
             }
-            localTreeUri = uri.toString()
+            when {
+                !persisted -> {
+                    val msg = "This provider would not grant lasting access — sync may stop working " +
+                        "after a reboot. Use a folder under Internal storage."
+                    folderAccessWarning = msg
+                    setStatus("Folder picked, but lasting access was refused.")
+                }
+                readOnly -> {
+                    val msg = "Read-only access: uploads and two-way sync will fail. " +
+                        "Pick a folder that allows writing (e.g. under Internal storage)."
+                    folderAccessWarning = msg
+                    setStatus("Folder picked with read-only access.")
+                }
+                else -> folderAccessWarning = null
+            }
+            val newUri = uri.toString()
+            if (newUri != localTreeUri) pendingGrants = (pendingGrants + newUri).distinct()
+            localTreeUri = newUri
             localLabel = DocumentFile.fromTreeUri(context, uri)?.name
                 ?: uri.lastPathSegment ?: "folder"
         }
     }
 
-    fun validateAndSave() {
-        val deleteDays = deleteDaysText.trim().toIntOrNull()
-        if (name.isBlank() || profileId.isBlank() || localTreeUri.isBlank()) {
+    val parsedInclude = ExtensionFilter.parseExtensionList(includeText)
+    val parsedExclude = ExtensionFilter.parseExtensionList(excludeText)
+    val deleteDays = deleteDaysText.trim().toIntOrNull()
+    val newPassphraseRequired = encryption && !hasStoredPassphrase
+    val passphraseError: String? = when {
+        !encryption -> null
+        passphrase.isNotBlank() && passphrase != passphraseConfirm -> "Passphrases do not match"
+        passphrase.isNotBlank() -> PassphrasePolicy.validate(passphrase)
+        newPassphraseRequired && passphraseConfirm.isNotEmpty() -> "Enter the passphrase above"
+        newPassphraseRequired -> null // shown on save attempt / hint below
+        else -> null
+    }
+    val passphraseChanged = encryption && passphrase.isNotBlank() && passphrase != storedPassphrase
+
+    fun trySave(confirmPassphraseChange: Boolean = false) {
+        if (saving || busy) return
+        // Snapshot everything before launching any coroutine.
+        val nameV = name.trim()
+        val profileV = profileId
+        val treeV = localTreeUri
+        val labelV = localLabel
+        val remoteV = WebDavPaths.normalizeRemotePath(remotePath)
+        val modeV = mode
+        val incV = parsedInclude
+        val excV = parsedExclude
+        val recV = recursive
+        val daysV = deleteDays
+        val encV = encryption
+        val enabledV = enabled
+        val passV = passphrase
+        val passConfirmV = passphraseConfirm
+        val passClearedV = passphraseCleared
+        val hasStoredV = hasStoredPassphrase
+        val storedPassV = storedPassphrase
+        if (nameV.isBlank() || profileV.isBlank() || treeV.isBlank()) {
             setStatus("Give the rule a name, pick a server and a local folder.")
             return
         }
-        if (deleteDays == null || deleteDays < 0) {
+        if (daysV == null || daysV < 0) {
             setStatus("Delete-after days must be a number ≥ 0 (0 = never).")
             return
         }
-        if (encryption) {
-            if (passphrase.isNotBlank() && passphrase != passphraseConfirm) {
+        if (encV) {
+            if (passV.isNotBlank() && passV != passConfirmV) {
                 setStatus("Passphrases do not match.")
                 return
             }
-            if (passphrase.isBlank() && !hasStoredPassphrase) {
-                setStatus("Enter an encryption passphrase (and confirm it).")
+            if (passV.isBlank() && !hasStoredV) {
+                setStatus("Enter an encryption passphrase (at least ${PassphrasePolicy.MIN_LENGTH} characters) and confirm it.")
                 return
+            }
+            if (passV.isNotBlank()) {
+                PassphrasePolicy.validate(passV)?.let { setStatus(it); return }
             }
         }
         val candidate = FolderRule(
             id = existing?.id ?: UUID.randomUUID().toString(),
-            profileId = profileId,
-            name = name.trim(),
-            localTreeUri = localTreeUri,
-            localLabel = localLabel,
-            remotePath = WebDavPaths.normalizeRemotePath(remotePath),
-            mode = mode,
-            includeExtensions = ExtensionFilter.parseExtensionList(includeText),
-            excludeExtensions = ExtensionFilter.parseExtensionList(excludeText),
-            recursive = recursive,
-            deleteAfterDays = deleteDays,
-            encryptionEnabled = encryption,
+            profileId = profileV,
+            name = nameV,
+            localTreeUri = treeV,
+            localLabel = labelV,
+            remotePath = remoteV,
+            mode = modeV,
+            includeExtensions = incV,
+            excludeExtensions = excV,
+            recursive = recV,
+            deleteAfterDays = daysV,
+            encryptionEnabled = encV,
             encryptedPassphrase = existing?.encryptedPassphrase ?: "",
-            enabled = enabled,
+            enabled = enabledV,
         )
-        val clashes = RuleOverlap.conflictsWith(candidate, state.rules)
-        if (clashes.isNotEmpty()) {
+        val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
+        if (clashesUi.isNotEmpty()) {
             setStatus(
-                "Overlaps enabled rule(s): ${clashes.joinToString(", ")}. " +
+                "Overlaps enabled rule(s): ${clashesUi.joinToString(", ")}. " +
                     "Use disjoint file types for the same folder, or disable one rule.",
             )
             return
         }
-        busy = true
+        val passChanged = encV && passV.isNotBlank() && passV != storedPassV
+        if (passChanged && !confirmPassphraseChange) {
+            showPassphraseChangeConfirm = true
+            return
+        }
+        if (busy) return
+        val existingRule = existing
+        saving = true
         scope.launch {
             var clashMessage: String? = null
-            withContext(Dispatchers.IO) {
-                val current = store.load()
-                val toSave = if (encryption && passphrase.isNotBlank()) {
-                    candidate.copy(encryptedPassphrase = KeystoreCrypto.encrypt(passphrase))
-                } else if (!encryption || passphraseCleared || !hasStoredPassphrase) {
-                    // Encryption off, cleared via the dialog, or no stored
-                    // passphrase to keep: never retain an old passphrase.
-                    candidate.copy(encryptedPassphrase = "")
-                } else {
-                    candidate.copy(encryptedPassphrase = existing?.encryptedPassphrase ?: "")
-                }
-                // Re-check against the freshest saved rules, not the UI
-                // snapshot the form was rendered from.
-                val freshClashes = RuleOverlap.conflictsWith(toSave, current.rules)
-                if (freshClashes.isNotEmpty()) {
-                    clashMessage = "Overlaps enabled rule(s): ${freshClashes.joinToString(", ")}. " +
-                        "Use disjoint file types for the same folder, or disable one rule."
-                    return@withContext
-                }
-                val updated = if (existing == null) {
-                    current.rules + toSave
-                } else {
-                    current.rules.map { if (it.id == toSave.id) toSave else it }
-                }
-                // Records describe files under the rule's folder, remote dir,
-                // filters and encryption mode. If any of those changed, the
-                // old records/tombstones are stale and could otherwise cause
-                // expiry to delete files the rule no longer covers.
-                val identityChanged = existing != null && (
-                    existing.localTreeUri != toSave.localTreeUri ||
-                        existing.profileId != toSave.profileId ||
-                        WebDavPaths.normalizeRemotePath(existing.remotePath) != toSave.remotePath ||
-                        existing.includeExtensions != toSave.includeExtensions ||
-                        existing.excludeExtensions != toSave.excludeExtensions ||
-                        existing.recursive != toSave.recursive ||
-                        existing.encryptionEnabled != toSave.encryptionEnabled
-                    )
-                if (identityChanged) {
-                    store.saveSyncedFiles(current.syncedFiles.filter { it.ruleId != toSave.id })
-                }
-                store.saveRules(updated)
-                // Release the old folder grant if the folder was changed and
-                // no surviving rule still references it.
-                if (existing != null && existing.localTreeUri != toSave.localTreeUri &&
-                    updated.none { it.localTreeUri == existing.localTreeUri }
-                ) {
-                    runCatching {
-                        context.contentResolver.releasePersistableUriPermission(
-                            Uri.parse(existing.localTreeUri),
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                        )
+            try {
+                withContext(Dispatchers.IO) {
+                    store.updateRulesAndSynced { rules, synced, profilesNow ->
+                        val toSave = when {
+                            encV && passV.isNotBlank() ->
+                                candidate.copy(encryptedPassphrase = KeystoreCrypto.encrypt(passV, "rule:${candidate.id}:passphrase"))
+                            !encV || passClearedV || !hasStoredV ->
+                                // Encryption off, cleared via dialog, or no readable stored
+                                // passphrase: never retain an old passphrase.
+                                candidate.copy(encryptedPassphrase = "")
+                            else -> candidate.copy(encryptedPassphrase = existingRule?.encryptedPassphrase ?: "")
+                        }
+                        // Re-check against the freshest saved rules/profiles.
+                        val freshClashes = RuleOverlap.conflictsWith(toSave, rules, profilesNow)
+                        if (freshClashes.isNotEmpty()) {
+                            clashMessage = "Overlaps enabled rule(s): ${freshClashes.joinToString(", ")}. " +
+                                "Use disjoint file types for the same folder, or disable one rule."
+                            return@updateRulesAndSynced rules to synced
+                        }
+                        val currentExisting = existingRule?.let { e -> rules.firstOrNull { it.id == e.id } }
+                        val identityChanged = existingRule != null &&
+                            (currentExisting == null || !RuleIdentity.sameIdentity(currentExisting, toSave))
+                        val passphraseChange = existingRule != null && existingRule.encryptionEnabled &&
+                            toSave.encryptionEnabled && passV.isNotBlank() && passV != storedPassV
+                        val clearRecords = existingRule != null &&
+                            (identityChanged || passphraseChange ||
+                                existingRule.encryptionEnabled != toSave.encryptionEnabled)
+                        val updatedRules = when {
+                            existingRule == null -> rules + toSave
+                            rules.any { it.id == toSave.id } -> rules.map { if (it.id == toSave.id) toSave else it }
+                            else -> rules + toSave
+                        }
+                        val updatedSynced = if (clearRecords) synced.filter { it.ruleId != toSave.id } else synced
+                        updatedRules to updatedSynced
+                    }
+                    // Release the old folder grant if the folder changed and no
+                    // surviving rule still references it.
+                    if (existingRule != null && existingRule.localTreeUri != treeV) {
+                        val remaining = store.load().rules
+                        if (remaining.none { it.localTreeUri == existingRule.localTreeUri }) {
+                            releasePersistedGrant(context, existingRule.localTreeUri)
+                        }
                     }
                 }
+                if (clashMessage != null) {
+                    setStatus(clashMessage!!)
+                } else {
+                    // The just-picked folder is now owned by the saved rule;
+                    // forget it so disposal does not release its permission.
+                    pendingGrants = pendingGrants.filter { it != treeV }
+                    setStatus("Folder rule saved.")
+                    onDone()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setStatus("Could not save the folder rule: ${e.message}")
+            } finally {
+                saving = false
             }
-            busy = false
-            if (clashMessage != null) {
-                setStatus(clashMessage!!)
-                return@launch
-            }
-            setStatus("Folder rule saved.")
-            onDone()
         }
     }
 
@@ -1877,19 +2721,29 @@ private fun FolderForm(
             if (existing == null) "New folder rule" else "Edit folder rule",
             style = MaterialTheme.typography.titleMedium,
         )
-        Field("Rule name (e.g. Camera photos)", name) { name = it }
+        if (storedUnreadable && encryption) {
+            Spacer(Modifier.height(8.dp))
+            WarningCard(
+                "The stored encryption passphrase for this rule cannot be read on this device. " +
+                    "Enter the passphrase again; files on the server stay encrypted with the old passphrase.",
+            )
+        }
+        Field("Rule name (e.g. Camera photos)", name, enabled = !busy && !saving) { name = it }
 
         Text("Server:", style = MaterialTheme.typography.labelLarge)
         if (state.profiles.isEmpty()) {
-            Text("Add a server first (Servers tab).")
+            Text("Add a server first.")
         }
-        state.profiles.forEach { profile ->
-            SelectableRow(
-                title = profile.name,
-                subtitle = profile.baseUrl,
-                selected = profileId == profile.id,
-                onClick = { profileId = profile.id },
-            )
+        Column(Modifier.selectableGroup()) {
+            state.profiles.forEach { profile ->
+                SelectableRow(
+                    title = profile.name,
+                    subtitle = profile.baseUrl,
+                    selected = profileId == profile.id,
+                    enabled = !busy && !saving,
+                    onClick = { profileId = profile.id },
+                )
+            }
         }
 
         Spacer(Modifier.height(8.dp))
@@ -1921,31 +2775,49 @@ private fun FolderForm(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            OutlinedButton(onClick = { pickFolder.launch(null) }) {
+            OutlinedButton(enabled = !busy && !saving, onClick = { pickFolder.launch(null) }) {
                 Text(if (localLabel.isBlank()) "Pick folder" else "Change")
             }
         }
+        Text(
+            "Use a subfolder (not the storage root or Download itself) — Android's picker blocks those. " +
+                "Hidden files (starting with '.') are not synced.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        folderAccessWarning?.let { warning ->
+            Spacer(Modifier.height(8.dp))
+            WarningCard("Folder access problem: $warning")
+        }
 
-        Field("Remote directory (on server, e.g. photos/2026)", remotePath) { remotePath = it }
+        Field(
+            "Remote directory (on server, e.g. photos/2026)", remotePath,
+            keyboardType = KeyboardType.Uri, enabled = !busy && !saving,
+            supportingText = "Folder inside your WebDAV account; created automatically. Leaving it empty syncs the account root.",
+        ) { remotePath = it }
         if (existing != null) {
             Text(
-                "Changing the remote directory does not move files already on the server.",
+                "Changing the remote directory does not move files already on the server; this rule's sync records are reset.",
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
         Text("Direction:", style = MaterialTheme.typography.labelLarge)
-        listOf(
-            Triple(SyncMode.UPLOAD_ONLY, "Upload only", "Phone → server"),
-            Triple(SyncMode.DOWNLOAD_ONLY, "Download only", "Server → phone"),
-            Triple(SyncMode.TWO_WAY, "Two-way", "Upload missing + download missing"),
-        ).forEach { (value, label, subtitle) ->
-            SelectableRow(
-                title = label,
-                subtitle = subtitle,
-                selected = mode == value,
-                onClick = { mode = value },
-            )
+        Column(Modifier.selectableGroup()) {
+            listOf(
+                Triple(SyncMode.UPLOAD_ONLY, "Upload only", "Phone → server"),
+                Triple(SyncMode.DOWNLOAD_ONLY, "Download only", "Server → phone"),
+                Triple(SyncMode.TWO_WAY, "Two-way", "Upload missing + download missing"),
+            ).forEach { (value, label, subtitle) ->
+                SelectableRow(
+                    title = label,
+                    subtitle = subtitle,
+                    selected = mode == value,
+                    enabled = !busy && !saving,
+                    onClick = { mode = value },
+                )
+            }
         }
         Text(
             "Files present on both sides are never overwritten; if sizes differ " +
@@ -1953,10 +2825,9 @@ private fun FolderForm(
             style = MaterialTheme.typography.bodySmall,
         )
 
-        val parsedInclude = ExtensionFilter.parseExtensionList(includeText)
-        val parsedExclude = ExtensionFilter.parseExtensionList(excludeText)
         Field(
             "Include types", includeText,
+            enabled = !busy && !saving,
             supportingText = when {
                 includeText.isBlank() -> "Blank = all file types"
                 else -> "Matched extensions: " + parsedInclude.joinToString(", ") { ".$it" }
@@ -1964,6 +2835,7 @@ private fun FolderForm(
         ) { includeText = it }
         Field(
             "Exclude types", excludeText,
+            enabled = !busy && !saving,
             supportingText = if (excludeText.isBlank()) {
                 "Blank = none (excludes win over includes)"
             } else {
@@ -1981,42 +2853,43 @@ private fun FolderForm(
         SwitchRow(
             title = "Include subfolders",
             checked = recursive,
+            enabled = !busy && !saving,
             onCheckedChange = { recursive = it },
         )
         SwitchRow(
             title = "Rule enabled",
             checked = enabled,
+            enabled = !busy && !saving,
             onCheckedChange = { enabled = it },
         )
 
         Spacer(Modifier.height(8.dp))
         Text("Delete local copy after sync", style = MaterialTheme.typography.labelLarge)
-        val deleteDays = deleteDaysText.trim().toIntOrNull()
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 6.dp),
         ) {
             listOf(0 to "Never", 1 to "1 day", 7 to "7 days", 30 to "30 days").forEach { (days, label) ->
-                val selected = deleteDays == days
-                if (selected) {
-                    Button(
-                        onClick = { deleteDaysText = days.toString() },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) { Text(label, maxLines = 1) }
-                } else {
-                    OutlinedButton(
-                        onClick = { deleteDaysText = days.toString() },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) { Text(label, maxLines = 1) }
-                }
+                FilterChip(
+                    selected = deleteDays == days,
+                    onClick = { deleteDaysText = days.toString() },
+                    enabled = !busy && !saving,
+                    label = { Text(label) },
+                    leadingIcon = if (deleteDays == days) {
+                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    } else {
+                        null
+                    },
+                )
             }
         }
         Field(
             "Or custom days (0 = never)", deleteDaysText,
             keyboardType = KeyboardType.Number,
+            enabled = !busy && !saving,
             isError = deleteDays == null || deleteDays < 0,
             supportingText = if (deleteDays == null || deleteDays < 0) {
                 "Enter a whole number of days, 0 or more"
@@ -2026,8 +2899,8 @@ private fun FolderForm(
         ) { deleteDaysText = it }
         WarningCard(
             "Counted from each file's successful, verified sync. The local file is " +
-                "deleted only while unchanged since that sync; edited files are kept. " +
-                "Downloaded files deleted this way are not pulled back down " +
+                "deleted only while its size and modified time are unchanged since that sync; " +
+                "edited files are kept. Downloaded files deleted this way are not pulled back down " +
                 "unless the server copy changes.",
             isError = false,
         )
@@ -2037,9 +2910,9 @@ private fun FolderForm(
             title = "Encrypt files",
             subtitle = "AES-256-GCM before upload; same passphrase on every device",
             checked = encryption,
+            enabled = !busy && !saving,
             onCheckedChange = { newValue ->
-                if (!newValue && hasStoredPassphrase) {
-                    // Turning encryption off clears the stored passphrase.
+                if (!newValue && existing?.encryptionEnabled == true && existing.encryptedPassphrase.isNotEmpty()) {
                     showDisableEncryptionConfirm = true
                 } else {
                     encryption = newValue
@@ -2058,11 +2931,16 @@ private fun FolderForm(
                     "Encryption passphrase"
                 },
                 passphrase, password = true,
+                enabled = !busy && !saving,
+                isError = passphrase.isNotBlank() && passphraseError != null,
+                supportingText = passphraseError ?: "At least ${PassphrasePolicy.MIN_LENGTH} characters. " +
+                    "You need the same passphrase on every device that uses this rule.",
             ) { passphrase = it }
             if (passphrase.isNotEmpty() || !hasStoredPassphrase) {
                 Field(
                     "Confirm passphrase", passphraseConfirm,
                     password = true,
+                    enabled = !busy && !saving,
                     isError = passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase,
                     supportingText = if (passphraseConfirm.isNotEmpty() && passphraseConfirm != passphrase) {
                         "Passphrases do not match"
@@ -2074,7 +2952,10 @@ private fun FolderForm(
             WarningCard(
                 "Files are uploaded as <name>.enc; file names stay visible. " +
                     "If the passphrase is lost the files can never be decrypted. " +
-                    "Other WebDAV apps cannot read encrypted folders.",
+                    "Other WebDAV apps cannot read encrypted folders. " +
+                    "Enable this on a rule with an empty or new remote directory: " +
+                    "existing plaintext files there show up as conflicts, and remote files " +
+                    "without .enc are ignored while encryption is on.",
             )
             Spacer(Modifier.height(8.dp))
         }
@@ -2083,9 +2964,13 @@ private fun FolderForm(
         } // end scrollable form column
         StickyActionBar(
             saveLabel = "Save folder rule",
-            saveEnabled = !busy,
-            onCancel = onDone,
-            onSave = { validateAndSave() },
+            saveEnabled = !busy && !saving,
+            cancelEnabled = !busy && !saving,
+            onCancel = {
+                releasePendingGrants()
+                onDone()
+            },
+            onSave = { trySave() },
         )
     } // end form column
 
@@ -2101,10 +2986,11 @@ private fun FolderForm(
             title = { Text("Turn off encryption?") },
             text = {
                 Text(
-                    "The stored passphrase for this rule will be removed. " +
-                        "Files already uploaded as .enc on the server stay encrypted and " +
-                        "can only be read again if you re-enter the same passphrase later. " +
-                        "New files will be uploaded unencrypted.",
+                    "The stored passphrase for this rule will be removed and this rule's sync records reset. " +
+                        "Files already uploaded as .enc stay encrypted and can only be read again if you " +
+                        "re-enter the same passphrase later. New files are uploaded unencrypted, and " +
+                        "the old .enc files on the server will be downloaded as opaque .enc files " +
+                        "(not decrypted) in download/two-way mode. A fresh remote directory is recommended.",
                 )
             },
             confirmButton = {
@@ -2124,43 +3010,137 @@ private fun FolderForm(
             onDismissRequest = { showDisableEncryptionConfirm = false },
         )
     }
+
+    if (showPassphraseChangeConfirm) {
+        AlertDialog(
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Change encryption passphrase?") },
+            text = {
+                Text(
+                    "Files already on the server stay encrypted with the OLD passphrase. After this change " +
+                        "this app can only decrypt them if you still know the old passphrase, and other " +
+                        "devices must use the old passphrase for old files and the new one for new files. " +
+                        "Changing the passphrase also resets this rule's delete-after-sync timers so no " +
+                        "local file is auto-deleted while its remote copy may be unreadable.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPassphraseChangeConfirm = false
+                    trySave(confirmPassphraseChange = true)
+                }) { Text("Change passphrase", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPassphraseChangeConfirm = false }) { Text("Cancel") }
+            },
+            onDismissRequest = { showPassphraseChangeConfirm = false },
+        )
+    }
 }
 
 // ---------------------------------------------------------------- Settings
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsScreen(
     store: Store,
     state: AppState,
     scope: CoroutineScope,
+    busy: Boolean,
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
+    onFormOpenChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val settings = state.settings
-    var scheduleHours by remember(settings) { mutableStateOf(settings.scheduleHours) }
-    var networkMode by remember(settings) { mutableStateOf(settings.networkMode) }
-    var chargingOnly by remember(settings) { mutableStateOf(settings.chargingOnly) }
-    var minBatteryText by remember(settings) { mutableStateOf(settings.minBatteryPercent.toString()) }
+    // Non-secret draft fields survive rotation/tab switches.
+    var scheduleHours by rememberSaveable { mutableStateOf(settings.scheduleHours) }
+    var networkMode by rememberSaveable { mutableStateOf(settings.networkMode) }
+    var chargingOnly by rememberSaveable { mutableStateOf(settings.chargingOnly) }
+    var minBatteryText by rememberSaveable { mutableStateOf(settings.minBatteryPercent.toString()) }
+    var saving by remember { mutableStateOf(false) }
+    var showApplyConfirm by remember { mutableStateOf(false) }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
     val minBattery = minBatteryText.trim().toIntOrNull()
     val batteryValid = minBattery != null && minBattery in 0..100
-
-    fun saveSettings() {
-        if (!batteryValid) {
-            setStatus("Minimum battery must be 0–100.")
-            return
-        }
-        val newSettings = AppSettings(
+    val dirty = scheduleHours != settings.scheduleHours ||
+        networkMode != settings.networkMode ||
+        chargingOnly != settings.chargingOnly ||
+        minBatteryText.trim() != settings.minBatteryPercent.toString()
+    val draft = if (batteryValid) {
+        AppSettings(
             scheduleHours = scheduleHours,
             networkMode = networkMode,
             chargingOnly = chargingOnly,
             minBatteryPercent = minBattery!!,
         )
+    } else {
+        null
+    }
+
+    // Register unsaved changes with the shell so switching tabs shows the
+    // shared "Discard unsaved changes?" dialog instead of losing edits silently.
+    LaunchedEffect(dirty) { onFormOpenChange(dirty) }
+    DisposableEffect(Unit) { onDispose { onFormOpenChange(false) } }
+    BackHandler(enabled = dirty && !saving) { showDiscardConfirm = true }
+
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        setStatus(
+            if (granted) {
+                "Notifications enabled — background sync can show progress and results."
+            } else {
+                "Notifications are off — background sync still runs, but progress and results are only visible in the app."
+            },
+        )
+    }
+    fun requestNotificationsIfNeeded(hours: Int) {
+        if (hours > 0 && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
+    }
+
+    fun resetDraft() {
+        scheduleHours = settings.scheduleHours
+        networkMode = settings.networkMode
+        chargingOnly = settings.chargingOnly
+        minBatteryText = settings.minBatteryPercent.toString()
+    }
+
+    fun saveSettings(onComplete: () -> Unit = {}) {
+        val newSettings = draft
+        if (newSettings == null) {
+            setStatus("Minimum battery must be 0–100.")
+            onComplete()
+            return
+        }
+        if (saving || busy) return
+        saving = true
         scope.launch {
-            store.saveSettings(newSettings)
-            SyncScheduler.schedule(context, newSettings)
-            setStatus("Settings saved and schedule applied.")
-            onChanged()
+            try {
+                store.saveSettings(newSettings)
+                SyncScheduler.schedule(context, newSettings)
+                setStatus("Settings saved and schedule applied.")
+                requestNotificationsIfNeeded(newSettings.scheduleHours)
+                onChanged()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setStatus("Could not save settings: ${e.message}")
+            } finally {
+                saving = false
+                onComplete()
+            }
         }
     }
 
@@ -2182,24 +3162,28 @@ private fun SettingsScreen(
                 Column(Modifier.padding(16.dp)) {
                     Text("Auto-sync schedule", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
-                    listOf(
-                        0 to "Manual only",
-                        1 to "Every hour",
-                        4 to "Every 4 hours",
-                        6 to "Every 6 hours",
-                        12 to "Every 12 hours",
-                        24 to "Every 24 hours",
-                    ).forEach { (hours, label) ->
-                        SelectableRow(
-                            title = label,
-                            subtitle = if (hours == 0) "Use the Sync now button" else null,
-                            selected = scheduleHours == hours,
-                            onClick = { scheduleHours = hours },
-                        )
+                    Column(Modifier.selectableGroup()) {
+                        listOf(
+                            0 to "Manual only",
+                            1 to "Every hour",
+                            4 to "Every 4 hours",
+                            6 to "Every 6 hours",
+                            12 to "Every 12 hours",
+                            24 to "Every 24 hours",
+                        ).forEach { (hours, label) ->
+                            SelectableRow(
+                                title = label,
+                                subtitle = if (hours == 0) "Use the Sync now button" else null,
+                                selected = scheduleHours == hours,
+                                enabled = !saving,
+                                onClick = { scheduleHours = hours },
+                            )
+                        }
                     }
                     WarningCard(
-                        "Periodic runs are best-effort: Android schedules them inexactly " +
-                            "and may delay them further under battery optimisation (Doze).",
+                        "Periodic runs are best-effort: Android schedules them inexactly and may delay them " +
+                            "further under battery optimisation (Doze). Android 15+ also limits 'data sync' " +
+                            "foreground services to 6 hours per 24 hours.",
                         isError = false,
                     )
                 }
@@ -2216,20 +3200,25 @@ private fun SettingsScreen(
                 Column(Modifier.padding(16.dp)) {
                     Text("Sync over", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
-                    SelectableRow(
-                        title = "Wi-Fi / unmetered only",
-                        subtitle = "Usually Wi-Fi or ethernet; metered Wi-Fi counts as metered",
-                        selected = networkMode == NetworkMode.WIFI_ONLY,
-                        onClick = { networkMode = NetworkMode.WIFI_ONLY },
-                    )
-                    SelectableRow(
-                        title = "Any network",
-                        subtitle = "Includes mobile data — may use your data plan",
-                        selected = networkMode == NetworkMode.ANY_NETWORK,
-                        onClick = { networkMode = NetworkMode.ANY_NETWORK },
-                    )
+                    Column(Modifier.selectableGroup()) {
+                        SelectableRow(
+                            title = "Wi-Fi / unmetered only",
+                            subtitle = "Android decides what counts as unmetered (usually Wi-Fi or ethernet; some Wi-Fi hotspots count as metered)",
+                            selected = networkMode == NetworkMode.WIFI_ONLY,
+                            enabled = !saving,
+                            onClick = { networkMode = NetworkMode.WIFI_ONLY },
+                        )
+                        SelectableRow(
+                            title = "Any network",
+                            subtitle = "Includes mobile data — may use your data plan",
+                            selected = networkMode == NetworkMode.ANY_NETWORK,
+                            enabled = !saving,
+                            onClick = { networkMode = NetworkMode.ANY_NETWORK },
+                        )
+                    }
                     Text(
-                        "Unmetered is Android's type-based gate. It is global, not per-folder or per-Wi-Fi name.",
+                        "This is one app-wide setting, not per folder and not tied to a specific Wi-Fi name. " +
+                            "Sync now always bypasses it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -2250,56 +3239,214 @@ private fun SettingsScreen(
                     SwitchRow(
                         title = "Only while charging",
                         checked = chargingOnly,
+                        enabled = !saving,
                         onCheckedChange = { chargingOnly = it },
                     )
                     Field(
                         "Minimum battery % to start (0 = off)", minBatteryText,
                         keyboardType = KeyboardType.Number,
+                        enabled = !saving,
                         isError = !batteryValid,
                         supportingText = if (!batteryValid) "Enter a number from 0 to 100" else null,
                     ) { minBatteryText = it }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
                         listOf(0, 20, 50, 80).forEach { preset ->
-                            if (minBattery == preset) {
-                                Button(
-                                    onClick = { minBatteryText = preset.toString() },
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                ) { Text("$preset%") }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { minBatteryText = preset.toString() },
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                ) { Text("$preset%") }
-                            }
+                            val selected = minBattery == preset
+                            FilterChip(
+                                selected = selected,
+                                onClick = { minBatteryText = preset.toString() },
+                                enabled = !saving,
+                                label = { Text("$preset%") },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
+                            )
                         }
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Checked when a scheduled run starts: below the % (and not charging) " +
-                            "the run is postponed, not failed. While charging, the % is ignored. " +
+                            "the run is postponed, not failed. While charging (or plugged in), the % is ignored. " +
                             "Sync now always bypasses these gates.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
+
+            // Background reliability card
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Background reliability", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Android may block long background runs unless this app is exempt from battery " +
+                            "optimisation. Open the system setting, choose WebDAV Sync and set it to Unrestricted. " +
+                            "Denying notifications does not stop sync, but hides its progress and result notices. " +
+                            "Scheduled runs that are deferred or stopped are recorded in Logs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        enabled = !saving,
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }.onFailure {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                            .setData("package:${context.packageName}".toUri())
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                                setStatus("Could not open battery settings directly — opened App info instead.")
+                            }
+                        },
+                    ) { Text("Open battery optimisation settings") }
+                }
+            }
             Spacer(Modifier.height(8.dp))
         }
         StickyActionBar(
             saveLabel = "Save settings",
+            saveEnabled = dirty && batteryValid && !saving && !busy,
+            cancelEnabled = !saving,
             onCancel = {
-                // Reset the draft to the persisted values.
-                scheduleHours = settings.scheduleHours
-                networkMode = settings.networkMode
-                chargingOnly = settings.chargingOnly
-                minBatteryText = settings.minBatteryPercent.toString()
+                if (dirty) showDiscardConfirm = true else resetDraft()
             },
-            onSave = { saveSettings() },
+            onSave = {
+                if (!dirty) {
+                    setStatus("No settings changes to save.")
+                } else if (!batteryValid) {
+                    setStatus("Minimum battery must be 0–100.")
+                } else if (!saving && !busy) {
+                    showApplyConfirm = true
+                }
+            },
+        )
+    }
+
+    if (showApplyConfirm) {
+        AlertDialog(
+            onDismissRequest = { if (!saving) showApplyConfirm = false },
+            icon = {
+                Icon(
+                    Icons.Filled.Settings,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            },
+            title = { Text("Apply sync settings?") },
+            text = {
+                val c = draft
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (c != null) {
+                        SettingsSummaryRow(
+                            "Schedule",
+                            if (c.scheduleHours <= 0) "Manual only" else "Every ${c.scheduleHours} h",
+                        )
+                        SettingsSummaryRow(
+                            "Network",
+                            if (c.networkMode == NetworkMode.WIFI_ONLY) "Wi-Fi / unmetered only" else "Any network (may use mobile data)",
+                        )
+                        SettingsSummaryRow(
+                            "Battery",
+                            (if (c.chargingOnly) "Only while charging" else "Any battery level") +
+                                if (c.minBatteryPercent > 0) " · min ${c.minBatteryPercent}%" else "",
+                        )
+                    }
+                    Text(
+                        "The next scheduled run uses these settings immediately. " +
+                            "Sync now always bypasses schedule, network and battery gates.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = dirty && batteryValid && !saving && !busy,
+                    onClick = {
+                        saveSettings { showApplyConfirm = false }
+                    },
+                ) {
+                    if (saving) {
+                        CircularProgressIndicator(
+                            Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (saving) "Applying…" else "Apply changes")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !saving,
+                    onClick = { showApplyConfirm = false },
+                ) { Text("Keep editing") }
+            },
+        )
+    }
+
+    if (showDiscardConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirm = false },
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Discard settings changes?") },
+            text = { Text("Your edited schedule, network or battery settings have not been saved.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardConfirm = false
+                    resetDraft()
+                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirm = false }) { Text("Keep editing") }
+            },
         )
     }
 }
 
+@Composable
+private fun SettingsSummaryRow(label: String, value: String) {
+    Column {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 // ---------------------------------------------------------------- Logs
+
+private const val LOG_PAGE_SIZE = 30
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -2308,40 +3455,81 @@ private fun LogsScreen(
     state: AppState,
     scope: CoroutineScope,
     onChanged: () -> Unit,
+    onSeen: (String) -> Unit,
 ) {
-    var errorsOnly by rememberSaveable { mutableStateOf(false) }
+    var filterName by rememberSaveable { mutableStateOf(SyncPresentation.LogFilter.ALL.name) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
     var confirmClear by remember { mutableStateOf(false) }
-    val failureCount = state.logs.count { !it.success }
-    val shown = (if (errorsOnly) state.logs.filter { !it.success } else state.logs).asReversed()
+    val latestId = state.logs.lastOrNull()?.id
+    LaunchedEffect(latestId) {
+        if (latestId != null && latestId != state.lastSeenLogId) onSeen(latestId)
+    }
+    LaunchedEffect(filterName, query) { pageSize = LOG_PAGE_SIZE }
+    val filter = SyncPresentation.LogFilter.entries.firstOrNull { it.name == filterName }
+        ?: SyncPresentation.LogFilter.ALL
+    val counts = SyncPresentation.outcomeCounts(state.logs)
+    val shown = SyncPresentation.filterLogs(state.logs, filter, query).asReversed()
+    val visible = shown.take(pageSize)
+    val dayGroups = SyncPresentation.groupLogsByDay(visible, System.currentTimeMillis())
+    val attention = if (filter == SyncPresentation.LogFilter.ALL && query.isBlank()) {
+        SyncPresentation.attentionLogs(state.logs)
+    } else {
+        emptyList()
+    }
+
+    fun countFor(f: SyncPresentation.LogFilter): Int = when (f) {
+        SyncPresentation.LogFilter.ALL -> counts.all
+        SyncPresentation.LogFilter.ISSUES -> counts.issues
+        SyncPresentation.LogFilter.FAILED -> counts.errors
+        SyncPresentation.LogFilter.CONFLICTS -> counts.conflicts
+        SyncPresentation.LogFilter.SUCCESS -> counts.success
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (state.logs.isNotEmpty()) {
+            Text(
+                "${counts.all} runs · ${counts.issues} need attention · ${counts.success} clean",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                placeholder = { Text("Search logs (title or message)") },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        TextButton(onClick = { query = "" }) { Text("Clear") }
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         FlowRow(
-            verticalArrangement = Arrangement.Center,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            // Selected filter = filled button; the other = outlined.
-            if (!errorsOnly) {
-                Button(
-                    onClick = { errorsOnly = false },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("All (${state.logs.size})") }
-            } else {
-                OutlinedButton(
-                    onClick = { errorsOnly = false },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("All (${state.logs.size})") }
-            }
-            if (errorsOnly) {
-                Button(
-                    onClick = { errorsOnly = true },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("Errors ($failureCount)") }
-            } else {
-                OutlinedButton(
-                    onClick = { errorsOnly = true },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) { Text("Errors ($failureCount)") }
+            SyncPresentation.LogFilter.entries.forEach { f ->
+                val count = countFor(f)
+                val selected = filter == f
+                FilterChip(
+                    selected = selected,
+                    onClick = { filterName = f.name },
+                    enabled = selected || count > 0,
+                    label = { Text("${f.label} ($count)") },
+                    leadingIcon = if (selected) {
+                        { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    } else {
+                        null
+                    },
+                )
             }
             if (state.logs.isNotEmpty()) {
                 TextButton(onClick = { confirmClear = true }) {
@@ -2353,30 +3541,82 @@ private fun LogsScreen(
         }
         Spacer(Modifier.height(8.dp))
 
-        if (shown.isEmpty()) {
-            if (errorsOnly) {
-                EmptyState(
-                    icon = Icons.Filled.CheckCircle,
-                    title = "No errors logged",
-                    message = "Every logged sync run succeeded.",
-                )
-            } else {
+        when {
+            state.logs.isEmpty() -> Box(modifier = Modifier.weight(1f)) {
                 EmptyState(
                     icon = Icons.AutoMirrored.Filled.List,
                     title = "No sync runs yet",
-                    message = "Use Sync now on the Home screen or wait for a scheduled run to see activity here.",
+                    message = "Tap Sync now (Home or the top bar) or wait for a scheduled run to see activity here.",
                 )
             }
-        } else {
-            LazyColumn(
+            shown.isEmpty() -> Box(modifier = Modifier.weight(1f)) {
+                EmptyState(
+                    icon = Icons.Filled.CheckCircle,
+                    title = "No runs match",
+                    message = if (query.isNotBlank()) {
+                        "No log entries match your search or filter."
+                    } else {
+                        "No log entries in this category yet."
+                    },
+                    ctaLabel = "Clear filters",
+                    onCta = { query = ""; filterName = SyncPresentation.LogFilter.ALL.name },
+                )
+            }
+            else -> LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                items(shown, key = { it.id }) { log ->
-                    LogCard(log)
+                if (attention.isNotEmpty()) {
+                    item(key = "attention-header") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                "Needs attention",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .semantics { heading() },
+                            )
+                            TextButton(onClick = {
+                                filterName = SyncPresentation.LogFilter.ISSUES.name
+                                pageSize = LOG_PAGE_SIZE
+                            }) { Text("Show issues") }
+                        }
+                    }
+                    items(attention, key = { "attn:${it.id}" }) { log ->
+                        AttentionLogCard(log)
+                    }
+                    item(key = "attention-divider") { Spacer(Modifier.height(2.dp)) }
+                }
+                dayGroups.forEach { group ->
+                    item(key = "day:${group.key}") {
+                        Text(
+                            "${group.label} · ${group.logs.size} run${if (group.logs.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .semantics { heading() },
+                        )
+                    }
+                    items(group.logs, key = { it.id }) { log ->
+                        LogCard(log, modifier = Modifier.animateItem())
+                    }
+                }
+                if (visible.size < shown.size) {
+                    item(key = "show-older") {
+                        OutlinedButton(
+                            onClick = { pageSize += LOG_PAGE_SIZE },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("Show older runs (${shown.size - visible.size} remaining)")
+                        }
+                    }
                 }
             }
         }
@@ -2397,8 +3637,14 @@ private fun LogsScreen(
                 TextButton(onClick = {
                     confirmClear = false
                     scope.launch {
-                        store.saveLogs(emptyList())
-                        onChanged()
+                        try {
+                            store.clearLogs()
+                            onChanged()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Log table stays as-is; nothing else to do.
+                        }
                     }
                 }) { Text("Clear log", color = MaterialTheme.colorScheme.error) }
             },
@@ -2411,15 +3657,71 @@ private fun LogsScreen(
 }
 
 @Composable
-private fun LogCard(log: com.webdavsync.data.SyncLogEntry) {
+private fun AttentionLogCard(log: com.webdavsync.data.SyncLogEntry) {
+    val colors = MaterialTheme.colorScheme
+    val isSoft = log.outcome == LogOutcome.CONFLICTS || log.outcome == LogOutcome.DEFERRED
+    val container = if (isSoft) colors.tertiaryContainer else colors.errorContainer
+    val content = if (isSoft) colors.onTertiaryContainer else colors.onErrorContainer
+    Card(
+        colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(log.title, style = MaterialTheme.typography.titleSmall, color = content)
+                Text(
+                    "${formatTime(log.timestampEpochMs)} · ${log.message.lineSequence().firstOrNull().orEmpty()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = content,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogCard(log: com.webdavsync.data.SyncLogEntry, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(log.id) { mutableStateOf(false) }
+    val isSuccess = log.outcome == LogOutcome.SUCCESS
+    val isConflict = log.outcome == LogOutcome.CONFLICTS
+    val isDeferred = log.outcome == LogOutcome.DEFERRED
+    val statusLabel = when {
+        isSuccess -> "Success"
+        isConflict -> "Needs attention"
+        isDeferred -> "Deferred"
+        else -> "Failed"
+    }
+    val container = when {
+        isSuccess -> colors.primaryContainer
+        isConflict || isDeferred -> colors.tertiaryContainer
+        else -> colors.errorContainer
+    }
+    val onContainer = when {
+        isSuccess -> colors.onPrimaryContainer
+        isConflict || isDeferred -> colors.onTertiaryContainer
+        else -> colors.onErrorContainer
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .clickable { expanded = !expanded },
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (expanded) "Collapse message" else "Show full message",
+            ) { expanded = !expanded }
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
     ) {
         Row(
             modifier = Modifier.padding(14.dp),
@@ -2427,14 +3729,16 @@ private fun LogCard(log: com.webdavsync.data.SyncLogEntry) {
         ) {
             Surface(
                 shape = CircleShape,
-                color = if (log.success) colors.primaryContainer else colors.errorContainer,
+                color = container,
                 modifier = Modifier.size(36.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
-                        contentDescription = if (log.success) "Success" else "Failed",
-                        tint = if (log.success) colors.onPrimaryContainer else colors.onErrorContainer,
+                        if (isSuccess) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                        // Status is already written as text below; avoid a duplicate
+                        // screen-reader announcement for the decorative icon.
+                        contentDescription = null,
+                        tint = onContainer,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -2448,9 +3752,9 @@ private fun LogCard(log: com.webdavsync.data.SyncLogEntry) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "${formatTime(log.timestampEpochMs)} · ${if (log.success) "Success" else "Failed"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (log.success) colors.onSurfaceVariant else colors.error,
+                    "${formatTime(log.timestampEpochMs)} · $statusLabel",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSuccess) colors.onSurfaceVariant else if (isConflict || isDeferred) colors.tertiary else colors.error,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
@@ -2459,8 +3763,16 @@ private fun LogCard(log: com.webdavsync.data.SyncLogEntry) {
                     color = colors.onSurfaceVariant,
                     maxLines = if (expanded) Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.animateContentSize(),
                 )
             }
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -2479,6 +3791,7 @@ private fun Field(
     onValueChange: (String) -> Unit,
 ) {
     var visible by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -2497,7 +3810,7 @@ private fun Field(
         },
         trailingIcon = if (password) {
             {
-                TextButton(onClick = { visible = !visible }) {
+                TextButton(onClick = { visible = !visible }, enabled = enabled) {
                     Text(if (visible) "Hide" else "Show")
                 }
             }
@@ -2520,6 +3833,7 @@ private fun Field(
             keyboardType = if (password) KeyboardType.Password else keyboardType,
             imeAction = if (password) ImeAction.Done else ImeAction.Next,
         ),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
     )
 }
 
@@ -2557,6 +3871,7 @@ private fun SelectableRow(
     title: String,
     subtitle: String? = null,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
@@ -2564,11 +3879,12 @@ private fun SelectableRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .selectable(enabled = enabled, selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 8.dp)
             .heightIn(min = 48.dp),
     ) {
-        RadioButton(selected = selected, onClick = onClick)
+        // The whole row is the single selectable target; the radio is visual.
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -2588,6 +3904,7 @@ private fun SwitchRow(
     title: String,
     subtitle: String? = null,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -2597,6 +3914,7 @@ private fun SwitchRow(
             .clip(RoundedCornerShape(12.dp))
             .toggleable(
                 value = checked,
+                enabled = enabled,
                 role = Role.Switch,
                 onValueChange = onCheckedChange,
             )
@@ -2615,40 +3933,70 @@ private fun SwitchRow(
         }
         Spacer(Modifier.width(8.dp))
         // Whole row is the single toggleable target; the switch is visual.
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
 @Composable
 private fun StickyActionBar(
     saveLabel: String,
+    modifier: Modifier = Modifier,
     saveEnabled: Boolean = true,
+    cancelEnabled: Boolean = true,
     onCancel: () -> Unit,
     onSave: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
+    val fontScale = LocalDensity.current.fontScale
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider()
         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onCancel,
+            if (fontScale >= 1.5f) {
+                // Large fonts: stack full-width buttons so labels are never squeezed.
+                Column(
                     modifier = Modifier
-                        .weight(0.35f)
-                        .heightIn(min = 52.dp),
-                ) { Text("Cancel") }
-                Button(
-                    onClick = onSave,
-                    enabled = saveEnabled,
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onSave,
+                        enabled = saveEnabled,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) { Text(saveLabel) }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = cancelEnabled,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) { Text("Cancel") }
+                }
+            } else {
+                Row(
                     modifier = Modifier
-                        .weight(0.65f)
-                        .heightIn(min = 52.dp),
-                ) { Text(saveLabel) }
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = cancelEnabled,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(0.4f)
+                            .heightIn(min = 52.dp),
+                    ) { Text("Cancel", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    Button(
+                        onClick = onSave,
+                        enabled = saveEnabled,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(0.6f)
+                            .heightIn(min = 52.dp),
+                    ) { Text(saveLabel, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                }
             }
         }
     }

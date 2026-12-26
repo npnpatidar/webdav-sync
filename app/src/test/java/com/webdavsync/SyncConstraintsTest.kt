@@ -33,8 +33,11 @@ class SyncConstraintsTest {
         // Exact match (incl. a legitimate 0-byte file with known mtime).
         assertTrue(SyncConstraints.isUnchanged(100, 100, 555, 555))
         assertTrue(SyncConstraints.isUnchanged(0, 0, 555, 555))
-        // Recorded mtime unknown (legacy record) -> size alone must match.
-        assertTrue(SyncConstraints.isUnchanged(100, 100, 0, 556))
+        // Unknown/legacy mtime (0) on either side -> never treated as
+        // unchanged (providers without mtime never auto-delete files).
+        assertFalse(SyncConstraints.isUnchanged(100, 100, 0, 556))
+        assertFalse(SyncConstraints.isUnchanged(100, 100, 555, 0))
+        assertFalse(SyncConstraints.isUnchanged(100, 100, 0, 0))
         // Size changed -> edited.
         assertFalse(SyncConstraints.isUnchanged(100, 101, 555, 555))
         // Same size, mtime changed -> edited (must be kept, not expired).
@@ -43,8 +46,15 @@ class SyncConstraintsTest {
         assertFalse(SyncConstraints.isUnchanged(100, -1, 555, 555))
         assertFalse(SyncConstraints.isUnchanged(-1, 100, 555, 555))
         assertFalse(SyncConstraints.isUnchanged(-1, -1, 0, 0))
-        // Current mtime unavailable while recorded mtime is known -> keep.
-        assertFalse(SyncConstraints.isUnchanged(100, 100, 555, 0))
+    }
+
+    @Test
+    fun chargingDetectionAcceptsPluggedInChargeLimitPhones() {
+        // plugged (e.g. charge limit reached, status NOT_CHARGING) counts as charging.
+        assertTrue(SyncConstraints.isCharging(plugged = 2, status = 3, statusCharging = 2, statusFull = 5))
+        assertTrue(SyncConstraints.isCharging(plugged = 0, status = 2, statusCharging = 2, statusFull = 5))
+        assertTrue(SyncConstraints.isCharging(plugged = 0, status = 5, statusCharging = 2, statusFull = 5))
+        assertFalse(SyncConstraints.isCharging(plugged = 0, status = 3, statusCharging = 2, statusFull = 5))
     }
 
     @Test

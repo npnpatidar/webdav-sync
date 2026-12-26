@@ -107,7 +107,7 @@ class PlannerTest {
             remotes = remote("a.jpg" to 10_000),
             includeExtensions = emptyList(), excludeExtensions = emptyList(),
             encrypted = true,
-            expectedRemoteSizes = mapOf("a.jpg" to 20_000L),
+            expectedRemoteSizes = mapOf("a.jpg" to listOf(20_000L)),
         )
         assertEquals(listOf("a.jpg"), plan.conflicts)
     }
@@ -136,6 +136,23 @@ class PlannerTest {
             tombstones = mapOf("a.jpg" to 10L),
         )
         assertEquals(listOf("a.jpg"), plan.downloads)
+    }
+
+    @Test
+    fun legacyWds2SizeIsAlsoAcceptedForEncryptedFiles() {
+        // Existing encrypted files uploaded by older app versions (WDS2, 4-byte
+        // shorter header) must not become permanent conflicts after the WDS3 upgrade.
+        val v3 = com.webdavsync.crypto.FileCrypto.encryptedSizes(1000L)
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = local("a.jpg" to 1000),
+            remotes = remote("a.jpg" to v3.last()),
+            includeExtensions = emptyList(), excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = mapOf("a.jpg" to v3),
+        )
+        assertEquals(emptyList<String>(), plan.conflicts)
+        assertEquals(2, v3.size)
     }
 
     @Test

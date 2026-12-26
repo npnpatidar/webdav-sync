@@ -76,11 +76,26 @@ data class SyncedFileRecord(
     val tombstone: Boolean = false,
 )
 
+/** Log outcome values (kept as strings for forward-compatible serialization). */
+object LogOutcome {
+    const val SUCCESS = "SUCCESS"
+    /** Run finished but kept conflicting files that need the user's attention. */
+    const val CONFLICTS = "CONFLICTS"
+    const val ERROR = "ERROR"
+    /** Scheduled run postponed by the battery/charging gate. */
+    const val DEFERRED = "DEFERRED"
+}
+
 @Serializable
 data class SyncLogEntry(
     val id: String,
     val timestampEpochMs: Long,
     val title: String,
     val message: String,
+    /** True only for a fully clean run (no errors and no conflicts). */
     val success: Boolean,
+    /** One of [LogOutcome]; defaults from [success] for records saved by older versions. */
+    val outcome: String = if (success) LogOutcome.SUCCESS else LogOutcome.ERROR,
+    /** Rule this entry belongs to (null for app-level/background entries; absent in legacy logs). */
+    val ruleId: String? = null,
 )

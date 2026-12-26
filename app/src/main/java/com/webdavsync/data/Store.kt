@@ -2,13 +2,24 @@ package com.webdavsync.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
+import com.webdavsync.crypto.KeystoreCrypto
+import com.webdavsync.sync.WebDavUrl
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 data class AppState(
@@ -17,20 +28,79 @@ data class AppState(
     val settings: AppSettings = AppSettings(),
     val syncedFiles: List<SyncedFileRecord> = emptyList(),
     val logs: List<SyncLogEntry> = emptyList(),
+    /** Id of the newest log entry the user has already opened in Logs. */
+    val lastSeenLogId: String? = null,
+    /** Collections whose stored JSON could not be read (raw value kept as backup). */
+    val corruptKeys: List<String> = emptyList(),
+    /** Set when DataStore itself had to be reset after file-level corruption. */
+    val storeReset: Boolean = false,
 )
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "webdav_sync")
+/** Storage surface used by SyncEngine (implemented by [Store], faked in tests). */
+interface SyncStore {
+    suspend fun load(): AppState
+    suspend fun updateSynced(transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>): List<SyncedFileRecord>
+
+    /**
+     * Atomically checks the freshest persisted rule before mutating synced
+     * records. Returns false (and writes nothing) when the rule no longer
+     * exists or [ruleMatches] is false.
+     */
+    suspend fun updateSyncedIfRule(
+        ruleId: String,
+        ruleMatches: (FolderRule?) -> Boolean,
+        transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+    ): Boolean
+
+    suspend fun appendLog(entry: SyncLogEntry)
+}
+
+private const val DATASTORE_NAME = "webdav_sync"
+private val STORE_RESET_KEY = stringPreferencesKey("store_reset")
 
 /**
- * Single-DataStore persistence: each collection is one JSON string.
- * Deliberately simple for v1 — collections are small (profiles, rules,
- * capped logs); synced-file records grow with file count, so the engine
- * rewrites them wholesale per run rather than per file.
+ * One DataStore instance per process (multiple instances on the same file are
+ * forbidden by DataStore). The corruption handler records a reset sentinel so
+ * the UI can warn the user, and copies the raw corrupt preferences file to
+ * `datastore/webdav_sync_corrupt_backup.preferences_pb` before DataStore
+ * replaces it.
  */
-class Store(context: Context) {
+private object StoreDataStore {
+    @Volatile
+    private var instance: DataStore<Preferences>? = null
+
+    fun get(context: Context): DataStore<Preferences> =
+        instance ?: synchronized(this) {
+            instance ?: create(context.applicationContext).also { instance = it }
+        }
+
+    private fun create(appContext: Context): DataStore<Preferences> =
+        PreferenceDataStoreFactory.create(
+            corruptionHandler = ReplaceFileCorruptionHandler {
+                runCatching {
+                    val source = appContext.preferencesDataStoreFile(DATASTORE_NAME)
+                    if (source.isFile) {
+                        val backup = File(appContext.filesDir, "datastore/${DATASTORE_NAME}_corrupt_backup.preferences_pb")
+                        backup.parentFile?.mkdirs()
+                        source.copyTo(backup, overwrite = true)
+                    }
+                }
+                preferencesOf(STORE_RESET_KEY to "1")
+            },
+            produceFile = { appContext.preferencesDataStoreFile(DATASTORE_NAME) },
+        )
+}
+
+/**
+ * Single-DataStore persistence. Reads are exposed as [stateFlow] so the UI
+ * reflects worker runs immediately; mutations are atomic read-modify-write
+ * blocks inside DataStore.edit, so the engine and UI can update rules /
+ * synced records / logs without clobbering each other's changes.
+ */
+class Store(context: Context) : SyncStore {
 
     private val appContext = context.applicationContext
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val dataStore: DataStore<Preferences> = StoreDataStore.get(appContext)
 
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
@@ -38,44 +108,293 @@ class Store(context: Context) {
         val settings = stringPreferencesKey("settings_json")
         val synced = stringPreferencesKey("synced_json")
         val logs = stringPreferencesKey("logs_json")
+        val lastSeenLog = stringPreferencesKey("last_seen_log_id")
+        val backup = stringPreferencesKey("corrupt_backup_json")
+        val storeReset = STORE_RESET_KEY
+
+        fun backupKeyOf(key: Preferences.Key<String>) = stringPreferencesKey("${key.name}_corrupt_backup")
     }
 
-    suspend fun load(): AppState {
-        val prefs = appContext.dataStore.data.first()
-        fun <T> decode(key: Preferences.Key<String>, fallback: T, block: (String) -> T): T =
-            prefs[key]?.let { runCatching { block(it) }.getOrDefault(fallback) } ?: fallback
+    /**
+     * Live state; decodes off the main thread. A read/storage failure is
+     * surfaced as the reset warning instead of silently showing empty data.
+     */
+    val stateFlow: Flow<AppState> = dataStore.data
+        .catch { e ->
+            if (e is CancellationException) throw e
+            emit(preferencesOf(STORE_RESET_KEY to "1"))
+        }
+        .map { decode(it) }
+        .flowOn(Dispatchers.Default)
 
+    override suspend fun load(): AppState = withContext(Dispatchers.Default) {
+        val state = decode(dataStore.data.first())
+        // Migrate legacy profiles whose Base URL embedded credentials in
+        // plaintext: move them into the proper (encrypted) account fields.
+        val sanitized = sanitizeLegacyProfiles(state.profiles)
+        if (sanitized !== state.profiles) {
+            runCatching {
+                dataStore.edit { prefs -> prefs[Keys.profiles] = StateCodec.encodeProfiles(sanitized) }
+            }
+            state.copy(profiles = sanitized)
+        } else {
+            state
+        }
+    }
+
+    /** Returns the same list instance when nothing needs migrating. */
+    private fun sanitizeLegacyProfiles(profiles: List<ServerProfile>): List<ServerProfile> {
+        var changed = false
+        val result = profiles.map { profile ->
+            val info = WebDavUrl.legacyUserInfo(profile.baseUrl) ?: return@map profile
+            val cleanUrl = WebDavUrl.stripCredentials(profile.baseUrl) ?: return@map profile
+            changed = true
+            val username = profile.username.ifBlank { info.username }
+            var encryptedPassword = profile.encryptedPassword
+            if (encryptedPassword.isEmpty() && info.password.isNotEmpty()) {
+                encryptedPassword = runCatching {
+                    KeystoreCrypto.encrypt(info.password, "profile:${profile.id}:password")
+                }.getOrDefault("")
+            }
+            profile.copy(baseUrl = cleanUrl, username = username, encryptedPassword = encryptedPassword)
+        }
+        return if (changed) result else profiles
+    }
+
+    private fun decode(prefs: Preferences): AppState {
+        val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+        val rules = StateCodec.decodeRules(prefs[Keys.rules])
+        val settings = StateCodec.decodeSettings(prefs[Keys.settings])
+        val synced = StateCodec.decodeSynced(prefs[Keys.synced])
+        val logs = StateCodec.decodeLogs(prefs[Keys.logs])
+        val corrupt = buildList {
+            if (!profiles.ok) add("servers")
+            if (!rules.ok) add("folder rules")
+            if (!settings.ok) add("settings")
+            if (!synced.ok) add("sync records")
+            if (!logs.ok) add("logs")
+        }
         return AppState(
-            profiles = decode(Keys.profiles, emptyList()) { json.decodeFromString<List<ServerProfile>>(it) },
-            rules = decode(Keys.rules, emptyList()) { json.decodeFromString<List<FolderRule>>(it) },
-            settings = decode(Keys.settings, AppSettings()) { json.decodeFromString<AppSettings>(it) },
-            syncedFiles = decode(Keys.synced, emptyList()) { json.decodeFromString<List<SyncedFileRecord>>(it) },
-            logs = decode(Keys.logs, emptyList()) { json.decodeFromString<List<SyncLogEntry>>(it) },
+            profiles = profiles.value,
+            rules = rules.value,
+            settings = settings.value,
+            syncedFiles = synced.value,
+            logs = logs.value,
+            lastSeenLogId = prefs[Keys.lastSeenLog],
+            corruptKeys = corrupt,
+            storeReset = prefs[Keys.storeReset] == "1",
         )
     }
 
-    suspend fun saveProfiles(profiles: List<ServerProfile>) = edit(Keys.profiles, json.encodeToString(profiles))
-    suspend fun saveRules(rules: List<FolderRule>) = edit(Keys.rules, json.encodeToString(rules))
-    suspend fun saveSettings(settings: AppSettings) = edit(Keys.settings, json.encodeToString(settings))
-    suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) = edit(Keys.synced, json.encodeToString(records))
-    suspend fun saveLogs(logs: List<SyncLogEntry>) = edit(Keys.logs, json.encodeToString(logs.takeLast(MAX_LOGS)))
+    // -- collection saves (with corruption backup) ---------------------------
 
-    suspend fun addLog(entry: SyncLogEntry) {
-        val logs = load().logs + entry
-        saveLogs(logs)
+    suspend fun saveProfiles(profiles: List<ServerProfile>) =
+        editCollection(Keys.profiles, { StateCodec.decodeProfiles(it).ok }, StateCodec.encodeProfiles(profiles))
+
+    suspend fun saveRules(rules: List<FolderRule>) =
+        editCollection(Keys.rules, { StateCodec.decodeRules(it).ok }, StateCodec.encodeRules(rules))
+
+    suspend fun saveSettings(settings: AppSettings) =
+        editCollection(Keys.settings, { StateCodec.decodeSettings(it).ok }, StateCodec.encodeSettings(settings))
+
+    suspend fun saveLogs(logs: List<SyncLogEntry>) =
+        editCollection(
+            Keys.logs, { StateCodec.decodeLogs(it).ok },
+            StateCodec.encodeLogs(logs.takeLast(MAX_LOGS)),
+        )
+
+    suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) =
+        editCollection(Keys.synced, { StateCodec.decodeSynced(it).ok }, StateCodec.encodeSynced(records))
+
+    /** Writes [encoded] under [key], first keeping a backup if the old raw JSON was corrupt. */
+    private suspend fun editCollection(
+        key: Preferences.Key<String>,
+        isValid: (String) -> Boolean,
+        encoded: String,
+    ) {
+        dataStore.edit { prefs ->
+            val old = prefs[key]
+            if (old != null && !isValid(old)) {
+                prefs[Keys.backupKeyOf(key)] = old
+            }
+            prefs[key] = encoded
+        }
     }
 
-    fun newLog(title: String, message: String, success: Boolean) = SyncLogEntry(
+    // -- atomic cross-collection operations ---------------------------------
+
+    /**
+     * Atomically read-modify-writes the synced-file records (used by the
+     * engine). Returns the resulting list.
+     */
+    override suspend fun updateSynced(
+        transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+    ): List<SyncedFileRecord> {
+        var result: List<SyncedFileRecord> = emptyList()
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeSynced(prefs[Keys.synced])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+            val next = transform(current.value)
+            result = next
+            prefs[Keys.synced] = StateCodec.encodeSynced(next)
+        }
+        return result
+    }
+
+    /**
+     * Atomically updates rules and synced-file records together, e.g. when a
+     * rule is edited/disabled/deleted or its records must be cleared. The
+     * transform receives the freshest persisted rules, synced records AND
+     * server profiles, so overlap checks cannot use stale account data.
+     */
+    suspend fun updateRulesAndSynced(
+        transform: (
+            List<FolderRule>,
+            List<SyncedFileRecord>,
+            List<ServerProfile>,
+        ) -> Pair<List<FolderRule>, List<SyncedFileRecord>>,
+    ) {
+        dataStore.edit { prefs ->
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val synced = StateCodec.decodeSynced(prefs[Keys.synced])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!rules.ok) prefs[Keys.backupKeyOf(Keys.rules)] = prefs[Keys.rules] ?: ""
+            if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+            if (!profiles.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            val (newRules, newSynced) = transform(rules.value, synced.value, profiles.value)
+            prefs[Keys.rules] = StateCodec.encodeRules(newRules)
+            prefs[Keys.synced] = StateCodec.encodeSynced(newSynced)
+        }
+    }
+
+    override suspend fun updateSyncedIfRule(
+        ruleId: String,
+        ruleMatches: (FolderRule?) -> Boolean,
+        transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+    ): Boolean {
+        var applied = false
+        dataStore.edit { prefs ->
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val fresh = rules.value.firstOrNull { it.id == ruleId }
+            if (!ruleMatches(fresh)) return@edit
+            val current = StateCodec.decodeSynced(prefs[Keys.synced])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+            prefs[Keys.synced] = StateCodec.encodeSynced(transform(current.value))
+            applied = true
+        }
+        return applied
+    }
+
+    /**
+     * Saves a server profile and, when its account identity (URL/username)
+     * changed, clears synced records/tombstones of rules using it — all in
+     * one atomic edit.
+     */
+    suspend fun saveProfile(profile: ServerProfile, clearRecordsForProfile: Boolean) {
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            val updated = if (current.value.any { it.id == profile.id }) {
+                current.value.map { if (it.id == profile.id) profile else it }
+            } else {
+                current.value + profile
+            }
+            prefs[Keys.profiles] = StateCodec.encodeProfiles(updated)
+            if (clearRecordsForProfile) {
+                val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
+                val affected = rules.filter { it.profileId == profile.id }.map { it.id }.toSet()
+                val synced = StateCodec.decodeSynced(prefs[Keys.synced])
+                if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+                prefs[Keys.synced] = StateCodec.encodeSynced(
+                    synced.value.filter { it.ruleId !in affected },
+                )
+            }
+        }
+    }
+
+    /** One-shot acknowledgement of the DataStore reset warning. */
+    suspend fun acknowledgeStoreReset() {
+        dataStore.edit { prefs -> prefs.remove(STORE_RESET_KEY) }
+    }
+
+    /** Atomically updates servers, removing the ones in [idsToRemove]. */
+    suspend fun updateProfiles(transform: (List<ServerProfile>) -> List<ServerProfile>) {
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            prefs[Keys.profiles] = StateCodec.encodeProfiles(transform(current.value))
+        }
+    }
+
+    // -- logs ----------------------------------------------------------------
+
+    override suspend fun appendLog(entry: SyncLogEntry) {
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeLogs(prefs[Keys.logs])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.logs)] = prefs[Keys.logs] ?: ""
+            val next = (current.value + entry).takeLast(MAX_LOGS)
+            prefs[Keys.logs] = StateCodec.encodeLogs(next)
+        }
+    }
+
+    suspend fun addLog(entry: SyncLogEntry) = appendLog(entry)
+
+    suspend fun clearLogs() {
+        saveLogs(emptyList())
+    }
+
+    suspend fun markLogSeen(logId: String) {
+        dataStore.edit { it[Keys.lastSeenLog] = logId }
+    }
+
+    /** Stores copies of any corrupt raw JSON blobs so later saves cannot lose them. */
+    suspend fun preserveCorruptBackups() {
+        dataStore.edit { prefs ->
+            listOf(Keys.profiles, Keys.rules, Keys.settings, Keys.synced, Keys.logs).forEach { key ->
+                val old = prefs[key] ?: return@forEach
+                val ok = when (key) {
+                    Keys.profiles -> StateCodec.decodeProfiles(old).ok
+                    Keys.rules -> StateCodec.decodeRules(old).ok
+                    Keys.settings -> StateCodec.decodeSettings(old).ok
+                    Keys.synced -> StateCodec.decodeSynced(old).ok
+                    Keys.logs -> StateCodec.decodeLogs(old).ok
+                    else -> true
+                }
+                if (!ok && prefs[Keys.backupKeyOf(key)] == null) {
+                    prefs[Keys.backupKeyOf(key)] = old
+                }
+            }
+        }
+    }
+
+    /** Raw backup of a collection, if one was preserved. */
+    suspend fun corruptBackup(name: String): String? {
+        val key = when (name) {
+            "servers" -> Keys.profiles
+            "folder rules" -> Keys.rules
+            "settings" -> Keys.settings
+            "sync records" -> Keys.synced
+            "logs" -> Keys.logs
+            else -> null
+        } ?: return null
+        return dataStore.data.first()[Keys.backupKeyOf(key)]
+    }
+
+    fun newLog(
+        title: String,
+        message: String,
+        success: Boolean,
+        outcome: String = if (success) LogOutcome.SUCCESS else LogOutcome.ERROR,
+        ruleId: String? = null,
+    ) = SyncLogEntry(
         id = UUID.randomUUID().toString(),
         timestampEpochMs = System.currentTimeMillis(),
         title = title,
         message = message,
         success = success,
+        outcome = outcome,
+        ruleId = ruleId,
     )
-
-    private suspend fun edit(key: Preferences.Key<String>, value: String) {
-        appContext.dataStore.edit { it[key] = value }
-    }
 
     companion object {
         const val MAX_LOGS = 200

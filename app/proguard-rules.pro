@@ -1,5 +1,5 @@
 # Keep kotlinx.serialization generated serializers (Store JSON models).
--keepattributes Signature
+-keepattributes Signature, *Annotation*, InnerClasses, EnclosingMethod
 -dontnote kotlinx.serialization.**
 -keepclassmembers class ** {
     kotlinx.serialization.KSerializer serializer(...);
@@ -8,3 +8,4 @@
     *** Companion;
     *** serializer;
 }
+-keep,includedescriptorclasses class com.webdavsync.data.**$$serializer { *; }

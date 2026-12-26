@@ -3,26 +3,33 @@ package com.webdavsync
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.WebDavClient
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
+import java.util.Base64
 
 /**
  * Integration tests for the OkHttp WebDAV client against a fake server.
  * WebDavClient has no Android dependencies, so these run on the JVM.
+ * Every test asserts the exact number of HTTP requests so a leftover queued
+ * MockWebServer response can never hide a wrong code path.
  */
 class WebDavClientTest {
 
     private lateinit var server: MockWebServer
     private lateinit var client: WebDavClient
+    private var expectedRequests: Int? = null
 
     @Before
     fun setUp() {
@@ -33,42 +40,134 @@ class WebDavClientTest {
 
     @After
     fun tearDown() {
+        expectedRequests?.let { expected ->
+            assertEquals("unexpected/missing HTTP requests", expected, server.requestCount)
+        }
         server.shutdown()
     }
 
-    private fun multistatus(body: String) = MockResponse()
+    private fun expectRequests(count: Int) {
+        expectedRequests = count
+    }
+
+    private fun xml(body: String) = MockResponse()
         .setResponseCode(207)
         .setHeader("Content-Type", "application/xml; charset=utf-8")
         .setBody(body)
 
+    private fun collectionEntry(href: String) =
+        "<d:response><d:href>$href</d:href><d:propstat><d:prop>" +
+            "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+
+    private fun fileEntry(href: String, size: Long) =
+        "<d:response><d:href>$href</d:href><d:propstat><d:prop>" +
+            "<d:resourcetype/><d:getcontentlength>$size</d:getcontentlength></d:prop>" +
+            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+
+    private fun multistatus(vararg entries: String) =
+        xml("""<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${entries.joinToString("")}</d:multistatus>""")
+
+    private fun selfOnly(href: String) = multistatus(collectionEntry(href))
+
+    private fun fileOnly(href: String) = multistatus(fileEntry(href, 5))
+
+    private fun assertThrowsIo(block: () -> Unit): IOException {
+        val e = assertThrows(IOException::class.java) { block() }
+        return e
+    }
+
+    // ---- connection test & auth -------------------------------------------
+
     @Test
-    fun testConnectionTrueOn207WithBasicAuthAndDepth0() {
-        server.enqueue(multistatus("<d:multistatus xmlns:d=\"DAV:\"/>"))
+    fun testConnectionTrueOn207WithUtf8BasicAuthAndDepth0() {
+        expectRequests(1)
+        server.enqueue(selfOnly("/dav/"))
         assertTrue(client.testConnection())
         val req = server.takeRequest()
         assertEquals("PROPFIND", req.method)
         assertEquals("0", req.getHeader("Depth"))
         assertTrue(req.path!!.endsWith("/dav/"))
-        assertTrue(req.getHeader("Authorization")!!.startsWith("Basic "))
+        assertEquals("identity", req.getHeader("Accept-Encoding"))
+        val expected = "Basic " + Base64.getEncoder().encodeToString("alice:s3cret".toByteArray(Charsets.UTF_8))
+        assertEquals(expected, req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun nonAsciiCredentialsAreSentAsUtf8() {
+        expectRequests(1)
+        val utf8Client = WebDavClient(server.url("/dav/").toString(), "üser", "pässwörd✓")
+        server.enqueue(selfOnly("/dav/"))
+        assertTrue(utf8Client.testConnection())
+        val header = server.takeRequest().getHeader("Authorization")!!
+        val decoded = String(Base64.getDecoder().decode(header.removePrefix("Basic ")), Charsets.UTF_8)
+        assertEquals("üser:pässwörd✓", decoded)
     }
 
     @Test
     fun testConnectionFalseOn401() {
+        expectRequests(1)
         server.enqueue(MockResponse().setResponseCode(401))
         assertFalse(client.testConnection())
     }
 
     @Test
+    fun testConnectionRequires207Multistatus() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html>login</html>"))
+        assertFalse(client.testConnection())
+        server.enqueue(xml("<d:multistatus xmlns:d=\"DAV:\"/>"))
+        assertTrue(client.testConnection())
+    }
+
+    @Test
+    fun connectionDiagnosticsExplainCommonFailures() {
+        expectRequests(7)
+        server.enqueue(MockResponse().setResponseCode(401))
+        assertTrue(client.testConnectionDetailed()!!.contains("authentication failed (401)"))
+        server.enqueue(MockResponse().setResponseCode(403))
+        assertTrue(client.testConnectionDetailed()!!.contains("remote.php/dav/files/<username>"))
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertTrue(client.testConnectionDetailed()!!.contains("not found (404)"))
+        server.enqueue(MockResponse().setResponseCode(502))
+        assertTrue(client.testConnectionDetailed()!!.contains("HTTP 502"))
+        server.enqueue(MockResponse().setResponseCode(207).setBody("<html>not xml</html>"))
+        assertTrue(client.testConnectionDetailed()!!.contains("not a WebDAV multistatus"))
+        server.enqueue(xml("<d:multistatus xmlns:d=\"DAV:\"/>"))
+        assertNull(client.testConnectionDetailed())
+        server.enqueue(MockResponse().setResponseCode(405))
+        assertTrue(client.testConnectionDetailed()!!.contains("405"))
+    }
+
+    @Test
+    fun redirectDiagnosticsSuggestTheHttpsUrlWithoutFollowing() {
+        expectRequests(1)
+        server.enqueue(
+            MockResponse().setResponseCode(301).setHeader("Location", "https://dav.example.com/dav/"),
+        )
+        val detail = client.testConnectionDetailed()!!
+        assertTrue(detail.contains("use this Base URL"))
+        assertTrue(detail.contains("https://dav.example.com/dav/"))
+    }
+
+    @Test
+    fun malformedBaseUrlReturnsDiagnosticInsteadOfThrowing() {
+        assertNotNull(WebDavClient("https://", "u", "p").testConnectionDetailed())
+        assertNotNull(WebDavClient("https://host:99999/", "u", "p").testConnectionDetailed())
+        assertNotNull(WebDavClient("not a url", "u", "p").testConnectionDetailed())
+    }
+
+    // ---- listing ------------------------------------------------------------
+
+    @Test
     fun listParsesEntriesAndUsesDepth1TrailingSlash() {
-        val xml = """
-            <d:multistatus xmlns:d="DAV:">
-              <d:response><d:href>/dav/photos/</d:href><d:propstat><d:prop>
-                <d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-              <d:response><d:href>/dav/photos/a%20b.jpg</d:href><d:propstat><d:prop>
-                <d:getcontentlength>777</d:getcontentlength><d:resourcetype/></d:prop></d:propstat></d:response>
-            </d:multistatus>
-        """.trimIndent()
-        server.enqueue(multistatus(xml))
+        expectRequests(1)
+        server.enqueue(
+            multistatus(
+                collectionEntry("/dav/photos/"),
+                fileEntry("/dav/photos/a%20b.jpg", 777),
+            ),
+        )
         val entries = client.list("photos")
         assertEquals(2, entries.size)
         assertEquals("a b.jpg", entries[1].fileName)
@@ -83,45 +182,116 @@ class WebDavClientTest {
 
     @Test
     fun listThrowsOn404InsteadOfReturningEmpty() {
+        expectRequests(1)
         server.enqueue(MockResponse().setResponseCode(404))
-        assertThrows(Exception::class.java) { client.list("missing") }
+        val e = assertThrowsIo { client.list("missing") }
+        assertTrue(e.message!!.contains("not found (404)"))
+        assertTrue(e.message!!.contains("PROPFIND"))
+        assertEquals("PROPFIND", server.takeRequest().method)
     }
 
     @Test
-    fun ensureCollectionCreatesParentsAndToleratesExisting() {
-        server.enqueue(MockResponse().setResponseCode(201))
-        server.enqueue(MockResponse().setResponseCode(405)) // already exists
-        server.enqueue(MockResponse().setResponseCode(201))
-        client.ensureCollection("a/b/c")
-        val paths = listOf(
-            server.takeRequest().path,
-            server.takeRequest().path,
-            server.takeRequest().path,
+    fun listThrowsOn401AndDoesNotMistakeItForEmpty() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(401))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("authentication failed (401)"))
+    }
+
+    @Test
+    fun listRejects200HtmlLoginPage() {
+        expectRequests(1)
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "text/html")
+                .setBody("<html><body>Please log in</body></html>"),
         )
-        assertEquals(listOf("/dav/a/", "/dav/a/b/", "/dav/a/b/c/"), paths.map { it.toString() })
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("HTTP 200"))
     }
 
     @Test
-    fun ensureCollectionEmptyPathIsNoOp() {
-        client.ensureCollection("")
-        client.ensureCollection("///")
-        assertEquals(0, server.requestCount)
+    fun listRejects200NonMultistatus() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<foo/>"))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("HTTP 200"))
     }
 
     @Test
-    fun ensureCollectionThrowsOn500() {
-        server.enqueue(MockResponse().setResponseCode(500))
-        // Not tolerated: existence probes (Depth 0, then Depth 1) both fail.
-        server.enqueue(MockResponse().setResponseCode(404))
-        server.enqueue(MockResponse().setResponseCode(404))
-        assertThrows(Exception::class.java) { client.ensureCollection("x") }
+    fun listRejects207WithoutSelfEntry() {
+        expectRequests(1)
+        server.enqueue(multistatus(fileEntry("/dav/photos/a.txt", 3)))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("missing the folder entry"))
+    }
+
+    @Test
+    fun listRejectsTruncated207() {
+        expectRequests(1)
+        server.enqueue(xml("<d:multistatus xmlns:d=\"DAV:\"><d:response>" + collectionEntry("/dav/photos/")))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("not a WebDAV multistatus"))
+    }
+
+    @Test
+    fun listRejectsOversizedResponseBody() {
+        expectRequests(1)
+        val huge = "x".repeat(WebDavClient.MAX_BODY_BYTES + 1024)
+        server.enqueue(xml("<d:multistatus xmlns:d=\"DAV:\">$huge</d:multistatus>"))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("too large"))
+    }
+
+    @Test
+    fun redirectsAreNotFollowed() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(301).setHeader("Location", "/elsewhere/"))
+        val e = assertThrowsIo { client.list("photos") }
+        assertTrue(e.message!!.contains("HTTP 301"))
+        assertEquals("PROPFIND", server.takeRequest().method)
+    }
+
+    // ---- MKCOL --------------------------------------------------------------
+
+    @Test
+    fun ensureCollectionCreatesParentsAndConfirmsExistingViaProbe() {
+        expectRequests(4)
+        server.enqueue(MockResponse().setResponseCode(201)) // /dav/a/
+        server.enqueue(MockResponse().setResponseCode(405)) // /dav/a/b/ exists
+        server.enqueue(selfOnly("/dav/a/b/")) // probe proves it is a collection
+        server.enqueue(MockResponse().setResponseCode(201)) // /dav/a/b/c/
+        client.ensureCollection("a/b/c")
+        val requests = (1..4).map { server.takeRequest() }
+        assertEquals(
+            listOf("/dav/a/", "/dav/a/b/", "/dav/a/b/", "/dav/a/b/c/"),
+            requests.map { it.path },
+        )
+        assertEquals(listOf("MKCOL", "MKCOL", "PROPFIND", "MKCOL"), requests.map { it.method })
+        assertEquals("0", requests[2].getHeader("Depth"))
+    }
+
+    @Test
+    fun ensureCollection405WhenAFileOccupiesThePathThrows() {
+        expectRequests(6)
+        // MKCOL with slash -> 405; Depth 0 and Depth 1 probes show a FILE, not
+        // a collection; retry without slash -> 405; probes again show the file.
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(fileOnly("/dav/photos"))
+        server.enqueue(fileOnly("/dav/photos"))
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(fileOnly("/dav/photos"))
+        server.enqueue(fileOnly("/dav/photos"))
+        val e = assertThrowsIo { client.ensureCollection("photos") }
+        assertTrue(e.message!!.contains("MKCOL 405 for photos"))
     }
 
     @Test
     fun ensureCollectionTolerates403ForExistingCollection() {
+        expectRequests(2)
         // Seen live: MKCOL on an existing collection answered 403, not 405.
         server.enqueue(MockResponse().setResponseCode(403))
-        server.enqueue(multistatus("<d:multistatus xmlns:d=\"DAV:\"/>"))
+        server.enqueue(selfOnly("/dav/existing/"))
         client.ensureCollection("existing")
         assertEquals("MKCOL", server.takeRequest().method)
         val probe = server.takeRequest()
@@ -132,8 +302,7 @@ class WebDavClientTest {
 
     @Test
     fun ensureCollectionRetriesWithoutTrailingSlashAfter403() {
-        // Some servers reject "dir/" on MKCOL; missing dir -> PROPFIND 404,
-        // then MKCOL without slash creates it.
+        expectRequests(4)
         server.enqueue(MockResponse().setResponseCode(403))
         server.enqueue(MockResponse().setResponseCode(404)) // Depth 0 probe
         server.enqueue(MockResponse().setResponseCode(404)) // Depth 1 probe
@@ -150,23 +319,26 @@ class WebDavClientTest {
     }
 
     @Test
-    fun ensureCollection403ForTrulyMissingDirectoryThrows() {
+    fun ensureCollection403ForTrulyMissingDirectoryThrowsWithNextcloudHint() {
+        expectRequests(6)
         server.enqueue(MockResponse().setResponseCode(403)) // with slash
         server.enqueue(MockResponse().setResponseCode(404)) // does not exist (depth 0)
         server.enqueue(MockResponse().setResponseCode(404)) // does not exist (depth 1)
         server.enqueue(MockResponse().setResponseCode(403)) // retry without slash
         server.enqueue(MockResponse().setResponseCode(404)) // still does not exist
         server.enqueue(MockResponse().setResponseCode(404))
-        val e = assertThrows(Exception::class.java) { client.ensureCollection("forbidden") }
+        val e = assertThrowsIo { client.ensureCollection("forbidden") }
         assertTrue(e.message!!.contains("MKCOL 403 for forbidden"))
+        assertTrue(e.message!!.contains("remote.php/dav/files/<username>"))
     }
 
     @Test
     fun ensureCollectionFallsBackToDepth1Probe() {
+        expectRequests(3)
         // Server rejects Depth 0 but answers Depth 1 multistatus.
         server.enqueue(MockResponse().setResponseCode(403)) // MKCOL: exists
         server.enqueue(MockResponse().setResponseCode(403)) // PROPFIND Depth 0 rejected
-        server.enqueue(multistatus("<d:multistatus xmlns:d=\"DAV:\"/>")) // Depth 1 OK
+        server.enqueue(selfOnly("/dav/dav-only-depth1/")) // Depth 1 OK
         client.ensureCollection("dav-only-depth1")
         assertEquals("MKCOL", server.takeRequest().method)
         val depth0 = server.takeRequest()
@@ -178,97 +350,116 @@ class WebDavClientTest {
     }
 
     @Test
+    fun ensureCollectionEmptyPathIsNoOp() {
+        expectRequests(0)
+        client.ensureCollection("")
+        client.ensureCollection("///")
+    }
+
+    @Test
+    fun ensureCollectionThrowsOn500() {
+        expectRequests(3)
+        server.enqueue(MockResponse().setResponseCode(500))
+        // Not tolerated: existence probes (Depth 0, then Depth 1) both fail.
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setResponseCode(404))
+        val e = assertThrowsIo { client.ensureCollection("x") }
+        assertTrue(e.message!!.contains("MKCOL 500 for x"))
+    }
+
+    // ---- PUT / GET / HEAD / DELETE ---------------------------------------------
+
+    @Test
     fun putSendsBodyWithCreateOnlyGuard() {
+        expectRequests(1)
         server.enqueue(MockResponse().setResponseCode(201))
         client.put("photos/my file.jpg", "hello".toRequestBody("application/octet-stream".toMediaType()))
         val req = server.takeRequest()
         assertEquals("PUT", req.method)
         assertEquals("/dav/photos/my%20file.jpg", req.path)
         assertEquals("*", req.getHeader("If-None-Match"))
+        assertTrue(req.getHeader("Authorization")!!.startsWith("Basic "))
         assertEquals("hello", req.body.readUtf8())
     }
 
     @Test
-    fun putThrowsOn412() {
+    fun putThrowsOn412AndMapsLockedQuotaRateLimit() {
+        expectRequests(6)
         server.enqueue(MockResponse().setResponseCode(412))
-        assertThrows(Exception::class.java) {
-            client.put("a.txt", "x".toRequestBody(null))
-        }
+        var e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("PUT"))
+        assertTrue(e.message!!.contains("412"))
+
+        server.enqueue(MockResponse().setResponseCode(423))
+        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("locked"))
+
+        server.enqueue(MockResponse().setResponseCode(507))
+        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("quota"))
+
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("rate limited"))
+        assertTrue(e.message!!.contains("30s"))
+
+        server.enqueue(MockResponse().setResponseCode(503))
+        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("maintenance"))
+
+        server.enqueue(MockResponse().setResponseCode(409))
+        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("conflict"))
     }
 
     @Test
-    fun getReturnsBodyAndThrowsOn404() {
+    fun putRedirectIsNotFollowedAndBodyIsNeverResentAsGet() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", "/other/a.txt"))
+        val e = assertThrowsIo { client.put("a.txt", "data".toRequestBody(null)) }
+        assertTrue(e.message!!.contains("307"))
+        assertEquals("PUT", server.takeRequest().method)
+    }
+
+    @Test
+    fun getReturnsBodyAndThrowsOn404WithMappedMessage() {
+        expectRequests(2)
         server.enqueue(MockResponse().setResponseCode(200).setBody("file-content"))
         assertEquals("file-content", client.openGet("a/b.txt").string())
+        val get = server.takeRequest()
+        assertEquals("GET", get.method)
+        assertEquals("/dav/a/b.txt", get.path)
 
         server.enqueue(MockResponse().setResponseCode(404))
-        assertThrows(Exception::class.java) { client.openGet("missing.txt") }
+        val e = assertThrowsIo { client.openGet("missing.txt") }
+        assertTrue(e.message!!.contains("GET"))
+        assertTrue(e.message!!.contains("not found (404)"))
     }
 
     @Test
-    fun requestsUseIdentityEncodingAndEncodedHeadIsUntrusted() {
-        // Gzipped HEAD Content-Length is the compressed size, not file size.
+    fun getRejectsForcedContentEncoding() {
+        expectRequests(1)
         server.enqueue(
             MockResponse().setResponseCode(200)
-                .setHeader("Content-Length", "20")
-                .setHeader("Content-Encoding", "gzip"),
+                .setHeader("Content-Encoding", "gzip")
+                .setBody("compressed-bytes"),
         )
-        assertNull(client.headSize("a.txt"))
-        assertEquals("identity", server.takeRequest().getHeader("Accept-Encoding"))
+        val e = assertThrowsIo { client.openGet("a.txt") }
+        assertTrue(e.message!!.contains("Content-Encoding"))
     }
 
     @Test
-    fun listRejects200HtmlLoginPage() {
-        // Captive portal / proxy login page: must be a hard error, never an
-        // empty listing (that would make the engine re-upload everything).
-        server.enqueue(
-            MockResponse().setResponseCode(200)
-                .setHeader("Content-Type", "text/html")
-                .setBody("<html><body>Please log in</body></html>"),
-        )
-        assertThrows(Exception::class.java) { client.list("photos") }
-    }
-
-    @Test
-    fun listRejects200WithoutMultistatusRoot() {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("<foo/>"))
-        assertThrows(Exception::class.java) { client.list("photos") }
-    }
-
-    @Test
-    fun testConnectionRequires207Multistatus() {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("<html>login</html>"))
-        assertFalse(client.testConnection())
-        server.enqueue(
-            MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>"),
-        )
-        assertTrue(client.testConnection())
-    }
-
-    @Test
-    fun connectionDiagnosticsExplainCommonFailures() {
-        // 401 -> credentials / Nextcloud app password.
-        server.enqueue(MockResponse().setResponseCode(401))
-        assertTrue(client.testConnectionDetailed()!!.contains("Authentication failed (401)"))
-        // 403 -> Nextcloud's wrong-Base-URL signature, with the fix in the message.
-        server.enqueue(MockResponse().setResponseCode(403))
-        val forbidden = client.testConnectionDetailed()!!
-        assertTrue(forbidden.contains("remote.php/dav/files/<username>"))
-        // 404 -> wrong path.
-        server.enqueue(MockResponse().setResponseCode(404))
-        assertTrue(client.testConnectionDetailed()!!.contains("Not found (404)"))
-        // Non-WebDAV gateway error.
-        server.enqueue(MockResponse().setResponseCode(502))
-        assertTrue(client.testConnectionDetailed()!!.contains("HTTP 502"))
-        // 207 + multistatus -> null (success).
-        server.enqueue(
-            MockResponse().setResponseCode(207).setBody("<d:multistatus xmlns:d=\"DAV:\"/>"),
-        )
-        assertNull(client.testConnectionDetailed())
+    fun getRedirectIsNotFollowed() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/login"))
+        val e = assertThrowsIo { client.openGet("a.txt") }
+        assertTrue(e.message!!.contains("302"))
+        assertEquals("GET", server.takeRequest().method)
     }
 
     @Test
     fun headReportsExplicitOutcomes() {
+        expectRequests(8)
         server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "12"))
         assertEquals(HeadResult.Size(12), client.head("a.bin"))
 
@@ -281,55 +472,73 @@ class WebDavClientTest {
         server.enqueue(MockResponse().setResponseCode(404))
         assertEquals(HeadResult.Failed(404, "HTTP 404"), client.head("a.bin"))
 
-        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "9"))
-        assertEquals(HeadResult.Size(9), client.head("a.bin"))
-        // 405 -> headSize null (unknown), never a wrong size.
+        server.enqueue(MockResponse().setResponseCode(403))
+        val forbidden = client.head("a.bin") as HeadResult.Failed
+        assertEquals(403, forbidden.code)
+        assertTrue(forbidden.reason.contains("forbidden (403)"))
+
+        // 200 without Content-Length: object exists, length unverifiable.
+        // (An interceptor strips the header MockWebServer would add.)
+        server.enqueue(MockResponse().setResponseCode(200))
+        val noLengthClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            OkHttpClient.Builder().addInterceptor { chain ->
+                chain.proceed(chain.request()).newBuilder().removeHeader("Content-Length").build()
+            }.build(),
+        )
+        assertEquals(HeadResult.Unsupported(200), noLengthClient.head("a.bin"))
+
+        // Content-Encoding gzip: length is the compressed size, untrusted.
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Length", "20")
+                .setHeader("Content-Encoding", "gzip"),
+        )
+        assertEquals(HeadResult.Encoded, client.head("a.bin"))
+
+        // Content-Encoding: identity is NOT an encoded response.
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Length", "7")
+                .setHeader("Content-Encoding", "identity"),
+        )
+        assertEquals(HeadResult.Size(7), client.head("a.bin"))
+
+        repeat(8) {
+            val r = server.takeRequest()
+            assertEquals("HEAD", r.method)
+            assertEquals("identity", r.getHeader("Accept-Encoding"))
+        }
+    }
+
+    @Test
+    fun headSizeReturnsSizeOrNull() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "4242"))
+        assertEquals(4242L, client.headSize("a.bin"))
         server.enqueue(MockResponse().setResponseCode(405))
         assertNull(client.headSize("a.bin"))
-    }
-
-    @Test
-    fun headSizeParsesLengthAndToleratesMissing() {
-        server.enqueue(
-            MockResponse().setResponseCode(200).setHeader("Content-Length", "4242"),
-        )
-        assertEquals(4242L, client.headSize("a.bin"))
         assertEquals("HEAD", server.takeRequest().method)
-
-        server.enqueue(MockResponse().setResponseCode(404))
-        assertNull(client.headSize("a.bin"))
+        assertEquals("HEAD", server.takeRequest().method)
     }
 
     @Test
-    fun deleteSucceedsOn204And404ThrowsOn500() {
+    fun deleteSucceedsOn204Tolerates404AndThrowsOn500() {
+        expectRequests(3)
         server.enqueue(MockResponse().setResponseCode(204))
         client.delete("partial.bin")
-        assertEquals("DELETE", server.takeRequest().method)
-
         server.enqueue(MockResponse().setResponseCode(404))
         client.delete("already-gone.bin") // 404 is tolerated (idempotent cleanup)
-
         server.enqueue(MockResponse().setResponseCode(500))
-        assertThrows(Exception::class.java) { client.delete("x.bin") }
+        val e = assertThrowsIo { client.delete("x.bin") }
+        assertTrue(e.message!!.contains("DELETE"))
+        assertTrue(e.message!!.contains("HTTP 500"))
+        assertEquals("DELETE", server.takeRequest().method)
+        assertEquals("DELETE", server.takeRequest().method)
+        assertEquals("DELETE", server.takeRequest().method)
     }
 
-    @Test
-    fun listThrowsOn401AndDoesNotMistakeItForEmpty() {
-        server.enqueue(MockResponse().setResponseCode(401))
-        assertThrows(Exception::class.java) { client.list("photos") }
-    }
-
-    @Test
-    fun redirectsAreNotFollowed() {
-        // A 301 must surface as an error, never be silently re-issued as GET
-        // (which would yield an empty listing and wrong sync decisions).
-        server.enqueue(
-            MockResponse().setResponseCode(301).setHeader("Location", "/elsewhere/"),
-        )
-        assertThrows(Exception::class.java) { client.list("photos") }
-        assertEquals(1, server.requestCount)
-        assertEquals("PROPFIND", server.takeRequest().method)
-    }
+    // ---- URL building -------------------------------------------------------
 
     @Test
     fun decodedServerPathJoinsBasePathAndRelative() {
@@ -340,8 +549,35 @@ class WebDavClientTest {
 
     @Test
     fun rootBaseUrlDecodedPath() {
+        expectRequests(0)
         val rootClient = WebDavClient(server.url("/").toString(), "u", "p")
         assertEquals("/photos", rootClient.decodedServerPath("photos"))
         assertEquals("/", rootClient.decodedServerPath(""))
+    }
+
+    @Test
+    fun rawSpaceAndPercentEncodedBaseUrlAreHandled() {
+        expectRequests(1)
+        val rawSpace = WebDavClient(server.url("/remote.php/dav/files/John Doe").toString(), "u", "p")
+        assertEquals("/remote.php/dav/files/John Doe/Photos", rawSpace.decodedServerPath("Photos"))
+        server.enqueue(
+            multistatus(
+                collectionEntry("/remote.php/dav/files/John%20Doe/Photos/"),
+                fileEntry("/remote.php/dav/files/John%20Doe/Photos/a%20b.txt", 4),
+            ),
+        )
+        val entries = rawSpace.list("Photos")
+        assertEquals("Photos", entries[0].fileName)
+        assertTrue(entries[0].isCollection)
+        assertTrue(entries[1].fileName == "a b.txt")
+        val encoded = WebDavClient(server.url("/remote.php/dav/files/John%20Doe").toString(), "u", "p")
+        assertEquals("/remote.php/dav/files/John Doe/Photos", encoded.decodedServerPath("Photos"))
+    }
+
+    @Test
+    fun constructorRejectsEmbeddedCredentialsInBaseUrl() {
+        assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient("https://user:pass@dav.example.com/dav", "user", "pass")
+        }
     }
 }

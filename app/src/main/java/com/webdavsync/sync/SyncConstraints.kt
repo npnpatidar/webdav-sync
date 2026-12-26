@@ -29,13 +29,21 @@ object SyncConstraints {
     }
 
     /**
+     * Plugged in OR battery status charging/full. Phones with a charge limit
+     * (e.g. stop at 80%) report "plugged" while status is NOT_CHARGING; the
+     * WorkManager requiresCharging constraint treats them as charging, so we
+     * must too (otherwise a charging-only rule never runs there).
+     */
+    fun isCharging(plugged: Int, status: Int, statusCharging: Int, statusFull: Int): Boolean =
+        plugged != 0 || status == statusCharging || status == statusFull
+
+    /**
      * Fingerprint check before any expiry delete: the file must still be the
-     * file that was synced, as far as size+mtime can tell. Strict on
-     * purpose — when in doubt the file is kept:
-     * - unknown size (< 0, SAF providers may return -1) -> not unchanged
-     * - size changed -> edited, keep
-     * - recorded mtime known but current mtime unavailable/changed -> keep
-     * A 0-byte file is valid (recordedSize == 0), only negative is unknown.
+     * file that was synced. Deliberately strict — when in doubt, keep:
+     * - size must be known (>= 0) and equal (0-byte files are valid)
+     * - mtime must be known (> 0) on both sides and equal. Providers that do
+     *   not report mtime (0) therefore never lose files to auto-deletion;
+     *   a same-size edit can never be mistaken for "unchanged".
      */
     fun isUnchanged(
         recordedSize: Long,
@@ -45,10 +53,8 @@ object SyncConstraints {
     ): Boolean {
         if (recordedSize < 0 || currentSize < 0) return false
         if (currentSize != recordedSize) return false
-        if (recordedModified > 0) {
-            if (currentModified <= 0 || currentModified != recordedModified) return false
-        }
-        return true
+        if (recordedModified <= 0 || currentModified <= 0) return false
+        return recordedModified == currentModified
     }
 
     /**

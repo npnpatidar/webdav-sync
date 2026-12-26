@@ -23,12 +23,12 @@ data class SyncPlan(
  * moved: with several devices on one account, silently overwriting would
  * lose someone's edit. Unknown sizes (negative) never create a conflict.
  *
- * Encrypted rules compare the expected on-wire size when the local size is
- * known; otherwise presence alone counts as in sync. For tombstones (local
- * copy expired-deleted) the download is suppressed only while the remote
- * size is unknown-or-equal to the size recorded at deletion; a changed
- * remote size re-downloads (for encrypted rules the ciphertext length
- * changes with plaintext length too).
+ * Encrypted rules compare the remote size against the set of acceptable
+ * on-wire sizes ([FileCrypto.encryptedSizes] — current WDS3 and legacy
+ * WDS2) when the local size is known; otherwise presence alone counts as
+ * in sync. For tombstones (local copy expired-deleted) the download is
+ * suppressed only while the remote size is unknown-or-equal to the size
+ * recorded at deletion; a changed remote size re-downloads.
  */
 object Planner {
 
@@ -42,10 +42,11 @@ object Planner {
         /** relativePath -> remote size when the local copy was expired-deleted. */
         tombstones: Map<String, Long> = emptyMap(),
         /**
-         * Encrypted rules: expected on-wire size per local path. A remote
-         * file whose size differs is a conflict (edited since upload).
+         * Encrypted rules: acceptable on-wire sizes per local path (WDS3 and
+         * legacy WDS2). A remote file whose known size is not acceptable is
+         * a conflict (edited since upload).
          */
-        expectedRemoteSizes: Map<String, Long> = emptyMap(),
+        expectedRemoteSizes: Map<String, List<Long>> = emptyMap(),
     ): SyncPlan {
         fun visible(path: String): Boolean =
             ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
@@ -60,7 +61,7 @@ object Planner {
             val remote = remoteMap[path] ?: continue
             val expected = expectedRemoteSizes[path]
             val isConflict = when {
-                encrypted && expected != null -> remote.size >= 0 && remote.size != expected
+                encrypted && expected != null -> remote.size >= 0 && remote.size !in expected
                 encrypted -> false // encrypted without expectation: presence = in sync
                 local.size < 0 || remote.size < 0 -> false // unknown: presence = in sync
                 else -> local.size != remote.size

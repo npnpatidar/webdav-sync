@@ -1,0 +1,414 @@
+package com.webdavsync
+
+import com.webdavsync.data.AppState
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncStore
+import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.sync.EngineClock
+import com.webdavsync.sync.EngineDeps
+import com.webdavsync.sync.FsNode
+import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.LocalFs
+import com.webdavsync.sync.PropfindEntry
+import com.webdavsync.sync.RemoteApi
+import com.webdavsync.sync.SecretCrypto
+import com.webdavsync.sync.WebDavPaths
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.URLDecoder
+import java.nio.file.Files
+
+/** URL-encodes every byte like Android's DocumentsContract ids (spaces => %20). */
+fun pctEncode(value: String): String =
+    value.toByteArray(Charsets.UTF_8).joinToString("") { "%${"%02X".format(it.toInt() and 0xFF)}" }
+
+fun pctDecode(value: String): String =
+    runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
+
+/**
+ * In-memory SAF-like local filesystem for engine tests. Node URIs mirror real
+ * external-storage document URIs so EngineRules identity logic is exercised.
+ */
+class FakeLocalFs : LocalFs {
+    inner class Node(
+        val treeId: String,
+        override var name: String,
+        var parent: Node?,
+        var isDirectoryFlag: Boolean,
+        var existsFlag: Boolean = true,
+    ) : FsNode {
+        var content: ByteArray = ByteArray(0)
+        var sizeUnknown: Boolean = false
+        var reportedSize: Long? = null
+        var reportedModified: Long? = null
+        var modified: Long = 1_000L
+
+        val docId: String
+            get() {
+                val p = parent
+                return if (p == null) treeId else "${p.docId}/$name"
+            }
+
+        override val uri: String
+            get() = treeUriFor(treeId) + "/document/" + pctEncode(docId)
+        override val isDirectory: Boolean get() = isDirectoryFlag && existsFlag
+        override val isFile: Boolean get() = !isDirectoryFlag && existsFlag
+        override val size: Long
+            get() = when {
+                !existsFlag -> 0L
+                isDirectoryFlag -> 0L
+                reportedSize != null -> reportedSize!!
+                sizeUnknown -> -1L
+                else -> content.size.toLong()
+            }
+        override val lastModified: Long get() = reportedModified ?: modified
+        override fun exists(): Boolean = existsFlag
+    }
+
+    val allNodes = ArrayList<Node>()
+    val roots = LinkedHashMap<String, Node>()
+    var canReadTrees = true
+    var renameSupported = true
+    var autoRenameOnClash = false
+    var deleteFailsForNames = mutableSetOf<String>()
+    var treeAvailable = true
+    var createdDirNames = mutableListOf<String>()
+    private val tempDir: File = Files.createTempDirectory("wds-fake-fs").toFile().also { it.deleteOnExit() }
+
+    fun treeUriFor(treeId: String): String =
+        "content://com.android.externalstorage.documents/tree/" + pctEncode(treeId)
+
+    fun addTree(treeId: String): Node {
+        val root = Node(treeId, "root", null, isDirectoryFlag = true)
+        roots[treeUriFor(treeId)] = root
+        allNodes += root
+        return root
+    }
+
+    fun addDir(parent: Node, name: String): Node {
+        val dir = Node(parent.treeId, name, parent, isDirectoryFlag = true)
+        allNodes += dir
+        return dir
+    }
+
+    fun addFile(
+        parent: Node,
+        name: String,
+        content: ByteArray = ByteArray(0),
+        modified: Long? = null,
+    ): Node {
+        val file = Node(parent.treeId, name, parent, isDirectoryFlag = false)
+        file.content = content
+        if (modified != null) file.modified = modified
+        allNodes += file
+        return file
+    }
+
+    fun find(uri: String): Node? = allNodes.firstOrNull { it.uri == uri }
+
+    private fun uniqueName(parent: Node, name: String): String {
+        if (allNodes.none { it.parent === parent && it.existsFlag && it.name == name }) return name
+        var i = 1
+        while (allNodes.any { it.parent === parent && it.existsFlag && it.name == "$name ($i)" }) i++
+        return "$name ($i)"
+    }
+
+    override fun tree(treeUri: String): FsNode? = if (treeAvailable) roots[treeUri] else null
+
+    override fun single(uri: String): FsNode? {
+        find(uri)?.let { return it }
+        // Real SAF returns a DocumentFile for unknown URIs that reports exists()=false.
+        return object : FsNode {
+            override val uri: String = uri
+            override val name: String? = null
+            override val isDirectory: Boolean = false
+            override val isFile: Boolean = false
+            override val size: Long = 0
+            override val lastModified: Long = 0
+            override fun exists(): Boolean = false
+        }
+    }
+
+    override fun canRead(node: FsNode): Boolean = canReadTrees
+    override fun children(dir: FsNode): List<FsNode> = allNodes.filter { it.parent === dir && it.existsFlag }
+
+    override fun openInput(node: FsNode): InputStream? {
+        val n = node as? Node ?: return null
+        if (!n.existsFlag || n.isDirectoryFlag) return null
+        return ByteArrayInputStream(n.content)
+    }
+
+    override fun openOutput(node: FsNode, mode: String): OutputStream? {
+        val n = node as? Node ?: return null
+        if (!n.existsFlag || n.isDirectoryFlag) return null
+        return object : ByteArrayOutputStream() {
+            override fun close() {
+                super.close()
+                n.content = toByteArray()
+            }
+        }
+    }
+
+    override fun createFile(parent: FsNode, mime: String, name: String): FsNode? {
+        val p = parent as? Node ?: return null
+        val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
+        if (clash && !autoRenameOnClash) return null
+        val actual = if (clash) uniqueName(p, name) else name
+        return addFile(p, actual).also { it.content = ByteArray(0) }
+    }
+
+    override fun createDirectory(parent: FsNode, name: String): FsNode? {
+        val p = parent as? Node ?: return null
+        val existing = allNodes.firstOrNull { it.parent === p && it.existsFlag && it.name == name && it.isDirectoryFlag }
+        if (existing != null) return existing
+        val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
+        if (clash && !autoRenameOnClash) return null
+        val actual = if (clash) uniqueName(p, name) else name
+        createdDirNames += actual
+        return addDir(p, actual)
+    }
+
+    override fun delete(node: FsNode): Boolean {
+        val n = node as? Node ?: return false
+        if (n.name in deleteFailsForNames) return false
+        n.existsFlag = false
+        return true
+    }
+
+    override fun rename(node: FsNode, newName: String): Boolean {
+        val n = node as? Node ?: return false
+        if (!renameSupported) return false
+        val parent = n.parent ?: return false
+        val clash = allNodes.any { it.parent === parent && it.existsFlag && it !== n && it.name == newName }
+        if (clash) {
+            if (!autoRenameOnClash) return false
+            n.name = uniqueName(parent, newName)
+            return true
+        }
+        n.name = newName
+        return true
+    }
+
+    override fun siblingUri(treeUri: String, node: FsNode, name: String): String? {
+        val n = node as? Node ?: return null
+        val parent = n.parent ?: return null
+        return treeUriFor(n.treeId) + "/document/" + pctEncode("${parent.docId}/$name")
+    }
+
+    override fun spoolFile(prefix: String, suffix: String): File =
+        File.createTempFile(prefix, suffix, tempDir).also { it.deleteOnExit() }
+}
+
+/** In-memory WebDAV server fake implementing the RemoteApi the engine uses. */
+class FakeRemote : RemoteApi {
+    val files = LinkedHashMap<String, ByteArray>() // relative to base, e.g. "photos/a.txt"
+    val listedSizes = mutableMapOf<String, Long>()
+    val ensuredCalls = mutableListOf<String>()
+    val listErrors = mutableMapOf<String, Exception>()
+    val getErrors = mutableMapOf<String, Exception>()
+    val headOverrides = mutableMapOf<String, HeadResult>()
+    var failPut: ((String) -> Exception?)? = null
+    var beforePut: ((String) -> Unit)? = null
+    var beforeGet: ((String) -> Unit)? = null
+    var failList: ((String) -> Exception?)? = null
+    var onList: ((String) -> Unit)? = null
+    var onEnsure: ((String) -> Unit)? = null
+
+    fun addFile(path: String, content: ByteArray) {
+        files[WebDavPaths.normalizeRelativePath(path)] = content
+    }
+
+    private fun norm(p: String) = WebDavPaths.normalizeRelativePath(p)
+
+    override fun list(remoteRelativePath: String): List<PropfindEntry> {
+        val dir = norm(remoteRelativePath)
+        onList?.invoke(dir)
+        failList?.invoke(dir)?.let { throw it }
+        listErrors[dir]?.let { throw it }
+        val prefix = if (dir.isEmpty()) "" else "$dir/"
+        val entries = mutableListOf<PropfindEntry>()
+        entries += PropfindEntry(if (dir.isEmpty()) "/" else "/$dir/", -1L, isCollection = true)
+        val dirs = LinkedHashSet<String>()
+        for (path in files.keys) {
+            if (!path.startsWith(prefix)) continue
+            val rest = path.removePrefix(prefix)
+            if (rest.isEmpty()) continue
+            val first = rest.substringBefore('/')
+            if ('/' in rest) {
+                dirs += first
+            } else {
+                entries += PropfindEntry("/$path", listedSizes[path] ?: files[path]!!.size.toLong())
+            }
+        }
+        for (d in dirs) entries += PropfindEntry("/$prefix$d/", -1L, isCollection = true)
+        return entries
+    }
+
+    override fun ensureCollection(remoteRelativePath: String) {
+        val path = norm(remoteRelativePath)
+        onEnsure?.invoke(path)
+        if (path.isNotEmpty()) ensuredCalls += path
+    }
+
+    override fun put(remoteRelativePath: String, body: RequestBody) {
+        val path = norm(remoteRelativePath)
+        beforePut?.invoke(path)
+        failPut?.invoke(path)?.let { throw it }
+        if (files.containsKey(path)) throw IOException("PUT 412 for $path (If-None-Match failed)")
+        val buffer = Buffer()
+        body.writeTo(buffer)
+        files[path] = buffer.readByteArray()
+    }
+
+    override fun head(remoteRelativePath: String): HeadResult {
+        val path = norm(remoteRelativePath)
+        headOverrides[path]?.let { return it }
+        val bytes = files[path] ?: return HeadResult.Failed(404, "HTTP 404")
+        return HeadResult.Size(bytes.size.toLong())
+    }
+
+    override fun openGet(remoteRelativePath: String): ResponseBody {
+        val path = norm(remoteRelativePath)
+        beforeGet?.invoke(path)
+        getErrors[path]?.let { throw it }
+        val bytes = files[path] ?: throw IOException("GET 404 for $path")
+        return bytes.toResponseBody("application/octet-stream".toMediaType())
+    }
+
+    override fun decodedServerPath(remoteRelativePath: String): String {
+        val dir = norm(remoteRelativePath)
+        return if (dir.isEmpty()) "/" else "/$dir"
+    }
+}
+
+class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
+    var state: AppState = initial
+    var loadCount = 0
+    var onLoad: ((Int) -> Unit)? = null
+
+    override suspend fun load(): AppState {
+        loadCount++
+        onLoad?.invoke(loadCount)
+        return state
+    }
+
+    override suspend fun updateSynced(
+        transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+    ): List<SyncedFileRecord> {
+        val next = transform(state.syncedFiles)
+        state = state.copy(syncedFiles = next)
+        return next
+    }
+
+    override suspend fun updateSyncedIfRule(
+        ruleId: String,
+        ruleMatches: (FolderRule?) -> Boolean,
+        transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+    ): Boolean {
+        val fresh = state.rules.firstOrNull { it.id == ruleId }
+        if (!ruleMatches(fresh)) return false
+        state = state.copy(syncedFiles = transform(state.syncedFiles))
+        return true
+    }
+
+    override suspend fun appendLog(entry: SyncLogEntry) {
+        state = state.copy(logs = state.logs + entry)
+    }
+
+    fun setRules(rules: List<FolderRule>) {
+        state = state.copy(rules = rules)
+    }
+
+    fun setSynced(records: List<SyncedFileRecord>) {
+        state = state.copy(syncedFiles = records)
+    }
+}
+
+class FakeSecrets : SecretCrypto {
+    val unreadable = mutableSetOf<String>()
+    override fun decrypt(encoded: String, context: String): String {
+        if (encoded in unreadable) throw IllegalStateException("Keystore key lost")
+        return encoded
+    }
+}
+
+/** Common fixture helpers for engine tests. */
+class EngineFixture(
+    val fs: FakeLocalFs = FakeLocalFs(),
+    val remote: FakeRemote = FakeRemote(),
+    val store: InMemorySyncStore = InMemorySyncStore(),
+    val secrets: FakeSecrets = FakeSecrets(),
+) {
+    var now: Long = 10_000_000_000L
+    val deps = EngineDeps(
+        store = store,
+        fs = fs,
+        remotes = { _, _ -> remote },
+        secrets = secrets,
+        clock = EngineClock { now },
+    )
+    val engine = com.webdavsync.sync.SyncEngine(deps)
+
+    val profile = ServerProfile("p1", "Home", "https://dav.example.com/dav", "me", "pw-password")
+
+    fun tree(treeId: String = "primary:Test"): FakeLocalFs.Node = fs.addTree(treeId)
+
+    fun rule(
+        id: String = "r1",
+        name: String = "Rule",
+        treeId: String = "primary:Test",
+        remotePath: String = "sync",
+        mode: SyncMode = SyncMode.UPLOAD_ONLY,
+        include: List<String> = emptyList(),
+        exclude: List<String> = emptyList(),
+        recursive: Boolean = true,
+        deleteAfterDays: Int = 0,
+        encryption: Boolean = false,
+        passphrase: String = "",
+        enabled: Boolean = true,
+        profileId: String = "p1",
+        treeUri: String? = null,
+    ) = FolderRule(
+        id = id, profileId = profileId, name = name,
+        localTreeUri = treeUri ?: fs.treeUriFor(treeId),
+        localLabel = "Test", remotePath = remotePath, mode = mode,
+        includeExtensions = include, excludeExtensions = exclude, recursive = recursive,
+        deleteAfterDays = deleteAfterDays, encryptionEnabled = encryption,
+        encryptedPassphrase = passphrase, enabled = enabled,
+    )
+
+    fun setState(rules: List<FolderRule>, synced: List<SyncedFileRecord> = emptyList()) {
+        var st = AppState(profiles = listOf(profile), rules = rules, syncedFiles = synced)
+        store.state = st
+    }
+
+    fun record(
+        rule: FolderRule,
+        node: FakeLocalFs.Node,
+        relativePath: String? = null,
+        syncedAt: Long = 1_000L,
+        direction: String = "UPLOAD",
+        remoteSize: Long = node.size,
+        localSize: Long = node.size,
+        localModified: Long = node.lastModified,
+        tombstone: Boolean = false,
+    ) = SyncedFileRecord(
+        localUri = node.uri, ruleId = rule.id,
+        relativePath = relativePath ?: node.name!!,
+        syncedAtEpochMs = syncedAt, direction = direction,
+        localSize = localSize, localModified = localModified,
+        remoteSize = remoteSize, tombstone = tombstone,
+    )
+}

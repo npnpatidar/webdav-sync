@@ -4,15 +4,25 @@ package com.webdavsync.sync
 object WebDavPaths {
 
     /**
-     * " /a//b/ " -> "a/b"; "" and "/" -> "". Dot segments and any ".."
-     * traversal segments are dropped (never sent to the server or used as
-     * local directory names).
+     * Normalises a user-entered remote directory: trims surrounding
+     * whitespace/slashes, drops empty, "." and ".." segments.
      */
-    fun normalizeRemotePath(path: String): String =
-        path.trim().split('/')
-            .map { it.trim() }
+    fun normalizeRemotePath(path: String): String = normalizeRelativePath(path.trim())
+
+    /**
+     * Normalises a path made of real file/folder names (derived locally or
+     * from a server listing). Segment contents are NEVER trimmed — names
+     * with leading/trailing spaces are valid on Nextcloud and some Android
+     * storage providers. Only empty, "." and ".." segments are dropped.
+     */
+    fun normalizeRelativePath(path: String): String =
+        path.split('/')
             .filter { it.isNotEmpty() && it != "." && it != ".." }
             .joinToString("/")
+
+    /** Joins path parts preserving segment whitespace (dedups/cleans separators). */
+    fun joinRelativePath(vararg parts: String): String =
+        normalizeRelativePath(parts.joinToString("/"))
 
     /** Percent-encode one path segment (UTF-8); unreserved chars pass through. */
     fun encodeSegment(segment: String): String {
@@ -31,8 +41,9 @@ object WebDavPaths {
         return out.toString()
     }
 
+    /** Encodes a relative path without touching segment whitespace. */
     fun encodePath(path: String): String =
-        normalizeRemotePath(path).split('/').filter { it.isNotEmpty() }
+        normalizeRelativePath(path).split('/').filter { it.isNotEmpty() }
             .joinToString("/") { encodeSegment(it) }
 
     fun joinUrl(baseUrl: String, remotePath: String): String {
@@ -41,7 +52,7 @@ object WebDavPaths {
         return if (encoded.isEmpty()) base else "$base/$encoded"
     }
 
-    /** On the wire, encrypted files gain a `.enc` suffix. */
+    /** On the wire, encrypted files gain a `.enc` suffix (files only — never folders). */
     fun remoteFileName(logicalName: String, encrypted: Boolean): String =
         if (encrypted) "$logicalName.enc" else logicalName
 

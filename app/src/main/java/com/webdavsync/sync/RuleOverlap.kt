@@ -1,6 +1,7 @@
 package com.webdavsync.sync
 
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.ServerProfile
 import java.net.URLDecoder
 
 /**
@@ -71,7 +72,24 @@ object RuleOverlap {
 
     private fun looksLikeHierarchyPath(id: String): Boolean = id.contains(':') || id.contains('/')
 
-    fun rulesConflict(a: FolderRule, b: FolderRule): Boolean {
+    /**
+     * Account identity for overlap checks: two profiles pointing at the same
+     * server URL + username are the same account (two rules through them can
+     * write the same remote file), so compare the account, not just profileId.
+     */
+    private fun accountKey(profileId: String, profiles: List<ServerProfile>): String {
+        val profile = profiles.firstOrNull { it.id == profileId } ?: return "id:$profileId"
+        return "acct:${profile.baseUrl.trim().trimEnd('/').lowercase()}|${profile.username.trim()}"
+    }
+
+    fun sameAccount(a: FolderRule, b: FolderRule, profiles: List<ServerProfile> = emptyList()): Boolean =
+        a.profileId == b.profileId || accountKey(a.profileId, profiles) == accountKey(b.profileId, profiles)
+
+    fun rulesConflict(
+        a: FolderRule,
+        b: FolderRule,
+        profiles: List<ServerProfile> = emptyList(),
+    ): Boolean {
         if (a.id == b.id || !a.enabled || !b.enabled) return false
         if (!extensionsOverlap(
                 a.includeExtensions, a.excludeExtensions,
@@ -92,8 +110,8 @@ object RuleOverlap {
             }
         }
 
-        // --- remote directories ---
-        if (a.profileId == b.profileId) {
+        // --- remote directories (same server account) ---
+        if (sameAccount(a, b, profiles)) {
             val aRemote = WebDavPaths.normalizeRemotePath(a.remotePath)
             val bRemote = WebDavPaths.normalizeRemotePath(b.remotePath)
             if (aRemote == bRemote) return true
@@ -104,6 +122,31 @@ object RuleOverlap {
     }
 
     /** Names of existing enabled rules that [candidate] would conflict with. */
-    fun conflictsWith(candidate: FolderRule, existing: List<FolderRule>): List<String> =
-        existing.filter { rulesConflict(candidate, it) }.map { it.name }
+    fun conflictsWith(
+        candidate: FolderRule,
+        existing: List<FolderRule>,
+        profiles: List<ServerProfile> = emptyList(),
+    ): List<String> =
+        existing.filter { rulesConflict(candidate, it, profiles) }.map { it.name }
+}
+
+/**
+ * Identity-defining fields of a rule: changing any of them invalidates the
+ * rule's synced-file records/tombstones (folder, account, remote directory,
+ * filters, recursion, encryption mode). Name, passphrase (handled separately:
+ * a new passphrase also clears records), enabled flag and expiry days do not
+ * change which files are tracked.
+ */
+object RuleIdentity {
+    fun sameIdentity(a: FolderRule, b: FolderRule): Boolean =
+        a.profileId == b.profileId &&
+            a.localTreeUri == b.localTreeUri &&
+            WebDavPaths.normalizeRemotePath(a.remotePath) == WebDavPaths.normalizeRemotePath(b.remotePath) &&
+            a.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() ==
+            b.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&
+            a.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() ==
+            b.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&
+            a.recursive == b.recursive &&
+            a.encryptionEnabled == b.encryptionEnabled &&
+            a.encryptedPassphrase == b.encryptedPassphrase
 }

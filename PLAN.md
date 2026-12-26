@@ -8,6 +8,11 @@ NixOS host via `apk-build/env.sh` (see `BUILDING.md`).
 
 ## Review log (what changed after independent reviews)
 
+> Historical v1 design notes. Where the text below conflicts with the code
+> (WDS2 vs WDS3 format, regex parser, worker ordering, manual sync), the
+> **v0.2.0 architecture and review resolution** section at the end is the
+> current source of truth.
+
 Two reviews of the requirements/plan and three reviews of the UI ran before
 freezing this design. Decisions adopted:
 
@@ -117,12 +122,12 @@ MainActivity ── MaterialTheme (teal light/dark) + enableEdgeToEdge
    │   data/Models.kt      ServerProfile, FolderRule, AppSettings, enums,
    │                       SyncedFileRecord (size/mtime/remoteSize/tombstone), SyncLogEntry
    ├─ crypto/KeystoreCrypto.kt  Android Keystore AES-GCM for passwords/passphrases
-   │   crypto/FileCrypto.kt     pure-JVM WDS2 chunked AES-256-GCM + PBKDF2
+   │   crypto/FileCrypto.kt     pure-JVM WDS3 chunked AES-256-GCM + PBKDF2 (legacy WDS2 decrypt)
    ├─ sync/ExtensionFilter.kt   pure: include/exclude matching
    │   sync/Planner.kt          pure: diff → uploads/downloads/conflicts (+tombstones,
    │                            expected encrypted sizes)
    │   sync/RuleOverlap.kt      pure: save-time overlap validation
-   │   sync/PropfindParser.kt   pure regex-based PROPFIND multistatus parser
+   │   sync/PropfindParser.kt   pure linear-tokenizer PROPFIND multistatus parser
    │   sync/WebDavPaths.kt      pure: URL joining/encoding, `.enc` name mapping
    │   sync/SyncConstraints.kt  pure: battery/charging + size+mtime fingerprint + expiry
    │   sync/WebDavClient.kt     OkHttp: PROPFIND(list/test), MKCOL, PUT, HEAD, GET, DELETE
@@ -153,14 +158,20 @@ record set grows past a few thousand.
    - TwoWay: both. Present on both with different size (or guarded
      expected-encrypted-size mismatch) → conflict, logged, never moved.
 6. Transfers streaming; encrypted uploads spool to a cache temp file
-   (known length). Downloads land in `.wds-part-<name>`, verify, rename.
-7. Record success in `synced_files` (localUri, relativePath, localSize,
-   localModified, remoteSize, direction, syncedAt, tombstone=false).
-8. Expiry pass: for records older than N days (N>0): block if another
-   enabled rule needs the doc; skip (and drop record) if fingerprint
-   changed; else delete local doc and mark record tombstone. Already-gone
-   docs become tombstones too.
-9. Prune tombstones whose remote path is gone; save records; append log.
+   (known length). Downloads land in a unique `.wds-part-<8hex>`, are
+   size-bounded and verified, then renamed (copy fallback); a target
+   appearing mid-download aborts without touching it.
+7. Record success in `synced_files` (localUri, ruleId, relativePath,
+   localSize, localModified, remoteSize, direction, syncedAt,
+   tombstone=false), merged atomically per rule on fresh state.
+8. Expiry pass: for records older than N days (N>0) and after a clean run:
+   re-check fresh state per file (rule still enabled/unchanged, remote copy
+   confirmed, known unchanged size+mtime, recorded URI still the same file,
+   no other enabled rule needs the doc); else keep. Deletes mark a
+   tombstone. Already-gone docs become tombstones too.
+9. Prune tombstones whose remote path is gone and records no longer
+   matching the rule; save records; append a log entry with outcome and
+   ruleId.
 
 ## Scheduling / constraints
 
@@ -168,38 +179,57 @@ record set grows past a few thousand.
   ("webdav-sync-periodic"), interval 1/4/6/12/24 h (0 = cancel), network
   UNMETERED (Wi-Fi/unmetered) or CONNECTED (any), `requiresCharging` if
   set, `ExistingPeriodicWorkPolicy.UPDATE`, 30 min linear backoff.
-- Worker calls `setForeground` first; reads sticky battery intent; pure
-  `SyncConstraints.shouldRunNow(...)` false → `Result.retry()` (up to two
-  attempts, then failure; next period still runs).
-- "Sync now" (Home hero, top-bar refresh, in-app) calls
-  `SyncEngine.runAll()` under the same mutex, bypassing gates.
+- Worker reads the sticky battery intent and pure
+  `SyncConstraints.shouldRunNow(...)` BEFORE `setForeground`; if deferred →
+  `Result.retry()` (up to two attempts, then failure; next period still
+  runs). It then promotes itself with the `dataSync` FGS type (API 29+),
+  catching FGS restriction errors, and runs the engine under its mutex.
+- "Sync now" (Home hero, top-bar refresh, in-app) enqueues a unique
+  one-time foreground WorkManager job with `KEY_MANUAL=true` via
+  `SyncViewModel` (bypassing schedule/network/battery gates); busy and the
+  completion message survive rotation and process recreation.
 
 ## Encryption format (FileCrypto, exact)
 
-`WDS2` magic (4 B) ‖ salt (16 B) ‖ baseNonce (8 B) ‖ chunks…
-Chunk i: `uint32BE(cipherLen)` ‖ ciphertext ‖ tag(16 B), nonce =
-baseNonce ‖ uint32BE(i), AAD = magic ‖ uint64BE(i) ‖ plainLen(u64) ‖
-isLast(0/1). Data chunks 64 KiB, never empty; terminal chunk plainLen 0,
-isLast 1. Key = PBKDF2-HMAC-SHA256(passphrase, salt, 120_000, 256 bit).
-`encryptedSize(n) = 28 + Σ(4+len+16) + 20`. Remote name = `<name>.enc`.
+Current **WDS3**: `WDS3` magic (4 B) ‖ iterations (uint32 BE) ‖ salt
+(16 B) ‖ baseNonce (8 B) ‖ chunks. Chunk i: `uint32BE(cipherLen)` ‖
+ciphertext ‖ tag(16 B), nonce = baseNonce ‖ uint32BE(i), AAD = magic ‖
+iteration params/header ‖ chunk index/plainLen/isLast. Data chunks 64 KiB,
+never empty; terminal chunk plainLen 0, isLast 1. Key =
+PBKDF2-HMAC-SHA256(passphrase, salt, 600_000, 256 bit). Remote name =
+`<name>.enc`. Legacy **WDS2** (120,000 iterations, 28-byte header,
+baseNonce-derived per-chunk nonce) is still decrypted; new files are always
+WDS3. `FileCrypto.encryptedSizes(n)` returns both expected on-wire sizes so
+existing WDS2 remote files are not flagged as conflicts.
+
+The exact byte layout precedes each chunk; see `FileCrypto.kt` constants and
+`FileCryptoTest` for the authoritative format.
 
 ## Testing
 
-See `TESTING.md` for the matrix. 95 tests: pure-JVM logic suites,
-MockWebServer `WebDavClientTest` (17), and opt-in `LiveWebDavTest` (4)
-against a real rclone WebDAV server. Gates: `:app:testDebugUnitTest
-:app:lintDebug :app:assembleDebug` locally and in CI. On-device smoke
-tests (SAF grant across reboot, WorkManager constraints, Keystore) remain
-a documented follow-up — no emulator/KVM on this host.
+See `TESTING.md` for the matrix. 191 tests in the suite: pure-JVM logic
+suites, 37 MockWebServer `WebDavClientTest` tests, 38 end-to-end
+`SyncEngineTest` tests, and 5 opt-in `LiveWebDavTest` tests against a real
+rclone WebDAV server (run in CI). Gates: `:app:testDebugUnitTest
+:app:lintDebug :app:assembleDebug` plus an unsigned `:app:assembleRelease`
+R8 smoke build locally and in CI. On-device smoke tests (SAF grant across
+reboot, WorkManager constraints, Keystore, UI layouts) remain a documented
+follow-up — no emulator/KVM on this host.
 
 ## Build / release
 
 - Local: `. apk-build/env.sh && ./gradlew :app:testDebugUnitTest
   :app:lintDebug :app:assembleDebug $WEBDAV_AAPT2_OVERRIDE --no-daemon`
-- CI (`.github/workflows/build-apk.yml`, x86-64): test + lint + assemble
-  debug, uploads `app-debug` artifact.
+- CI (`.github/workflows/build-apk.yml`, x86-64, pinned actions + Gradle
+  wrapper validation/cache): test + lint + assemble debug + unsigned R8
+  release smoke build, uploads debug APK + `SHA256SUMS` + reports; second
+  job runs `LiveWebDavTest` against a throwaway rclone WebDAV server.
+- Release (`.github/workflows/release.yml`): tag-driven (`vX.Y.Z` must
+  match `versionName`), signs with a private keystore from GitHub secrets,
+  verifies the certificate is not the debug key, publishes the signed APK
+  and `SHA256SUMS` to a GitHub release.
 - Fixed debug keystore committed (public `android` credentials), so local
-  and CI debug APKs share one signer. Not for store distribution.
+  and CI debug APKs share one signer. Never used for release builds.
 
 ## Milestones
 
@@ -210,6 +240,65 @@ a documented follow-up — no emulator/KVM on this host.
 5. ✅ WebDavClient + SyncEngine (hardened after review).
 6. ✅ Worker + scheduler.
 7. ✅ Modern Compose UI (adaptive sidebar shell, teal light/dark).
-8. ✅ Exhaustive tests (95, incl. live rclone server) + lint + APK.
-9. ⏳ Git repo on GitHub `npnpatidar/webdav-sync`, push, CI run, APK.
-10. ⏳ Notification + summary with APK path and SHA-256.
+8. ✅ Exhaustive tests (191 in the v0.2.0 suite, incl. live rclone server) + lint + APK.
+9. ✅ Git repo on GitHub `npnpatidar/webdav-sync`, push, CI run, APK.
+10. ✅ Notification + summary with APK path and SHA-256.
+11. ✅ v0.1.0/v0.1.1 releases; consolidated 7-agent review (`REVIEW.md`).
+12. ✅ v0.2.0 review fixes (all P0/P1 findings), Obiente-inspired UI
+    adaptations (health badges, inspector sheet, dashboard, Logs search +
+    outcome filters, SyncViewModel/WorkManager manual sync, animations),
+    signed release workflow, 180 tests.
+13. ⏳ Second-round independent reviewers on v0.2.0; fix findings; release
+    v0.2.0; on-device smoke tests.
+
+
+## v0.2.0 architecture and review resolution (2026-12-26)
+
+The v0.2.0 tree rewrites several layers flagged in `REVIEW.md`:
+
+- **WebDAV layer**: `WebDavUrl` validates/normalises base URLs;
+  `WebDavClient` implements `RemoteApi`, uses UTF-8 Basic auth, reads
+  bodies with an 8 MiB cap, maps HTTP errors (401/403/404/405/409/413/423/
+  429+Retry-After/503/507) with actionable messages, never follows
+  redirects, requires the self entry on PROPFIND listings, probes before
+  accepting MKCOL 405/403 and retries without slash, and returns explicit
+  `HeadResult` outcomes. `PropfindParser` is a linear tokenizer tree
+  parser (depth/node caps, no entity expansion, propstat-status aware).
+- **Crypto**: `FileCrypto` WDS3 (PBKDF2 600k, random base nonce,
+  authenticated header, chunked AES-256-GCM) with legacy WDS2 decrypt and
+  `PassphrasePolicy`. `KeystoreCrypto` uses versioned blobs
+  (`0x01||iv||ct`) with AAD context per secret (`profile:<id>:password`,
+  `rule:<id>:passphrase`), legacy fallback and `tryDecrypt`.
+- **Data**: `data/StateCodec.kt` pure JSON codec; `Store` exposes
+  `stateFlow` and atomic `edit` operations (`updateSynced`,
+  `updateRulesAndSynced`, `updateProfiles`, log ops, corrupt backups);
+  `AppState` tracks `corruptKeys`, `storeReset`, `lastSeenLogId`;
+  `SyncLogEntry` has structured `outcome` and optional `ruleId`.
+- **Engine**: `EngineDeps(store: SyncStore, fs: LocalFs, remotes:
+  RemoteFactory, secrets: SecretCrypto, clock: EngineClock)` with
+  production `SafLocalFs`/`WebDavClient` wiring and in-memory test fakes.
+  `runAll()` reloads fresh state per rule, merges records atomically,
+  guards against mid-run rule edits/deletes/disable, validates expiry
+  preconditions against fresh state right before each delete, uses unique
+  temp files, verifies sizes/HEAD, and logs `ruleId` + outcome. Legacy
+  WDS2 files remain supported on download/decrypt/planner expected sizes.
+- **Worker**: `SyncWorker` declares `dataSync` FGS type guarded by API
+  level, checks battery before `setForeground`, catches FGS restriction
+  errors, logs cancellation, uses testable `WorkerDecision`, and supports
+  `KEY_MANUAL` runs started by `SyncViewModel` via unique one-time work.
+- **UI**: `SyncViewModel`; `SyncPresentation` pure health/log helpers;
+  folder inspector bottom sheet (Overview/Activity/Rules); Logs search,
+  counted outcome chips and expandable cards; Home dashboard headline +
+  "Needs attention" card; adaptive launcher icon/themes; `FLAG_SECURE`;
+  accessibility semantics fixes; animations (keyed list items, log
+  expand).
+- **Obiente/native inspiration**: AGPL-3.0 reference used only for
+  patterns/pure-model ideas (no code copied): health badge, read-only
+  inspector, dashboard summary, Logs activity upgrades, state/motion
+  touches. Heavier ideas (guided wizard, conflict resolution UI, token
+  extraction, reduced-motion provider) are deferred; destructive and
+  swipe-to-delete patterns were rejected. Details in the task handoff.
+
+Second-round reviewers (security/crypto, engine/data, UI/accessibility,
+build/CI/tests/docs) are re-run on this tree; findings are logged in
+`REVIEW.md` §7 with resolution status.
