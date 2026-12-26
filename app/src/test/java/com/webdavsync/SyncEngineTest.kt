@@ -1047,6 +1047,8 @@ class SyncEngineTest {
         // Keep local: remote copy deleted, next sync uploads the local copy.
         assertTrue(runBlocking { f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL) }.isSuccess)
         assertNull(f.remote.files["sync/c.txt"])
+        val trashed = f.remote.files.keys.single { it.startsWith("sync/.wds-trash/") }
+        assertArrayEquals("0123456789".toByteArray(), f.remote.files[trashed])
         assertTrue(localNode.exists())
         runBlocking { f.engine.runAll() }
         assertArrayEquals("abc".toByteArray(), f.remote.files["sync/c.txt"])
@@ -1063,7 +1065,12 @@ class SyncEngineTest {
         val rec = f.record(rule, localNode, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.store.setSynced(listOf(rec))
         assertTrue(runBlocking { f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE) }.isSuccess)
-        assertFalse(localNode.exists())
+        assertTrue(
+            "local copy must be moved to trash rather than left under its original name",
+            f.fs.children(root).none { it.name == "c.txt" },
+        )
+        assertTrue(localNode.exists())
+        assertTrue((localNode.name ?: "").startsWith(".wds-trash-"))
         assertNotNull(f.remote.files["sync/c.txt"])
         runBlocking { f.engine.runAll() }
         assertArrayEquals("0123456789".toByteArray(), f.fs.allNodes.first { it.name == "c.txt" && it.exists() && !it.isDirectory }.content)
@@ -1117,14 +1124,19 @@ class SyncEngineTest {
         val rec1 = f.record(rule, node, relativePath = "gone-local.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         val rec2 = f.record(rule, localNode2, relativePath = "gone-remote.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec1, rec2))
-        // Local copy of gone-local deleted -> remote copy deleted.
+        // Local copy of gone-local deleted -> remote copy moved to remote trash.
         f.fs.delete(node)
-        // Remote copy of gone-remote deleted -> local unchanged copy deleted.
+        // Remote copy of gone-remote deleted -> local unchanged copy moved to local trash.
         f.remote.files.remove("sync/gone-remote.txt")
         val s = sync(f.engine)
         assertEquals(0, s.errors)
         assertNull(f.remote.files["sync/gone-local.txt"])
-        assertFalse(localNode2.exists())
+        val trashedRemote = f.remote.files.keys.single { it.startsWith("sync/.wds-trash/") && it.endsWith("-gone-local.txt") }
+        assertArrayEquals("old".toByteArray(), f.remote.files[trashedRemote])
+        assertTrue("local copy must be moved to trash, not left under its old name", f.fs.children(root).none { it.name == "gone-remote.txt" })
+        val trashedLocal = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashedLocal as FakeLocalFs.Node).content)
+        assertTrue(localNode2.exists())
         assertTrue(f.store.state.syncedFiles.isEmpty())
     }
 
@@ -1163,7 +1175,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun deletionPropagationUsesConditionalDelete() {
+    fun deletionPropagationMovesRemoteToTrashConditionally() {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
@@ -1174,7 +1186,14 @@ class SyncEngineTest {
         f.setState(listOf(rule), listOf(rec))
         f.fs.delete(node)
         assertEquals(0, sync(f.engine).errors)
-        assertEquals("sync/gone.txt" to "\"etag-del\"", f.remote.deleteConditionalCalls.single())
+        val call = f.remote.moveCalls.single()
+        assertEquals("sync/gone.txt", call.from)
+        assertTrue("destination must be in remote trash: ${call.to}", call.to.startsWith("sync/.wds-trash/"))
+        assertEquals("\"etag-del\"", call.ifMatchEtag)
+        assertTrue(f.remote.deleteConditionalCalls.isEmpty())
+        assertNull(f.remote.files["sync/gone.txt"])
+        assertArrayEquals("old".toByteArray(), f.remote.files.getValue(call.to))
+        assertTrue("trash collection must be created before MOVE", "sync/.wds-trash" in f.remote.ensuredCalls)
     }
 
     @Test

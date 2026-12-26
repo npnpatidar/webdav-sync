@@ -42,7 +42,12 @@ class RulesAndWorkerTest {
     @Test
     fun ruleIdentityIgnoresNameEnabledAndExpiryButNotBehaviour() {
         val base = rule()
-        assertTrue(RuleIdentity.sameIdentity(base, base.copy(name = "Renamed", enabled = false, deleteAfterDays = 30)))
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base,
+                base.copy(name = "Renamed", enabled = false, deleteAfterDays = 30, trashRetentionDays = 0),
+            ),
+        )
         // Include lists compare as case-insensitive normalised sets.
         assertTrue(
             RuleIdentity.sameIdentity(

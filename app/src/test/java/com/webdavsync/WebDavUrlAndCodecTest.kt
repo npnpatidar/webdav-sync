@@ -156,11 +156,22 @@ class WebDavUrlAndCodecTest {
                 perFolderConditions = true, scheduleHours = 6, networkMode = NetworkMode.ANY_NETWORK,
                 allowedWifiNames = listOf("HomeNet"), syncOnRoaming = true, chargingOnly = true,
                 minBatteryPercent = 30, notifySuccess = false, notifyChanges = true, notifyErrors = false,
+                trashRetentionDays = 7,
             ),
         )
         val decodedRules = StateCodec.decodeRules(StateCodec.encodeRules(rules))
         assertTrue(decodedRules.ok)
         assertEquals(rules, decodedRules.value)
+        assertEquals(7, decodedRules.value.single().trashRetentionDays)
+        // Old rule JSON without trashRetentionDays keeps the safe default of 30.
+        val legacyRules = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacyRules.ok)
+        assertEquals(30, legacyRules.value.single().trashRetentionDays)
+        // 0 (keep trash forever) round-trips explicitly.
+        val forever = rules.single().copy(trashRetentionDays = 0)
+        assertEquals(forever, StateCodec.decodeRules(StateCodec.encodeRules(listOf(forever))).value.single())
 
         val settings = AppSettings(themeMode = ThemeMode.DARK)
         assertEquals(settings, StateCodec.decodeSettings(StateCodec.encodeSettings(settings)).value)

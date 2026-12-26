@@ -25,9 +25,13 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import javax.crypto.SecretKey
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
+import javax.crypto.SecretKey
 
 data class RunSummary(
     val uploaded: Int = 0,
@@ -67,8 +71,12 @@ data class EngineDeps(
  * in memory); encrypted and unknown-length uploads spool to a cache temp
  * file. Downloads land in a unique hidden temp SAF file, are size/tag-
  * verified, then moved into place (provider auto-renames and races abort
- * safely). Records are written only after a verified transfer. No remote
- * file is ever deleted by the engine.
+ * safely). Records are written only after a verified transfer. Destructive
+ * operations (conflict resolution, deletion propagation, no-ETag replace,
+ * replacing an existing download) move the old file into a hidden trash
+ * first (remote `<ruleRoot>/.wds-trash/`, local `.wds-trash-<UTC>-<name>`
+ * sibling) and fail safely if the move fails; only opt-in retention cleanup
+ * deletes trash entries older than the rule's `trashRetentionDays`.
  *
  * Concurrency: one run at a time (process-wide [runMutex]). Rule definitions
  * are re-loaded fresh before each rule; synced-file records are merged
@@ -171,15 +179,17 @@ class SyncEngine(private val deps: EngineDeps) {
         val node: FsNode,
         val size: Long,
         val lastModified: Long,
+        val parent: FsNode? = null,
     )
 
     enum class ConflictChoice { KEEP_LOCAL, KEEP_REMOTE }
 
     /**
-     * Explicit user conflict resolution: KEEP_REMOTE deletes the local copies
-     * (next sync downloads the remote ones); KEEP_LOCAL deletes the remote
-     * copies (next sync uploads the local ones). Only the listed paths are
-     * touched; the caller asks for confirmation first.
+     * Explicit user conflict resolution: KEEP_REMOTE moves the local copies
+     * to local trash (next sync downloads the remote ones); KEEP_LOCAL moves
+     * the remote copies to remote trash (next sync uploads the local ones).
+     * Only the listed paths are touched; the caller asks for confirmation
+     * first. Records are removed only for paths whose trash move succeeded.
      */
     suspend fun resolveConflicts(
         ruleId: String,
@@ -195,15 +205,35 @@ class SyncEngine(private val deps: EngineDeps) {
                 ?: return@withContext Result.failure(IOException("Server profile is missing"))
             val password = deps.secrets.decrypt(profile.encryptedPassword, "profile:${profile.id}:password")
             val client = deps.remotes.create(profile, password)
+            val now = deps.clock.now()
             var count = 0
+            val resolvedPaths = mutableSetOf<String>()
+            val failures = mutableListOf<String>()
             if (choice == ConflictChoice.KEEP_REMOTE) {
                 val root = deps.fs.tree(rule.localTreeUri)
                     ?: return@withContext Result.failure(IOException("Local folder is unavailable"))
                 val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, mutableListOf())
                 val byPath = locals.associateBy { it.relativePath }
                 for (path in relativePaths) {
-                    val node = byPath[path] ?: continue
-                    if (deps.fs.delete(node.node)) count++
+                    val local = byPath[path]
+                    if (local == null) {
+                        // Already gone: no file to move, drop the stale record.
+                        resolvedPaths += path
+                        continue
+                    }
+                    try {
+                        val parent = local.parent ?: findLocalParent(root, path)
+                            ?: throw IOException("local folder is missing")
+                        moveLocalToTrash(
+                            parent, local.node, path.substringAfterLast('/'), now,
+                        )
+                        resolvedPaths += path
+                        count++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failures += "$path: ${e.message ?: "could not move to trash"}"
+                    }
                 }
             } else {
                 val passphrase = if (rule.encryptionEnabled) {
@@ -213,20 +243,51 @@ class SyncEngine(private val deps: EngineDeps) {
                     EncryptedNames.deriveKey(passphrase)
                 } else null
                 val listing = listRemoteFiles(client, rule, key)
+                val recordEtags = state.syncedFiles
+                    .filter { it.ruleId == rule.id && !it.tombstone }
+                    .associate { it.relativePath to it.remoteEtag }
+                val etags = listing.files.associate { it.relativePath to it.etag }
+                val ensuredDirs = mutableSetOf<String>()
+                val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
                 for (path in relativePaths) {
-                    val rel = listing.remotePaths[path] ?: continue
-                    val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                    if (client.deleteRemote(full)) count++
+                    val rel = listing.remotePaths[path]
+                    if (rel == null) {
+                        // Already gone on the server: drop the stale record.
+                        resolvedPaths += path
+                        continue
+                    }
+                    val full = WebDavPaths.joinRelativePath(rootRemote, rel)
+                    try {
+                        moveRemoteToTrash(
+                            client, rule, full, path.substringAfterLast('/'), key,
+                            etags[path] ?: recordEtags[path], ensuredDirs, now,
+                        )
+                        resolvedPaths += path
+                        count++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failures += "$path: ${e.message ?: "could not move to trash"}"
+                    }
                 }
             }
-            deps.store.updateSyncedIfRule(
-                ruleId = rule.id,
-                ruleMatches = { fresh, profiles ->
-                    fresh != null && fresh.id == rule.id &&
-                        profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
-                },
-            ) { current ->
-                current.filterNot { it.ruleId == rule.id && it.relativePath in relativePaths }
+            if (resolvedPaths.isNotEmpty()) {
+                deps.store.updateSyncedIfRule(
+                    ruleId = rule.id,
+                    ruleMatches = { fresh, profiles ->
+                        fresh != null && fresh.id == rule.id &&
+                            profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+                    },
+                ) { current ->
+                    current.filterNot { it.ruleId == rule.id && it.relativePath in resolvedPaths }
+                }
+            }
+            if (failures.isNotEmpty()) {
+                val detail = failures.joinToString("; ")
+                logError("Conflict resolution failed: ${rule.name}", "Could not move to trash — $detail", rule.id)
+                return@withContext Result.failure(
+                    IOException("Could not move to trash — $detail"),
+                )
             }
             Result.success(count)
         } catch (e: CancellationException) {
@@ -328,6 +389,9 @@ class SyncEngine(private val deps: EngineDeps) {
         val remoteByPath = remotes.associate { it.relativePath to it.size }
 
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
+        val recordEtagByPath = recordSynced
+            .filter { !it.tombstone }
+            .associate { it.relativePath to it.remoteEtag }
         val tombstones = recordSynced.filter { it.tombstone }.associate { it.relativePath to it.remoteSize }
         val remoteModifiedByPath = remotes.associate { it.relativePath to it.lastModifiedMs }
         val remoteEtagByPath = remotes.associate { it.relativePath to it.etag }
@@ -429,12 +493,16 @@ class SyncEngine(private val deps: EngineDeps) {
         for (relativePath in plan.replaceUploads) {
             try {
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
-                val etag = remoteEtagByPath[relativePath]
+                val etag = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
                 if (etag == null) {
-                    // Server did not provide an ETag: fall back to delete-then-create.
+                    // Server did not provide an ETag: safe fallback is to move
+                    // the old remote copy into trash, then create-only PUT.
                     val rel = listing.remotePaths[relativePath] ?: relativePath
                     val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                    if (!client.deleteRemote(full)) throw IOException("could not replace remote copy")
+                    moveRemoteToTrash(
+                        client, rule, full, relativePath.substringAfterLast('/'),
+                        fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
+                    )
                 }
                 val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, ensuredDirs,
@@ -483,9 +551,12 @@ class SyncEngine(private val deps: EngineDeps) {
             try {
                 val rel = listing.remotePaths[relativePath] ?: relativePath
                 val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                if (!client.deleteRemoteConditional(full, remoteEtagByPath[relativePath])) {
-                    throw IOException("remote file changed since listing (412) — deletion not propagated")
-                }
+                moveRemoteToTrash(
+                    client, rule, full, relativePath.substringAfterLast('/'),
+                    fileNameKey,
+                    remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath],
+                    ensuredDirs, now,
+                )
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -495,7 +566,9 @@ class SyncEngine(private val deps: EngineDeps) {
         for (relativePath in plan.deleteLocals) {
             try {
                 val local = localByPath[relativePath] ?: continue
-                if (!deps.fs.delete(local.node)) throw IOException("delete failed")
+                val parent = local.parent ?: findLocalParent(root, relativePath)
+                    ?: throw IOException("local folder is missing")
+                moveLocalToTrash(parent, local.node, relativePath.substringAfterLast('/'), now)
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: remote deletion propagated to phone $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -528,7 +601,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 val input = deps.fs.openInput(local.node) ?: throw IOException("Cannot read $relativePath")
                 val output = deps.fs.openOutput(copyNode, "wt") ?: throw IOException("Cannot write $copyRel")
                 input.use { inp -> output.use { out -> inp.copyTo(out) } }
-                val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified)
+                val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified, parent)
                 val outcome = uploadFile(client, rule, copyLocal, passphrase, fileNameKey, ensuredDirs)
                 newRecords += SyncedFileRecord(
                     localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
@@ -579,6 +652,15 @@ class SyncEngine(private val deps: EngineDeps) {
             .toSet()
 
         val expiry = applyExpiry(rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys)
+
+        // Opt-in trash retention cleanup: never let a sweep failure fail the sync.
+        try {
+            sweepTrash(rule, client, root, now)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Ignore sweep failures.
+        }
 
         // Persist: merge into the freshest list atomically; the store checks
         // rule + account identity inside the same DataStore edit (no zombie
@@ -646,6 +728,11 @@ class SyncEngine(private val deps: EngineDeps) {
         fun walk(dir: FsNode, prefix: String) {
             for (child in deps.fs.children(dir)) {
                 val name = child.name ?: continue
+                if (name.startsWith(LOCAL_TRASH_PREFIX) || name.startsWith(".wds-old-")) {
+                    // Our own trash/backup entries are never synced, even when
+                    // hidden files are included.
+                    continue
+                }
                 if (name.startsWith(".wds-part-")) {
                     // Our own temp download file: never sync it. Sweep residue
                     // left by a crashed run once it is older than an hour.
@@ -658,7 +745,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 val relative = prefix + name
                 when {
                     child.isDirectory -> if (recursive) walk(child, "$relative/")
-                    child.isFile -> out += LocalFile(relative, child, child.size, child.lastModified)
+                    child.isFile -> out += LocalFile(relative, child, child.size, child.lastModified, dir)
                 }
             }
         }
@@ -736,6 +823,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 if (entryPath == selfPath) continue
                 val rawName = entry.fileName
                 if (rawName.isEmpty()) continue
+                if (rawName == REMOTE_TRASH_DIR) continue
                 if (rawName.startsWith(".") && !rule.includeHidden) continue
                 if (entry.isCollection) {
                     // Directories are never encrypted: keep their real name.
@@ -1029,18 +1117,26 @@ class SyncEngine(private val deps: EngineDeps) {
                 if (!replaceExisting) {
                     throw IOException("target appeared during download, kept existing: $baseName")
                 }
-                val backupName = ".wds-old-" + randomHex(8)
-                if (!deps.fs.rename(existing, backupName)) {
-                    throw IOException("could not back up existing $baseName before replacing; kept previous file")
+                // Move the old file straight into local trash naming; restore
+                // it if promoting the verified temp file fails, and otherwise
+                // keep it there instead of deleting outright.
+                val backup = try {
+                    moveLocalToTrash(
+                        parent, existing, baseName, deps.clock.now(),
+                        allowCopyFallback = false,
+                    )
+                } catch (e: Exception) {
+                    throw IOException(
+                        "could not back up existing $baseName before replacing; kept previous file: ${e.message}",
+                        e,
+                    )
                 }
-                val backup = deps.fs.children(parent).firstOrNull { it.name == backupName }
                 val promoted = deps.fs.rename(temp, baseName) &&
                     deps.fs.children(parent).any { it.isFile && it.name == baseName }
                 if (!promoted) {
-                    backup?.let { deps.fs.rename(it, baseName) }
+                    runCatching { deps.fs.rename(backup, baseName) }
                     throw IOException("could not replace existing $baseName; previous file restored")
                 }
-                backup?.let { runCatching { deps.fs.delete(it) } }
                 val replaced = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
                     ?: throw IOException("download of $baseName could not be verified after replace")
                 return DownloadedFile(
@@ -1119,6 +1215,257 @@ class SyncEngine(private val deps: EngineDeps) {
     private fun randomHex(bytes: Int): String {
         val b = ByteArray(bytes).also { random.nextBytes(it) }
         return b.joinToString("") { "%02x".format(it) }
+    }
+
+    // -- trash ---------------------------------------------------------------
+
+    private fun findLocalParent(root: FsNode, relativePath: String): FsNode? {
+        val dirPart = relativePath.substringBeforeLast('/', "")
+        if (dirPart.isEmpty()) return root
+        var current = root
+        for (segment in dirPart.split('/')) {
+            current = deps.fs.children(current)
+                .firstOrNull { it.isDirectory && it.name == segment }
+                ?: return null
+        }
+        return current
+    }
+
+    /** Unique hidden sibling name: `.wds-trash-<UTC timestamp>-<originalName>`. */
+    private fun uniqueLocalTrashName(parent: FsNode, baseName: String, nowMs: Long): String {
+        val stamp = formatTrashStamp(nowMs)
+        val existing = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
+            .getOrDefault(emptySet())
+        val first = "$LOCAL_TRASH_PREFIX$stamp-$baseName"
+        if (first !in existing) return first
+        var candidate = "$first-${randomHex(3)}"
+        var guard = 0
+        while (candidate in existing && guard++ < 4) {
+            candidate = "$first-${randomHex(3)}"
+        }
+        return candidate
+    }
+
+    /**
+     * Moves [node] into a hidden trash sibling in [parent]. Tries the
+     * provider's rename first and falls back to copy-then-delete only when
+     * rename is unsupported AND the complete copy was verified; the original
+     * is never deleted without a confirmed trash copy. Returns the moved
+     * trash node. Failure leaves the original untouched (throws IOException).
+     */
+    private fun moveLocalToTrash(
+        parent: FsNode,
+        node: FsNode,
+        baseName: String,
+        nowMs: Long,
+        allowCopyFallback: Boolean = true,
+    ): FsNode {
+        val targetName = uniqueLocalTrashName(parent, baseName, nowMs)
+        val before = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
+            .getOrDefault(emptySet())
+        val renamed = runCatching { deps.fs.rename(node, targetName) }.getOrDefault(false)
+        if (renamed) {
+            val after = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+                .filter { it.isFile && it.exists() }
+            after.firstOrNull { it.name == targetName }?.let { return it }
+            after.firstOrNull { child ->
+                val n = child.name ?: return@firstOrNull false
+                n !in before && n.startsWith(targetName)
+            }?.let { return it }
+        }
+        val sourceStillNamed = runCatching {
+            deps.fs.children(parent).any { it.isFile && it.name == baseName && it.exists() }
+        }.getOrDefault(false)
+        if (!allowCopyFallback) {
+            throw IOException("could not move $baseName to trash (provider cannot rename)")
+        }
+        if (!sourceStillNamed) {
+            throw IOException("could not move $baseName to trash (source not found after rename)")
+        }
+        val copy = deps.fs.createFile(parent, MimeTypes.of(baseName), targetName)
+            ?: throw IOException("could not move $baseName to trash (rename unsupported and copy failed)")
+        if (copy.name != null && copy.name != targetName) {
+            runCatching { deps.fs.delete(copy) }
+            throw IOException("could not move $baseName to trash (provider renamed the trash copy)")
+        }
+        try {
+            val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
+            val output = deps.fs.openOutput(copy, "wt") ?: throw IOException("Cannot write trash copy of $baseName")
+            val copied: Long = input.use { inp -> output.use { out -> inp.copyTo(out) } }
+            val expected = node.size
+            if (expected >= 0 && copied != expected) {
+                throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
+            }
+            if (!copy.exists() || !copy.isFile) {
+                throw IOException("trash copy of $baseName is missing")
+            }
+            if (expected >= 0 && copy.size >= 0 && copy.size != expected) {
+                throw IOException("trash copy of $baseName has the wrong size")
+            }
+            if (!deps.fs.delete(node)) {
+                throw IOException("could not remove original $baseName after trash copy")
+            }
+            return copy
+        } catch (e: Exception) {
+            runCatching { deps.fs.delete(copy) }
+            throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Moves a remote file into `<ruleRoot>/.wds-trash/` using WebDAV MOVE
+     * (Overwrite: F, optional If-Match from the listing/record ETag). Retries
+     * once with a unique suffix when the server reports a conflict (409 is
+     * indistinguishable from 412 through the boolean API; a changed source
+     * simply fails safely). Throws IOException when the move did not happen.
+     */
+    private fun moveRemoteToTrash(
+        client: RemoteApi,
+        rule: FolderRule,
+        sourceRelative: String,
+        baseName: String,
+        fileNameKey: SecretKey?,
+        ifMatchEtag: String?,
+        ensuredDirs: MutableSet<String>,
+        nowMs: Long,
+    ): String {
+        val trashDir = WebDavPaths.joinRelativePath(
+            WebDavPaths.normalizeRemotePath(rule.remotePath), REMOTE_TRASH_DIR,
+        )
+        ensureRemoteDir(client, trashDir, ensuredDirs)
+        val stamp = formatTrashStamp(nowMs)
+        var attempt = 0
+        while (attempt < 2) {
+            val suffix = if (attempt == 0) "" else "-" + randomHex(3)
+            val entryName = remoteTrashEntryName(baseName, fileNameKey, stamp) + suffix
+            val destination = WebDavPaths.joinRelativePath(trashDir, entryName)
+            val moved = try {
+                client.moveRemote(sourceRelative, destination, ifMatchEtag)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw IOException("could not move $baseName to trash: ${e.message ?: e::class.java.simpleName}", e)
+            }
+            if (moved) return destination
+            attempt++
+        }
+        throw IOException(
+            "could not move $baseName to trash (remote file changed since listing or trash name conflict)",
+        )
+    }
+
+    private fun remoteTrashEntryName(baseName: String, fileNameKey: SecretKey?, stamp: String): String {
+        if (fileNameKey == null) return "$stamp-$baseName"
+        // Encrypted names must not leak the plaintext basename in the trash.
+        val token = runCatching { EncryptedNames.encryptFileName(baseName, fileNameKey) }.getOrNull()
+        return if (token != null && "$stamp-$token".length <= 200) {
+            "$stamp-$token"
+        } else {
+            "$stamp-${randomHex(12)}"
+        }
+    }
+
+    private fun formatTrashStamp(nowMs: Long): String =
+        TRASH_STAMP_FORMAT.format(Instant.ofEpochMilli(nowMs))
+
+    private fun parseLocalTrashStamp(name: String): Long? {
+        val rest = name.removePrefix(LOCAL_TRASH_PREFIX)
+        val stamp = rest.substringBefore('-')
+        if (stamp.length != 16) return null
+        return runCatching { TRASH_STAMP_FORMAT.parse(stamp, Instant::from).toEpochMilli() }.getOrNull()
+    }
+
+    /** Retention sweep for both trashes; only called for enabled rules with days > 0. */
+    private suspend fun sweepTrash(rule: FolderRule, client: RemoteApi, root: FsNode, nowMs: Long) {
+        val fresh = try {
+            deps.store.load().rules.firstOrNull { it.id == rule.id }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        if (fresh == null || !fresh.enabled) return
+        val days = fresh.trashRetentionDays
+        if (days <= 0) return
+        try {
+            sweepLocalTrash(root, days, nowMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Never fail the sync because a trash sweep failed.
+        }
+        try {
+            sweepRemoteTrash(rule, client, days, nowMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Never fail the sync because a trash sweep failed.
+        }
+    }
+
+    private fun sweepLocalTrash(root: FsNode, retentionDays: Int, nowMs: Long) {
+        val queue = ArrayDeque<Pair<FsNode, Int>>()
+        queue.add(root to 0)
+        var examined = 0
+        while (queue.isNotEmpty()) {
+            val (dir, depth) = queue.removeFirst()
+            val children = runCatching { deps.fs.children(dir) }.getOrDefault(emptyList())
+            for (child in children) {
+                if (examined >= MAX_TRASH_SWEEP_LOCAL_ENTRIES) return
+                examined++
+                val name = child.name ?: continue
+                if (name.startsWith(LOCAL_TRASH_PREFIX)) {
+                    if (!child.isFile) continue
+                    val stamp = parseLocalTrashStamp(name)
+                    val createdAt = when {
+                        stamp != null && stamp > 0L -> stamp
+                        child.lastModified > 0L -> child.lastModified
+                        else -> continue
+                    }
+                    if (SyncConstraints.isExpired(createdAt, retentionDays, nowMs)) {
+                        runCatching { deps.fs.delete(child) }
+                    }
+                    continue
+                }
+                if (child.isDirectory && depth < MAX_TRASH_SWEEP_LOCAL_DEPTH) {
+                    queue.add(child to (depth + 1))
+                }
+            }
+        }
+    }
+
+    private fun sweepRemoteTrash(rule: FolderRule, client: RemoteApi, retentionDays: Int, nowMs: Long) {
+        val trashDir = WebDavPaths.joinRelativePath(
+            WebDavPaths.normalizeRemotePath(rule.remotePath), REMOTE_TRASH_DIR,
+        )
+        val entries = try {
+            client.list(trashDir)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return // missing trash folder / listing failure: nothing to sweep
+        }
+        val selfPath = runCatching { client.decodedServerPath(trashDir).trimEnd('/') }.getOrNull()
+        var examined = 0
+        for (entry in entries) {
+            if (entry.isCollection) continue
+            val entryPath = entry.decodedPath.trimEnd('/')
+            if (selfPath != null && entryPath == selfPath) continue
+            val rawName = entry.fileName
+            if (rawName.isEmpty() || rawName == "." || rawName == ".." ||
+                rawName.contains('/') || rawName.contains('\\') || rawName == REMOTE_TRASH_DIR
+            ) {
+                continue
+            }
+            if (examined >= MAX_TRASH_SWEEP_REMOTE) break
+            examined++
+            val lastModified = entry.lastModifiedEpochMs ?: 0L
+            if (lastModified <= 0L) continue
+            if (!SyncConstraints.isExpired(lastModified, retentionDays, nowMs)) continue
+            val target = WebDavPaths.joinRelativePath(trashDir, rawName)
+            if (!target.startsWith("$trashDir/")) continue
+            runCatching { client.deleteRemote(target) }
+        }
     }
 
     // -- expiry ----------------------------------------------------------------
@@ -1312,6 +1659,13 @@ class SyncEngine(private val deps: EngineDeps) {
         private const val LOG_MESSAGE_LIMIT = 8
         private const val MAX_REMOTE_FILES = 100_000
         private const val MAX_REMOTE_DEPTH = 32
+        private const val REMOTE_TRASH_DIR = ".wds-trash"
+        private const val LOCAL_TRASH_PREFIX = ".wds-trash-"
+        private const val MAX_TRASH_SWEEP_REMOTE = 200
+        private const val MAX_TRASH_SWEEP_LOCAL_ENTRIES = 10_000
+        private const val MAX_TRASH_SWEEP_LOCAL_DEPTH = 32
+        private val TRASH_STAMP_FORMAT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US).withZone(ZoneOffset.UTC)
     }
 
     /** Throws as soon as more than [maxBytes] are read from [inner]. */

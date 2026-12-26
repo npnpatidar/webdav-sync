@@ -83,6 +83,9 @@ class FakeLocalFs : LocalFs {
     var renameSupported = true
     var autoRenameOnClash = false
     var deleteFailsForNames = mutableSetOf<String>()
+    var createFileFailsForNames = mutableSetOf<String>()
+    var failOpenInputForNames = mutableSetOf<String>()
+    var renameOverride: ((FsNode, String) -> Boolean?)? = null
     var treeAvailable = true
     var createdDirNames = mutableListOf<String>()
     private val tempDir: File = Files.createTempDirectory("wds-fake-fs").toFile().also { it.deleteOnExit() }
@@ -147,6 +150,7 @@ class FakeLocalFs : LocalFs {
     override fun openInput(node: FsNode): InputStream? {
         val n = node as? Node ?: return null
         if (!n.existsFlag || n.isDirectoryFlag) return null
+        if (n.name in failOpenInputForNames) return null
         return ByteArrayInputStream(n.content)
     }
 
@@ -163,6 +167,7 @@ class FakeLocalFs : LocalFs {
 
     override fun createFile(parent: FsNode, mime: String, name: String): FsNode? {
         val p = parent as? Node ?: return null
+        if (name in createFileFailsForNames) return null
         val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
         if (clash && !autoRenameOnClash) return null
         val actual = if (clash) uniqueName(p, name) else name
@@ -189,6 +194,7 @@ class FakeLocalFs : LocalFs {
 
     override fun rename(node: FsNode, newName: String): Boolean {
         val n = node as? Node ?: return false
+        renameOverride?.invoke(n, newName)?.let { return it }
         if (!renameSupported) return false
         val parent = n.parent ?: return false
         val clash = allNodes.any { it.parent === parent && it.existsFlag && it !== n && it.name == newName }
@@ -211,10 +217,13 @@ class FakeLocalFs : LocalFs {
         File.createTempFile(prefix, suffix, tempDir).also { it.deleteOnExit() }
 }
 
+data class MoveCall(val from: String, val to: String, val ifMatchEtag: String?)
+
 /** In-memory WebDAV server fake implementing the RemoteApi the engine uses. */
 class FakeRemote : RemoteApi {
     val files = LinkedHashMap<String, ByteArray>() // relative to base, e.g. "photos/a.txt"
     val listedSizes = mutableMapOf<String, Long>()
+    val lastModified = mutableMapOf<String, Long>()
     val ensuredCalls = mutableListOf<String>()
     val listErrors = mutableMapOf<String, Exception>()
     val getErrors = mutableMapOf<String, Exception>()
@@ -226,10 +235,17 @@ class FakeRemote : RemoteApi {
     var failList: ((String) -> Exception?)? = null
     var onList: ((String) -> Unit)? = null
     var onEnsure: ((String) -> Unit)? = null
+    var onMove: ((String, String) -> Unit)? = null
+    var failMove: ((String, String) -> Exception?)? = null
+    var moveResultOverride: Boolean? = null
 
-    fun addFile(path: String, content: ByteArray) {
-        files[WebDavPaths.normalizeRelativePath(path)] = content
+    fun addFile(path: String, content: ByteArray, modified: Long? = null, modifiedMs: Long? = null) {
+        val p = WebDavPaths.normalizeRelativePath(path)
+        files[p] = content
+        val stamp = modified ?: modifiedMs
+        if (stamp != null) lastModified[p] = stamp
     }
+    val modifiedTimes: MutableMap<String, Long> get() = lastModified
 
     private fun norm(p: String) = WebDavPaths.normalizeRelativePath(p)
 
@@ -253,6 +269,7 @@ class FakeRemote : RemoteApi {
                 entries += PropfindEntry(
                     "/$path",
                     listedSizes[path] ?: files[path]!!.size.toLong(),
+                    lastModifiedEpochMs = lastModified[path],
                     etag = etags[path],
                 )
             }
@@ -318,6 +335,28 @@ class FakeRemote : RemoteApi {
         val path = norm(remoteRelativePath)
         deleteConditionalCalls += path to ifMatchEtag
         return files.remove(path) != null
+    }
+
+    val moveCalls = mutableListOf<MoveCall>()
+    val moveRemoteCalls: List<MoveCall> get() = moveCalls
+
+    override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
+        val from = norm(fromRelative)
+        val to = norm(toRelative)
+        moveCalls += MoveCall(from, to, ifMatchEtag)
+        onMove?.invoke(from, to)
+        failMove?.invoke(from, to)?.let { throw it }
+        moveResultOverride?.let { if (!it) return false }
+        val content = files[from] ?: throw IOException("MOVE 404 for $from")
+        val knownEtag = etags[from]
+        if (ifMatchEtag != null && knownEtag != null && knownEtag != ifMatchEtag) return false
+        if (files.containsKey(to)) return false
+        files[to] = content
+        etags.remove(from)?.let { etags[to] = it }
+        lastModified.remove(from)?.let { lastModified[to] = it }
+        listedSizes.remove(from)?.let { listedSizes[to] = it }
+        files.remove(from)
+        return true
     }
 }
 
@@ -403,6 +442,7 @@ class EngineFixture(
         exclude: List<String> = emptyList(),
         recursive: Boolean = true,
         deleteAfterDays: Int = 0,
+        trashRetentionDays: Int = 30,
         encryption: Boolean = false,
         encryptFilenames: Boolean = false,
         propagateEdits: Boolean = false,
@@ -418,7 +458,8 @@ class EngineFixture(
         localTreeUri = treeUri ?: fs.treeUriFor(treeId),
         localLabel = "Test", remotePath = remotePath, mode = mode,
         includeExtensions = include, excludeExtensions = exclude, recursive = recursive,
-        deleteAfterDays = deleteAfterDays, encryptionEnabled = encryption,
+        deleteAfterDays = deleteAfterDays, trashRetentionDays = trashRetentionDays,
+        encryptionEnabled = encryption,
         encryptFilenames = encryptFilenames, includeHidden = includeHidden,
         propagateEdits = propagateEdits, propagateDeletions = propagateDeletions,
         keepBothConflictCopies = keepBothConflictCopies,

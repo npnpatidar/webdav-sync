@@ -43,6 +43,8 @@ data class FolderRule(
     val recursive: Boolean = true,
     /** 0 = never delete locally; N = delete local copy N days after a successful sync. */
     val deleteAfterDays: Int = 0,
+    /** Days to keep trashed files before cleanup; 0 = keep trash forever. */
+    val trashRetentionDays: Int = 30,
     val encryptionEnabled: Boolean = false,
     /** Encrypt base file names on the server (content encryption must be on too). */
     val encryptFilenames: Boolean = false,

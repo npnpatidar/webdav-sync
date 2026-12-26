@@ -423,6 +423,28 @@ class WebDavClient(
         }
     }
 
+    /**
+     * WebDAV MOVE with an absolute, URL-encoded Destination and Overwrite: F
+     * (never replace an existing trash entry). Non-idempotent, so deliberately
+     * not retried. 2xx success -> true; 412 (source changed) and 409 (target
+     * exists / parent missing) -> false; other statuses throw mapped errors.
+     */
+    override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
+        val fromUrl = WebDavPaths.joinUrl(normalizedBase, fromRelative)
+        val destination = WebDavPaths.joinUrl(normalizedBase, toRelative)
+        val builder = request(fromUrl, "MOVE", null).newBuilder()
+            .header("Destination", destination)
+            .header("Overwrite", "F")
+        if (!ifMatchEtag.isNullOrBlank()) builder.header("If-Match", ifMatchEtag)
+        client.newCall(builder.build()).execute().use { resp ->
+            return when {
+                resp.isSuccessful -> true
+                resp.code == 412 || resp.code == 409 -> false
+                else -> throw httpFailure("MOVE", fromRelative, resp.code, retryAfter(resp))
+            }
+        }
+    }
+
     override fun decodedServerPath(remoteRelativePath: String): String {
         val basePath = parsedBase?.encodedPath?.let { PropfindParser.percentDecode(it) }?.trimEnd('/')
             ?: runCatching { java.net.URI(normalizedBase).path }.getOrNull()?.trimEnd('/')
@@ -629,4 +651,10 @@ interface RemoteApi {
     /** Conditional DELETE; returns false on 412 precondition failure. */
     fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean =
         deleteRemote(remoteRelativePath)
+    /**
+     * WebDAV MOVE of a remote file (used to move deletions into the hidden
+     * trash collection). Returns false when the server refused the move (412
+     * source changed, 409 target exists); throws mapped errors otherwise.
+     */
+    fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String? = null): Boolean = false
 }

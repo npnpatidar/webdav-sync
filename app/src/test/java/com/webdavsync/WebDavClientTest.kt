@@ -660,4 +660,71 @@ class WebDavClientTest {
         assertTrue(e.message!!.contains("412"))
         assertEquals("\"old\"", server.takeRequest().getHeader("If-Match"))
     }
+
+    @Test
+    fun moveRemoteSendsDestinationOverwriteFAndOptionalIfMatch() {
+        expectRequests(2)
+        val base = server.url("/dav/").toString().trimEnd('/')
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(
+            client.moveRemote(
+                "sync/a b.txt",
+                "sync/.wds-trash/20260101T000000Z-a b.txt",
+                "\"e1\"",
+            ),
+        )
+        val first = server.takeRequest()
+        assertEquals("MOVE", first.method)
+        assertEquals("/dav/sync/a%20b.txt", first.path)
+        assertEquals("$base/sync/.wds-trash/20260101T000000Z-a%20b.txt", first.getHeader("Destination"))
+        assertEquals("F", first.getHeader("Overwrite"))
+        assertEquals("\"e1\"", first.getHeader("If-Match"))
+        assertEquals("identity", first.getHeader("Accept-Encoding"))
+        assertTrue(first.getHeader("Authorization")!!.startsWith("Basic "))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(client.moveRemote("sync/b.txt", "sync/.wds-trash/20260101T000001Z-b.txt"))
+        val second = server.takeRequest()
+        assertEquals("MOVE", second.method)
+        assertEquals("/dav/sync/b.txt", second.path)
+        assertEquals("$base/sync/.wds-trash/20260101T000001Z-b.txt", second.getHeader("Destination"))
+        assertEquals("F", second.getHeader("Overwrite"))
+        assertNull(second.getHeader("If-Match"))
+    }
+
+    @Test
+    fun moveRemoteReturnsFalseOn412And409AndThrowsMappedErrors() {
+        expectRequests(6)
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertFalse(client.moveRemote("sync/a.txt", "sync/.wds-trash/x-a.txt", "\"old\""))
+        assertEquals("\"old\"", server.takeRequest().getHeader("If-Match"))
+        server.enqueue(MockResponse().setResponseCode(409))
+        assertFalse(client.moveRemote("sync/a.txt", "sync/.wds-trash/x-a.txt"))
+        server.enqueue(MockResponse().setResponseCode(404))
+        val notFound = assertThrowsIo { client.moveRemote("sync/missing.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(notFound.message!!.contains("MOVE"))
+        assertTrue(notFound.message!!.contains("not found (404)"))
+        server.enqueue(MockResponse().setResponseCode(500))
+        val serverError = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(serverError.message!!.contains("MOVE"))
+        assertTrue(serverError.message!!.contains("HTTP 500"))
+        server.enqueue(MockResponse().setResponseCode(301).setHeader("Location", "/other"))
+        val redirect = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(redirect.message!!.contains("301"))
+        server.enqueue(MockResponse().setResponseCode(403))
+        val forbidden = assertThrowsIo { client.moveRemote("sync/a.txt", "sync/.wds-trash/x.txt") }
+        assertTrue(forbidden.message!!.contains("forbidden (403)"))
+        repeat(5) { assertEquals("MOVE", server.takeRequest().method) }
+    }
+
+    @Test
+    fun moveRemoteIsNotRetriedEvenWhenRetriesConfigured() {
+        expectRequests(1)
+        val retryClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret", retries = 2,
+        )
+        server.enqueue(MockResponse().setResponseCode(503))
+        val e = assertThrowsIo { retryClient.moveRemote("sync/a.txt", "sync/.wds-trash/x-a.txt") }
+        assertTrue(e.message!!.contains("503"))
+    }
 }

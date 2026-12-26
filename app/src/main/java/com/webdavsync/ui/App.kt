@@ -1434,6 +1434,11 @@ private fun FolderCard(
                     containerColor = colors.surfaceContainerHighest,
                     contentColor = colors.onSurfaceVariant,
                 )
+                StatusChip(
+                    text = if (rule.trashRetentionDays > 0) "Trash kept ${rule.trashRetentionDays}d" else "Trash kept forever",
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurfaceVariant,
+                )
                 if (rule.encryptionEnabled) {
                     StatusChip(
                         text = if (rule.encryptFilenames) "Encrypted names" else "Encrypted",
@@ -2661,6 +2666,7 @@ private fun InspectorRules(rule: FolderRule, profileName: String) {
         "File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions),
         "Subfolders" to if (rule.recursive) "Included" else "Not included",
         "Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never",
+        "Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever",
         "Encryption" to if (rule.encryptionEnabled) "On (.enc files, AES-256-GCM)" else "Off",
         "Rule state" to if (rule.enabled) "Enabled" else "Disabled",
     )
@@ -2727,6 +2733,7 @@ private fun FolderForm(
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
     var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
+    var trashDaysText by rememberSaveable { mutableStateOf((existing?.trashRetentionDays ?: 30).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
     var encryptFilenames by rememberSaveable { mutableStateOf(existing?.encryptFilenames ?: false) }
     var perFolderConditions by rememberSaveable { mutableStateOf(existing?.perFolderConditions ?: false) }
@@ -2856,6 +2863,7 @@ private fun FolderForm(
     val parsedInclude = ExtensionFilter.parseExtensionList(includeText)
     val parsedExclude = ExtensionFilter.parseExtensionList(excludeText)
     val deleteDays = deleteDaysText.trim().toIntOrNull()
+    val trashDays = trashDaysText.trim().toIntOrNull()
     val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
     val ruleAllowedWifi = allowedWifiText.split(',').map { it.trim() }.filter { it.isNotEmpty() }
     val newPassphraseRequired = encryption && !hasStoredPassphrase
@@ -2880,6 +2888,10 @@ private fun FolderForm(
     fun validateConditionsStep(): Boolean {
         if (deleteDays == null || deleteDays < 0) {
             setStatus("Delete-after days must be a number ≥ 0 (0 = never).")
+            return false
+        }
+        if (trashDays == null || trashDays < 0) {
+            setStatus("Trash retention days must be a number ≥ 0 (0 = keep forever).")
             return false
         }
         if (perFolderConditions && (ruleMinBattery == null || ruleMinBattery !in 0..100)) {
@@ -2919,6 +2931,7 @@ private fun FolderForm(
         val propagateDeletionsV = propagateDeletions
         val keepBothV = keepBothConflictCopies
         val daysV = deleteDays
+        val trashDaysV = trashDays
         val encV = encryption
         val encryptNamesV = encryptFilenames && encV
         val perFolderV = perFolderConditions
@@ -2943,6 +2956,10 @@ private fun FolderForm(
         }
         if (daysV == null || daysV < 0) {
             setStatus("Delete-after days must be a number ≥ 0 (0 = never).")
+            return
+        }
+        if (trashDaysV == null || trashDaysV < 0) {
+            setStatus("Trash retention days must be a number ≥ 0 (0 = keep forever).")
             return
         }
         if (perFolderV && minBatteryV !in 0..100) {
@@ -2978,6 +2995,7 @@ private fun FolderForm(
             propagateDeletions = propagateDeletionsV,
             keepBothConflictCopies = keepBothV,
             deleteAfterDays = daysV,
+            trashRetentionDays = trashDaysV,
             encryptionEnabled = encV,
             encryptFilenames = encryptNamesV,
             perFolderConditions = perFolderV,
@@ -3104,6 +3122,10 @@ private fun FolderForm(
         if (keepBothConflictCopies) append(" · conflict copies on")
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
+        append(" · ")
+        append(
+            if (trashDays != null && trashDays > 0) "trash kept ${trashDays}d" else "trash kept forever",
+        )
         if (encryption) {
             append(" · encrypted")
             if (encryptFilenames) append(" with hidden names")
@@ -3461,6 +3483,48 @@ private fun FolderForm(
                     "deleted only while its size and modified time are unchanged since that sync; " +
                     "edited files are kept. Downloaded files deleted this way are not pulled back down " +
                     "unless the server copy changes.",
+                isError = false,
+            )
+
+            Spacer(Modifier.height(12.dp))
+            Text("Trash retention", style = MaterialTheme.typography.labelLarge)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            ) {
+                listOf(0 to "Keep forever", 7 to "7 days", 30 to "30 days", 90 to "90 days").forEach { (days, label) ->
+                    FilterChip(
+                        selected = trashDays == days,
+                        onClick = { trashDaysText = days.toString() },
+                        enabled = !busy && !saving,
+                        label = { Text(label) },
+                        leadingIcon = if (trashDays == days) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+            Field(
+                "Or custom days (0 = keep forever)", trashDaysText,
+                keyboardType = KeyboardType.Number,
+                enabled = !busy && !saving,
+                isError = trashDays == null || trashDays < 0,
+                supportingText = if (trashDays == null || trashDays < 0) {
+                    "Enter a whole number of days, 0 or more"
+                } else {
+                    null
+                },
+            ) { trashDaysText = it }
+            WarningCard(
+                "Files removed by conflict resolution, deletion propagation or replacement are " +
+                    "moved into a hidden trash first (.wds-trash on the server, .wds-trash-* beside " +
+                    "the local file) instead of being deleted outright. Trash entries older than " +
+                    "this are cleaned up during a sync; 0 keeps trashed files forever.",
                 isError = false,
             )
 
@@ -5361,7 +5425,7 @@ private fun ConflictReviewDialog(
                 Text(
                     "These files exist on both the phone and the server with different sizes. " +
                         "Nothing has been overwritten. Choose one side to keep and the other side's copy " +
-                        "will be deleted, then Sync now copies the kept side across.",
+                        "will be moved to trash first where possible, then Sync now copies the kept side across.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -5391,14 +5455,14 @@ private fun ConflictReviewDialog(
                 Column(Modifier.selectableGroup()) {
                     SelectableRow(
                         title = "Keep local copies",
-                        subtitle = "Delete the remote copies of these files; the phone versions are uploaded next",
+                        subtitle = "Move the remote copies of these files to the server trash; the phone versions are uploaded next",
                         selected = choice == SyncEngine.ConflictChoice.KEEP_LOCAL,
                         enabled = !resolving,
                         onClick = { choice = SyncEngine.ConflictChoice.KEEP_LOCAL },
                     )
                     SelectableRow(
                         title = "Keep remote copies",
-                        subtitle = "Delete the local copies of these files; the server versions are downloaded next",
+                        subtitle = "Move the local copies of these files to local trash; the server versions are downloaded next",
                         selected = choice == SyncEngine.ConflictChoice.KEEP_REMOTE,
                         enabled = !resolving,
                         onClick = { choice = SyncEngine.ConflictChoice.KEEP_REMOTE },
@@ -5430,15 +5494,16 @@ private fun ConflictReviewDialog(
         AlertDialog(
             onDismissRequest = { if (!resolving) confirmChoice = null },
             icon = { Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-            title = { Text("Delete conflicting copies?") },
+            title = { Text("Move conflicting copies to trash?") },
             text = {
                 Text(
                     if (pending == SyncEngine.ConflictChoice.KEEP_LOCAL) {
-                        "The remote copies of ${log.conflicts.size} file(s) will be deleted from the server. " +
-                            "The local copies on this phone are kept and uploaded on the next sync. This cannot be undone."
+                        "The remote copies of ${log.conflicts.size} file(s) will be moved to the server's " +
+                            "hidden trash folder first (where supported). The local copies on this phone are " +
+                            "kept and uploaded on the next sync."
                     } else {
-                        "The local copies of ${log.conflicts.size} file(s) will be deleted from this phone. " +
-                            "The copies on the server are kept and downloaded on the next sync. This cannot be undone."
+                        "The local copies of ${log.conflicts.size} file(s) will be moved to a hidden local " +
+                            "trash folder first. The copies on the server are kept and downloaded on the next sync."
                     },
                 )
             },
@@ -5449,7 +5514,7 @@ private fun ConflictReviewDialog(
                         confirmChoice = null
                         onResolve(pending)
                     },
-                ) { Text("Delete and resolve", color = MaterialTheme.colorScheme.error) }
+                ) { Text("Move to trash and resolve", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(enabled = !resolving, onClick = { confirmChoice = null }) { Text("Cancel") }
