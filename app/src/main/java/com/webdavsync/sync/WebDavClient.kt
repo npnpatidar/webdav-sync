@@ -490,12 +490,22 @@ class WebDavClient(
      * GET with optional Range/If-Range/If-Match. Offset 0 is a plain GET (no
      * Range, no If-Range). 412 and 416 are returned as sealed results; other
      * failures throw mapped errors with the HTTP status preserved.
+     *
+     * When [expectedEtag] is non-blank, a 200/206 response must carry an ETag
+     * compatible with the listed version or the body is closed and
+     * [InvalidResponseException] is thrown. A strong expected tag uses strong
+     * comparison; a weak `W/"..."` expected tag uses RFC 9110 §8.8.3.2 weak
+     * comparison (https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3.2):
+     * optional `W/` prefixes are stripped from both tags and the quoted opaque
+     * tags must be equal. Malformed non-blank expected tags are rejected with
+     * "invalid expected ETag".
      */
     override fun openGetRange(
         remoteRelativePath: String,
         offset: Long,
         ifMatchEtag: String?,
         ifRangeEtag: String?,
+        expectedEtag: String?,
     ): RangeGetResult {
         require(offset >= 0L) { "offset must be >= 0" }
         val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "GET $remoteRelativePath")
@@ -546,15 +556,20 @@ class WebDavClient(
             )
         }
         if (code == 200) {
+            val responseEtag = resp.header("ETag")
+            // Listed-version response validation (weak comparison supported).
+            expectedEtagMismatchMessage(remoteRelativePath, 200, expectedEtag, responseEtag)?.let { msg ->
+                resp.close()
+                throw InvalidResponseException(msg)
+            }
             // A conditional GET must prove the server honoured If-Match.
-            if (sentIfMatch != null) {
-                val responseEtag = resp.header("ETag")
-                if (responseEtag == null || !strongEtagEquals(sentIfMatch, responseEtag)) {
-                    resp.close()
-                    throw InvalidResponseException(
-                        "GET $remoteRelativePath: 200 response cannot be verified against the sent If-Match ETag",
-                    )
-                }
+            if (sentIfMatch != null &&
+                (responseEtag == null || !strongEtagEquals(sentIfMatch, responseEtag))
+            ) {
+                resp.close()
+                throw InvalidResponseException(
+                    "GET $remoteRelativePath: 200 response cannot be verified against the sent If-Match ETag",
+                )
             }
             val body = resp.body ?: run {
                 resp.close()
@@ -579,17 +594,21 @@ class WebDavClient(
         }
         // A 206 must carry a response ETag that strongly matches every
         // validator we sent; missing or differing ETag cannot be trusted.
+        val responseEtag = resp.header("ETag")
+        expectedEtagMismatchMessage(remoteRelativePath, 206, expectedEtag, responseEtag)?.let { msg ->
+            resp.close()
+            throw InvalidResponseException(msg)
+        }
         val sentValidators = ArrayList<String>(2)
         if (sentIfRange != null) sentValidators += sentIfRange
         if (sentIfMatch != null) sentValidators += sentIfMatch
-        if (sentValidators.isNotEmpty()) {
-            val responseEtag = resp.header("ETag")
-            if (responseEtag == null || sentValidators.any { !strongEtagEquals(it, responseEtag) }) {
-                resp.close()
-                throw InvalidResponseException(
-                    "GET $remoteRelativePath: 206 response cannot be verified against the sent ETag",
-                )
-            }
+        if (sentValidators.isNotEmpty() &&
+            (responseEtag == null || sentValidators.any { !strongEtagEquals(it, responseEtag) })
+        ) {
+            resp.close()
+            throw InvalidResponseException(
+                "GET $remoteRelativePath: 206 response cannot be verified against the sent ETag",
+            )
         }
         val body = resp.body ?: run {
             resp.close()
@@ -713,6 +732,53 @@ class WebDavClient(
             val a = sent.trim()
             val b = response.trim()
             return isStrongEntityTag(a) && isStrongEntityTag(b) && a == b
+        }
+
+        /** Weak entity-tag: `W/` followed by a non-empty quoted `"..."` tag. */
+        private fun isWeakEntityTag(value: String?): Boolean {
+            val v = value?.trim() ?: return false
+            return v.length >= 4 && v.startsWith("W/") && isStrongEntityTag(v.substring(2))
+        }
+
+        /**
+         * Compares the listed [expected] tag with the response ETag.
+         * Strong expected tags require strong exact comparison (so a weak
+         * response `W/"x"` never matches strong `"x"`). Weak expected tags use
+         * RFC 9110 §8.8.3.2 weak comparison: strip an optional `W/` prefix from
+         * both sides and require the quoted opaque tags to be equal.
+         */
+        private fun etagMatchesExpected(expected: String, responseEtag: String?): Boolean {
+            val exp = expected.trim()
+            if (isStrongEntityTag(exp)) {
+                return responseEtag != null && strongEtagEquals(exp, responseEtag)
+            }
+            if (isWeakEntityTag(exp)) {
+                val resp = responseEtag?.trim() ?: return false
+                val respOpaque = if (resp.startsWith("W/")) resp.substring(2) else resp
+                return isStrongEntityTag(respOpaque) && exp.substring(2) == respOpaque
+            }
+            return false
+        }
+
+        /**
+         * Returns an error message when [expectedEtag] is non-blank and the
+         * response (200/206) carries no compatible ETag; null when validation
+         * passes (or when [expectedEtag] is null/blank).
+         */
+        private fun expectedEtagMismatchMessage(
+            remoteRelativePath: String,
+            code: Int,
+            expectedEtag: String?,
+            responseEtag: String?,
+        ): String? {
+            if (expectedEtag == null || expectedEtag.isBlank()) return null
+            val exp = expectedEtag.trim()
+            val wellFormed = isStrongEntityTag(exp) || isWeakEntityTag(exp)
+            if (!wellFormed) {
+                return "GET $remoteRelativePath: invalid expected ETag"
+            }
+            if (etagMatchesExpected(exp, responseEtag)) return null
+            return "GET $remoteRelativePath: $code response ETag does not match the expected ETag"
         }
 
         /**
@@ -914,12 +980,16 @@ interface RemoteApi {
     /**
      * GET with Range/If-Range/If-Match support. Implementations without range
      * support fall back to a full GET so the engine restarts safely from 0.
+     * [expectedEtag] (optional trailing parameter; old callers/fakes compile
+     * unchanged) asks the implementation to verify the response ETag against
+     * the listed version; the default implementation ignores it.
      */
     fun openGetRange(
         remoteRelativePath: String,
         offset: Long,
         ifMatchEtag: String?,
         ifRangeEtag: String?,
+        expectedEtag: String? = null,
     ): RangeGetResult {
         require(offset >= 0L) { "offset must be >= 0" }
         val body = if (ifMatchEtag != null) {

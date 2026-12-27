@@ -1302,4 +1302,213 @@ class WebDavClientTest {
         assertEquals("qrs", unchecked.body.use { it.string() })
         server.takeRequest()
     }
+
+    // ---- expected listing ETag validation -----------------------------------
+
+    @Test
+    fun rangeGet200ExpectedWeakEtagUsesWeakComparison() {
+        expectRequests(9)
+        // Weak expected matches weak response with same opaque tag.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "W/\"e1\"").setBody("ok"),
+        )
+        val weakMatch = client.openGetRange("a.txt", 0, null, null, "W/\"e1\"")
+            as RangeGetResult.Full
+        assertEquals("ok", weakMatch.body.use { it.string() })
+        val req1 = server.takeRequest()
+        assertNull(req1.getHeader("Range"))
+        assertNull(req1.getHeader("If-Match"))
+        assertNull(req1.getHeader("If-Range"))
+
+        // Weak expected matches a strong response with the same opaque tag
+        // (RFC 9110 §8.8.3.2 weak comparison).
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"e1\"").setBody("strong"),
+        )
+        val strongResponse = client.openGetRange("a.txt", 0, null, null, "W/\"e1\"")
+            as RangeGetResult.Full
+        assertEquals("strong", strongResponse.body.use { it.string() })
+        server.takeRequest()
+
+        // Weak expected mismatch is rejected.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "W/\"e2\"").setBody("wrong"),
+        )
+        var e = assertThrowsIo {
+            client.openGetRange("a.txt", 0, null, null, "W/\"e1\"")
+        }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+
+        // Non-blank expected with missing response ETag is rejected.
+        server.enqueue(MockResponse().setResponseCode(200).setBody("missing"))
+        e = assertThrowsIo { client.openGetRange("a.txt", 0, null, null, "W/\"e1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+
+        // Strong expected does not match a weak response (strong comparison).
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "W/\"e1\"").setBody("weak"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.txt", 0, null, null, "\"e1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+
+        // Strong expected matches strong response exactly.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"e1\"").setBody("exact"),
+        )
+        val strongMatch = client.openGetRange("a.txt", 0, null, null, "\"e1\"")
+            as RangeGetResult.Full
+        assertEquals("exact", strongMatch.body.use { it.string() })
+        server.takeRequest()
+
+        // expectedEtag == null keeps existing behavior (no ETag requirement).
+        server.enqueue(MockResponse().setResponseCode(200).setBody("legacy"))
+        val legacy = client.openGetRange("a.txt", 0, null, null) as RangeGetResult.Full
+        assertEquals("legacy", legacy.body.use { it.string() })
+        server.takeRequest()
+
+        // 200 with If-Match + expectedEtag both pass.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"m1\"").setBody("checked"),
+        )
+        val both = client.openGetRange("a.txt", 0, "\"m1\"", null, "W/\"m1\"")
+            as RangeGetResult.Full
+        assertEquals("checked", both.body.use { it.string() })
+        assertEquals("\"m1\"", server.takeRequest().getHeader("If-Match"))
+
+        // If-Match passes but expectedEtag fails -> rejected.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setHeader("ETag", "\"m1\"").setBody("other"),
+        )
+        e = assertThrowsIo {
+            client.openGetRange("a.txt", 0, "\"m1\"", null, "W/\"m2\"")
+        }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+    }
+
+    @Test
+    fun rangeGet206ExpectedWeakEtagUsesWeakComparison() {
+        expectRequests(7)
+        // 206 with no strong validator still validates expectedEtag.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "W/\"e1\"")
+                .setBody("abc"),
+        )
+        val weakMatch = client.openGetRange("a.bin", 5, null, null, "W/\"e1\"")
+            as RangeGetResult.Partial
+        assertEquals("abc", weakMatch.body.use { it.string() })
+        val req1 = server.takeRequest()
+        assertEquals("bytes=5-", req1.getHeader("Range"))
+        assertNull(req1.getHeader("If-Range"))
+        assertNull(req1.getHeader("If-Match"))
+
+        // Weak expected matches strong response opaque tag.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "\"e1\"")
+                .setBody("def"),
+        )
+        val strongResponse = client.openGetRange("a.bin", 5, null, null, "W/\"e1\"")
+            as RangeGetResult.Partial
+        assertEquals("def", strongResponse.body.use { it.string() })
+        server.takeRequest()
+
+        // Weak expected mismatch rejected.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "W/\"e2\"")
+                .setBody("bad"),
+        )
+        var e = assertThrowsIo {
+            client.openGetRange("a.bin", 5, null, null, "W/\"e1\"")
+        }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+
+        // Missing ETag rejected even with no strong validator.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setBody("missing"),
+        )
+        e = assertThrowsIo { client.openGetRange("a.bin", 5, null, null, "W/\"e1\"") }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+
+        // 206 with If-Range + expectedEtag both pass.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "\"r1\"")
+                .setBody("ghi"),
+        )
+        val rangeChecked = client.openGetRange("a.bin", 5, null, "\"r1\"", "W/\"r1\"")
+            as RangeGetResult.Partial
+        assertEquals("ghi", rangeChecked.body.use { it.string() })
+        assertEquals("\"r1\"", server.takeRequest().getHeader("If-Range"))
+
+        // 206 with If-Match + expectedEtag both pass.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "\"m1\"")
+                .setBody("jkl"),
+        )
+        val matchChecked = client.openGetRange("a.bin", 5, "\"m1\"", null, "W/\"m1\"")
+            as RangeGetResult.Partial
+        assertEquals("jkl", matchChecked.body.use { it.string() })
+        assertEquals("\"m1\"", server.takeRequest().getHeader("If-Match"))
+
+        // Strong validator passes but expectedEtag fails -> rejected.
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 5-7/10")
+                .setHeader("ETag", "\"r1\"")
+                .setBody("mno"),
+        )
+        e = assertThrowsIo {
+            client.openGetRange("a.bin", 5, null, "\"r1\"", "W/\"r2\"")
+        }
+        assertTrue(e is InvalidResponseException)
+        assertTrue(e.message!!.contains("expected ETag"))
+        server.takeRequest()
+    }
+
+    @Test
+    fun rangeGetRejectsMalformedNonBlankExpectedEtagOn200And206() {
+        val malformed = listOf("\"e1", "e1", "W/\"\"", "W/e1", "w/\"e1\"", "*")
+        expectRequests(malformed.size + 1)
+        for (bad in malformed) {
+            server.enqueue(
+                MockResponse().setResponseCode(200).setHeader("ETag", "\"e1\"").setBody("x"),
+            )
+            val e = assertThrowsIo { client.openGetRange("a.txt", 0, null, null, bad) }
+            assertTrue("bad=$bad: ${e.message}", e is InvalidResponseException)
+            assertTrue("bad=$bad: ${e.message}", e.message!!.contains("invalid expected ETag"))
+            server.takeRequest()
+        }
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-1/2")
+                .setHeader("ETag", "\"e1\"")
+                .setBody("ab"),
+        )
+        val e206 = assertThrowsIo { client.openGetRange("a.bin", 0, null, null, "not-a-tag") }
+        assertTrue(e206 is InvalidResponseException)
+        assertTrue(e206.message!!.contains("invalid expected ETag"))
+        server.takeRequest()
+    }
 }

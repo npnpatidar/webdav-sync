@@ -281,6 +281,7 @@ data class RangeGetCall(
     val offset: Long,
     val ifMatchEtag: String?,
     val ifRangeEtag: String?,
+    val expectedEtag: String? = null,
 )
 
 /**
@@ -440,10 +441,11 @@ class FakeRemote : RemoteApi {
         offset: Long,
         ifMatchEtag: String?,
         ifRangeEtag: String?,
+        expectedEtag: String?,
     ): RangeGetResult {
         require(offset >= 0L) { "offset must be >= 0" }
         val path = norm(remoteRelativePath)
-        val call = RangeGetCall(path, offset, ifMatchEtag, ifRangeEtag)
+        val call = RangeGetCall(path, offset, ifMatchEtag, ifRangeEtag, expectedEtag)
         rangeGetCalls += call
         beforeGet?.invoke(path)
         val bytesAtCall = files[path]
