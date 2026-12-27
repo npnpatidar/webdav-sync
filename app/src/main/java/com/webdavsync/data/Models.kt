@@ -130,6 +130,12 @@ data class SyncedFileRecord(
     val remoteModified: Long = 0L,
     /** Strong/weak ETag returned by the server at sync time (null = unknown). */
     val remoteEtag: String? = null,
+    /**
+     * SHA-256 hex of the local plaintext content captured at sync time (null =
+     * legacy record not yet hashed / hash unavailable). Used to detect
+     * same-size/same-mtime local edits before destructive replacements.
+     */
+    val localHash: String? = null,
 )
 
 /** Log outcome values (kept as strings for forward-compatible serialization). */

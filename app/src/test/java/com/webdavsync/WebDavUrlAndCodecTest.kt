@@ -88,6 +88,24 @@ class WebDavUrlAndCodecTest {
     }
 
     @Test
+    fun syncedRecordLocalHashRoundTripsAndLegacyDefaultsToNull() {
+        val record = SyncedFileRecord(
+            "content://doc/1", "r1", "a.jpg", 123L, "UPLOAD", 10, 20, 30,
+            localHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        val roundTripped = StateCodec.decodeSynced(StateCodec.encodeSynced(listOf(record)))
+        assertTrue(roundTripped.ok)
+        assertEquals(record, roundTripped.value.single())
+        assertEquals(record.localHash, roundTripped.value.single().localHash)
+
+        val legacy = StateCodec.decodeSynced(
+            """[{"localUri":"content://doc/1","ruleId":"r1","relativePath":"a.jpg","syncedAtEpochMs":1,"direction":"UPLOAD"}]""",
+        )
+        assertTrue(legacy.ok)
+        assertNull(legacy.value.single().localHash)
+    }
+
+    @Test
     fun legacyLogEntriesWithoutOutcomeDecodeFromSuccessFlag() {
         val legacyJson = """[{"id":"a","timestampEpochMs":1,"title":"t","message":"m","success":true}]"""
         val decoded = StateCodec.decodeLogs(legacyJson)

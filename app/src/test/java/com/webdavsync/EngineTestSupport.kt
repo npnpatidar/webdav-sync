@@ -107,6 +107,9 @@ class FakeLocalFs : LocalFs {
     var alwaysRenameCreatedFilesPrefix: String? = null
     /** Simulates a provider reporting unknown (-1) size for newly created temps. */
     var reportUnknownSizeForTemps = false
+    /** Optional deterministic openInput failure by 1-based call count. */
+    var openInputCallCount: Int = 0
+    var failOpenInputOnCall: Int? = null
     val createdDirNames = mutableListOf<String>()
     /** Names passed to [createFile] that look like engine download temps. */
     val createdTempNames = mutableListOf<String>()
@@ -183,6 +186,8 @@ class FakeLocalFs : LocalFs {
 
     override fun openInput(node: FsNode): InputStream? {
         val n = node as? Node ?: return null
+        openInputCallCount++
+        if (openInputCallCount == failOpenInputOnCall) return null
         if (!n.existsFlag || n.isDirectoryFlag) return null
         if (n.name in failOpenInputForNames) return null
         val input = TrackedInput(n.content).also { openedInputs += it }
@@ -688,6 +693,7 @@ class EngineFixture(
         tombstone: Boolean = false,
         remoteModified: Long = 0L,
         remoteEtag: String? = null,
+        localHash: String? = null,
     ) = SyncedFileRecord(
         localUri = node.uri, ruleId = rule.id,
         relativePath = relativePath ?: node.name!!,
@@ -695,5 +701,6 @@ class EngineFixture(
         localSize = localSize, localModified = localModified,
         remoteSize = remoteSize, tombstone = tombstone,
         remoteModified = remoteModified, remoteEtag = remoteEtag,
+        localHash = localHash,
     )
 }

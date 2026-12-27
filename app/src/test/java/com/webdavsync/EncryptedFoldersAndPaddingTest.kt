@@ -918,6 +918,7 @@ class EncryptedFoldersAndPaddingTest {
         val getCall = f.remote.rangeGetCalls.single()
         assertEquals(encodedKey, getCall.path)
         assertEquals("\"e1\"", getCall.ifMatchEtag)
+        assertEquals("\"e1\"", getCall.expectedEtag)
         assertEquals("server edit", String(f.fs.allNodes.single { it.name == "a.txt" && it.isFile && it.exists() }.content))
         // Old local copy is kept in local trash on replace.
         val localTrash = f.fs.children(docs).single { (it.name ?: "").startsWith(".wds-trash-") }
@@ -939,6 +940,7 @@ class EncryptedFoldersAndPaddingTest {
         )
         assertArrayEquals(newerEdit, f.remote.files.getValue(encodedKey))
         assertEquals("\"e2\"", f.remote.rangeGetCalls.last().ifMatchEtag)
+        assertEquals("\"e2\"", f.remote.rangeGetCalls.last().expectedEtag)
         val trashEntries = f.fs.children(docs).filter { (it.name ?: "").startsWith(".wds-trash-") }
         assertTrue(trashEntries.any { (it as FakeLocalFs.Node).content.contentEquals("server edit".toByteArray()) })
         assertTrue(node.exists())

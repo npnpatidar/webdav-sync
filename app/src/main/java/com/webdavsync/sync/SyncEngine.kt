@@ -28,6 +28,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneOffset
@@ -285,6 +287,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     val recordEtags = state.syncedFiles
                         .filter { it.ruleId == rule.id && !it.tombstone }
                         .associate { it.relativePath to it.remoteEtag }
+                    val entriesByPath = listing.files.associateBy { it.relativePath }
                     val etags = listing.files.associate { it.relativePath to it.etag }
                     val ensuredDirs = mutableSetOf<String>()
                     val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
@@ -297,9 +300,21 @@ class SyncEngine(private val deps: EngineDeps) {
                         }
                         val full = WebDavPaths.joinRelativePath(rootRemote, rel)
                         try {
+                            val etagCandidate = etags[path] ?: recordEtags[path]
+                            val strongEtag = strongEtagOrNull(etagCandidate)
+                            if (strongEtag == null) {
+                                val entry = entriesByPath[path]
+                                verifyRemoteUnchangedBeforeMutation(
+                                    client, full,
+                                    expectedSize = entry?.size,
+                                    expectedModifiedMs = entry?.lastModifiedMs ?: 0L,
+                                    expectedEtag = etags[path],
+                                    action = "conflict resolution",
+                                )
+                            }
                             moveRemoteToTrash(
                                 client, rule, full, path.substringAfterLast('/'), key,
-                                strongEtagOrNull(etags[path] ?: recordEtags[path]), ensuredDirs, now,
+                                strongEtag, ensuredDirs, now,
                             )
                             resolvedPaths += path
                             count++
@@ -442,6 +457,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val remoteDirCache = mutableMapOf<String, String>()
 
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
+        val recordByPath = recordSynced.filter { !it.tombstone }.associateBy { it.relativePath }
         val recordEtagByPath = recordSynced
             .filter { !it.tombstone }
             .associate { it.relativePath to it.remoteEtag }
@@ -489,8 +505,22 @@ class SyncEngine(private val deps: EngineDeps) {
                 return RunSummary(errors = 1, messages = listOf(msg))
             }
         }
+        val migratedLocalHashes: Map<String, String> = buildMap {
+            for (record in recordSynced) {
+                if (record.tombstone || record.localHash != null) continue
+                val local = localByPath[record.relativePath] ?: continue
+                if (!SyncConstraints.isUnchanged(
+                        record.localSize, local.size, record.localModified, local.lastModified,
+                    )
+                ) {
+                    continue
+                }
+                hashNode(local.node)?.let { put(record.relativePath, it) }
+            }
+        }
         val protectedPaths = mutableSetOf<String>()
         protectedPaths += plan.conflicts
+        val lateConflicts = mutableListOf<String>()
         val removedRelativePaths = mutableSetOf<String>()
         val newRecords = mutableListOf<SyncedFileRecord>()
         val dirCache = mutableMapOf<String, FsNode>()
@@ -521,6 +551,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     tombstone = false,
                     remoteModified = outcome.remoteModified ?: 0L,
                     remoteEtag = outcome.remoteEtag,
+                    localHash = outcome.localHash,
                 )
                 if (outcome.paddingSkipped) {
                     messages += "${rule.name}: size padding skipped for $relativePath " +
@@ -561,6 +592,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     tombstone = false,
                     remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
+                    localHash = result.localHash,
                 )
                 downloaded++
             } catch (e: CancellationException) {
@@ -584,6 +616,13 @@ class SyncEngine(private val deps: EngineDeps) {
                         rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
                     )
                     val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                    verifyRemoteUnchangedBeforeMutation(
+                        client, full,
+                        expectedSize = remoteByPath[relativePath],
+                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
+                        expectedEtag = remoteEtagByPath[relativePath],
+                        action = "replace upload",
+                    )
                     moveRemoteToTrash(
                         client, rule, full, relativePath.substringAfterLast('/'),
                         fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
@@ -601,6 +640,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     remoteSize = outcome.remoteSize, tombstone = false,
                     remoteModified = outcome.remoteModified ?: 0L,
                     remoteEtag = outcome.remoteEtag,
+                    localHash = outcome.localHash,
                 )
                 if (outcome.paddingSkipped) {
                     messages += "${rule.name}: size padding skipped for $relativePath " +
@@ -617,6 +657,17 @@ class SyncEngine(private val deps: EngineDeps) {
             currentCoroutineContext().ensureActive()
             try {
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
+                val existingRecord = recordByPath[relativePath]
+                val currentHash = hashNode(local.node)
+                val effectiveBaselineHash = existingRecord?.localHash ?: migratedLocalHashes[relativePath]
+                if (effectiveBaselineHash != null &&
+                    (currentHash == null || currentHash != effectiveBaselineHash)
+                ) {
+                    protectedPaths += relativePath
+                    lateConflicts += relativePath
+                    messages += "${rule.name}: local file $relativePath changed since sync"
+                    continue
+                }
                 val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
@@ -631,6 +682,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     resumeEtag = strongEtag,
                     expectedLocalSize = local.size,
                     expectedLocalModified = local.lastModified,
+                    expectedLocalHash = currentHash,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -639,6 +691,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
+                    localHash = result.localHash,
                 )
                 downloaded++
                 messages += "${rule.name}: remote edit propagated to phone $relativePath"
@@ -654,11 +707,20 @@ class SyncEngine(private val deps: EngineDeps) {
                     rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
                 )
                 val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                val etagCandidate = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
+                val strongEtag = strongEtagOrNull(etagCandidate)
+                if (strongEtag == null) {
+                    verifyRemoteUnchangedBeforeMutation(
+                        client, full,
+                        expectedSize = remoteByPath[relativePath],
+                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
+                        expectedEtag = remoteEtagByPath[relativePath],
+                        action = "delete remote",
+                    )
+                }
                 moveRemoteToTrash(
                     client, rule, full, relativePath.substringAfterLast('/'),
-                    fileNameKey,
-                    strongEtagOrNull(remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]),
-                    ensuredDirs, now,
+                    fileNameKey, strongEtag, ensuredDirs, now,
                 )
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
@@ -671,6 +733,18 @@ class SyncEngine(private val deps: EngineDeps) {
             currentCoroutineContext().ensureActive()
             try {
                 val local = localByPath[relativePath] ?: continue
+                val record = recordByPath[relativePath]
+                val effectiveBaselineHash = record?.localHash ?: migratedLocalHashes[relativePath]
+                if (effectiveBaselineHash != null) {
+                    val currentHash = hashNode(local.node)
+                    if (currentHash == null || currentHash != effectiveBaselineHash) {
+                        removedRelativePaths += relativePath
+                        protectedPaths += relativePath
+                        messages += "${rule.name}: local file content changed since sync; " +
+                            "kept local and skipped deletion propagation: $relativePath"
+                        continue
+                    }
+                }
                 val parent = local.parent ?: findLocalParent(root, relativePath)
                     ?: throw IOException("local folder is missing")
                 moveLocalToTrash(parent, local.node, relativePath.substringAfterLast('/'), now)
@@ -682,7 +756,8 @@ class SyncEngine(private val deps: EngineDeps) {
             }
         }
 
-        for (relativePath in plan.conflicts) {
+        val conflictPaths = (plan.conflicts + lateConflicts).distinct().sorted()
+        for (relativePath in conflictPaths) {
             if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
                 unresolvedConflicts += relativePath
                 continue
@@ -694,6 +769,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     unresolvedConflicts += relativePath
                     continue
                 }
+                val conflictLocalHash = hashNode(local.node)
                 val dirPart = relativePath.substringBeforeLast('/', "")
                 val baseName = relativePath.substringAfterLast('/')
                 val dot = baseName.lastIndexOf('.')
@@ -731,6 +807,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         remoteSize = outcome.remoteSize, tombstone = false,
                         remoteModified = outcome.remoteModified ?: 0L,
                         remoteEtag = outcome.remoteEtag,
+                        localHash = outcome.localHash,
                     )
                     if (outcome.paddingSkipped) {
                         messages += "${rule.name}: size padding skipped for $copyRel " +
@@ -761,6 +838,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     resumeEtag = strongEtag,
                     expectedLocalSize = local.size,
                     expectedLocalModified = local.lastModified,
+                    expectedLocalHash = conflictLocalHash,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -769,6 +847,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
+                    localHash = result.localHash,
                 )
                 downloaded++
                 messages += "${rule.name}: conflict kept both — phone copy saved as $copyRel"
@@ -788,6 +867,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     rule, profile, newRecords, emptySet(), emptySet(), emptySet(),
                     removedRelativePaths = removedRelativePaths,
                     protectedPaths = protectedPaths,
+                    migratedLocalHashes = migratedLocalHashes,
                 )
             }
             throw e
@@ -805,7 +885,7 @@ class SyncEngine(private val deps: EngineDeps) {
 
         val expiry = applyExpiry(
             rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
-            removedRelativePaths, remoteModifiedByPath, remoteEtagByPath,
+            removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
         )
 
         // Persist BEFORE sweep: completed records must survive cancellation
@@ -815,7 +895,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 rule, profile, newRecords, pruneKeys,
                 expiry.removedKeys, expiry.tombstoneKeys,
                 remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
-                protectedPaths,
+                protectedPaths, migratedLocalHashes,
             )
         }
 
@@ -1193,6 +1273,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val remoteEtag: String? = null,
         val remoteModified: Long? = null,
         val paddingSkipped: Boolean = false,
+        val localHash: String? = null,
     )
 
     private fun ensureRemoteDir(client: RemoteApi, remoteDir: String, ensured: MutableSet<String>) {
@@ -1278,14 +1359,17 @@ class SyncEngine(private val deps: EngineDeps) {
         val paddingSkipped = rule.encryptionEnabled && rule.padEncryptedSizes &&
             local.size !in 0L..FileCrypto.MAX_PLAIN_SIZE
         val strongReplaceEtag = strongEtagOrNull(replaceEtag)
+        var uploadedHash: String? = null
         if (rule.encryptionEnabled || local.size < 0) {
             val tmp: File = deps.fs.spoolFile("wds-upload-", if (rule.encryptionEnabled) ".enc" else ".bin")
             try {
                 val input = deps.fs.openInput(local.node)
                     ?: throw IOException("Cannot open ${local.relativePath}")
+                val digest = MessageDigest.getInstance("SHA-256")
+                val digestInput = DigestInputStream(input, digest)
                 if (rule.encryptionEnabled) {
                     val padSizes = rule.padEncryptedSizes && local.size in 0L..FileCrypto.MAX_PLAIN_SIZE
-                    input.use { inp ->
+                    digestInput.use { inp ->
                         tmp.outputStream().use { out ->
                             if (padSizes) {
                                 FileCrypto.encryptPadded(inp, out, passphrase, local.size)
@@ -1295,8 +1379,9 @@ class SyncEngine(private val deps: EngineDeps) {
                         }
                     }
                 } else {
-                    input.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
+                    digestInput.use { inp -> tmp.outputStream().use { out -> inp.copyTo(out) } }
                 }
+                uploadedHash = ContentHash.hex(digest.digest())
                 expectedRemoteSize = tmp.length()
                 val tmpBody = tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull())
                 if (strongReplaceEtag != null) {
@@ -1311,13 +1396,18 @@ class SyncEngine(private val deps: EngineDeps) {
             }
         } else {
             expectedRemoteSize = local.size
+            var bodyHash: String? = null
             val body = object : RequestBody() {
                 override fun contentType() = "application/octet-stream".toMediaTypeOrNull()
                 override fun contentLength(): Long = local.size
                 override fun writeTo(sink: BufferedSink) {
                     val input = deps.fs.openInput(local.node)
                         ?: throw IOException("Cannot open ${local.relativePath}")
-                    input.use { it.copyTo(sink.outputStream()) }
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    DigestInputStream(input, digest).use { digestInput ->
+                        digestInput.copyTo(sink.outputStream())
+                    }
+                    bodyHash = ContentHash.hex(digest.digest())
                 }
             }
             if (strongReplaceEtag != null) {
@@ -1327,6 +1417,7 @@ class SyncEngine(private val deps: EngineDeps) {
             } else {
                 putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName)
             }
+            uploadedHash = bodyHash
         }
 
         // Verify after PUT. A mismatch must not be recorded as synced; the
@@ -1375,6 +1466,7 @@ class SyncEngine(private val deps: EngineDeps) {
             remoteEtag = baseline?.etag,
             remoteModified = baseline?.lastModifiedEpochMs,
             paddingSkipped = paddingSkipped,
+            localHash = uploadedHash,
         )
     }
 
@@ -1383,6 +1475,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val localSize: Long,
         val localModified: Long,
         val remoteSize: Long,
+        val localHash: String? = null,
     )
 
     private data class WriteAttempt(val written: Long, val sourceError: IOException? = null)
@@ -1401,6 +1494,100 @@ class SyncEngine(private val deps: EngineDeps) {
     /** Only strong quoted ETags may be sent in If-Match/If-Range preconditions. */
     private fun strongEtagOrNull(etag: String?): String? =
         etag?.trim()?.takeIf { isStrongEtag(it) }
+
+    /** SHA-256 hex of a local node's current stream, or null when unreadable. */
+    private fun hashNode(node: FsNode): String? = try {
+        val input = deps.fs.openInput(node) ?: return null
+        input.use { ContentHash.sha256(it) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IOException) {
+        null
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Opaque quoted tag for RFC 9110 weak comparison (strips optional W/), or null. */
+    private fun weakOpaqueEtag(etag: String?): String? {
+        val value = etag?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        val body = if (value.startsWith("W/")) value.substring(2).trim() else value
+        return body.takeIf { isStrongEtag(it) }
+    }
+
+    /** Strong expected tag requires strong equality; weak expected uses weak comparison. */
+    private fun etagsCompatible(expected: String, actual: String): Boolean {
+        if (isStrongEtag(expected)) {
+            return isStrongEtag(actual) && expected.trim() == actual.trim()
+        }
+        val expectedOpaque = weakOpaqueEtag(expected) ?: return false
+        val actualOpaque = weakOpaqueEtag(actual) ?: return false
+        return expectedOpaque == actualOpaque
+    }
+
+    /**
+     * Pre-mutation stat re-probe for weak/no-ETag remote mutations where the
+     * server cannot enforce If-Match. An ETag match (strong or weak per RFC
+     * 9110) confirms identity; otherwise a known listing size must match and a
+     * known expected mtime must not differ. Missing/incompatible metadata fails
+     * closed before any MOVE/PUT.
+     */
+    private fun verifyRemoteUnchangedBeforeMutation(
+        client: RemoteApi,
+        fullRemotePath: String,
+        expectedSize: Long?,
+        expectedModifiedMs: Long,
+        expectedEtag: String?,
+        action: String,
+    ) {
+        val stat = try {
+            client.stat(fullRemotePath)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (stat == null) {
+            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+        }
+        val expectedTag = expectedEtag?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedTag != null) {
+            if (!isWellFormedEtag(expectedTag)) {
+                throw IOException(
+                    "cannot confirm remote file unchanged before $action (invalid ETag): $fullRemotePath",
+                )
+            }
+            val statTag = stat.etag?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+            if (!etagsCompatible(expectedTag, statTag)) {
+                throw IOException("remote file changed since listing ($action): $fullRemotePath")
+            }
+            return
+        }
+        val expectedSizeKnown = expectedSize != null && expectedSize >= 0L
+        if (!expectedSizeKnown) {
+            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+        }
+        val statSize = stat.size
+        if (statSize == null || statSize < 0L) {
+            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+        }
+        if (statSize != expectedSize) {
+            throw IOException("remote file changed since listing ($action): $fullRemotePath")
+        }
+        if (expectedModifiedMs > 0L) {
+            val statModified = stat.lastModifiedEpochMs
+            if (statModified == null || statModified <= 0L) {
+                throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+            }
+            if (statModified != expectedModifiedMs) {
+                throw IOException("remote file changed since listing ($action): $fullRemotePath")
+            }
+        }
+    }
+
+    private fun isWellFormedEtag(etag: String): Boolean =
+        isStrongEtag(etag) || weakOpaqueEtag(etag) != null
 
     /**
      * Downloads one file with within-run Range resume. Raw bytes always land
@@ -1427,6 +1614,7 @@ class SyncEngine(private val deps: EngineDeps) {
         resumeEtag: String? = null,
         expectedLocalSize: Long? = null,
         expectedLocalModified: Long? = null,
+        expectedLocalHash: String? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -1436,6 +1624,17 @@ class SyncEngine(private val deps: EngineDeps) {
                 rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
             ),
         )
+        // Only replace paths require the GET response to match the listed ETag;
+        // plain new downloads keep compatibility with servers omitting it.
+        val expectedResponseEtag = if (replaceExisting) {
+            listing.files.firstOrNull { it.relativePath == relativePath }
+                ?.etag?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        if (expectedResponseEtag != null && !isWellFormedEtag(expectedResponseEtag)) {
+            throw IOException("invalid remote ETag for replace download: $relativePath")
+        }
         if (expectedRemoteSize != null && expectedRemoteSize > MAX_REMOTE_DOWNLOAD_BYTES) {
             throw IOException(
                 "remote file $baseName is larger than the ${MAX_REMOTE_DOWNLOAD_BYTES / (1024 * 1024 * 1024)} GiB download limit",
@@ -1637,6 +1836,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         requestOffset,
                         strongIfMatch,
                         if (requestOffset > 0 && useIfRange) strongResumeEtag else null,
+                        expectedResponseEtag,
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -1869,6 +2069,7 @@ class SyncEngine(private val deps: EngineDeps) {
             val finalTemp = temp
             val localSize = if (finalTemp.size >= 0L) finalTemp.size else (plaintextSize ?: wireSize)
             val localModified = finalTemp.lastModified
+            val localHash = hashNode(finalTemp)
 
             // Race guard: the planner only downloads absent files (unless an
             // explicit, conditional replace was requested). Never overwrite an
@@ -1876,7 +2077,7 @@ class SyncEngine(private val deps: EngineDeps) {
             // it if promoting the verified temp file fails.
             currentCoroutineContext().ensureActive()
             val snapshotGuard = replaceExisting &&
-                (expectedLocalSize != null || expectedLocalModified != null)
+                (expectedLocalHash != null || expectedLocalSize != null || expectedLocalModified != null)
             val existing = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
             if (existing == null) {
                 if (snapshotGuard) {
@@ -1891,20 +2092,27 @@ class SyncEngine(private val deps: EngineDeps) {
                 // replace the exact local snapshot the planner saw as unchanged.
                 // Unknown snapshot metadata is unconfirmable -> fail safely.
                 if (snapshotGuard) {
-                    if (expectedLocalSize == null || expectedLocalSize < 0L ||
-                        expectedLocalModified == null || expectedLocalModified <= 0L
-                    ) {
-                        throw IOException(
-                            "cannot confirm local file unchanged during download, kept existing: $baseName",
-                        )
-                    }
-                    val currentSize = existing.size
-                    if (currentSize < 0L || currentSize != expectedLocalSize) {
-                        throw IOException("local file changed during download, kept existing: $baseName")
-                    }
-                    val currentModified = existing.lastModified
-                    if (currentModified <= 0L || currentModified != expectedLocalModified) {
-                        throw IOException("local file changed during download, kept existing: $baseName")
+                    if (expectedLocalHash != null) {
+                        val currentHash = hashNode(existing)
+                        if (currentHash == null || currentHash != expectedLocalHash) {
+                            throw IOException("local file changed during download, kept existing: $baseName")
+                        }
+                    } else {
+                        if (expectedLocalSize == null || expectedLocalSize < 0L ||
+                            expectedLocalModified == null || expectedLocalModified <= 0L
+                        ) {
+                            throw IOException(
+                                "cannot confirm local file unchanged during download, kept existing: $baseName",
+                            )
+                        }
+                        val currentSize = existing.size
+                        if (currentSize < 0L || currentSize != expectedLocalSize) {
+                            throw IOException("local file changed during download, kept existing: $baseName")
+                        }
+                        val currentModified = existing.lastModified
+                        if (currentModified <= 0L || currentModified != expectedLocalModified) {
+                            throw IOException("local file changed during download, kept existing: $baseName")
+                        }
                     }
                 }
                 // Move the old file straight into local trash naming; restore
@@ -1943,6 +2151,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     localSize = localSize,
                     localModified = replaced.lastModified,
                     remoteSize = expectedRemoteSize ?: localSize,
+                    localHash = localHash,
                 )
             }
             val renamed = deps.fs.rename(finalTemp, baseName)
@@ -1955,6 +2164,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         localSize = localSize,
                         localModified = moved.lastModified,
                         remoteSize = expectedRemoteSize ?: localSize,
+                        localHash = localHash,
                     )
                 }
                 // The provider reported success but the file is not listed
@@ -1971,6 +2181,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         localSize = localSize,
                         localModified = node.lastModified,
                         remoteSize = expectedRemoteSize ?: localSize,
+                        localHash = localHash,
                     )
                 }
                 throw IOException("download of $baseName could not be verified after rename — it will be retried")
@@ -2013,6 +2224,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 localSize = localSize,
                 localModified = target.lastModified,
                 remoteSize = expectedRemoteSize ?: localSize,
+                localHash = localHash,
             )
         } catch (e: CancellationException) {
             cleanupTemps()
@@ -2364,6 +2576,7 @@ class SyncEngine(private val deps: EngineDeps) {
         removedRelativePaths: Set<String> = emptySet(),
         remoteEtags: Map<String, String?> = emptyMap(),
         protectedPaths: Set<String> = emptySet(),
+        migratedLocalHashes: Map<String, String> = emptyMap(),
     ): Boolean = deps.store.updateSyncedIfRule(
         ruleId = rule.id,
         ruleMatches = { fresh, profiles ->
@@ -2380,6 +2593,11 @@ class SyncEngine(private val deps: EngineDeps) {
             .map { rec ->
                 var copy = rec
                 if (recordKey(copy) in tombstoneKeys) copy = copy.copy(tombstone = true)
+                if (copy.ruleId == rule.id && !copy.tombstone && copy.localHash == null) {
+                    migratedLocalHashes[copy.relativePath]?.let { hash ->
+                        copy = copy.copy(localHash = hash)
+                    }
+                }
                 // Failed/conflicted paths must keep their previous remote
                 // baseline so the next run still detects the unresolved remote
                 // change (retry replace, keep conflict, or download instead of
@@ -2427,6 +2645,7 @@ class SyncEngine(private val deps: EngineDeps) {
         removedRelativePaths: Set<String> = emptySet(),
         remoteBaselines: Map<String, Long> = emptyMap(),
         remoteEtags: Map<String, String?> = emptyMap(),
+        migratedLocalHashes: Map<String, String> = emptyMap(),
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
@@ -2504,7 +2723,16 @@ class SyncEngine(private val deps: EngineDeps) {
                     removedKeys += recordKey(record)
                 }
                 ExpiryDecision.DELETE -> {
-                    if (deps.fs.delete(doc)) {
+                    val effectiveBaselineHash =
+                        record.localHash ?: migratedLocalHashes[record.relativePath]
+                    val hashConfirmed = effectiveBaselineHash?.let { expected ->
+                        val actual = hashNode(doc)
+                        actual != null && actual == expected
+                    } ?: true
+                    if (!hashConfirmed) {
+                        messages += "${rule.name}: kept ${record.relativePath} (content changed since sync)"
+                        // Keep the record untouched (no tombstone/removal).
+                    } else if (deps.fs.delete(doc)) {
                         deleted++
                         tombstoneKeys += recordKey(record)
                     }
@@ -2521,6 +2749,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 mergeRuleRecords(
                     rule, profile, completedRecords, pruneKeys, removedKeys, tombstoneKeys,
                     remoteBaselines, removedRelativePaths, remoteEtags, protectedPaths,
+                    migratedLocalHashes,
                 )
             }
             throw e
