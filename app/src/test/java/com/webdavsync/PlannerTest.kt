@@ -36,7 +36,7 @@ class PlannerTest {
     )
 
     @Test
-    fun etagMismatchBlocksDeleteRemotesAndBothReplacePropagations() {
+    fun etagMismatchMeansRemoteChangeForPropagationButStillBlocksDeleteRemotes() {
         val changedRemote = RemoteEntry("a.txt", 10, 100, etag = "\"e2\"")
         val rec = record(etag = "\"e1\"")
 
@@ -74,8 +74,90 @@ class PlannerTest {
             syncedRecords = mapOf("a.txt" to rec),
             propagateEdits = true,
         )
-        assertEquals(listOf("a.txt"), remoteEditPlan.conflicts)
-        assertEquals(emptyList<String>(), remoteEditPlan.replaceDownloads)
+        assertEquals(emptyList<String>(), remoteEditPlan.conflicts)
+        assertEquals(listOf("a.txt"), remoteEditPlan.replaceDownloads)
+    }
+
+    @Test
+    fun etagChangedPropagationDependsOnModeAndLocalChange() {
+        val rec = record(etag = "\"e1\"")
+        val remoteChanged = RemoteEntry("a.txt", 10, 100, etag = "\"e2\"")
+        val unchangedLocal = LocalEntry("a.txt", 10, 100)
+        val changedLocal = LocalEntry("a.txt", 10, 200)
+
+        for (mode in listOf(SyncMode.TWO_WAY, SyncMode.DOWNLOAD_ONLY)) {
+            val plan = Planner.plan(
+                mode,
+                locals = listOf(unchangedLocal),
+                remotes = listOf(remoteChanged),
+                includeExtensions = emptyList(),
+                excludeExtensions = emptyList(),
+                syncedRecords = mapOf("a.txt" to rec),
+                propagateEdits = true,
+            )
+            assertEquals("mode=$mode", emptyList<String>(), plan.conflicts)
+            assertEquals("mode=$mode", listOf("a.txt"), plan.replaceDownloads)
+        }
+
+        val uploadOnly = Planner.plan(
+            SyncMode.UPLOAD_ONLY,
+            locals = listOf(unchangedLocal),
+            remotes = listOf(remoteChanged),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(listOf("a.txt"), uploadOnly.conflicts)
+        assertEquals(emptyList<String>(), uploadOnly.replaceDownloads)
+
+        for (mode in SyncMode.values()) {
+            val bothChanged = Planner.plan(
+                mode,
+                locals = listOf(changedLocal),
+                remotes = listOf(remoteChanged),
+                includeExtensions = emptyList(),
+                excludeExtensions = emptyList(),
+                syncedRecords = mapOf("a.txt" to rec),
+                propagateEdits = true,
+            )
+            assertEquals("mode=$mode", listOf("a.txt"), bothChanged.conflicts)
+            assertEquals("mode=$mode", emptyList<String>(), bothChanged.replaceUploads)
+            assertEquals("mode=$mode", emptyList<String>(), bothChanged.replaceDownloads)
+        }
+    }
+
+    @Test
+    fun etagChangedWithUnknownLocalSizeIsConservativeConflict() {
+        val rec = record(etag = "\"e1\"")
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", -1, 100)),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e2\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(listOf("a.txt"), plan.conflicts)
+        assertEquals(emptyList<String>(), plan.replaceDownloads)
+        assertEquals(emptyList<String>(), plan.replaceUploads)
+    }
+
+    @Test
+    fun etagChangedWithUnknownLocalMtimeIsConservativeConflict() {
+        val rec = record(etag = "\"e1\"")
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 10, 0)),
+            remotes = listOf(RemoteEntry("a.txt", 10, 100, etag = "\"e2\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+        )
+        assertEquals(listOf("a.txt"), plan.conflicts)
+        assertEquals(emptyList<String>(), plan.replaceDownloads)
     }
 
     @Test

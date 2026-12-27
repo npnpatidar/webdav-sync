@@ -629,6 +629,8 @@ class SyncEngine(private val deps: EngineDeps) {
                     replaceExisting = true,
                     ifMatchEtag = strongEtag,
                     resumeEtag = strongEtag,
+                    expectedLocalSize = local.size,
+                    expectedLocalModified = local.lastModified,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -661,7 +663,8 @@ class SyncEngine(private val deps: EngineDeps) {
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                errors++; messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
+                errors++; protectedPaths += relativePath
+                messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
             }
         }
         for (relativePath in plan.deleteLocals) {
@@ -674,7 +677,8 @@ class SyncEngine(private val deps: EngineDeps) {
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: remote deletion propagated to phone $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                errors++; messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
+                errors++; protectedPaths += relativePath
+                messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
             }
         }
 
@@ -755,6 +759,8 @@ class SyncEngine(private val deps: EngineDeps) {
                     replaceExisting = true,
                     ifMatchEtag = strongEtag,
                     resumeEtag = strongEtag,
+                    expectedLocalSize = local.size,
+                    expectedLocalModified = local.lastModified,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -781,6 +787,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 mergeRuleRecords(
                     rule, profile, newRecords, emptySet(), emptySet(), emptySet(),
                     removedRelativePaths = removedRelativePaths,
+                    protectedPaths = protectedPaths,
                 )
             }
             throw e
@@ -808,6 +815,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 rule, profile, newRecords, pruneKeys,
                 expiry.removedKeys, expiry.tombstoneKeys,
                 remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
+                protectedPaths,
             )
         }
 
@@ -1417,6 +1425,8 @@ class SyncEngine(private val deps: EngineDeps) {
         replaceExisting: Boolean = false,
         ifMatchEtag: String? = null,
         resumeEtag: String? = null,
+        expectedLocalSize: Long? = null,
+        expectedLocalModified: Long? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -1865,10 +1875,37 @@ class SyncEngine(private val deps: EngineDeps) {
             // unexpected existing file; for replace, back it up first and restore
             // it if promoting the verified temp file fails.
             currentCoroutineContext().ensureActive()
+            val snapshotGuard = replaceExisting &&
+                (expectedLocalSize != null || expectedLocalModified != null)
             val existing = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
+            if (existing == null) {
+                if (snapshotGuard) {
+                    throw IOException("local file changed during download, kept existing: $baseName")
+                }
+            }
             if (existing != null) {
                 if (!replaceExisting) {
                     throw IOException("target appeared during download, kept existing: $baseName")
+                }
+                // Guard against a local edit racing the conditional GET: only
+                // replace the exact local snapshot the planner saw as unchanged.
+                // Unknown snapshot metadata is unconfirmable -> fail safely.
+                if (snapshotGuard) {
+                    if (expectedLocalSize == null || expectedLocalSize < 0L ||
+                        expectedLocalModified == null || expectedLocalModified <= 0L
+                    ) {
+                        throw IOException(
+                            "cannot confirm local file unchanged during download, kept existing: $baseName",
+                        )
+                    }
+                    val currentSize = existing.size
+                    if (currentSize < 0L || currentSize != expectedLocalSize) {
+                        throw IOException("local file changed during download, kept existing: $baseName")
+                    }
+                    val currentModified = existing.lastModified
+                    if (currentModified <= 0L || currentModified != expectedLocalModified) {
+                        throw IOException("local file changed during download, kept existing: $baseName")
+                    }
                 }
                 // Move the old file straight into local trash naming; restore
                 // it if promoting the verified temp file fails, and otherwise
@@ -2326,6 +2363,7 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteBaselines: Map<String, Long> = emptyMap(),
         removedRelativePaths: Set<String> = emptySet(),
         remoteEtags: Map<String, String?> = emptyMap(),
+        protectedPaths: Set<String> = emptySet(),
     ): Boolean = deps.store.updateSyncedIfRule(
         ruleId = rule.id,
         ruleMatches = { fresh, profiles ->
@@ -2342,12 +2380,22 @@ class SyncEngine(private val deps: EngineDeps) {
             .map { rec ->
                 var copy = rec
                 if (recordKey(copy) in tombstoneKeys) copy = copy.copy(tombstone = true)
-                val baseline = remoteBaselines[copy.relativePath]
-                if (copy.ruleId == rule.id && !copy.tombstone && baseline != null && baseline > 0L) {
-                    copy = copy.copy(remoteModified = baseline)
-                }
-                if (copy.ruleId == rule.id && !copy.tombstone && remoteEtags.containsKey(copy.relativePath)) {
-                    copy = copy.copy(remoteEtag = remoteEtags[copy.relativePath])
+                // Failed/conflicted paths must keep their previous remote
+                // baseline so the next run still detects the unresolved remote
+                // change (retry replace, keep conflict, or download instead of
+                // deleting a changed remote). Fresh successful records are
+                // appended below and carry their own baselines.
+                val refreshBaseline = copy.ruleId == rule.id &&
+                    !copy.tombstone &&
+                    copy.relativePath !in protectedPaths
+                if (refreshBaseline) {
+                    val baseline = remoteBaselines[copy.relativePath]
+                    if (baseline != null && baseline > 0L) {
+                        copy = copy.copy(remoteModified = baseline)
+                    }
+                    if (remoteEtags.containsKey(copy.relativePath)) {
+                        copy = copy.copy(remoteEtag = remoteEtags[copy.relativePath])
+                    }
                 }
                 copy
             }
@@ -2472,7 +2520,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 // cancelling mid-expiry never loses the earlier work.
                 mergeRuleRecords(
                     rule, profile, completedRecords, pruneKeys, removedKeys, tombstoneKeys,
-                    remoteBaselines, removedRelativePaths, remoteEtags,
+                    remoteBaselines, removedRelativePaths, remoteEtags, protectedPaths,
                 )
             }
             throw e

@@ -894,7 +894,7 @@ class EncryptedFoldersAndPaddingTest {
     }
 
     @Test
-    fun replaceDownloadPropagatesOnEncodedPathAndChangedEtagStaysConflict() {
+    fun replaceDownloadPropagatesOnEncodedPathEvenWhenEtagChanges() {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(
@@ -923,17 +923,24 @@ class EncryptedFoldersAndPaddingTest {
         val localTrash = f.fs.children(docs).single { (it.name ?: "").startsWith(".wds-trash-") }
         assertArrayEquals("abc".toByteArray(), (localTrash as FakeLocalFs.Node).content)
 
-        // A changed remote ETag turns the next edit into a conflict, never an overwrite.
+        // A changed remote ETag with local unchanged is a remote-only edit:
+        // it downloads automatically (no conflict) and keeps the old copy in trash.
         val newerEdit = encryptBytes("newer server edit".toByteArray(), pass, "WDS3")
         f.remote.addFile(encodedKey, newerEdit)
         f.remote.etags[encodedKey] = "\"e2\""
         val s3 = sync(f.engine)
-        assertEquals(1, s3.conflicts)
-        assertEquals(0, s3.downloaded)
-        assertEquals(0, s3.uploaded)
         assertEquals(0, s3.errors)
-        assertArrayEquals("server edit".toByteArray(), f.fs.allNodes.single { it.name == "a.txt" && it.isFile && it.exists() }.content)
+        assertEquals(0, s3.conflicts)
+        assertEquals(1, s3.downloaded)
+        assertEquals(0, s3.uploaded)
+        assertArrayEquals(
+            "newer server edit".toByteArray(),
+            f.fs.allNodes.single { it.name == "a.txt" && it.isFile && it.exists() }.content,
+        )
         assertArrayEquals(newerEdit, f.remote.files.getValue(encodedKey))
+        assertEquals("\"e2\"", f.remote.rangeGetCalls.last().ifMatchEtag)
+        val trashEntries = f.fs.children(docs).filter { (it.name ?: "").startsWith(".wds-trash-") }
+        assertTrue(trashEntries.any { (it as FakeLocalFs.Node).content.contentEquals("server edit".toByteArray()) })
         assertTrue(node.exists())
     }
 

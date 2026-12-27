@@ -888,7 +888,7 @@ class TrashTest {
     }
 
     @Test
-    fun changedRemoteEtagBlocksReplaceDownloadAsConflict() {
+    fun changedRemoteEtagDownloadsRemoteEditWhenLocalUnchanged() {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
@@ -904,12 +904,18 @@ class TrashTest {
 
         val s = sync(f.engine)
         assertEquals(0, s.errors)
-        assertEquals(1, s.conflicts)
-        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.single().outcome)
-        assertEquals(0, s.downloaded)
-        assertArrayEquals("old".toByteArray(), node.content)
+        assertEquals(0, s.conflicts)
+        assertEquals(1, s.downloaded)
+        assertEquals(LogOutcome.SUCCESS, f.store.state.logs.single().outcome)
+        val children = f.fs.children(root)
+        assertArrayEquals("NEW".toByteArray(), (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashed as FakeLocalFs.Node).content)
         assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
         assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        val updated = f.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", updated.remoteEtag)
+        assertEquals(500L, updated.remoteModified)
     }
 
     @Test

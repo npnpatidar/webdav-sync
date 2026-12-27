@@ -40,6 +40,14 @@ data class SyncPlan(
  * (local copy expired-deleted) the download is suppressed only while the
  * remote size is unknown-or-equal to the size recorded at deletion; a changed
  * remote size re-downloads.
+ *
+ * With [propagateEdits], a remote ETag mismatch (when both baseline and
+ * listing ETags are known) counts as a remote-side change even if size/mtime
+ * look unchanged. It only becomes a conflict when the local side also changed
+ * (including unverifiable local size/mtime) or when the rule direction cannot
+ * propagate that change (e.g. upload-only cannot replace a local copy from the
+ * server). Deletion propagation still treats an ETag mismatch as "remote
+ * changed" and refuses to delete the remote copy.
  */
 object Planner {
 
@@ -85,8 +93,9 @@ object Planner {
             ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
 
         // ETag baseline mismatch (only when both sides know an ETag) means the
-        // remote copy changed even if size/mtime look unchanged; conservatively
-        // treat propagation decisions as conflicting rather than overwriting.
+        // remote copy changed even if size/mtime look unchanged. Propagation
+        // uses this as a remote-side change; deletion propagation still treats
+        // it as "changed" and refuses to delete the remote copy.
         fun etagChanged(record: SyncedFileRecord, remote: RemoteEntry): Boolean {
             val recorded = record.remoteEtag?.trim().orEmpty()
             val current = remote.etag?.trim().orEmpty()
@@ -105,14 +114,11 @@ object Planner {
             val remote = remoteMap[path] ?: continue
             val record = syncedRecords[path]
             if (propagateEdits && record != null && !record.tombstone) {
-                if (etagChanged(record, remote)) {
-                    conflicts += path
-                    continue
-                }
                 val localChanged = !SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModifiedMs,
                 )
-                val remoteChanged = remote.size != record.remoteSize ||
+                val remoteChanged = etagChanged(record, remote) ||
+                    remote.size != record.remoteSize ||
                     (record.remoteModified > 0 && remote.lastModifiedMs > 0 &&
                         record.remoteModified != remote.lastModifiedMs)
                 when {

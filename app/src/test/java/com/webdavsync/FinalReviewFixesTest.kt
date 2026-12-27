@@ -4,6 +4,8 @@ import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.AppState
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncMode
+import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.SyncEngine
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +55,7 @@ class FinalReviewFixesTest {
     // ---- P0-1 post-upload baseline ------------------------------------------
 
     @Test
-    fun uploadStoresRemoteBaselineAndSameSizeEditConflictsNextRun() {
+    fun uploadStoresRemoteBaselineAndSameSizeRemoteEditDownloadsNextRun() {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
@@ -69,17 +71,31 @@ class FinalReviewFixesTest {
         assertEquals("\"e1\"", rec.remoteEtag)
         assertEquals(500L, rec.remoteModified)
 
-        // Same size + same mtime remote edit, only the ETag changed.
+        // Same size + same mtime remote edit, only the ETag changed. Local is
+        // unchanged, so this is a remote-only edit and downloads automatically.
         f.remote.files["sync/a.txt"] = "NEW".toByteArray()
         f.remote.etags["sync/a.txt"] = "\"e2\""
         val s2 = sync(f.engine)
         assertEquals(0, s2.errors)
-        assertEquals(1, s2.conflicts)
+        assertEquals(0, s2.conflicts)
         assertEquals(0, s2.uploaded)
-        assertEquals(0, s2.downloaded)
-        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.last().outcome)
+        assertEquals(1, s2.downloaded)
+        assertEquals(LogOutcome.SUCCESS, f.store.state.logs.last().outcome)
         assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
-        assertArrayEquals("old".toByteArray(), (f.fs.children(root).single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val children = f.fs.children(root)
+        assertArrayEquals("NEW".toByteArray(), (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+        val updated = f.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", updated.remoteEtag)
+        assertEquals(500L, updated.remoteModified)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+
+        val s3 = sync(f.engine)
+        assertEquals(0, s3.errors)
+        assertEquals(0, s3.conflicts)
+        assertEquals(0, s3.uploaded)
+        assertEquals(0, s3.downloaded)
     }
 
     @Test
@@ -149,6 +165,217 @@ class FinalReviewFixesTest {
         val s2 = sync(f.engine)
         assertEquals(0, s2.errors)
         assertEquals(0, s2.uploaded)
+    }
+
+    @Test
+    fun downloadOnlyPropagateEditsRemoteOnlyEtagEditDownloadsAutomatically() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.conflicts)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.uploaded)
+        val children = f.fs.children(root)
+        assertArrayEquals("NEW".toByteArray(), (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+        val updated = f.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", updated.remoteEtag)
+        assertEquals(500L, updated.remoteModified)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+    }
+
+    @Test
+    fun uploadOnlyPropagateEditsRemoteOnlyEtagEditStaysConflict() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertArrayEquals("old".toByteArray(), node.content)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.remote.putReplaceCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertEquals(LogOutcome.CONFLICTS, f.store.state.logs.single().outcome)
+    }
+
+    @Test
+    fun twoWayPropagateEditsBothSidesSameSizeChangedConflicts() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        node.content = "LOC".toByteArray()
+        node.modified = 900L
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertTrue(f.remote.putReplaceCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertArrayEquals("LOC".toByteArray(), node.content)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun secondDeviceDownloadsEditUpdatesBaselineAndThirdSyncIsNoOp() {
+        val remote = FakeRemote()
+        val deviceA = EngineFixture(remote = remote)
+        val rootA = deviceA.tree("primary:A")
+        val ruleA = deviceA.rule(
+            id = "rA", treeId = "primary:A", mode = SyncMode.TWO_WAY,
+            remotePath = "sync", propagateEdits = true,
+        )
+        val nodeA = deviceA.fs.addFile(rootA, "a.txt", "old".toByteArray(), modified = 500L)
+        val recA = deviceA.record(
+            ruleA, nodeA, relativePath = "a.txt", syncedAt = deviceA.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        deviceA.setState(listOf(ruleA), listOf(recA))
+
+        val deviceB = EngineFixture(remote = remote)
+        val rootB = deviceB.tree("primary:B")
+        val ruleB = deviceB.rule(
+            id = "rB", treeId = "primary:B", mode = SyncMode.TWO_WAY,
+            remotePath = "sync", propagateEdits = true,
+        )
+        deviceB.setState(listOf(ruleB))
+
+        remote.addFile("sync/a.txt", "old".toByteArray(), modified = 500L)
+        remote.etags["sync/a.txt"] = "\"e1\""
+        val bInitial = sync(deviceB.engine)
+        assertEquals(1, bInitial.downloaded)
+        assertEquals("\"e1\"", deviceB.store.state.syncedFiles.single().remoteEtag)
+
+        // Device A uploads the edit; simulated server assigns a new ETag/mtime.
+        nodeA.content = "NEW".toByteArray()
+        nodeA.modified = 900L
+        remote.statOverrides["sync/a.txt"] = RemoteStat(3, 600L, "\"e2\"")
+        val aSync = sync(deviceA.engine)
+        assertEquals(0, aSync.errors)
+        assertEquals(1, aSync.uploaded)
+        assertEquals(0, aSync.conflicts)
+        val recA2 = deviceA.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", recA2.remoteEtag)
+        assertEquals(600L, recA2.remoteModified)
+        assertArrayEquals("NEW".toByteArray(), remote.files["sync/a.txt"])
+        remote.etags["sync/a.txt"] = "\"e2\""
+        remote.lastModified["sync/a.txt"] = 600L
+        remote.statOverrides.remove("sync/a.txt")
+
+        // Device B still has old local + old record; remote-only edit downloads.
+        val bSync = sync(deviceB.engine)
+        assertEquals(0, bSync.errors)
+        assertEquals(0, bSync.conflicts)
+        assertEquals(1, bSync.downloaded)
+        assertArrayEquals(
+            "NEW".toByteArray(),
+            (deviceB.fs.children(rootB).single { it.name == "a.txt" } as FakeLocalFs.Node).content,
+        )
+        val recB2 = deviceB.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", recB2.remoteEtag)
+        assertEquals(600L, recB2.remoteModified)
+
+        val bThird = sync(deviceB.engine)
+        assertEquals(0, bThird.errors)
+        assertEquals(0, bThird.conflicts)
+        assertEquals(0, bThird.uploaded)
+        assertEquals(0, bThird.downloaded)
+    }
+
+    @Test
+    fun weakOrMissingEtagRemoteEditStillDownloadsButUnknownLocalMtimeConflicts() {
+        // Missing or weak ETag: size/mtime change still propagates the download.
+        for (etag in listOf<String?>(null, "W/\"e1\"")) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+            val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/a.txt", "newer".toByteArray(), modified = 600L)
+            if (etag != null) f.remote.etags["sync/a.txt"] = etag
+            val rec = f.record(
+                rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+                remoteModified = 500L, remoteEtag = etag,
+            )
+            f.setState(listOf(rule), listOf(rec))
+
+            val s = sync(f.engine)
+            assertEquals("etag=$etag", 0, s.errors)
+            assertEquals("etag=$etag", 0, s.conflicts)
+            assertEquals("etag=$etag", 1, s.downloaded)
+            val children = f.fs.children(root)
+            assertArrayEquals(
+                "etag=$etag",
+                "newer".toByteArray(),
+                (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content,
+            )
+            val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+            assertArrayEquals("etag=$etag", "old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+            assertNull("etag=$etag", f.remote.rangeGetCalls.single().ifMatchEtag)
+            assertNull("etag=$etag", f.remote.rangeGetCalls.single().ifRangeEtag)
+        }
+
+        // Unknown local mtime (0) makes localChanged conservative true.
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val nodeG = g.fs.addFile(rootG, "a.txt", "old".toByteArray(), modified = 500L)
+        nodeG.reportedModified = 0L
+        g.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        g.remote.etags["sync/a.txt"] = "\"e2\""
+        val recG = g.record(
+            ruleG, nodeG, relativePath = "a.txt", syncedAt = g.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        g.setState(listOf(ruleG), listOf(recG))
+
+        val sg = sync(g.engine)
+        assertEquals(0, sg.errors)
+        assertEquals(1, sg.conflicts)
+        assertEquals(0, sg.downloaded)
+        assertArrayEquals("old".toByteArray(), nodeG.content)
+        assertArrayEquals("NEW".toByteArray(), g.remote.files["sync/a.txt"])
+        assertTrue(g.fs.children(rootG).none { (it.name ?: "").startsWith(".wds-trash-") })
     }
 
     @Test
@@ -770,5 +997,352 @@ class FinalReviewFixesTest {
         val sg = sync(g.engine)
         assertEquals(1, sg.uploaded)
         assertFalse(g.store.state.logs.single().message.contains("size padding skipped"))
+    }
+
+    // ---- P0 baseline safety for failed/conflicted paths --------------------
+
+    @Test
+    fun failedReplaceDownloadKeepsOldBaselineAndRetriesNextRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.getErrors["sync/a.txt"] = HttpStatusException(403, "download forbidden")
+
+        val s1 = sync(f.engine)
+        assertEquals(1, s1.errors)
+        assertEquals(0, s1.conflicts)
+        assertEquals(0, s1.downloaded)
+        val rec1 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec1.remoteEtag)
+        assertEquals(500L, rec1.remoteModified)
+        assertArrayEquals("old".toByteArray(), node.content)
+
+        f.remote.getErrors.remove("sync/a.txt")
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(0, s2.conflicts)
+        assertEquals(1, s2.downloaded)
+        val children = f.fs.children(root)
+        assertArrayEquals("NEW".toByteArray(), (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+        val rec2 = f.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", rec2.remoteEtag)
+        assertEquals(500L, rec2.remoteModified)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun bothChangedConflictKeepsOldBaselineAcrossRuns() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        node.content = "LOC".toByteArray()
+        node.modified = 900L
+
+        val s1 = sync(f.engine)
+        assertEquals(0, s1.errors)
+        assertEquals(1, s1.conflicts)
+        assertEquals(0, s1.uploaded)
+        assertEquals(0, s1.downloaded)
+        val rec1 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec1.remoteEtag)
+        assertEquals(500L, rec1.remoteModified)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertArrayEquals("LOC".toByteArray(), node.content)
+
+        // Run 2 must STILL conflict (baseline was not advanced).
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.conflicts)
+        assertEquals(0, s2.uploaded)
+        assertEquals(0, s2.downloaded)
+        assertTrue(f.remote.putReplaceCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertArrayEquals("LOC".toByteArray(), node.content)
+        val rec2 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec2.remoteEtag)
+        assertEquals(500L, rec2.remoteModified)
+    }
+
+    @Test
+    fun localDeletedRemoteChangedFailureKeepsBaselineThenDownloadsNextRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/gone.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+        f.remote.getErrors["sync/gone.txt"] = HttpStatusException(403, "download forbidden")
+
+        val s1 = sync(f.engine)
+        assertEquals(1, s1.errors)
+        assertEquals(0, s1.downloaded)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        val rec1 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec1.remoteEtag)
+        assertEquals(500L, rec1.remoteModified)
+
+        f.remote.getErrors.remove("sync/gone.txt")
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(0, s2.conflicts)
+        assertEquals(1, s2.downloaded)
+        assertTrue("must never trash a changed remote", f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/gone.txt"])
+        val restored = f.fs.children(root).single { it.name == "gone.txt" }
+        assertArrayEquals("NEW".toByteArray(), (restored as FakeLocalFs.Node).content)
+        val rec2 = f.store.state.syncedFiles.single()
+        assertEquals("\"e2\"", rec2.remoteEtag)
+        assertEquals(500L, rec2.remoteModified)
+    }
+
+    // ---- P1 local edit racing a replace download ----------------------------
+
+    @Test
+    fun localEditDuringReplaceDownloadAbortsSafely() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.beforeGet = { path ->
+            if (path == "sync/a.txt") {
+                node.content = "USER-EDIT".toByteArray()
+                node.modified = 900L
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.downloaded)
+        assertEquals(0, s.conflicts)
+        assertEquals("USER-EDIT", String(node.content))
+        assertEquals(900L, node.modified)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertTrue(f.fs.allNodes.none { it.existsFlag && (it.name ?: "").startsWith(".wds-part-") })
+        val rec1 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec1.remoteEtag)
+        assertEquals(500L, rec1.remoteModified)
+        assertTrue(f.store.state.logs.single().message.contains("local file changed during download"))
+    }
+
+    @Test
+    fun keepBothCanonicalRestoreAbortsSafelyWhenLocalEditedDuringDownload() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true)
+        f.setState(listOf(rule))
+        val node = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server version".toByteArray())
+        f.remote.beforeGet = { path ->
+            if (path == "sync/c.txt") {
+                node.content = "phone-edited-during-restore".toByteArray()
+                node.modified = 900L
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.downloaded)
+        assertEquals("phone-edited-during-restore", String(node.content))
+        assertEquals(900L, node.modified)
+        assertArrayEquals("server version".toByteArray(), f.remote.files["sync/c.txt"])
+        assertTrue("canonical local edit must not be backed up to trash", f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertTrue(f.fs.allNodes.none { it.existsFlag && (it.name ?: "").startsWith(".wds-part-") })
+        assertTrue(f.store.state.logs.single().message.contains("local file changed during download"))
+    }
+
+    // ---- P2 extra regression coverage ---------------------------------------
+
+    @Test
+    fun changedWeakEtagSameSizeRemoteEditDownloadsViaFreshGet() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "W/\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "W/\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.conflicts)
+        assertEquals(1, s.downloaded)
+        val call = f.remote.rangeGetCalls.single()
+        assertEquals(0L, call.offset)
+        assertNull(call.ifMatchEtag)
+        assertNull(call.ifRangeEtag)
+        val children = f.fs.children(root)
+        assertArrayEquals("NEW".toByteArray(), (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content)
+        val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+        val updated = f.store.state.syncedFiles.single()
+        assertEquals("W/\"e2\"", updated.remoteEtag)
+        assertEquals(500L, updated.remoteModified)
+    }
+
+    @Test
+    fun mtimeOnlyRemoteChangeAutoDownloadsInTwoWay() {
+        for (etag in listOf<String?>(null, "\"e1\"")) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+            val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 600L)
+            if (etag != null) f.remote.etags["sync/a.txt"] = etag
+            val rec = f.record(
+                rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+                remoteModified = 500L, remoteEtag = etag,
+            )
+            f.setState(listOf(rule), listOf(rec))
+
+            val s = sync(f.engine)
+            assertEquals("etag=$etag", 0, s.errors)
+            assertEquals("etag=$etag", 0, s.conflicts)
+            assertEquals("etag=$etag", 1, s.downloaded)
+            val children = f.fs.children(root)
+            assertArrayEquals(
+                "etag=$etag",
+                "NEW".toByteArray(),
+                (children.single { it.name == "a.txt" } as FakeLocalFs.Node).content,
+            )
+            val trashed = children.single { (it.name ?: "").startsWith(".wds-trash-") }
+            assertArrayEquals("etag=$etag", "old".toByteArray(), (trashed as FakeLocalFs.Node).content)
+            val updated = f.store.state.syncedFiles.single()
+            assertEquals("etag=$etag", 600L, updated.remoteModified)
+        }
+    }
+
+    @Test
+    fun sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.beforeGet = { path ->
+            if (path == "sync/a.txt") {
+                // Same size, only mtime changed: the mtime guard alone must abort.
+                node.content = "NEW".toByteArray()
+                node.modified = 900L
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.downloaded)
+        assertEquals(0, s.conflicts)
+        assertEquals("NEW", String(node.content))
+        assertEquals(900L, node.modified)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertTrue(f.fs.allNodes.none { it.existsFlag && (it.name ?: "").startsWith(".wds-part-") })
+        val rec1 = f.store.state.syncedFiles.single()
+        assertEquals("\"e1\"", rec1.remoteEtag)
+        assertEquals(500L, rec1.remoteModified)
+        assertTrue(f.store.state.logs.single().message.contains("local file changed during download"))
+    }
+
+    @Test
+    fun keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown() {
+        for (unknownSize in listOf(true, false)) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                keepBothConflictCopies = true, propagateEdits = true,
+            )
+            f.setState(listOf(rule))
+            val node = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+            if (unknownSize) node.sizeUnknown = true else node.reportedModified = 0L
+            f.remote.addFile("sync/c.txt", "server version".toByteArray(), modified = 500L)
+            f.remote.etags["sync/c.txt"] = "\"e2\""
+            val rec = f.record(
+                rule, node, relativePath = "c.txt", syncedAt = f.now - day,
+                remoteSize = 5, localSize = 5, localModified = 500L,
+                remoteModified = 500L, remoteEtag = "\"e1\"",
+            )
+            f.setState(listOf(rule), listOf(rec))
+
+            val s = sync(f.engine)
+            assertEquals("unknownSize=$unknownSize", 1, s.errors)
+            assertEquals("unknownSize=$unknownSize", 1, s.conflicts)
+            assertEquals("unknownSize=$unknownSize", 0, s.downloaded)
+            assertTrue("local must remain untouched", node.exists())
+            assertEquals("phone", String(node.content))
+            if (unknownSize) {
+                assertEquals(-1L, node.size)
+            } else {
+                assertEquals(0L, node.lastModified)
+            }
+            assertArrayEquals("server version".toByteArray(), f.remote.files["sync/c.txt"])
+            assertTrue(
+                "no backup/trash may be created when snapshot is unconfirmable",
+                f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") },
+            )
+            assertTrue(f.fs.allNodes.none { it.existsFlag && (it.name ?: "").startsWith(".wds-part-") })
+            val log = f.store.state.logs.single()
+            assertEquals(LogOutcome.ERROR, log.outcome)
+            assertTrue(
+                "unknownSize=$unknownSize log=${log.message}",
+                log.message.contains("cannot confirm local file unchanged during download"),
+            )
+            // Conflict copy upload succeeded before restore aborted; canonical
+            // record keeps its old baseline and remote stays unchanged.
+            assertNotNull(f.store.state.syncedFiles.firstOrNull { it.relativePath.startsWith("c.conflict-phone-") })
+            val canonical = f.store.state.syncedFiles.single { it.relativePath == "c.txt" }
+            assertEquals("unknownSize=$unknownSize", "\"e1\"", canonical.remoteEtag)
+            assertEquals("unknownSize=$unknownSize", 500L, canonical.remoteModified)
+            assertTrue(f.remote.files.keys.any { it.contains("c.conflict-phone-") })
+        }
     }
 }
