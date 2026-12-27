@@ -29,16 +29,16 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Direction | Upload only / Download only / Two-way (full) | Two-way uploads missing local files **and** downloads missing remote files |
 | Extension filter | include list, exclude list (comma separated, case-insensitive, dots optional) | Empty include = all types. Excludes win over includes. The **same local folder may appear in several rules** with different filters/ranges mapping to **different remote directories** (e.g. `*.jpg` → `/photos`, `*.pdf` → `/docs`) |
 | Recursive | on/off | Off = only files directly in the folder |
-| Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this; expiry deletes the local file directly (not trashed) after all guards |
+| Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted); expiry is also hash-guarded using `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]` — legacy null-hash expired records edited same run after migration are kept (file+record, no tombstone/deletion, content-changed log); unchanged legacy still expires/deletes; edited/unreadable files and records are kept (skip logged, may repeat; legacy null with no migrated hash keeps metadata-only expiry). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this; expiry deletes the local file directly (not trashed) after all guards |
 | Trash retention | days (default 30; 0 = keep forever) | Discarded/replaced copies from conflict resolution, deletion propagation and replacements are moved to remote `<ruleRoot>/.wds-trash/` (WebDAV `MOVE`, `Overwrite: F`, optional `If-Match`) or local `.wds-trash-<UTC>-<name>` siblings before deletion; failed move = no delete. Entries older than N days are swept during sync (bounded, failure-tolerant; remote trash never swept by download-only rules; age by UTC stamp). Delete-after-sync expiry is not trashed |
 | Encryption | on/off + passphrase | Optional per-rule client-side AES-256-GCM file encryption (see R8) |
 | Pad encrypted sizes | on/off (needs encryption) | Writes opt-in WDS4 padded format: 4 KiB buckets, exact plaintext length encrypted/authenticated, unknown local size falls back to WDS3; max plaintext 8 GiB − 8 MiB; legacy WDS3/WDS2 accepted |
 | Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (engine temp/trash `.wds-*` names always skipped) |
 | Hide file names | on/off (needs encryption) | Encrypts remote base names as `wds1-…` tokens (legacy 120k KDF); legacy `<name>.enc` files remain readable |
 | Hide folder names | on/off (needs encryption) | Encrypts remote subfolder names below the plaintext rule root as domain-separated `wdsd1-…` tokens (600k PBKDF2); legacy plaintext folders remain readable/reused; >240-char tokens fail safely |
-| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; transport 412 stops without overwrite). With edits on, a baseline ETag mismatch (both ETags present) counts as a remote-side change alongside size/mtime: in two-way/download-only rules a remote-only edit auto-downloads when local is provably unchanged (known size ≥ 0, both local mtimes > 0, same size+mtime; old local → trash; baseline updated); both-changed, upload-only remote-only, download-only local-only, and unknown/0 local metadata stay conflicts; upload-only local-only edits still upload. Failed/conflicted paths keep their prior ETag/mtime baseline; replace downloads (including keep-both canonical restore) require known local size ≥ 0/mtime > 0 and abort safely before backup on a mid-sync local edit or unknown/unconfirmable metadata. Deletion propagation still blocks on changed ETag |
-| Propagate deletions & renames | on/off (opt-in) | When one side deletes a file, move the other side's unchanged copy to trash (ETag-conditional for remote); edits win over deletions; renames appear as delete + new file |
-| Keep both conflict copies | on/off (opt-in) | On a two-sided conflict save the phone version as a synced conflict copy and restore the server version at the original name (conditional where ETag exists) |
+| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; transport 412 stops without overwrite). With edits on, a baseline ETag mismatch (both ETags present) counts as a remote-side change alongside size/mtime: in two-way/download-only rules a remote-only edit auto-downloads when local is provably unchanged (known size ≥ 0, both local mtimes > 0, same size+mtime; old local → trash; baseline updated); both-changed, upload-only remote-only, download-only local-only, and unknown/0 local metadata stay conflicts; upload-only local-only edits still upload. Failed/conflicted paths keep their prior ETag/mtime baseline; each record stores SHA-256 `localHash` (merged at `af0315e`, strict-metadata legacy migration). Replace downloads (including keep-both canonical restore) compare local hash against record/migrated hash (mismatch/unreadable → late conflict preserving both sides/no trash/baseline retained); hash match confirms content even with unknown provider metadata, otherwise known local size ≥ 0/mtime > 0 is required and missing metadata aborts before backup. Weak/no-ETag replace downloads pass listing ETag as expectedEtag and require compatible 200/206 response ETag (strong exact, weak RFC 9110 weak comparison; malformed/missing/mismatch fails closed); weak/no-ETag replace-upload fallback/delete-remote/KEEP_LOCAL MOVE re-probe Depth-0 stat and fail closed. Deletion propagation still blocks on changed ETag and uses localHash to skip changed locals |
+| Propagate deletions & renames | on/off (opt-in) | When one side deletes a file, move the other side's unchanged copy to trash (ETag-conditional for remote; delete-local propagation keeps local, removes stale record and logs skip on localHash mismatch/unreadable, next sync uploads local to restore remote in two-way/upload-only or leaves untouched in download-only); edits win over deletions; renames appear as delete + new file |
+| Keep both conflict copies | on/off (opt-in) | On a two-sided conflict save the phone version as a synced conflict copy and restore the server version at the original name (conditional where ETag exists; restore confirms content by matching hash even with unknown provider metadata, otherwise requires known metadata; localHash stored on copy and canonical records) |
 | Per-folder conditions | on/off | When on, overrides app-wide conditions for this folder: schedule (manual/1/4/6/12/24 h), network mode, allowed Wi-Fi names, roaming, charging-only, minimum battery %, notification preferences (success/changes/error). Manual Sync now bypasses conditions |
 | Enabled | on/off | Disabled rules are skipped by scheduled and manual sync |
 
@@ -66,29 +66,73 @@ Safety rules (multi-device, R4):
   baseline; only non-protected existing records refresh baselines, while
   fresh successful transfer records store new ones — failed auto-downloads
   retry, both-changed conflicts persist across runs, and failed downloads
-  after local deletion retry instead of becoming remote deletion. Before a
-  replace download (`replaceDownloads` or keep-both canonical restore) backs
-  up/promotes, it requires known local snapshot metadata (size ≥ 0, mtime > 0)
-  and re-checks the local target against the planned snapshot (size and
-  mtime); unknown/unconfirmable metadata aborts before backup ("cannot confirm
-  local file unchanged during download, kept existing"), disappeared/changed
+  after local deletion retry instead of becoming remote deletion. Each
+  non-tombstone record also stores a SHA-256 hex `localHash` of local plaintext
+  at sync (uploads hash bytes actually uploaded during spool/encryption/
+  streaming; downloads hash the verified plaintext temp; legacy migration only
+  when recorded size+mtime strictly match and never overwrites non-null;
+  migrated hash used same run; legacy null-hash keeps metadata fallback).
+  Replace-download pre-check compares current local hash against
+  record/migrated hash: mismatch/unreadable becomes a late conflict preserving
+  both files, no overwrite/trash, baseline retained (keep-both applies if
+  enabled; repeats without keep-both); legacy null-hash first replace allowed
+  by metadata and passes runtime hash as expected snapshot. Before a replace
+  download (`replaceDownloads` or keep-both canonical restore) backs up/
+  promotes, it requires known local snapshot metadata (size ≥ 0, mtime > 0) or
+  a matching confident local hash, and re-checks the local target against the
+  planned snapshot; hash match confirms content even when provider metadata is
+  unknown (keep-both canonical restore succeeds), hash mismatch/unreadable
+  aborts; without hash unknown metadata aborts before backup ("cannot confirm
+  local file unchanged during download, kept existing"); disappeared/changed
   targets abort with error; either keeps the existing local file, creates no
-  backup/trash, cleans temp, and leaves the baseline unchanged. Both sides
+  backup/trash, cleans temp, and leaves the baseline unchanged. Delete-local
+  propagation with baseline hash keeps local, removes stale record, logs skip
+  on hash mismatch/unreadable (next sync two-way/upload-only uploads local to
+  restore remote; download-only leaves local untouched without remote
+  mutation). Delete-local
+  propagation with baseline hash keeps local, removes stale record, logs skip
+  on hash mismatch/unreadable (next sync two-way/upload-only uploads local to
+  restore remote; download-only leaves local untouched without remote
+  mutation). Delete-after-sync expiry is hash-guarded using
+  `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`:
+  legacy null-hash expired records edited same run after start-of-run migration
+  are kept (file+record, no tombstone/deletion, content-changed log); unchanged
+  legacy still expires/deletes; edited/unreadable local and record kept (skip
+  logged, may repeat on later runs); legacy null hash with no migrated hash
+  keeps metadata-only expiry. Both sides
   changed, upload-only
   remote-only edits, download-only local-only edits, and unknown/0 local size
-  or mtime stay conflicts (keep-both copies still apply); upload-only
+  or mtime (without hash confirmation) stay conflicts (keep-both copies still
+  apply); upload-only
   local-only edits still replace the upload. Weak/malformed ETags are never
-  sent as `If-Match`; without a usable ETag replace-upload falls back to
-  moving the old remote copy to trash then create-only PUT, and
-  replace-download does a fresh GET without `If-Match`/`If-Range` (remote
-  size/mtime edits still auto-download; mid-download remote changes rely on
-  response ETag/size validation and local snapshot protection, not
-  `If-Match`). Uploads capture a best-effort post-upload ETag/mtime baseline
-  via Depth-0 PROPFIND `stat` (if unavailable the baseline stays unknown
-  until the next listing merge). Coarse/same-size/same-mtime local edits with
-  equal known size+mtime can still look unchanged; the old local copy is
-  preserved in local `.wds-trash-*` when replaced. A narrow backup→promote
-  TOCTOU window remains possible after the pre-backup local snapshot check.
+  sent as `If-Match`; replace downloads (including keep-both canonical restore)
+  pass the listing ETag as `expectedEtag` and require compatible 200/206
+  response ETag — strong exact comparison, weak RFC 9110 §8.8.3.2 weak
+  comparison; missing/mismatch/malformed expected fails safely; plain new
+  downloads pass null and do not require response ETag; malformed listing ETag
+  on replace fails closed; servers listing weak ETag but omitting/altering it
+  on GET fail replace downloads safely. Without a usable strong ETag,
+  replace-upload fallback (trash old + create-only PUT), delete-remote MOVE,
+  and `resolveConflicts` KEEP_LOCAL MOVE re-probe remote via Depth-0 PROPFIND
+  and fail closed (no MOVE/PUT/trash) on null stat, malformed expected ETag,
+  expected ETag missing/incompatible from stat, unknown/mismatched size, or
+  known expected mtime missing/mismatched from stat; strong-ETag paths keep
+  `If-Match`; residual non-atomic race remains and servers without working
+  stat fail these paths safely. Uploads capture a best-effort post-upload
+  ETag/mtime baseline via Depth-0 PROPFIND `stat` (if unavailable the baseline
+  stays unknown until the next listing merge). Local-only
+  same-size/same-mtime edits with remote unchanged are still invisible to the
+  planner (destructive paths replace download, delete-local, expiry, keep-both
+  restore are hash-guarded, but the local edit is not proactively uploaded
+  until metadata/remote change/transfer); legacy migration can launder a
+  pre-existing same-size+mtime edit; download-temp hash failure degrades to
+  `localHash = null`; ambiguous PUT recovery may record null hash; blank-ETag
+  stat fallback is size-only when listing mtime is unknown; weak/no-ETag stat
+  residual race; empty quoted ETags rejected strictly; weak server ETag
+  response requirement; migration only on known unchanged size+mtime/legacy
+  null fallback; expiry keep-skip may repeat until resolved; narrow
+  backup→promote TOCTOU remains possible after the pre-backup local snapshot
+  check.
   Deletion propagation
   is unchanged: a changed remote ETag still blocks remote deletion. Opt-in
   deletion propagation is
@@ -238,22 +282,34 @@ Refined into two layers:
   and generic WebDAV resumable uploads/chunking; cross-run download resume.
 - iOS/desktop clients.
 
-## Status (v0.5.0, 2026-12-26; post-v0.5.0 follow-up pending)
+## Status (v0.5.0, 2026-12-26; post-v0.5.0 follow-ups through local `af0315e`, docs pending commit)
 Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
 trash/retention, within-run Range-resume downloads, WDS4 size padding,
 encrypted folder names, ETag conditionals with post-upload baselines,
 keep-both conflict copies, explicit conflict resolution, and an instrumented
 `androidTest` suite that compiles in CI. Final review round complete (all
 findings fixed, no P0 unfixed; see `REVIEW.md` §9). Released v0.5.0 has 419
-tests (414 non-live + 5 live). Post-v0.5.0 follow-up on branch
-`feat/conflict-policy` is merged locally at `b82a138` (on `4649bfe`; docs
-pending commit, release pending owner; delta review complete; 436 tests = 431
-non-live + 5 live) treats an ETag mismatch as a remote-side edit,
-auto-downloads remote-only edits in two-way/download-only rules when local is
-unchanged, preserves baselines on failed/conflicted paths, and guards replace
-downloads/keep-both restores against mid-sync local edits or unknown metadata
-by requiring known local size ≥ 0/mtime > 0; see `REVIEW.md` §10. Remaining
+tests (414 non-live + 5 live). Local main HEAD `af0315e` (follow-ups
+`b82a138`, `1e4be0a`, `82b255e`, `af0315e` on `4649bfe`; docs pending commit;
+push/CI pending) has 468 tests (463 non-live + 5 live; +32 vs 436 docs
+baseline, +29 vs `82b255e`, +49 vs v0.5.0; merged-tree live-rclone
+verification at `af0315e`: BUILD SUCCESSFUL, 467 passed + 1 skipped, 0
+failures, 4/5 live pass with 1 rclone precondition skip; without live env 463
+passed + 5 skipped, 0 failures): ETag mismatch = remote-side
+edit, auto-download remote-only edits in two-way/download-only when local
+unchanged, baseline preservation on failed/conflicted paths, mid-sync replace
+guard/hash confirmation, hash-confirmed keep-both restore, `localHash`
+content baselines/migration, replace pre-check late conflicts, delete-local/
+expiry hash guards (including migrated-hash same-run expiry guard), expectedEtag
+weak comparison, fail-closed Depth-0 stat re-probe; 3 initial reviewers +
+delta safety verification complete (no P0 open; P1s fixed; P2 documented;
+`REVIEW.md` §10–§11). Remaining
 optional/device/P2 work: automatic newer-wins policy, running instrumented
 tests on a device/KVM emulator, on-device verification of
 SAF/Keystore/WorkManager/TLS pinning, replace-existing-provider-rename
-limitation, post-upload `stat` fallback (see `TESTING.md`, `HANDOFF.md`).
+limitation, post-upload `stat` fallback, and P2 limitations (local-only
+same-size/same-mtime edits not proactively uploaded, migration launder,
+download-temp hash failure null, ambiguous PUT null hash, blank-ETag stat
+size-only fallback when listing mtime unknown, stat residual race, empty
+quoted ETags rejected strictly, weak server ETag response requirement, expiry
+skip repeat, backup→promote TOCTOU) (see `TESTING.md`, `HANDOFF.md`).

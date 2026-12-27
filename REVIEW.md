@@ -645,11 +645,15 @@ dependency verification metadata.
 
 > **Post-v0.5.0 update:** the ETag edit-propagation policy described below
 > was conservative in released v0.5.0 (an ETag mismatch always became a
-> conflict). Post-v0.5.0 follow-up is merged locally at `b82a138` (on
-> `4649bfe`) — see §10. The v0.5.0 statements remain historical for that
-> release; deletion propagation still blocks on an ETag mismatch. Follow-up
-> review P0/P1/P2 findings are fixed; delta review complete (no P0 remaining,
-> unknown-metadata P1 fixed; §10).
+> conflict). Post-v0.5.0 follow-ups are on local main at `82b255e`
+> (`b82a138` remote-edit auto-download + safety, `1e4be0a` docs, `82b255e`
+> weak-ETag GET response validation; 439 tests; `af0315e` content-hash
+> baselines + weak-ETag safeguards merged locally; docs pending commit;
+> push/CI pending; 468 tests) — see §10–§11. The v0.5.0 statements remain
+> historical for that release; deletion propagation still blocks on an ETag
+> mismatch. Remote-edit delta review complete (§10). Content-hash/weak-ETag
+> hardening: 3 initial reviewers + delta safety verification complete — no P0
+> open, P1s fixed, P2 limitations documented; merged locally at `af0315e` (§11).
 
 Findings raised in the independent review rounds on these features and
 fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
@@ -784,8 +788,11 @@ Fix commits since `8d2e96c`:
   No debug-key substitution; private key details are not recorded here.
 - CI runs on pushed `8d2e96c` (`Build & Test`, including live-webdav) were
   green; v0.5.0 was subsequently released from `4649bfe` (tag `v0.5.0`).
-  Post-v0.5.0 follow-up is merged locally at `b82a138` (docs pending commit;
-  delta review complete; v0.5.1 release pending owner; §10).
+  Post-v0.5.0 follow-ups are on local main through `af0315e` (`b82a138`,
+  `1e4be0a`, `82b255e`, `af0315e`; docs dirty/pending commit; push/CI
+  pending; 468 tests; remote-edit delta review complete, §10; content-hash +
+  weak-ETag hardening 3 reviews + delta verification complete, merged locally
+  at `af0315e`, §11; v0.5.1 pending owner).
 
 **Remaining documented P2s / limitations (not fixed):**
 
@@ -806,12 +813,14 @@ Fix commits since `8d2e96c`:
 
 ## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged locally, v0.5.1 pending owner, 2026-12-27)
 
-**Status:** merged locally at commit `b82a138` on top of released v0.5.0
-commit `4649bfe` (docs changes pending commit; version stays 0.5.0). Follow-up
-review findings (P0 baseline refresh, P1 mid-sync replace guard, unknown
-metadata P1, P2 test gaps) are **fixed**. **Delta review complete:** no P0
-remaining; the unknown-metadata keep-both edge P1 was fixed; P2 notes remain
-documented below. Owner decides v0.5.1 release (pending; no version bump).
+**Status:** merged at `b82a138` on top of released v0.5.0 commit `4649bfe`
+(docs committed in `1e4be0a`; version stays 0.5.0). Follow-up review findings
+(P0 baseline refresh, P1 mid-sync replace guard, unknown metadata P1, P2 test
+gaps) are **fixed**. **Delta review complete:** no P0 remaining; the
+unknown-metadata keep-both edge P1 was fixed; P2 notes remain documented below.
+Subsequent local main commits: `82b255e` weak-ETag GET response validation
+(3 new `WebDavClientTest` tests → 439 total) and pending hash worktree §11.
+Owner decides v0.5.1 release (pending; no version bump).
 
 **Change:** with **Propagate edits** on, a baseline ETag mismatch (only when
 both baseline and listing ETags are non-empty) is now folded into
@@ -895,3 +904,107 @@ conflicts). Updated changed-ETag tests in `TrashTest` (38) and
 trashed. Author reports `lintDebug` + `lintRelease` clean. Released v0.5.0
 baseline was 419 total (414 non-live + 5 live; 418 passed + 1 skipped with
 live rclone at `a9e9a61`).
+
+---
+
+## 11. Content-hash baselines and weak-ETag hardening (merged locally at `af0315e`, base `82b255e`, docs pending commit)
+
+**Status:** merged locally at commit `af0315e` on top of local main `82b255e`
+(which follows `b82a138`/`1e4be0a` on v0.5.0 `4649bfe`); docs dirty/pending
+commit, push/CI pending. Three initial independent reviewers found **no P0**;
+P1/P2 fixes applied (upload digest timing, expiry hash guard, migrated hash
+same-run use, fail-closed stat/expectedEtag, malformed test parity, tests).
+**Delta safety verification complete:** no P0; remaining P1 fixed — `applyExpiry`
+now uses `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`
+so legacy null-hash expired records edited in the same run after start-of-run
+migration are kept (file+record, no tombstone/deletion, content-changed log)
+while unchanged legacy still expires/deletes; P2 limitations documented below.
+No P0 open. Owner decides v0.5.1 release (pending; version stays 0.5.0/7).
+
+**Changes:**
+
+- **`localHash` content baselines:** `SyncedFileRecord.localHash: String?` is
+  the SHA-256 hex of local plaintext content at sync. Stored on uploads (hash
+  of bytes actually uploaded, computed during spool/encryption/request-body
+  streaming), replace uploads, conflict-copy uploads, downloads (verified
+  plaintext temp), replace downloads, and keep-both canonical downloads. Model
+  + codec round-trip with legacy default null. One-time migration hashes
+  legacy non-tombstone records only when recorded size+mtime strictly match
+  current local (never overwrites a non-null hash; migrated hash is used in
+  the same run); legacy null-hash records keep metadata fallback until
+  migrated/transferred.
+- **Replace-download pre-check:** compares current local hash against
+  record/migrated hash; mismatch or unreadable local becomes a **late
+  conflict** (both files preserved, no overwrite/trash, baseline retained;
+  keep-both applies when enabled; repeats on later runs without keep-both).
+  Legacy null-hash first replace is allowed by metadata and passes the runtime
+  hash as expected snapshot.
+- **Replace guard / keep-both hash confirmation:** `downloadFile` replace
+  guard confirms content by hash match even when provider metadata is unknown
+  (so keep-both canonical restore succeeds on unknown metadata when the hash
+  matches); hash mismatch/unreadable aborts; without a hash the strict
+  metadata guard (unknown metadata aborts) remains. No backup/trash is created
+  on abort; temp cleaned; baseline protected.
+- **Delete-local propagation hash guard:** if baseline hash (record or
+  migrated) is present and current local hash differs/unreadable, local is
+  kept, stale record removed, skip logged; next sync two-way/upload-only
+  uploads local to restore remote; download-only leaves local untouched without
+  remote mutation.
+- **Delete-after-sync expiry hash guard:** uses
+  `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`;
+  legacy null-hash expired records edited in the same run after start-of-run
+  migration are kept (file+record, no tombstone/deletion, content-changed
+  log); unchanged legacy still expires/deletes; edited/unreadable local file
+  and record are kept (skip logged, may repeat on later runs); legacy null
+  hash with no migrated hash keeps metadata-only expiry. Pre-existing
+  same-size+mtime edit before migration remains an inherent legacy
+  limitation.
+- **Weak/missing ETag response validation (`expectedEtag`):** replace downloads
+  (`replaceDownloads` + keep-both canonical restore) pass listing ETag as
+  `expectedEtag` to GET; the real client (`82b255e`) requires compatible
+  200/206 response ETag — strong exact comparison for strong tags, RFC 9110
+  §8.8.3.2 weak comparison for weak tags (missing/mismatch/malformed expected
+  → fail-safe error). Plain new downloads pass null and do not require a GET
+  response ETag. Malformed listing ETag on replace downloads now fails closed
+  (error, local/baseline preserved); servers listing weak ETag but
+  omitting/altering it on GET fail replace downloads safely.
+- **Pre-mutation Depth-0 `stat` re-probe:** when no strong ETag is available,
+  replace-upload fallback (trash old + create-only PUT), delete-remote MOVE,
+  and `resolveConflicts` KEEP_LOCAL MOVE re-probe remote via Depth-0 PROPFIND.
+  Fail closed (no MOVE/PUT/trash) on null stat, malformed expected ETag,
+  expected ETag missing/incompatible from stat, unknown/mismatched size, or
+  known expected mtime missing/mismatched from stat. Strong-ETag paths continue
+  using `If-Match`. Residual non-atomic race between stat and MOVE/PUT remains
+  (trash preserves old copy); servers without working Depth-0 stat fail
+  weak/no-ETag remote mutation/resolution paths safely.
+
+**Remaining limitations (P2, documented):** local-only same-size/same-mtime
+edits with remote unchanged remain invisible to the planner (destructive paths
+replace download, delete-locals, expiry, keep-both restore are hash-guarded,
+but the local edit is not proactively uploaded until metadata/remote
+change/transfer); legacy migration can launder a pre-existing same-size+mtime
+edit into the baseline; download-temp hash failure degrades to `localHash =
+null`; ambiguous PUT recovery where HEAD confirms size without `writeTo`
+recording may record null hash; blank-ETag stat fallback is size-only when
+listing mtime is unknown; stat re-probe non-atomic residual race; empty quoted
+ETags are rejected strictly; replace downloads against weak server ETags
+require a compatible GET response ETag; expiry hash keep-skip may repeat until
+resolved; narrow backup→promote TOCTOU remains after the pre-backup snapshot
+check.
+
+**Tests:** merged-tree live-rclone verification at `af0315e` (`TEST-*.xml`):
+`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
+:app:assembleDebugAndroidTest --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/
+`PASSWORD` against rclone was BUILD SUCCESSFUL — **468 total = 467 passed +
+1 skipped, 0 failures/errors** across 25 suites (4/5 `LiveWebDavTest` pass;
+1 rclone precondition skip), `lintDebug` + `lintRelease` clean. Without live
+env (`/tmp/opencode/wt/hash-baseline` XML): **468 total = 463 passed + 5
+skipped, 0 failures/errors**. +32 vs
+the prior 436 docs baseline / +29 vs `82b255e` (+49 vs v0.5.0 419): new
+`HashHardeningTest` 25 (including
+`expiryUsesMigratedHashToCatchSameRunEditAndStillDeletesUnchangedLegacy`),
+`ContentHashTest` 2, `WebDavClientTest` 65 (+3 from `82b255e`),
+`FinalReviewFixesTest` 43, `WebDavUrlAndCodecTest` 10; `PlannerTest` 23,
+`TrashTest` 38, `EncryptedFoldersAndPaddingTest` 29. Verified live at
+`af0315e` (4/5 live pass, 1 rclone precondition skip), `lintDebug` +
+`lintRelease` clean; without live env 463 passed + 5 skipped.

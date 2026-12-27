@@ -22,20 +22,77 @@ and versions use [Semantic Versioning](https://semver.org/).
   upload-only remote-only edits still conflict; download-only local-only
   edits and upload-only local-only uploads keep their existing behaviour;
   unknown/0 local size or mtime or local change stays a conservative conflict.
-  Deletion propagation is unchanged: a changed remote ETag still blocks
-  `deleteRemotes`/remote delete propagation. Known P2 limitations:
-  coarse/same-size/same-mtime local edits with equal known size+mtime can
-  still look unchanged (old local copy preserved in local `.wds-trash-*` when
-  replaced); weak/missing ETag auto-download uses a fresh GET without
-  `If-Match`, so mid-download remote changes rely on response ETag/size
-  validation and local snapshot protection; a narrow backup→promote TOCTOU
-  remains possible after the pre-backup local snapshot check.
-- Test suite expanded to 436 tests (431 non-live + 5 opt-in live tests
-  skipped without live env; +17 tests vs v0.5.0: `FinalReviewFixesTest`
-  28→42, `PlannerTest` 20→23; changed-ETag tests updated in `TrashTest` 38
-  and `EncryptedFoldersAndPaddingTest` 29); author reports `lintDebug` and
-  `lintRelease` clean (merged-tree worktree XML: 436 total = 431 passed + 5
-  skipped, 0 failures).
+  deletion propagation still unchanged: a changed remote ETag still blocks
+  `deleteRemotes`/remote delete propagation. Remaining limitations:
+  local-only same-size/same-mtime edits with remote unchanged are still
+  invisible to the planner (destructive paths are hash-guarded, but the local
+  edit is not proactively uploaded until metadata/remote change/transfer);
+  migration can launder a pre-existing same-size+mtime edit into the baseline;
+  ambiguous PUT recovery where HEAD confirms size without `writeTo` recording
+  sets `localHash = null`; download-temp hash failure degrades to null;
+  blank-ETag stat fallback is size-only when listing mtime is unknown;
+  weak/missing ETag stat re-probe residual race; empty quoted ETags are
+  rejected strictly; replace downloads against weak server ETags require a
+  compatible GET response ETag; expiry hash keep-skip may repeat until
+  resolved.
+- **Weak/missing ETag response validation for replace downloads**: replace
+  downloads (`replaceDownloads` and keep-both canonical restore) pass the
+  listing ETag as `expectedEtag` to GET; the client (commit `82b255e`) requires
+  a compatible response ETag on 200/206 — strong exact comparison for strong
+  tags, RFC 9110 §8.8.3.2 weak comparison for weak tags. Missing/mismatch/
+  malformed expected tags fail safely with an error; plain new downloads pass
+  null and do not require a GET response ETag. Malformed listing ETags on
+  replace downloads fail closed (error, local/baseline preserved), and servers
+  that list a weak ETag but omit/alter it on GET fail replace downloads safely.
+  Added 3 `WebDavClientTest` weak-ETag response tests (62→65).
+- **Content-hash local baselines (`localHash`) and hash-guarded safety**
+  (merged locally at `af0315e`; push/CI pending): `SyncedFileRecord.localHash`
+  stores SHA-256 hex of local plaintext content
+  captured at sync — uploads (hash of bytes actually uploaded, computed during
+  spool/encryption/request-body streaming), replace uploads, conflict-copy
+  uploads, downloads (verified plaintext temp), replace downloads, and keep-both
+  canonical downloads. One-time migration hashes legacy non-tombstone records
+  only when recorded size+mtime strictly match current local (never overwrites
+  a non-null hash; migrated hashes are used in the same run); legacy null-hash
+  records keep metadata fallback until migrated/transferred. Replace-download
+  pre-check compares current local hash against record/migrated hash; mismatch
+  or unreadable local becomes a late conflict (both files preserved, no
+  overwrite/trash, baseline retained; keep-both applies when enabled; repeats
+  on later runs without keep-both). Legacy null-hash first replace is allowed
+  by metadata and passes the runtime hash as expected snapshot. `downloadFile`
+  replace guard confirms content by hash match even when provider metadata is
+  unknown (so keep-both canonical restore succeeds on unknown metadata when
+  the hash matches); hash mismatch/unreadable aborts; without a hash the strict
+  metadata guard (unknown metadata aborts) remains. Delete-local propagation
+  with a baseline hash keeps the local file on hash mismatch/unreadable, removes
+  the stale record, and logs a skip; next sync two-way/upload-only uploads local
+  to restore remote while download-only leaves local untouched without remote
+  mutation. Delete-after-sync expiry is hash-guarded using
+  `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`:
+  legacy null-hash expired records edited in the same run after start-of-run
+  migration are kept (file+record, no tombstone/deletion, content-changed
+  log); unchanged legacy records still expire/delete; edited/unreadable local
+  file and record are kept (skip logged, may repeat on later runs); legacy
+  null hash with no migrated hash keeps metadata-only expiry.
+- **Pre-mutation Depth-0 `stat` re-probe**: when no strong ETag is available,
+  replace-upload fallback (trash old + create-only PUT), delete-remote MOVE, and
+  `resolveConflicts` KEEP_LOCAL MOVE re-probe remote via Depth-0 PROPFIND.
+  Fail closed (no MOVE/PUT/trash) on null stat, malformed expected ETag,
+  expected ETag missing/incompatible from stat, unknown/mismatched size, or
+  known expected mtime missing/mismatched from stat. Strong-ETag paths continue
+  using `If-Match`. A residual non-atomic race between stat and MOVE/PUT remains
+  (trash preserves the old copy), and servers without working Depth-0 stat fail
+  weak/no-ETag remote mutation/resolution paths safely.
+- Test suite expanded to 468 tests (463 non-live + 5 opt-in live tests skipped
+  without live env; +32 vs the 436-test prior main docs baseline, +29 vs commit
+  `82b255e`, +49 vs v0.5.0; merged locally at `af0315e`, push/CI pending):
+  new `HashHardeningTest` (25) and `ContentHashTest` (2), expanded
+  `WebDavClientTest` (65, +3 from `82b255e`), `FinalReviewFixesTest` (43),
+  `WebDavUrlAndCodecTest` (10); `PlannerTest` 23, `TrashTest` 38,
+  `EncryptedFoldersAndPaddingTest` 29; merged-tree live-rclone verification
+  at `af0315e` passed: BUILD SUCCESSFUL, 468 total = 467 passed + 1 skipped
+  (4/5 `LiveWebDavTest` pass; 1 rclone precondition skip), 0 failures;
+  `lintDebug` + `lintRelease` clean; without live env 463 passed + 5 skipped.
 
 ### Fixed
 - **Baseline integrity on failed/conflicted paths (P0)**: uploads/downloads/
@@ -48,16 +105,17 @@ and versions use [Semantic Versioning](https://semver.org/).
   download after local deletion retries instead of becoming a remote deletion.
 - **Mid-sync local-edit guard (P1)**: before a replace download
   (`replaceDownloads` or keep-both canonical restore) backs up/promotes, it
-  requires known local snapshot metadata (size ≥ 0 and mtime > 0) and
-  re-checks the local target against the planned snapshot (size and mtime).
-  If metadata is unknown/unconfirmable it aborts before backup with
-  "cannot confirm local file unchanged during download, kept existing"; if
-  the target disappeared/changed it aborts with an error. Either way it keeps
-  the existing local file, creates no backup/trash, cleans temp, and leaves
-  the record baseline unchanged (protected); applies to keep-both canonical
-  restores on providers with unknown local metadata. Added regressions:
-  `keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown` (unknown
-  size/mtime), `sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely`.
+  requires known local snapshot metadata (size ≥ 0 and mtime > 0) unless a
+  confident local hash matches, and re-checks the local target against the
+  planned snapshot (size and mtime; hash match confirms content even when
+  provider metadata is unknown). If metadata is unknown/unconfirmable without a
+  hash it aborts before backup with "cannot confirm local file unchanged during
+  download, kept existing"; if the target disappeared/changed or hash
+  mismatches/unreadable it aborts with an error. Either way it keeps the
+  existing local file, creates no backup/trash, cleans temp, and leaves the
+  record baseline unchanged (protected). Initial regressions:
+  `keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown` (later
+  superseded by hash confirmation tests), `sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely`.
 
 ## [0.5.0] - 2026-12-26
 
