@@ -5,8 +5,15 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.5.0 (versionCode 7) — v0.5.0 release notes/release
-preparation in progress (not yet published); see [CHANGELOG.md](CHANGELOG.md).
+**Current version:** 0.5.0 (versionCode 7) — v0.5.0 released. Post-v0.5.0
+follow-up is merged locally at `b82a138` on top of `4649bfe` (docs pending
+commit; v0.5.1 release pending owner decision, not in v0.5.0): with
+**Propagate edits** on, a remote ETag mismatch is treated as a remote-side
+edit and remote-only edits auto-download in two-way/download-only rules when
+local is provably unchanged; failed/conflicted paths keep their prior
+baseline and replace downloads guard against mid-sync local edits (aborting
+safely on changed/unknown metadata). See [CHANGELOG.md](CHANGELOG.md)
+`[Unreleased]`.
 
 ## Features
 
@@ -72,24 +79,48 @@ preparation in progress (not yet published); see [CHANGELOG.md](CHANGELOG.md).
   purpose (AAD context).
 - **Opt-in edit and deletion/rename propagation**: one-sided edits replace
   the unchanged other side using ETag-conditional `PUT`/`GET` (`If-Match`;
-  a 412 stops without overwriting). Uploaded/replaced files capture a
-  best-effort post-upload ETag/mtime baseline (Depth-0 PROPFIND `stat`) so a
-  later same-size remote edit is detected as a conflict; if the server does
-  not provide `stat` metadata the baseline stays unknown until the next
-  listing merge. Weak/non-strong ETags are never sent as `If-Match`; without
-  a usable ETag, replace-upload falls back to moving the old remote copy to
-  trash then create-only PUT, and replace-download does a fresh GET. One-way
-  deletion propagation respects rule direction: upload-only moves a deleted
-  local file's remote copy to trash (a deleted remote file is re-uploaded
-  from local), download-only moves a deleted remote file's local copy to
-  trash (a deleted local file never mutates the server and does not MKCOL
-  `.wds-trash`), two-way propagates both ways. Opt-in **Keep both sides on
-  conflicts** (two-way rules only) saves the phone version as a synced
-  conflict copy and restores the server version at the original name.
-  Conflicts are listed in Logs with explicit Keep local / Keep remote
-  resolution (moves the discarded side to trash after confirmation); for
-  encrypted rules the review dialog labels server sizes as encrypted
-  on-wire sizes. There is no automatic newer-wins policy.
+  a transport 412 stops without overwriting). With **Propagate edits** on,
+  a remote ETag mismatch (when both baseline and current ETag are present)
+  counts as a remote-side edit even if size/mtime look unchanged. In
+  two-way and download-only rules, a remote-only edit (ETag mismatch or
+  size/mtime change) auto-downloads when local is provably unchanged
+  (known local size ≥ 0, both local mtimes > 0, same size and mtime):
+  conditional GET with strong ETag, strict response ETag validation,
+  verified temp, old local moved to `.wds-trash-*`, record baseline updated.
+  Failed or conflicted paths (uploads/downloads/replace failures, deletion
+  failures, conflict paths, unresolved conflict-copy failures) keep their
+  previous remote ETag/mtime baseline, so a failed auto-download retries next
+  run and a both-changed conflict stays a conflict instead of becoming an
+  overwrite. Before replacing an existing local file (auto replace-download
+  or keep-both canonical restore), the engine requires known local snapshot
+  metadata (size ≥ 0, mtime > 0) and re-checks the local target against the
+  planned snapshot (size and mtime). Unknown/unconfirmable metadata aborts
+  before backup ("cannot confirm local file unchanged during download, kept
+  existing"); a disappeared/changed target also aborts with an error —
+  keeping the existing file, creating no backup/trash, cleaning temp, and
+  leaving the baseline unchanged. Weak/missing ETags use a fresh GET without
+  `If-Match`/`If-Range`; both sides changed, unknown/0 local size or mtime,
+  or upload-only remote-only edits stay conflicts; download-only local-only
+  edits stay conflicts (upload-only local-only edits replace the upload).
+  Uploaded/replaced files capture a
+  best-effort post-upload ETag/mtime baseline (Depth-0 PROPFIND `stat`); if
+  the server does not provide `stat` metadata the baseline stays unknown
+  until the next listing merge. Weak/non-strong ETags are never sent as
+  `If-Match`; without a usable ETag, replace-upload falls back to moving the
+  old remote copy to trash then create-only PUT, and replace-download does
+  a fresh GET. One-way deletion propagation respects rule direction:
+  upload-only moves a deleted local file's remote copy to trash (a deleted
+  remote file is re-uploaded from local), download-only moves a deleted
+  remote file's local copy to trash (a deleted local file never mutates the
+  server and does not MKCOL `.wds-trash`), two-way propagates both ways;
+  deletion propagation still refuses to delete remote copies when the
+  remote ETag changed. Opt-in **Keep both sides on conflicts** (two-way
+  rules only) saves the phone version as a synced conflict copy and
+  restores the server version at the original name. Conflicts are listed in
+  Logs with explicit Keep local / Keep remote resolution (moves the
+  discarded side to trash after confirmation); for encrypted rules the
+  review dialog labels server sizes as encrypted on-wire sizes. There is no
+  automatic newer-wins policy.
 - **Trash & retention before destructive deletes**: files removed by
   conflict resolution, deletion propagation, a replace without a usable
   ETag, replacing an existing download, or a remote edit propagated to the
@@ -183,28 +214,52 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
-- **ETag propagation is conservative**: edit/delete propagation uses
-  `If-Match` ETags (and changed-ETag detection against the recorded baseline);
-  a 412 or changed ETag means the server changed since listing and the
-  operation stops as a conflict instead of overwriting. Weak/malformed ETags
-  are never sent as `If-Match` (replace-upload falls back to trash+create,
-  replace-download does a fresh GET, MOVE omits `If-Match`). Uploads capture
-  a best-effort post-upload baseline via Depth-0 PROPFIND `stat`; if `stat`
-  is unavailable the baseline stays unknown until the next listing merge, so
-  a same-size edit can go undetected until then. Older records or servers
-  without ETag/last-modified have no baseline.
+- **ETag propagation safety**: edit/delete propagation uses `If-Match`
+  ETags (and changed-ETag detection against the recorded baseline); a
+  transport 412 always stops without overwriting. With **Propagate edits**
+  on, a baseline ETag mismatch is treated as a remote-side edit: two-way and
+  download-only rules auto-download it when local is provably unchanged
+  (known size ≥ 0, both local mtimes > 0, same size + mtime; old local to
+  trash, baseline updated), while both-changed, upload-only remote-only,
+  download-only local-only, and unknown/0 local metadata stay conservative
+  conflicts. Deletion propagation always refuses to delete remote copies
+  when the remote ETag changed. Failed/conflicted paths keep their prior
+  ETag/mtime baseline (only non-protected existing records are refreshed), so
+  retries and persistent conflicts behave conservatively across runs.
+  Replace downloads (including keep-both canonical restores) require known
+  local size ≥ 0 and mtime > 0 and abort safely if metadata is
+  unknown/unconfirmable or the local target changed/disappeared against the
+  planned snapshot (size/mtime). Weak/malformed ETags are never sent as
+  `If-Match`
+  (replace-upload falls back to trash+create, replace-download does a fresh
+  GET without `If-Match`/`If-Range`, MOVE omits `If-Match`); with a fresh GET,
+  mid-download remote changes rely on response ETag/size validation and local
+  snapshot protection rather than `If-Match`. Uploads capture a best-effort
+  post-upload baseline via Depth-0 PROPFIND `stat`; if `stat` is unavailable
+  the baseline stays unknown until the next listing merge, so a same-size
+  edit can go undetected until then. Coarse/same-size/same-mtime local edits
+  with equal known size+mtime can also still look unchanged; the old local
+  copy is preserved in local `.wds-trash-*` when replaced. A narrow
+  backup→promote TOCTOU window remains after the pre-backup snapshot check.
+  Older records or servers without ETag/last-modified have no baseline.
 - By default sync is missing-files only. Opt-in **Propagate edits** applies
-  one-sided edits when the other side is unchanged since the last sync
-  (two-sided edits stay conflicts); opt-in **Propagate deletions & renames**
-  moves unchanged copies on the other side to trash (direction-aware for
-  one-way rules: upload-only never deletes/replaces local files, download-only
-  never mutates remote or creates `.wds-trash`), while edits win over
-  deletions. Conflicts are listed in Logs with local/remote sizes for manual
-  review (Keep local / Keep remote, or opt-in keep-both copies for two-way
-  rules only); there is no automatic newer-wins policy.
-- Same-size, same-mtime edits may go undetected when no ETag baseline is
-  known; renames are treated as delete + new file, so an old remote copy is
-  moved to trash and orphaned if the new name cannot be uploaded.
+  one-sided edits when the other side is unchanged since the last sync:
+  remote-only edits auto-download in two-way/download-only rules (local
+  unchanged, old local to trash), local-only edits replace the upload except
+  in download-only rules, and two-sided edits stay conflicts. Opt-in
+  **Propagate deletions & renames** moves unchanged copies on the other side
+  to trash (direction-aware for one-way rules: upload-only never
+  deletes/replaces local files, download-only never mutates remote or
+  creates `.wds-trash`), while edits win over deletions and a changed remote
+  ETag still blocks remote deletion. Conflicts are listed in Logs with
+  local/remote sizes for manual review (Keep local / Keep remote, or opt-in
+  keep-both copies for two-way rules only); there is no automatic newer-wins
+  policy.
+- Coarse/same-size/same-mtime edits may go undetected when no ETag baseline is
+  known (or when a local edit keeps the same known size+mtime); the old local
+  copy is preserved in `.wds-trash-*` when replaced. Renames are treated as
+  delete + new file, so an old remote copy is moved to trash and orphaned if
+  the new name cannot be uploaded.
 - Local folders are chosen with the Android folder picker (SAF) — there is
   no typing `/sdcard/...` paths. Read-only picks can still be used for
   download-only rules; uploads need write access.
@@ -305,18 +360,24 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**419 tests** (`./gradlew :app:testDebugUnitTest`): 414 non-live tests plus
-5 opt-in `LiveWebDavTest` tests. Without live env: 414 pass + 5 skip. Final
-local verification run with live rclone at `a9e9a61`: **418 passed, 1
-skipped, 0 failures** (the `If-None-Match` precondition test skips on
-rclone because rclone ignores it; Nextcloud enforces it). Coverage
-includes pure-JVM logic, MockWebServer WebDAV client tests (62), crypto
-WDS2/WDS3/WDS4 and encrypted-name tests, parser/codec/presentation helpers,
-Keystore blob framing, trash/retention (38), Range resume (40), download
-caps (4), encrypted folders/padding (29), final review fixes (28),
-planner (20), and end-to-end `SyncEngine` tests (56) against in-memory
-SAF/WebDAV fakes. Lint debug + release (`abortOnError`, `warningsAsErrors`),
-R8 release builds and `:app:assembleDebugAndroidTest` compile run in CI. The
-3 instrumented `androidTest` classes are compiled only (no device/KVM on
-host/CI); see TESTING.md for the on-device follow-up list and signed-release
-verification.
+**436 tests** (`./gradlew :app:testDebugUnitTest`): 431 non-live tests plus
+5 opt-in `LiveWebDavTest` tests. On the merged local post-v0.5.0 follow-up
+(`b82a138` on `4649bfe`) without live env: **431 passed, 5 skipped, 0
+failures** (17 new tests vs v0.5.0: `FinalReviewFixesTest` 28→42 and
+`PlannerTest` 20→23; changed-ETag tests in `TrashTest` 38 and
+`EncryptedFoldersAndPaddingTest` 29 updated; author reports `lintDebug` +
+`lintRelease` clean; counts from merged-tree worktree `TEST-*.xml`). The
+released v0.5.0 local
+verification at `a9e9a61` with live rclone was **419 tests = 418 passed, 1
+skipped, 0 failures** (414 non-live + 5 live; the `If-None-Match`
+precondition test skips on rclone because rclone ignores it; Nextcloud
+enforces it). Coverage includes pure-JVM logic, MockWebServer WebDAV client
+tests (62), crypto WDS2/WDS3/WDS4 and encrypted-name tests,
+parser/codec/presentation helpers, Keystore blob framing, trash/retention
+(38), Range resume (40), download caps (4), encrypted folders/padding (29),
+final review fixes (42), planner (23), and end-to-end `SyncEngine` tests (56)
+against in-memory SAF/WebDAV fakes. Lint debug + release (`abortOnError`,
+`warningsAsErrors`), R8 release builds and `:app:assembleDebugAndroidTest`
+compile run in CI. The 3 instrumented `androidTest` classes are compiled only
+(no device/KVM on host/CI); see TESTING.md for the on-device follow-up list
+and signed-release verification.

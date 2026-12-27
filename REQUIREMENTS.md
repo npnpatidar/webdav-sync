@@ -36,7 +36,7 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (engine temp/trash `.wds-*` names always skipped) |
 | Hide file names | on/off (needs encryption) | Encrypts remote base names as `wds1-…` tokens (legacy 120k KDF); legacy `<name>.enc` files remain readable |
 | Hide folder names | on/off (needs encryption) | Encrypts remote subfolder names below the plaintext rule root as domain-separated `wdsd1-…` tokens (600k PBKDF2); legacy plaintext folders remain readable/reused; >240-char tokens fail safely |
-| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; 412/changed ETag stops as conflict); two-sided edits stay conflicts |
+| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; transport 412 stops without overwrite). With edits on, a baseline ETag mismatch (both ETags present) counts as a remote-side change alongside size/mtime: in two-way/download-only rules a remote-only edit auto-downloads when local is provably unchanged (known size ≥ 0, both local mtimes > 0, same size+mtime; old local → trash; baseline updated); both-changed, upload-only remote-only, download-only local-only, and unknown/0 local metadata stay conflicts; upload-only local-only edits still upload. Failed/conflicted paths keep their prior ETag/mtime baseline; replace downloads (including keep-both canonical restore) require known local size ≥ 0/mtime > 0 and abort safely before backup on a mid-sync local edit or unknown/unconfirmable metadata. Deletion propagation still blocks on changed ETag |
 | Propagate deletions & renames | on/off (opt-in) | When one side deletes a file, move the other side's unchanged copy to trash (ETag-conditional for remote); edits win over deletions; renames appear as delete + new file |
 | Keep both conflict copies | on/off (opt-in) | On a two-sided conflict save the phone version as a synced conflict copy and restore the server version at the original name (conditional where ETag exists) |
 | Per-folder conditions | on/off | When on, overrides app-wide conditions for this folder: schedule (manual/1/4/6/12/24 h), network mode, allowed Wi-Fi names, roaming, charging-only, minimum battery %, notification preferences (success/changes/error). Manual Sync now bypasses conditions |
@@ -53,13 +53,45 @@ Safety rules (multi-device, R4):
   and, when padded mode is on, WDS4). Same-size different-content edits may
   go undetected (documented).
 - Default is missing-files sync. Opt-in edit propagation replaces the
-  unchanged side using ETag conditionals (`PUT`/`GET If-Match`); changed
-  ETags or 412 stop as conflicts. Weak/malformed ETags are never sent as
-  `If-Match`; without a usable ETag replace-upload falls back to moving the
-  old remote copy to trash then create-only PUT, and replace-download does a
-  fresh GET. Uploads capture a best-effort post-upload ETag/mtime baseline
+  unchanged side using ETag conditionals (`PUT`/`GET If-Match`; transport 412
+  stops without overwriting). With edits on, a baseline ETag mismatch (only
+  when both baseline and listing ETags are non-empty) is treated as a
+  remote-side change alongside size/mtime. In two-way and download-only
+  rules a remote-only edit auto-downloads when local is provably unchanged
+  (known local size ≥ 0, both local mtimes > 0, same size+mtime): conditional
+  GET with strong ETag, strict response ETag validation, verified temp, old
+  local moved to local trash, record baseline updated. Failed/conflicted paths
+  (upload/download/replace failures, deletion failures, conflict paths,
+  unresolved conflict-copy failures) keep their previous remote ETag/mtime
+  baseline; only non-protected existing records refresh baselines, while
+  fresh successful transfer records store new ones — failed auto-downloads
+  retry, both-changed conflicts persist across runs, and failed downloads
+  after local deletion retry instead of becoming remote deletion. Before a
+  replace download (`replaceDownloads` or keep-both canonical restore) backs
+  up/promotes, it requires known local snapshot metadata (size ≥ 0, mtime > 0)
+  and re-checks the local target against the planned snapshot (size and
+  mtime); unknown/unconfirmable metadata aborts before backup ("cannot confirm
+  local file unchanged during download, kept existing"), disappeared/changed
+  targets abort with error; either keeps the existing local file, creates no
+  backup/trash, cleans temp, and leaves the baseline unchanged. Both sides
+  changed, upload-only
+  remote-only edits, download-only local-only edits, and unknown/0 local size
+  or mtime stay conflicts (keep-both copies still apply); upload-only
+  local-only edits still replace the upload. Weak/malformed ETags are never
+  sent as `If-Match`; without a usable ETag replace-upload falls back to
+  moving the old remote copy to trash then create-only PUT, and
+  replace-download does a fresh GET without `If-Match`/`If-Range` (remote
+  size/mtime edits still auto-download; mid-download remote changes rely on
+  response ETag/size validation and local snapshot protection, not
+  `If-Match`). Uploads capture a best-effort post-upload ETag/mtime baseline
   via Depth-0 PROPFIND `stat` (if unavailable the baseline stays unknown
-  until the next listing merge). Opt-in deletion propagation is
+  until the next listing merge). Coarse/same-size/same-mtime local edits with
+  equal known size+mtime can still look unchanged; the old local copy is
+  preserved in local `.wds-trash-*` when replaced. A narrow backup→promote
+  TOCTOU window remains possible after the pre-backup local snapshot check.
+  Deletion propagation
+  is unchanged: a changed remote ETag still blocks remote deletion. Opt-in
+  deletion propagation is
   direction-aware: upload-only local deletion moves remote to trash and a
   deleted remote is re-uploaded from local; download-only remote deletion
   moves local to trash and local deletion never mutates remote (no
@@ -206,13 +238,21 @@ Refined into two layers:
   and generic WebDAV resumable uploads/chunking; cross-run download resume.
 - iOS/desktop clients.
 
-## Status (v0.5.0, 2026-12-26)
+## Status (v0.5.0, 2026-12-26; post-v0.5.0 follow-up pending)
 Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
 trash/retention, within-run Range-resume downloads, WDS4 size padding,
 encrypted folder names, ETag conditionals with post-upload baselines,
 keep-both conflict copies, explicit conflict resolution, and an instrumented
 `androidTest` suite that compiles in CI. Final review round complete (all
-findings fixed, no P0 unfixed; see `REVIEW.md` §9). Remaining
+findings fixed, no P0 unfixed; see `REVIEW.md` §9). Released v0.5.0 has 419
+tests (414 non-live + 5 live). Post-v0.5.0 follow-up on branch
+`feat/conflict-policy` is merged locally at `b82a138` (on `4649bfe`; docs
+pending commit, release pending owner; delta review complete; 436 tests = 431
+non-live + 5 live) treats an ETag mismatch as a remote-side edit,
+auto-downloads remote-only edits in two-way/download-only rules when local is
+unchanged, preserves baselines on failed/conflicted paths, and guards replace
+downloads/keep-both restores against mid-sync local edits or unknown metadata
+by requiring known local size ≥ 0/mtime > 0; see `REVIEW.md` §10. Remaining
 optional/device/P2 work: automatic newer-wins policy, running instrumented
 tests on a device/KVM emulator, on-device verification of
 SAF/Keystore/WorkManager/TLS pinning, replace-existing-provider-rename

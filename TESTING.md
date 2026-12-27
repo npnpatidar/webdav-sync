@@ -61,28 +61,37 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 419 tests (414 non-live + 5 opt-in live)
+## Current suite: 436 tests (431 non-live + 5 opt-in live)
 
-At HEAD `a9e9a61` (v0.5.0 working tree): **419 tests total** across 23
-suites. Final local verification run with live rclone (`TEST-*.xml` /
-`/tmp/opencode/final-build.log`, `BUILD SUCCESSFUL`, `EXIT:0`): **418
-passed, 1 skipped, 0 failures/errors** — all 414 non-live tests pass, 4 of
-5 `LiveWebDavTest` pass, and the `If-None-Match` precondition test skips on
-rclone (rclone ignores it; Nextcloud enforces it). Without live env: 414
-pass + 5 skipped. Per-suite counts below are read from the final
-`TEST-*.xml` results.
+Merged local post-v0.5.0 follow-up (`b82a138` on released v0.5.0 commit
+`4649bfe`; docs pending commit): **436 tests total** across 23 suites.
+Merged-tree verification without live env (`app/build/test-results/
+testDebugUnitTest/TEST-*.xml` in `/tmp/opencode/wt/conflict-policy`):
+**431 passed, 5 skipped, 0 failures/errors** — all 431 non-live tests pass
+and all 5 `LiveWebDavTest` tests skip when the live env vars are unset
+(author also reports `lintDebug` + `lintRelease` clean; main repo XML still
+held the prior 419-test live baseline when these docs were updated). This
+adds 17 tests over released v0.5.0 (`FinalReviewFixesTest` 28→42,
+`PlannerTest` 20→23; changed-ETag tests updated in `TrashTest` 38 and
+`EncryptedFoldersAndPaddingTest` 29). The
+released v0.5.0 live rclone verification at `a9e9a61` was **419 tests total
+= 418 passed + 1 skipped, 0 failures/errors** (all 414 non-live tests passed,
+4 of 5 `LiveWebDavTest` passed, and the `If-None-Match` precondition test
+skipped on rclone because rclone ignores it; Nextcloud enforces it). Without
+live env that baseline was 414 pass + 5 skipped. Per-suite counts below are
+read from the merged-tree `TEST-*.xml` results.
 
 | Suite | Tests | Focus |
 |---|---|---|
-| `FinalReviewFixesTest` | 28 | final review regressions: post-upload ETag/mtime baseline detects same-size remote edits and blocks concurrent overwrite/delete; stat-unavailable null baseline; conflict-copy baseline; direction-aware one-way deletion propagation (upload-only/download-only/two-way); weak/malformed ETags never sent for replace-upload/delete/replace-download; shared trash retention max days and keep-forever; different roots/trees do not share; exact `.wds-trash` skipped with hidden files; stamp-only sweeps leave unknown entries untouched; keep-both ignored for one-way; cancellation during upload/replace-download/sweep persists completed records; temp size `-1` for plaintext and encrypted WDS3/WDS4; conflict resolution without profile/password (KEEP_REMOTE), clear unreadable secret error (KEEP_LOCAL), identity recheck, busy fail-fast; stream leak fixes (conflict copy/local trash/download copy fallback input close + partial delete); padding-skipped note only on fallback |
+| `FinalReviewFixesTest` | 42 | final review regressions and post-v0.5.0 ETag-policy follow-up: post-upload ETag/mtime baseline detects same-size remote edits and auto-downloads remote-only edits when local is unchanged (old local trashed, baseline updated); upload-only remote-only ETag edit stays conflict; two-way both-sides same-size changed conflict; second-device edit downloads and updates baseline, third sync no-op; weak/missing ETag remote edit downloads via fresh GET without If-Match, but unknown local size/mtime conflicts; baseline integrity: failed replace-download keeps old baseline and retries, both-changed conflict keeps old baseline across runs, failed download after local deletion keeps baseline then retries; mid-sync local edit during replace-download/keep-both canonical restore aborts safely (keeps existing local, no trash, temp cleaned, baseline unchanged); keep-both canonical restore with unknown local snapshot metadata (size/mtime) aborts before backup with clear error; same-size mtime-only local edit during replace-download aborts safely; changed weak ETag same-size remote edit downloads via fresh GET; mtime-only remote change auto-downloads; stat-unavailable null baseline; conflict-copy baseline; direction-aware one-way deletion propagation (upload-only/download-only/two-way); weak/malformed ETags never sent for replace-upload/delete/replace-download; shared trash retention max days and keep-forever; different roots/trees do not share; exact `.wds-trash` skipped with hidden files; stamp-only sweeps leave unknown entries untouched; keep-both ignored for one-way; cancellation during upload/replace-download/sweep persists completed records; temp size `-1` for plaintext and encrypted WDS3/WDS4; conflict resolution without profile/password (KEEP_REMOTE), clear unreadable secret error (KEEP_LOCAL), identity recheck, busy fail-fast; stream leak fixes (conflict copy/local trash/download copy fallback input close + partial delete); padding-skipped note only on fallback |
 | `DownloadCapTest` | 4 | listed size exactly 8 GiB not rejected pre-GET; 8 GiB+1 rejected before any GET; unknown-size 206 total above 512 MiB rejected with no target/temp; unknown-size numeric total within cap downloads small file |
 | `DownloadResumeTest` | 40 | within-run Range resume: mid-stream reset resumes with `Range`/`If-Range` and leaves no temps; `200`/If-Range mismatch/weak or missing ETag restarts from zero without splicing; bounded attempts + retryable HTTP/backoff/Retry-After; malformed/wildcard `Content-Range` rejected; conditional 200/206 ETag strictness; `416` restarts once then fails; per-attempt and overall caps; provider append-ignored restart; encrypted WDS3/WDS4/WDS2 resume with two temps; wrong-passphrase/cancellation/provider-renamed temp cleanup; replace-existing backup/trash; target race; conflict-copy restore; replace-path weak ETag restart; unknown temp size counted bytes; FakeRemote stat baseline check |
-| `TrashTest` | 38 | trash naming (`.wds-trash-<UTC>-<name>`, remote `.wds-trash`), local rename + verified copy fallback, collisions, remote `MOVE` `If-Match`/`Overwrite: F` + fail-safe on false/exception, no-ETag replace and replace-download trash/restore, conflict resolution failure handling, reserved/trash entries excluded even with hidden files, local/remote retention sweeps (stamp not mtime, 0 = forever, bounded caps, failures tolerated, download-only remote untouched, encrypted rules), changed-ETag blocks propagation, ETag baseline recorded |
-| `EncryptedFoldersAndPaddingTest` | 29 | WDS4 padded cross-device round-trip, legacy WDS3/WDS2 accepted without conflict, pad-off rejects WDS4 as conflict, edit replaces WDS3 with WDS4, unknown-size falls back WDS3, HEAD mismatch fails, folder-token tree round-trip, legacy plaintext folder readable/reused, planned too-long upload fails before network mutation, unrelated/excluded long local folders do not fail (download-only, extension-excluded two-way), legacy long plaintext remote folder reused for new uploads, wrong/invalid token fails loudly, duplicate logical names fail, encoded delete/replace/conflict paths, raw trash sweep, WDS4 Range resume under token paths |
+| `TrashTest` | 38 | trash naming (`.wds-trash-<UTC>-<name>`, remote `.wds-trash`), local rename + verified copy fallback, collisions, remote `MOVE` `If-Match`/`Overwrite: F` + fail-safe on false/exception, no-ETag replace and replace-download trash/restore, conflict resolution failure handling, reserved/trash entries excluded even with hidden files, local/remote retention sweeps (stamp not mtime, 0 = forever, bounded caps, failures tolerated, download-only remote untouched, encrypted rules), changed-ETag downloads remote edit when local is unchanged (old local trashed, baseline updated), changed-ETag still blocks delete propagation, ETag baseline recorded |
+| `EncryptedFoldersAndPaddingTest` | 29 | WDS4 padded cross-device round-trip, legacy WDS3/WDS2 accepted without conflict, pad-off rejects WDS4 as conflict, edit replaces WDS3 with WDS4, changed-ETag remote-only edit with local unchanged auto-downloads (old local copy trashed, baseline updated), unknown-size falls back WDS3, HEAD mismatch fails, folder-token tree round-trip, legacy plaintext folder readable/reused, planned too-long upload fails before network mutation, unrelated/excluded long local folders do not fail (download-only, extension-excluded two-way), legacy long plaintext remote folder reused for new uploads, wrong/invalid token fails loudly, duplicate logical names fail, encoded delete/replace/conflict paths, raw trash sweep, WDS4 Range resume under token paths |
 | `FileCryptoTest` | 30 | WDS3 round-trips + legacy WDS2 decrypt, header/iteration checks, no plaintext, wrong passphrase/tamper/truncation/trailing, sizes, `PassphrasePolicy`; WDS4 bucket-boundary round-trips, accepted WDS3/WDS2/WDS4 sizes, cleartext header leaks no length/plaintext, tampered length/padding/non-zero padding/forged length rejected, `MAX_PLAIN_SIZE` cap, bounded-memory streaming, auto-detect legacy/tampered WDS2 |
 | `EncryptedNamesTest` | 9 | file (`wds1-`) and folder (`wdsd1-`) key separation/iterations, token round-trips (ASCII/Unicode/emoji/spaces), 240-char limit, wrong key/plaintext null, tamper rejection, unsafe decrypted names rejected, non-interchangeable tokens, legacy file-name behaviour unchanged |
 | `ExtensionFilterTest` | 5 | normalisation, include/exclude, dotfiles, no-extension, exclude wins |
-| `PlannerTest` | 20 | upload/download/two-way, conflicts in all modes, same-folder split rules, encrypted expected-size conflicts (WDS3/WDS4/legacy WDS2), tombstone suppression + changed-remote re-download, edit/delete propagation planning, ETag change handling, direction-aware one-way deletion propagation (upload-only only local deletion, download-only only remote deletion, two-way both), oversized padded expected-size fallback |
+| `PlannerTest` | 23 | upload/download/two-way, conflicts in all modes, same-folder split rules, encrypted expected-size conflicts (WDS3/WDS4/legacy WDS2), tombstone suppression + changed-remote re-download, edit/delete propagation planning, ETag mismatch as remote-side change with mode/local-change matrix (two-way/download-only remote-only auto-download, upload-only conflict, both-changed conflict, unknown local mtime or unknown local size conservative), deletion propagation still blocked by ETag mismatch, direction-aware one-way deletion propagation (upload-only only local deletion, download-only only remote deletion, two-way both), oversized padded expected-size fallback |
 | `PropfindParserTest` | 15 | linear tokenizer parser: namespaces/prefixes, encoded names, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape |
 | `KeystoreCryptoTest` | 4 | JVM framing: versioned + context AAD, legacy unversioned decrypt, legacy blob whose random IV starts with 0x01, tamper failure |
 | `WebDavPathsTest` | 4 | path normalisation, `..` traversal dropped, URL encoding (spaces, unicode), `.enc` suffix round-trip |
@@ -146,8 +155,10 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 | Destructive delete wants to trash old copy | Moved to `.wds-trash*` first; move failure leaves original + record untouched; retention sweep honours stamp and 0 = forever | `TrashTest`, `EncryptedFoldersAndPaddingTest` |
 | Conflict resolution / deletion propagation / replace | Moves discarded or replaced copy to trash, only removes records for succeeded paths; one-way rules never mutate the opposite side | `TrashTest`, `FinalReviewFixesTest`, `EncryptedFoldersAndPaddingTest`, `SyncEngineTest` |
 | Sibling rules share a trash location | Retention uses max days across enabled siblings; any 0 = keep forever disables sweep; stamp-only sweep leaves arbitrary files untouched; exact `.wds-trash` never synced even with hidden | `FinalReviewFixesTest`, `TrashTest` |
-| Remote ETag changed since baseline, or same-size edit after sync | Propagation/replace becomes conflict; no overwrite/delete/trash; uploads record post-upload stat baseline when available | `TrashTest` changed-ETag tests, `FinalReviewFixesTest`, `PlannerTest`, `DownloadResumeTest` |
-| Weak/malformed ETags | Never used as If-Match/If-Range resume validators; replace-upload falls back to trash+create, replace-download fresh GET, MOVE without If-Match | `FinalReviewFixesTest`, `WebDavClientTest`, `DownloadResumeTest` |
+| Remote ETag changed since baseline, or same-size edit after sync | With Propagate edits on, a remote-only edit auto-downloads in two-way/download-only rules when local is unchanged (conditional GET with strong ETag, strict response validation, verified temp, old local → trash, baseline updated); both-sides-changed, upload-only remote-only, and unknown/0 local metadata stay conflicts; uploads record post-upload stat baseline when available; deletion propagation still blocked by changed ETag; failed/conflicted paths keep old baseline so retries and conflicts persist safely across runs | `FinalReviewFixesTest`, `PlannerTest`, `TrashTest`, `EncryptedFoldersAndPaddingTest`, `DownloadResumeTest` |
+| Remote edit races a local edit during replace download | Mid-sync target re-check (requires known local size ≥ 0 and mtime > 0) aborts safely on changed target or unknown/unconfirmable metadata ("cannot confirm local file unchanged during download, kept existing"), keeps existing local file, creates no backup/trash, cleans temp, leaves baseline unchanged | `FinalReviewFixesTest` |
+| Remote edit with Propagate edits on | Two-way/download-only remote-only edit (ETag mismatch or size/mtime) auto-downloads when local unchanged; both-changed and upload-only remote-only stay conflicts (keep-both still applies to two-way); download-only local-only stays conflict | `FinalReviewFixesTest`, `PlannerTest`, `TrashTest` |
+| Weak/malformed ETags | Never used as If-Match/If-Range resume validators; remote-only size/mtime edit still auto-downloads via fresh GET without If-Match (mid-download remote changes rely on response ETag/size validation + local snapshot protection, not If-Match); replace-upload falls back to trash+create, MOVE without If-Match | `FinalReviewFixesTest`, `WebDavClientTest`, `DownloadResumeTest` |
 | Cancellation mid-run | Completed records/removals persisted before rethrow and before trash sweep; temp/copy inputs closed, partial copies deleted | `FinalReviewFixesTest`, `DownloadResumeTest` |
 | Wrong/too-long/invalid encrypted folder token | Fail loudly, no plaintext fallback, no network mutation; only visible planned uploads/replacements validate new folder tokens | `EncryptedFoldersAndPaddingTest`, `EncryptedNamesTest` |
 | Auth failure / 404 / redirect / 200 login page during listing | Rule error, never an "empty remote" that triggers wrong uploads | `WebDavClientTest` list/redirect tests |
@@ -198,6 +209,14 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 - Post-upload `stat` unavailable leaves the remote ETag/mtime baseline
   unknown until the next listing merge; same-size remote edits before then
   may not be detected.
+- Coarse/same-size/same-mtime local edits with equal known size+mtime can
+  still look unchanged to the planner; when replaced, the old local copy is
+  preserved in local `.wds-trash-*`.
+- Weak/missing ETag remote-only auto-download uses a fresh GET without
+  `If-Match`/`If-Range`; mid-download remote changes rely on response
+  ETag/size validation and local snapshot protection, not `If-Match`.
+- A narrow backup→promote TOCTOU window remains possible after the pre-backup
+  local snapshot check.
 - No automatic newer-wins conflict policy (explicit resolution/keep-both
   only).
 - Real-server verification of Range/`If-Range`/`If-Match`, Depth-0 `stat`,
@@ -207,5 +226,6 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   no live-server round-trip or cross-version migration test on a real server.
 - Dependency verification metadata is committed and covers unit, debug,
   release and androidTest configurations; fresh-cache CI runs are the
-  practical validation (final review commits `5dad38c`–`a9e9a61` are local
-  and not yet pushed to CI).
+  practical validation. Released v0.5.0 (`4649bfe`, tag `v0.5.0`) is released;
+  post-v0.5.0 follow-up is merged locally at `b82a138` (docs pending commit;
+  delta review complete; v0.5.1 release pending owner decision).

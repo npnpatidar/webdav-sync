@@ -643,6 +643,14 @@ downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, the
 instrumented `androidTest` suite (compile-only in CI) and completed
 dependency verification metadata.
 
+> **Post-v0.5.0 update:** the ETag edit-propagation policy described below
+> was conservative in released v0.5.0 (an ETag mismatch always became a
+> conflict). Post-v0.5.0 follow-up is merged locally at `b82a138` (on
+> `4649bfe`) — see §10. The v0.5.0 statements remain historical for that
+> release; deletion propagation still blocks on an ETag mismatch. Follow-up
+> review P0/P1/P2 findings are fixed; delta review complete (no P0 remaining,
+> unknown-metadata P1 fixed; §10).
+
 Findings raised in the independent review rounds on these features and
 fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
 
@@ -678,9 +686,12 @@ fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
   512 MiB via 206 totals, within-cap works), ciphertext/plaintext two-temp
   cleanup in all exits. Covered by `DownloadResumeTest`, `DownloadCapTest`
   and `WebDavClientTest`.
-- **ETag/MOVE hardening**: changed remote ETag vs baseline now blocks
-  delete-propagation/replace as a conflict; conflict-copy restore is
-  conditional where an ETag exists; MOVE success only 201/204. Final review
+- **ETag/MOVE hardening** (v0.5.0): changed remote ETag vs baseline blocked
+  delete-propagation/replace as a conflict (post-v0.5.0 edit propagation
+  supersedes the replace/conflict part for two-way/download-only rules when
+  local is unchanged — see §10; delete propagation still blocks);
+  conflict-copy restore is conditional where an ETag exists; MOVE success
+  only 201/204. Final review
   (`a9e9a61`) filtered weak/non-strong ETags to null for all conditional
   PUT/GET/MOVE/DELETE paths (replace-upload falls back to trash+create,
   replace-download does a fresh GET, delete-propagation MOVE without
@@ -724,7 +735,10 @@ Fix commits since `8d2e96c`:
   values; cap boundary tests (`DownloadCapTest`).
 - **`a9e9a61` (engine/planner)**: post-upload ETag/mtime baselines from
   best-effort `stat` stored for upload/replace-upload/conflict-copy records
-  (same-size remote edits conflict/never overwritten/never trashed; if
+  (same-size remote edits conflict/never overwritten/never trashed in
+  v0.5.0; post-v0.5.0 merged follow-up `b82a138` auto-downloads remote-only
+  edits when local is unchanged and keeps both-changed/upload-only/unknown-local
+  conflicts — see §10; if
   `stat` unavailable baseline stays null until the next listing merge);
   corrected one-way deletion propagation (upload-only: local deletion moves
   remote to trash, remote deletion leaves/re-uploads local; download-only:
@@ -769,7 +783,9 @@ Fix commits since `8d2e96c`:
   SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`.
   No debug-key substitution; private key details are not recorded here.
 - CI runs on pushed `8d2e96c` (`Build & Test`, including live-webdav) were
-  green; final local commits (`5dad38c`–`a9e9a61`) are not yet pushed.
+  green; v0.5.0 was subsequently released from `4649bfe` (tag `v0.5.0`).
+  Post-v0.5.0 follow-up is merged locally at `b82a138` (docs pending commit;
+  delta review complete; v0.5.1 release pending owner; §10).
 
 **Remaining documented P2s / limitations (not fixed):**
 
@@ -785,3 +801,97 @@ Fix commits since `8d2e96c`:
   implemented; `androidTest` runs only on device/KVM; replace-existing
   downloads require provider rename support; post-upload `stat` unavailable
   leaves baseline unknown until next listing merge.
+
+---
+
+## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged locally, v0.5.1 pending owner, 2026-12-27)
+
+**Status:** merged locally at commit `b82a138` on top of released v0.5.0
+commit `4649bfe` (docs changes pending commit; version stays 0.5.0). Follow-up
+review findings (P0 baseline refresh, P1 mid-sync replace guard, unknown
+metadata P1, P2 test gaps) are **fixed**. **Delta review complete:** no P0
+remaining; the unknown-metadata keep-both edge P1 was fixed; P2 notes remain
+documented below. Owner decides v0.5.1 release (pending; no version bump).
+
+**Change:** with **Propagate edits** on, a baseline ETag mismatch (only when
+both baseline and listing ETags are non-empty) is now folded into
+`remoteChanged` alongside remote size/mtime change instead of immediately
+forcing a conflict. In two-way and download-only rules, a remote-only edit
+auto-downloads (`REPL↓`) when local is provably unchanged (known local size
+≥ 0, both local mtimes > 0, same size and mtime): conditional GET with strong
+ETag, strict response ETag validation, verified temp, old local moved to
+`.wds-trash-*`, record baseline updated. Weak/missing ETags still
+auto-download remote size/mtime edits via a fresh GET without
+`If-Match`/`If-Range`.
+
+**Rationale:** owner direction — remote edits are expected in two-way sync.
+Treating every baseline ETag mismatch as a conflict left multi-device
+two-way edits needing manual resolution even when the phone copy had not
+changed; remote-only edits should propagate like remote size/mtime edits.
+
+**Safety properties & fixed findings:**
+
+- both-sides-changed still conflicts (keep-both conflict copies unchanged);
+  upload-only remote-only edits still conflict (cannot download); download-only
+  local-only edits remain conflicts and upload-only local-only edits still
+  replace the upload; unknown local size or 0/unknown local mtime is a
+  conservative conflict; transport 412 still stops without overwriting;
+  weak/malformed ETags are never sent as `If-Match`; deletion propagation is
+  unchanged — a changed remote ETag still blocks `deleteRemotes`/remote delete
+  propagation; replace-download keeps the local trash backup/rename/restore
+  safety path.
+- **P0 baseline integrity (fixed):** failed or conflicted paths
+  (`protectedPaths`: uploads/downloads/replace failures,
+  `deleteRemotes`/`deleteLocals` failures, conflict paths, unresolved
+  conflict-copy failures) keep their previous remote ETag/mtime baseline;
+  `mergeRuleRecords` refreshes baselines only for non-protected existing
+  records, while fresh successful transfer records still store new baselines.
+  Result: failed auto-downloads retry next run; both-changed conflicts persist
+  across runs instead of turning into overwrites; failed downloads after
+  local deletion retry instead of becoming remote deletion.
+- **P1 mid-sync local-edit safety (fixed):** before a replace download
+  (`replaceDownloads` or keep-both canonical restore) backs up/promotes, it
+  requires known local snapshot metadata (size ≥ 0, mtime > 0) and re-checks
+  the local target against the planned snapshot (size and mtime). Unknown/
+  unconfirmable metadata aborts before backup with "cannot confirm local file
+  unchanged during download, kept existing"; a disappeared/changed target
+  also aborts with an error. Either way it keeps the existing local file,
+  creates no backup/trash, cleans temp, and leaves the record baseline
+  unchanged (protected); applies to keep-both canonical restores on providers
+  with unknown metadata. **Delta P1 fix:** unknown local metadata in keep-both
+  canonical restore now aborts safely (previously the guard could be skipped
+  when metadata was unknown).
+- **Remaining P2 limitations:** coarse/same-size/same-mtime local edits with
+  equal known size+mtime can still look unchanged to the planner (the old
+  local copy is preserved in local `.wds-trash-*` when replaced); weak/missing
+  ETag auto-download uses a fresh GET without `If-Match`/`If-Range`,
+  so mid-download remote changes rely on response ETag/size validation and
+  local snapshot protection rather than conditional GET; a narrow
+  backup→promote TOCTOU window remains after the pre-backup snapshot check.
+- **P2 test gaps (fixed):** changed weak ETag same-size remote edit via
+  fresh GET, mtime-only remote change auto-download, unknown local size
+  conservative conflict, same-size mtime-only local edit during replace
+  download, and keep-both canonical restore with unknown local snapshot
+  metadata (`keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown`,
+  unknown size and unknown mtime) are covered.
+
+**Tests:** merged-tree results without live env (`TEST-*.xml`): **436 total
+= 431 passed + 5 live skipped, 0 failures/errors** — 17 new tests vs v0.5.0:
+`FinalReviewFixesTest` 28→42 (remote-only ETag edit auto-download in
+two-way/download-only, upload-only conflict, both-changed same-size conflict,
+second-device baseline update + third sync no-op, weak/missing ETag download
+vs unknown-local-size/mtime conflict; **P0** failed replace-download keeps
+old baseline and retries, both-changed conflict keeps baseline across runs,
+failed download after local deletion keeps baseline then retries; **P1**
+mid-sync local edits during replace-download/keep-both canonical restore
+abort safely keeping existing local, no trash, temp cleaned, baseline
+unchanged; `keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown`
+unknown size/mtime aborts before backup; `sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely`;
+**P2** changed weak ETag same-size remote edit downloads via fresh GET,
+mtime-only remote change auto-downloads), `PlannerTest` 20→23 (ETag
+mismatch mode/local-change matrix, unknown local size/mtime conservative
+conflicts). Updated changed-ETag tests in `TrashTest` (38) and
+`EncryptedFoldersAndPaddingTest` (29) now expect auto-download with old copy
+trashed. Author reports `lintDebug` + `lintRelease` clean. Released v0.5.0
+baseline was 419 total (414 non-live + 5 live; 418 passed + 1 skipped with
+live rclone at `a9e9a61`).

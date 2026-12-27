@@ -207,14 +207,22 @@ The exact byte layout precedes each chunk; see `FileCrypto.kt` constants and
 
 ## Testing
 
-See `TESTING.md` for the matrix. Final verification at `a9e9a61`: 419 tests
-total = 418 passed + 1 skipped, 0 failures (live rclone run; 414 non-live +
-5 live, the `If-None-Match` precondition test skips on rclone). 23 suites:
-pure-JVM logic suites, 62 MockWebServer `WebDavClientTest` tests, 56
-end-to-end `SyncEngineTest` tests, 38 `TrashTest`, 40 `DownloadResumeTest`,
-29 `EncryptedFoldersAndPaddingTest`, 28 `FinalReviewFixesTest`, 4
-`DownloadCapTest`, and 5 opt-in `LiveWebDavTest` tests against a real
-rclone WebDAV server (run in CI).
+See `TESTING.md` for the matrix. Released v0.5.0 verification at `a9e9a61`:
+419 tests total = 418 passed + 1 skipped, 0 failures (live rclone run; 414
+non-live + 5 live, the `If-None-Match` precondition test skips on rclone).
+Merged local post-v0.5.0 follow-up (`b82a138` on `4649bfe`; docs pending
+commit; release v0.5.1 pending owner) has 436 tests (431 non-live + 5 live);
+without live env: 431 passed + 5 skipped, 0 failures (author reports
+`lintDebug` + `lintRelease` clean; merged-tree worktree XML). 23 suites:
+pure-JVM logic suites, 62
+MockWebServer `WebDavClientTest` tests, 56 end-to-end `SyncEngineTest` tests,
+38 `TrashTest`, 40 `DownloadResumeTest`, 29 `EncryptedFoldersAndPaddingTest`,
+42 `FinalReviewFixesTest`, 23 `PlannerTest`, 4 `DownloadCapTest`, and 5
+opt-in `LiveWebDavTest` tests against a real rclone WebDAV server (run in
+CI). The follow-up adds 17 tests (`FinalReviewFixesTest` 28→42, `PlannerTest`
+20→23) including baseline-integrity, mid-sync local-edit guard, and
+unknown-snapshot-metadata keep-both fail-safe coverage, and updates
+changed-ETag tests in `TrashTest` and `EncryptedFoldersAndPaddingTest`.
 Gates: `:app:testDebugUnitTest :app:lintDebug :app:lintRelease
 :app:assembleDebug :app:assembleDebugAndroidTest` (unsigned release R8
 smoke) locally and in CI. On-device
@@ -258,8 +266,9 @@ suite compiles only, no emulator/KVM on this host or CI.
     v0.2.0; on-device smoke tests.
 14. ✅ v0.3.0: per-folder conditions (schedule/network/charging/notifications), guided add wizard, Folders labels, hidden files, encrypted filenames, Digest auth, pinned certificates, retries/upload recovery, conflict review, theme preference/tokens/reduced motion/previews, version catalog; 215 tests. v0.3.1 explicit conflict resolution.
 15. ✅ v0.4.0: opt-in edit and deletion/rename propagation with ETag baselines/conditionals; conditional download replace; keep-both conflict copies.
-16. ✅ v0.5.0 (pending release): trash & retention before destructive deletes, within-run Range-resume downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, ETag/MOVE hardening, post-upload `stat` baselines, direction-aware one-way deletion propagation, shared stamp-only trash retention, strict If-Match/206/200 validation, instrumented `androidTest` suite compiled in CI, fresh-CI dependency verification metadata; 419 tests (414 non-live + 5 live). Final review round complete with no P0 unfixed; signed release CN verified locally.
-17. ⏳ Remaining optional/P2: automatic newer-wins conflict policy (with loser saved to trash/conflict copy), running instrumented tests on a device/KVM emulator, on-device verification of SAF/Keystore/WorkManager/real TLS pinning, Dependabot PRs #1/#2 after v0.5.0, MockWebServer `takeRequest()` short timeout, release workflow least-privilege split; replace-existing downloads require provider rename support.
+16. ✅ v0.5.0 (released): trash & retention before destructive deletes, within-run Range-resume downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, ETag/MOVE hardening, post-upload `stat` baselines, direction-aware one-way deletion propagation, shared stamp-only trash retention, strict If-Match/206/200 validation, instrumented `androidTest` suite compiled in CI, fresh-CI dependency verification metadata; 419 tests (414 non-live + 5 live). Final review round complete with no P0 unfixed; signed release CN verified locally.
+17. ✅ Post-v0.5.0 follow-up merged locally at `b82a138` (on `4649bfe`; docs pending commit, pending release; release v0.5.1 pending owner): with Propagate edits on, ETag mismatch is treated as a remote-side change; two-way/download-only remote-only edits auto-download when local is provably unchanged (verified conditional GET strong ETag, old local → trash, baseline updated); both-changed/upload-only remote-only/unknown-local-metadata conflicts preserved; deletion propagation unchanged; P0 baseline integrity (failed/conflicted paths keep old ETag/mtime baseline so retries/persisting conflicts work); P1 mid-sync local-edit guard before replace-download/keep-both canonical restore requiring known local size ≥ 0/mtime > 0 (unknown metadata aborts before backup); 17 new tests, 436 tests total (431 non-live + 5 live); lint clean per author run; delta review complete.
+18. ⏳ Remaining optional/P2: automatic newer-wins conflict policy (with loser saved to trash/conflict copy), running instrumented tests on a device/KVM emulator, on-device verification of SAF/Keystore/WorkManager/real TLS pinning, Dependabot PRs #1/#2 after v0.5.0, MockWebServer `takeRequest()` short timeout, release workflow least-privilege split; replace-existing downloads require provider rename support.
 
 
 ## v0.2.0 architecture and review resolution (2026-12-26)
@@ -390,7 +399,9 @@ download replacement with backup/restore. v0.5.0 builds on that:
   replace-upload and conflict-copy records store post-upload baselines when
   available (null baseline otherwise until next listing merge). Changed
   remote ETag vs record baseline turns propagation/replace into conflicts
-  instead of destructive actions. Weak/malformed ETags are filtered to null
+  instead of destructive actions in v0.5.0 (the edit-propagation part is
+  superseded by the post-v0.5.0 follow-up below; deletion propagation still
+  blocks on changed ETag). Weak/malformed ETags are filtered to null
   for all conditional PUT/GET/MOVE/DELETE paths (replace-upload falls back to
   trash+create, replace-download fresh GET, MOVE without If-Match,
   resolveConflicts same). One-way deletion propagation is direction-aware:
@@ -428,3 +439,61 @@ download replacement with backup/restore. v0.5.0 builds on that:
   provider rename support; post-upload `stat` unavailable leaves baseline
   unknown until next listing merge. `v0.4.0` tag has no GitHub release
   (leave tag alone).
+
+### Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged locally, v0.5.1 pending owner, 2026-12-27)
+
+Merged local follow-up `b82a138` (on released v0.5.0 commit `4649bfe`; docs
+pending commit; delta review complete, no P0 remaining; release v0.5.1
+pending owner) changes the `Propagate edits` ETag policy plus safety fixes:
+
+- A baseline ETag mismatch (only when both baseline and listing ETags are
+  non-empty) is folded into `remoteChanged` alongside size/mtime instead of
+  immediately becoming a conflict.
+- Two-way and download-only rules auto-download a remote-only edit
+  (`replaceDownloads`) when local is provably unchanged (known local size
+  ≥ 0, both local mtimes > 0, same size+mtime): conditional GET with strong
+  ETag, strict response ETag validation, verified temp, old local moved to
+  `.wds-trash-*`, record baseline updated. Weak/missing ETag still
+  auto-downloads remote size/mtime edits via a fresh GET without
+  `If-Match`/`If-Range`; mid-download remote changes rely on response
+  ETag/size validation and local snapshot protection, not `If-Match`.
+- Both-sides-changed still conflicts (keep-both copies unchanged);
+  upload-only remote-only edits still conflict; download-only local-only
+  edits stay conflicts and upload-only local-only edits still upload;
+  unknown local size, unknown/0 local mtime, or local change stays a
+  conservative conflict.
+- Deletion propagation is unchanged: a changed remote ETag still blocks
+  `deleteRemotes`/remote delete propagation.
+- P0 baseline integrity: failed/conflicted paths (upload/download/replace
+  failures, `deleteRemotes`/`deleteLocals` failures, conflict paths,
+  unresolved conflict-copy failures) keep their previous remote ETag/mtime
+  baseline; `mergeRuleRecords` refreshes baselines only for non-protected
+  existing records while fresh successful transfer records store new
+  baselines. Failed auto-downloads retry next run, both-changed conflicts
+  persist across runs instead of becoming overwrites, and failed downloads
+  after local deletion retry instead of becoming remote deletion.
+- P1 mid-sync local-edit safety: before a replace download (`replaceDownloads`
+  or keep-both canonical restore) backs up/promotes, it requires known local
+  snapshot metadata (size ≥ 0, mtime > 0) and re-checks the local target
+  against the planned snapshot (size and mtime); unknown/unconfirmable
+  metadata aborts before backup with "cannot confirm local file unchanged
+  during download, kept existing", disappeared/changed target aborts with
+  error; keeps the existing local file, creates no backup/trash, cleans temp,
+  and leaves the record baseline unchanged (protected). Applies to keep-both
+  canonical restores on providers with unknown local metadata.
+- Known P2 limitations: coarse/same-size/same-mtime local edits with equal
+  known size+mtime can still look unchanged (old local copy stays in local
+  `.wds-trash-*` when replaced); weak/missing ETag auto-download uses a fresh
+  GET without `If-Match`, so mid-download remote changes rely on response
+  ETag/size validation and local snapshot protection rather than conditional
+  GET; narrow backup→promote TOCTOU remains possible after the pre-backup
+  snapshot check.
+- Tests: 436 total (431 non-live + 5 live; without live env 431 passed +
+  5 skipped, 0 failures); +17 tests vs v0.5.0 (`FinalReviewFixesTest` 28→42,
+  `PlannerTest` 20→23), changed-ETag tests updated in `TrashTest` (38) and
+  `EncryptedFoldersAndPaddingTest` (29); includes
+  `keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown` (unknown
+  size/mtime) and
+  `sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely`; author
+  reports `lintDebug` + `lintRelease` clean. Delta review complete
+  (`REVIEW.md` §10).

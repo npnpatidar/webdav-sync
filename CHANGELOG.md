@@ -4,6 +4,61 @@ All notable changes to WebDAV Sync are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions use [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Propagate edits: ETag mismatch is a remote-side change**: with
+  **Propagate edits** on, a baseline ETag mismatch (both ETags present) is
+  folded into `remoteChanged` alongside size/mtime changes instead of
+  immediately forcing a conflict. In two-way and download-only rules, a
+  remote-only edit auto-downloads (`REPL↓`) when local is provably unchanged
+  (known local size ≥ 0, both local mtimes > 0, same size and mtime):
+  conditional GET with strong ETag, strict response ETag validation, verified
+  temp, old local moved to `.wds-trash-*`, record baseline updated. Weak or
+  missing ETags still auto-download remote size/mtime edits via a fresh GET
+  without `If-Match`/`If-Range` (mid-download remote changes rely on response
+  ETag/size validation and local snapshot protection, not `If-Match`). Both
+  sides changed still conflict (keep-both conflict copies unchanged);
+  upload-only remote-only edits still conflict; download-only local-only
+  edits and upload-only local-only uploads keep their existing behaviour;
+  unknown/0 local size or mtime or local change stays a conservative conflict.
+  Deletion propagation is unchanged: a changed remote ETag still blocks
+  `deleteRemotes`/remote delete propagation. Known P2 limitations:
+  coarse/same-size/same-mtime local edits with equal known size+mtime can
+  still look unchanged (old local copy preserved in local `.wds-trash-*` when
+  replaced); weak/missing ETag auto-download uses a fresh GET without
+  `If-Match`, so mid-download remote changes rely on response ETag/size
+  validation and local snapshot protection; a narrow backup→promote TOCTOU
+  remains possible after the pre-backup local snapshot check.
+- Test suite expanded to 436 tests (431 non-live + 5 opt-in live tests
+  skipped without live env; +17 tests vs v0.5.0: `FinalReviewFixesTest`
+  28→42, `PlannerTest` 20→23; changed-ETag tests updated in `TrashTest` 38
+  and `EncryptedFoldersAndPaddingTest` 29); author reports `lintDebug` and
+  `lintRelease` clean (merged-tree worktree XML: 436 total = 431 passed + 5
+  skipped, 0 failures).
+
+### Fixed
+- **Baseline integrity on failed/conflicted paths (P0)**: uploads/downloads/
+  replace failures, `deleteRemotes`/`deleteLocals` failures, conflict paths,
+  and unresolved conflict-copy failures are protected; `mergeRuleRecords`
+  only refreshes remote ETag/mtime baselines for non-protected existing
+  records while fresh successful transfer records still store new baselines.
+  A failed auto-download retries next run, a both-changed conflict stays a
+  conflict instead of turning into an overwrite on later runs, and a failed
+  download after local deletion retries instead of becoming a remote deletion.
+- **Mid-sync local-edit guard (P1)**: before a replace download
+  (`replaceDownloads` or keep-both canonical restore) backs up/promotes, it
+  requires known local snapshot metadata (size ≥ 0 and mtime > 0) and
+  re-checks the local target against the planned snapshot (size and mtime).
+  If metadata is unknown/unconfirmable it aborts before backup with
+  "cannot confirm local file unchanged during download, kept existing"; if
+  the target disappeared/changed it aborts with an error. Either way it keeps
+  the existing local file, creates no backup/trash, cleans temp, and leaves
+  the record baseline unchanged (protected); applies to keep-both canonical
+  restores on providers with unknown local metadata. Added regressions:
+  `keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown` (unknown
+  size/mtime), `sameSizeMtimeOnlyLocalEditDuringReplaceDownloadAbortsSafely`.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
