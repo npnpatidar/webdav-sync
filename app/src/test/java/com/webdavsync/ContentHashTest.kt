@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.sync.ContentHash
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -24,6 +25,20 @@ class ContentHashTest {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
             ContentHash.sha256(ByteArrayInputStream(millionA)),
         )
+    }
+
+    @Test
+    fun sha256PerChunkCallbackCanAbortAndPropagatesCancellation() {
+        val data = ByteArray(200_000) { 'a'.code.toByte() }
+        var callbacks = 0
+        val thrown = runCatching {
+            ContentHash.sha256(ByteArrayInputStream(data)) {
+                callbacks++
+                if (callbacks == 2) throw kotlinx.coroutines.CancellationException("cancelled")
+            }
+        }.exceptionOrNull()
+        assertTrue(thrown is kotlinx.coroutines.CancellationException)
+        assertEquals(2, callbacks)
     }
 
     @Test

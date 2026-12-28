@@ -1516,6 +1516,13 @@ private fun FolderCard(
                         contentColor = colors.onSecondaryContainer,
                     )
                 }
+                if (rule.propagateEdits && rule.verifyContents) {
+                    StatusChip(
+                        text = "Content verification",
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 if (rule.propagateDeletions) {
                     StatusChip(
                         text = "Deletion propagation",
@@ -2679,23 +2686,26 @@ private fun InspectorActivity(
 
 @Composable
 private fun InspectorRules(rule: FolderRule, profileName: String) {
-    val rows = listOf(
-        "Direction" to modeLabel(rule.mode),
-        "Server" to profileName,
-        "Local folder" to rule.localLabel,
-        "Remote directory" to "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}",
-        "File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions),
-        "Subfolders" to if (rule.recursive) "Included" else "Not included",
-        "Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never",
-        "Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever",
-        "Encryption" to if (rule.encryptionEnabled) buildString {
+    val rows = buildList {
+        add("Direction" to modeLabel(rule.mode))
+        add("Server" to profileName)
+        add("Local folder" to rule.localLabel)
+        add("Remote directory" to "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}")
+        add("File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions))
+        add("Subfolders" to if (rule.recursive) "Included" else "Not included")
+        if (rule.propagateEdits && rule.verifyContents) {
+            add("Content verification" to "On (hashes visible local files each sync)")
+        }
+        add("Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never")
+        add("Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever")
+        add("Encryption" to if (rule.encryptionEnabled) buildString {
             append("On (.enc files, AES-256-GCM)")
             if (rule.encryptFilenames) append(" · hidden file names")
             if (rule.encryptFolderNames) append(" · hidden folder names")
             if (rule.padEncryptedSizes) append(" · padded sizes")
-        } else "Off",
-        "Rule state" to if (rule.enabled) "Enabled" else "Disabled",
-    )
+        } else "Off")
+        add("Rule state" to if (rule.enabled) "Enabled" else "Disabled")
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
@@ -2756,6 +2766,9 @@ private fun FolderForm(
     var recursive by rememberSaveable { mutableStateOf(existing?.recursive ?: true) }
     var includeHidden by rememberSaveable { mutableStateOf(existing?.includeHidden ?: false) }
     var propagateEdits by rememberSaveable { mutableStateOf(existing?.propagateEdits ?: false) }
+    var verifyContents by rememberSaveable {
+        mutableStateOf(existing?.let { it.propagateEdits && it.verifyContents } ?: false)
+    }
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
     var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
@@ -2956,6 +2969,7 @@ private fun FolderForm(
         val recV = recursive
         val hiddenV = includeHidden
         val propagateEditsV = propagateEdits
+        val verifyContentsV = verifyContents && propagateEditsV
         val propagateDeletionsV = propagateDeletions
         val keepBothV = keepBothConflictCopies && modeV == SyncMode.TWO_WAY
         val daysV = deleteDays
@@ -3022,6 +3036,7 @@ private fun FolderForm(
             recursive = recV,
             includeHidden = hiddenV,
             propagateEdits = propagateEditsV,
+            verifyContents = verifyContentsV,
             propagateDeletions = propagateDeletionsV,
             keepBothConflictCopies = keepBothV,
             deleteAfterDays = daysV,
@@ -3150,6 +3165,7 @@ private fun FolderForm(
         append(if (recursive) "includes subfolders" else "top-level files only")
         if (includeHidden) append(" · hidden files included")
         if (propagateEdits) append(" · edit propagation on")
+        if (propagateEdits && verifyContents) append(" · content verification on")
         if (propagateDeletions) append(" · deletion propagation on")
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         append(" · ")
@@ -3458,7 +3474,17 @@ private fun FolderForm(
                 subtitle = "Apply a one-sided edit when the other side is unchanged since the last sync; two-sided edits stay conflicts",
                 checked = propagateEdits,
                 enabled = !busy && !saving,
-                onCheckedChange = { propagateEdits = it },
+                onCheckedChange = {
+                    propagateEdits = it
+                    if (!it) verifyContents = false
+                },
+            )
+            SwitchRow(
+                title = "Verify file contents",
+                subtitle = "Requires Propagate edits. Hashes visible local files each sync to catch same-size/same-mtime edits; more battery and IO",
+                checked = propagateEdits && verifyContents,
+                enabled = !busy && !saving && propagateEdits,
+                onCheckedChange = { if (propagateEdits) verifyContents = it },
             )
             SwitchRow(
                 title = "Propagate deletions & renames (opt-in)",

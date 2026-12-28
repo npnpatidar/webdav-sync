@@ -464,9 +464,37 @@ class SyncEngine(private val deps: EngineDeps) {
         val tombstones = recordSynced.filter { it.tombstone }.associate { it.relativePath to it.remoteSize }
         val remoteModifiedByPath = remotes.associate { it.relativePath to it.lastModifiedMs }
         val remoteEtagByPath = remotes.associate { it.relativePath to it.etag }
+        // Opt-in full content verification: stream a SHA-256 hash of every
+        // extension-visible local file once here (the extra battery/IO cost of
+        // the feature) so the planner can spot same-size/same-mtime edits. The
+        // planner only compares hashes in the propagateEdits branch, so skip
+        // this pass entirely unless both options are on (no dead-flag hashing).
+        // Unreadable files get null and fall back to metadata comparison
+        // without a false overwrite.
+        val localContentHashes: Map<String, String?> =
+            if (rule.verifyContents && rule.propagateEdits) {
+                val hashes = mutableMapOf<String, String?>()
+                for (local in locals) {
+                    if (!ExtensionFilter.matches(
+                            local.relativePath,
+                            rule.includeExtensions,
+                            rule.excludeExtensions,
+                        )
+                    ) {
+                        continue
+                    }
+                    currentCoroutineContext().ensureActive()
+                    hashes[local.relativePath] = hashNode(local.node)
+                }
+                hashes
+            } else {
+                emptyMap()
+            }
         val plan = Planner.plan(
             mode = rule.mode,
-            locals = locals.map { LocalEntry(it.relativePath, it.size, it.lastModified) },
+            locals = locals.map {
+                LocalEntry(it.relativePath, it.size, it.lastModified, localContentHashes[it.relativePath])
+            },
             remotes = remotes,
             includeExtensions = rule.includeExtensions,
             excludeExtensions = rule.excludeExtensions,
@@ -486,6 +514,7 @@ class SyncEngine(private val deps: EngineDeps) {
             syncedRecords = recordSynced.filter { !it.tombstone }.associateBy { it.relativePath },
             propagateEdits = rule.propagateEdits,
             propagateDeletions = rule.propagateDeletions,
+            verifyContents = rule.verifyContents,
         )
 
         val localByPath = locals.associateBy { it.relativePath }
@@ -505,18 +534,24 @@ class SyncEngine(private val deps: EngineDeps) {
                 return RunSummary(errors = 1, messages = listOf(msg))
             }
         }
-        val migratedLocalHashes: Map<String, String> = buildMap {
-            for (record in recordSynced) {
-                if (record.tombstone || record.localHash != null) continue
-                val local = localByPath[record.relativePath] ?: continue
-                if (!SyncConstraints.isUnchanged(
-                        record.localSize, local.size, record.localModified, local.lastModified,
-                    )
-                ) {
-                    continue
-                }
-                hashNode(local.node)?.let { put(record.relativePath, it) }
+        val migratedLocalHashes = mutableMapOf<String, String>()
+        for (record in recordSynced) {
+            if (record.tombstone || record.localHash != null) continue
+            val local = localByPath[record.relativePath] ?: continue
+            if (!SyncConstraints.isUnchanged(
+                    record.localSize, local.size, record.localModified, local.lastModified,
+                )
+            ) {
+                continue
             }
+            // Reuse the pre-hash map even when its value is null (unreadable):
+            // an already-attempted read must not be retried here.
+            val hash = if (localContentHashes.containsKey(record.relativePath)) {
+                localContentHashes[record.relativePath]
+            } else {
+                hashNode(local.node)
+            }
+            if (hash != null) migratedLocalHashes[record.relativePath] = hash
         }
         val protectedPaths = mutableSetOf<String>()
         protectedPaths += plan.conflicts
@@ -528,6 +563,46 @@ class SyncEngine(private val deps: EngineDeps) {
         var downloaded = 0
         var errors = 0
         val now = deps.clock.now()
+        // Establish a baseline for already-matching, previously unrecorded
+        // pairs (first-seen files, create-both same-size, or files left
+        // unrecorded after a fail-closed upload recovery). Without this they
+        // would stay unrecorded forever and same-size edits would be invisible.
+        val remoteByPathEntry = remotes.associateBy { it.relativePath }
+        val plannedPaths = buildSet {
+            addAll(plan.uploads)
+            addAll(plan.downloads)
+            addAll(plan.conflicts)
+            addAll(plan.replaceUploads)
+            addAll(plan.replaceDownloads)
+            addAll(plan.deleteLocals)
+            addAll(plan.deleteRemotes)
+        }
+        for (local in locals) {
+            val path = local.relativePath
+            if (!ExtensionFilter.matches(path, rule.includeExtensions, rule.excludeExtensions)) continue
+            val remote = remoteByPathEntry[path] ?: continue
+            if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
+            val localHash = if (localContentHashes.containsKey(path)) {
+                localContentHashes[path]
+            } else {
+                hashNode(local.node)
+            }
+            if (localHash == null) continue
+            newRecords += SyncedFileRecord(
+                localUri = local.node.uri,
+                ruleId = rule.id,
+                relativePath = path,
+                syncedAtEpochMs = now,
+                direction = "BASELINE",
+                localSize = local.size,
+                localModified = local.lastModified,
+                remoteSize = remote.size,
+                tombstone = false,
+                remoteModified = remote.lastModifiedMs,
+                remoteEtag = remote.etag,
+                localHash = localHash,
+            )
+        }
         val unresolvedConflicts = mutableListOf<String>()
 
         try {
@@ -1308,6 +1383,7 @@ class SyncEngine(private val deps: EngineDeps) {
         body: RequestBody,
         expectedRemoteSize: Long,
         baseName: String,
+        uploadedHash: () -> String?,
     ) {
         try {
             client.put(remotePath, body)
@@ -1315,6 +1391,12 @@ class SyncEngine(private val deps: EngineDeps) {
             if (!isAmbiguousUploadFailure(e)) throw e
             val head = runCatching { client.head(remotePath) }.getOrNull()
             if (head is HeadResult.Size && head.bytes == expectedRemoteSize) {
+                // A size match proves only length, not bytes. Without a digest
+                // of the bytes actually offered to the PUT, fail closed instead
+                // of trusting a post-upload re-read or persisting a null hash.
+                if (uploadedHash() == null) {
+                    throw IOException("cannot confirm uploaded content hash after recovery: $baseName")
+                }
                 return // response lost after a successful upload
             }
             throw e
@@ -1389,7 +1471,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         throw IOException("remote file changed since listing (412) — upload not replaced")
                     }
                 } else {
-                    putWithRecovery(client, remotePath, tmpBody, expectedRemoteSize, baseName)
+                    putWithRecovery(client, remotePath, tmpBody, expectedRemoteSize, baseName) { uploadedHash }
                 }
             } finally {
                 tmp.delete()
@@ -1407,6 +1489,8 @@ class SyncEngine(private val deps: EngineDeps) {
                     DigestInputStream(input, digest).use { digestInput ->
                         digestInput.copyTo(sink.outputStream())
                     }
+                    // Only set the digest after the full copyTo completes; a
+                    // partial failed write must never be mistaken for a hash.
                     bodyHash = ContentHash.hex(digest.digest())
                 }
             }
@@ -1415,7 +1499,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     throw IOException("remote file changed since listing (412) — upload not replaced")
                 }
             } else {
-                putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName)
+                putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName) { bodyHash }
             }
             uploadedHash = bodyHash
         }
@@ -1496,9 +1580,10 @@ class SyncEngine(private val deps: EngineDeps) {
         etag?.trim()?.takeIf { isStrongEtag(it) }
 
     /** SHA-256 hex of a local node's current stream, or null when unreadable. */
-    private fun hashNode(node: FsNode): String? = try {
+    private suspend fun hashNode(node: FsNode): String? = try {
+        val context = currentCoroutineContext()
         val input = deps.fs.openInput(node) ?: return null
-        input.use { ContentHash.sha256(it) }
+        input.use { ContentHash.sha256(it) { context.ensureActive() } }
     } catch (e: CancellationException) {
         throw e
     } catch (_: IOException) {
@@ -2070,6 +2155,7 @@ class SyncEngine(private val deps: EngineDeps) {
             val localSize = if (finalTemp.size >= 0L) finalTemp.size else (plaintextSize ?: wireSize)
             val localModified = finalTemp.lastModified
             val localHash = hashNode(finalTemp)
+                ?: throw IOException("cannot verify content hash of downloaded $baseName")
 
             // Race guard: the planner only downloads absent files (unless an
             // explicit, conditional replace was requested). Never overwrite an
@@ -2374,7 +2460,7 @@ class SyncEngine(private val deps: EngineDeps) {
         var attempt = 0
         while (attempt < MAX_REMOTE_TRASH_NAME_ATTEMPTS) {
             val suffix = if (attempt == 0) "" else "-" + (attempt + 1)
-            val entryName = remoteTrashEntryName(baseName, fileNameKey, stamp) + suffix
+            val entryName = remoteTrashEntryName(baseName, rule, fileNameKey, stamp) + suffix
             val destination = WebDavPaths.joinRelativePath(trashDir, entryName)
             val moved = try {
                 client.moveRemote(sourceRelative, destination, strongIfMatch)
@@ -2391,8 +2477,17 @@ class SyncEngine(private val deps: EngineDeps) {
         )
     }
 
-    private fun remoteTrashEntryName(baseName: String, fileNameKey: SecretKey?, stamp: String): String {
-        if (fileNameKey == null) return "$stamp-$baseName"
+    private fun remoteTrashEntryName(
+        baseName: String,
+        rule: FolderRule,
+        fileNameKey: SecretKey?,
+        stamp: String,
+    ): String {
+        if (fileNameKey == null) {
+            // Even when file names stay visible in the encrypted remote folder,
+            // the shared `.wds-trash` root must never leak plaintext basenames.
+            return if (rule.encryptionEnabled) "$stamp-${randomHex(8)}" else "$stamp-$baseName"
+        }
         // Encrypted names must not leak the plaintext basename in the trash.
         val token = runCatching { EncryptedNames.encryptFileName(baseName, fileNameKey) }.getOrNull()
         return if (token != null && "$stamp-$token".length <= 200) {

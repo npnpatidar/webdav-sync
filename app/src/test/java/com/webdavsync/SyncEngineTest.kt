@@ -1000,21 +1000,24 @@ class SyncEngineTest {
     }
 
     @Test
-    fun ambiguousUploadFailureRecoversWhenRemoteSizeMatchesExpected() {
+    fun ambiguousUploadFailureWithoutUploadedHashFailsClosedAfterSizeRecovery() {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
         f.setState(listOf(rule))
         f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
-        // Server stored the object but the response was lost (timeout).
+        // Server stored the object but the response was lost before body.writeTo
+        // completed, so no uploaded-byte digest was captured.
         f.remote.beforePut = { path -> f.remote.files[path] = "hello".toByteArray() }
         f.remote.failPut = { IOException("timeout") }
 
         val s = sync(f.engine)
-        assertEquals(1, s.uploaded)
-        assertEquals(0, s.errors)
-        assertEquals(1, f.store.state.syncedFiles.size)
-        assertEquals(5L, f.store.state.syncedFiles.single().remoteSize)
+        assertEquals(0, s.uploaded)
+        assertEquals(1, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(
+            f.store.state.logs.single().message.contains("cannot confirm uploaded content hash after recovery"),
+        )
     }
 
     @Test

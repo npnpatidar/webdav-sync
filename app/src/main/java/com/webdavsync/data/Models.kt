@@ -62,6 +62,14 @@ data class FolderRule(
     val encryptFolderNames: Boolean = false,
     /** Opt-in: propagate one-sided edits when the other side is unchanged since last sync. */
     val propagateEdits: Boolean = false,
+    /**
+     * Opt-in: hash local files each sync to detect same-size/same-mtime
+     * local edits. Requires [propagateEdits] (planner comparison only runs
+     * there; the engine skips hashing when propagateEdits is off) and only
+     * hashes extension-visible local files. Detection-only: toggling does not
+     * invalidate synced records.
+     */
+    val verifyContents: Boolean = false,
     /** Opt-in: propagate deletions/renames of unchanged files. */
     val propagateDeletions: Boolean = false,
     /** Opt-in: on a two-sided conflict keep both versions as conflict copies. */
@@ -111,7 +119,7 @@ data class SyncedFileRecord(
     /** Path relative to the rule's local folder, '/'-separated (logical name). */
     val relativePath: String,
     val syncedAtEpochMs: Long,
-    /** "UPLOAD" or "DOWNLOAD". */
+    /** "UPLOAD", "DOWNLOAD" or "BASELINE" (already matching remote/local pair). */
     val direction: String,
     /** Local file size at sync time; expiry deletes only if unchanged (edited files are kept). */
     val localSize: Long = 0L,

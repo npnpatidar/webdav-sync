@@ -11,6 +11,7 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.WebDavAuth
+import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
@@ -217,6 +218,23 @@ class WebDavUrlAndCodecTest {
         val legacyLog = StateCodec.decodeLogs("""[{"id":"a","timestampEpochMs":1,"title":"t","message":"m","success":true,"outcome":"SUCCESS","ruleId":"r1"}]""")
         assertTrue(legacyLog.ok)
         assertTrue(legacyLog.value.single().conflicts.isEmpty())
+    }
+
+    @Test
+    fun verifyContentsDefaultsToFalseForLegacyRulesAndRoundTripsTrueWithoutChangingIdentity() {
+        val legacy = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.single().verifyContents)
+
+        val enabled = legacy.value.single().copy(verifyContents = true)
+        val roundTripped = StateCodec.decodeRules(StateCodec.encodeRules(listOf(enabled)))
+        assertTrue(roundTripped.ok)
+        assertTrue(roundTripped.value.single().verifyContents)
+        assertEquals(enabled, roundTripped.value.single())
+        // Detection-only flag: toggling must not invalidate synced records.
+        assertTrue(RuleIdentity.sameIdentity(legacy.value.single(), enabled))
     }
 
     @Test

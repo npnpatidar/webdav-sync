@@ -5,7 +5,13 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 
 /** size < 0 means "unknown" (SAF -1 or a server omitting getcontentlength). */
-data class LocalEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L)
+data class LocalEntry(
+    val relativePath: String,
+    val size: Long,
+    val lastModifiedMs: Long = 0L,
+    /** Optional SHA-256 hex of the local content (null = unavailable/not hashed). */
+    val contentHash: String? = null,
+)
 
 data class RemoteEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L, val etag: String? = null)
 
@@ -48,6 +54,14 @@ data class SyncPlan(
  * propagate that change (e.g. upload-only cannot replace a local copy from the
  * server). Deletion propagation still treats an ETag mismatch as "remote
  * changed" and refuses to delete the remote copy.
+ *
+ * With [verifyContents], a local [LocalEntry.contentHash] differing from the
+ * recorded [SyncedFileRecord.localHash] counts as a local-side change even when
+ * size and mtime look unchanged (same-size/same-mtime edits). A missing hash on
+ * either side falls back to metadata comparison so legacy records and unreadable
+ * files never cause false replacements. This comparison requires
+ * [propagateEdits]; with propagateEdits off, verifyContents has no effect (and
+ * the engine skips the pre-hash pass entirely).
  */
 object Planner {
 
@@ -88,6 +102,11 @@ object Planner {
         syncedRecords: Map<String, SyncedFileRecord> = emptyMap(),
         propagateEdits: Boolean = false,
         propagateDeletions: Boolean = false,
+        /**
+         * Compare [LocalEntry.contentHash] against [SyncedFileRecord.localHash]
+         * as well. Only applies when [propagateEdits] is also true.
+         */
+        verifyContents: Boolean = false,
     ): SyncPlan {
         fun visible(path: String): Boolean =
             ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
@@ -116,7 +135,10 @@ object Planner {
             if (propagateEdits && record != null && !record.tombstone) {
                 val localChanged = !SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModifiedMs,
-                )
+                ) || (
+                    verifyContents && local.contentHash != null && record.localHash != null &&
+                        local.contentHash != record.localHash
+                    )
                 val remoteChanged = etagChanged(record, remote) ||
                     remote.size != record.remoteSize ||
                     (record.remoteModified > 0 && remote.lastModifiedMs > 0 &&

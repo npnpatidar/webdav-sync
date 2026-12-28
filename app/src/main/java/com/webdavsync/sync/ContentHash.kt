@@ -9,10 +9,11 @@ object ContentHash {
     private const val BUFFER_SIZE = 64 * 1024
 
     /** Lowercase SHA-256 hex digest of all bytes from [input] (does not close it). */
-    fun sha256(input: InputStream): String {
+    fun sha256(input: InputStream, onRead: () -> Unit = {}): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(BUFFER_SIZE)
         while (true) {
+            onRead()
             val n = input.read(buffer)
             if (n < 0) break
             if (n > 0) digest.update(buffer, 0, n)

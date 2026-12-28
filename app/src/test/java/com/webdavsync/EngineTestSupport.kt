@@ -103,12 +103,16 @@ class FakeLocalFs : LocalFs {
     var openOutputPredicate: ((Node, String) -> Boolean)? = null
     /** Optional hook invoked after opening an input stream for [node]. */
     var onOpenInput: ((Node) -> Unit)? = null
+    /** Optional hook: return true to fail opening an input stream for [node]. */
+    var openInputPredicate: ((Node) -> Boolean)? = null
     /** Simulates a provider that renames every newly created file to this non-temp prefix. */
     var alwaysRenameCreatedFilesPrefix: String? = null
     /** Simulates a provider reporting unknown (-1) size for newly created temps. */
     var reportUnknownSizeForTemps = false
     /** Optional deterministic openInput failure by 1-based call count. */
     var openInputCallCount: Int = 0
+    /** Number of openInput attempts per node display name (including failed opens). */
+    val openInputAttemptsByName = mutableMapOf<String, Int>()
     var failOpenInputOnCall: Int? = null
     val createdDirNames = mutableListOf<String>()
     /** Names passed to [createFile] that look like engine download temps. */
@@ -187,9 +191,11 @@ class FakeLocalFs : LocalFs {
     override fun openInput(node: FsNode): InputStream? {
         val n = node as? Node ?: return null
         openInputCallCount++
+        n.name?.let { openInputAttemptsByName[it] = (openInputAttemptsByName[it] ?: 0) + 1 }
         if (openInputCallCount == failOpenInputOnCall) return null
         if (!n.existsFlag || n.isDirectoryFlag) return null
         if (n.name in failOpenInputForNames) return null
+        if (openInputPredicate?.invoke(n) == true) return null
         val input = TrackedInput(n.content).also { openedInputs += it }
         onOpenInput?.invoke(n)
         return input
@@ -338,6 +344,8 @@ class FakeRemote : RemoteApi {
     val headOverrides = mutableMapOf<String, HeadResult>()
     val etags = mutableMapOf<String, String>()
     var failPut: ((String) -> Exception?)? = null
+    /** Runs after [RequestBody.writeTo] finishes; simulates a lost response after the bytes arrived. */
+    var failPutAfterBody: ((String, ByteArray) -> Exception?)? = null
     var beforePut: ((String) -> Unit)? = null
     var beforeGet: ((String) -> Unit)? = null
     var failList: ((String) -> Exception?)? = null
@@ -411,7 +419,9 @@ class FakeRemote : RemoteApi {
         if (files.containsKey(path)) throw IOException("PUT 412 for $path (If-None-Match failed)")
         val buffer = Buffer()
         body.writeTo(buffer)
-        files[path] = buffer.readByteArray()
+        val written = buffer.readByteArray()
+        failPutAfterBody?.invoke(path, written)?.let { throw it }
+        files[path] = written
     }
 
     override fun head(remoteRelativePath: String): HeadResult {
@@ -653,6 +663,7 @@ class EngineFixture(
         padEncryptedSizes: Boolean = false,
         encryptFolderNames: Boolean = false,
         propagateEdits: Boolean = false,
+        verifyContents: Boolean = false,
         propagateDeletions: Boolean = false,
         keepBothConflictCopies: Boolean = false,
         includeHidden: Boolean = false,
@@ -671,7 +682,8 @@ class EngineFixture(
         padEncryptedSizes = padEncryptedSizes,
         encryptFolderNames = encryptFolderNames,
         includeHidden = includeHidden,
-        propagateEdits = propagateEdits, propagateDeletions = propagateDeletions,
+        propagateEdits = propagateEdits, verifyContents = verifyContents,
+        propagateDeletions = propagateDeletions,
         keepBothConflictCopies = keepBothConflictCopies,
         encryptedPassphrase = passphrase, enabled = enabled,
     )
