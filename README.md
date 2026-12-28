@@ -5,20 +5,29 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.5.1 (versionCode 8) — v0.5.1 release in progress (tag
-pending owner). Pushed main HEAD `880aa32` (CI `Build & Test` green
-`52070898662`) contains the post-v0.5.0 follow-ups `b82a138`, `1e4be0a`,
-`82b255e`, `af0315e`, `880aa32`; 468 tests. `af0315e` adds content-hash local
-baselines and weak-ETag hardening (delta verification complete; no P0 open, P1s
-fixed; merged-tree live-rclone verification passed at `af0315e`: 468 = 467
-passed + 1 skipped, 0 failures, lint clean). With **Propagate edits** on,
-a remote ETag mismatch is treated as a remote-side edit and remote-only edits
-auto-download in two-way/download-only rules when local is provably unchanged;
-failed/conflicted paths keep their prior baseline, replace downloads guard
-against mid-sync local edits (hash confirmation or known size/mtime snapshot),
-and hash-guarded delete-local/expiry/keep-both paths avoid overwriting local
-edits. See [CHANGELOG.md](CHANGELOG.md) `[0.5.1] - 2026-12-28` (v0.5.0 remains
-available as `[0.5.0]`).
+**Current version:** 0.5.1 (versionCode 8) — **v0.5.1 released 2026-12-28**
+at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump merged as `f3502ad`
+with CI green; PR #3 Gradle wrapper + 10 deps deferred). `feat/verify-contents`
+was **merged locally as `8b8c050`** on top of `f3502ad`/`727cb39`; main local
+HEAD is `8b8c050`, docs dirty pending commit/push/CI (supervisor). Version
+remains `0.5.1`/8; next release **v0.5.2 pending owner**. The merged change
+adds opt-in `verifyContents` (requires Propagate edits, extension-visible
+files), `BASELINE` records for newly seen matching files (one-time hash;
+accepted snapshot semantics), fail-closed download/PUT hash handling, and
+remote-trash basename privacy under any encrypted rule (local trash stays
+plaintext on device). 500 tests, verified live at `8b8c050`: 499 passed + 1
+skipped (4/5 live pass, 1 rclone precondition skip), 0 failures, 26 suites,
+lint debug + release clean; without live env 495 passed + 5 skipped. Delta
+verification complete: no P0/P1; P2 notes documented. Contains the post-v0.5.0
+follow-ups `b82a138`, `1e4be0a`, `82b255e`, `af0315e`, `880aa32`. With
+**Propagate edits** on, a remote ETag mismatch is treated as a remote-side edit
+and remote-only edits auto-download in two-way/download-only rules when local
+is provably unchanged; failed/conflicted paths keep their prior baseline,
+replace downloads guard against mid-sync local edits (hash confirmation or
+known size/mtime snapshot), and hash-guarded delete-local/expiry/keep-both
+paths avoid overwriting local edits. See [CHANGELOG.md](CHANGELOG.md)
+`[Unreleased]` for the merged-but-unreleased change and `[0.5.1] - 2026-12-28`
+for the released v0.5.1 history (v0.5.0 remains available as `[0.5.0]`).
 
 ## Features
 
@@ -161,12 +170,43 @@ available as `[0.5.0]`).
   discarded side to trash after confirmation); for encrypted rules the
   review dialog labels server sizes as encrypted on-wire sizes. There is no
   automatic newer-wins policy.
+- **Opt-in content verification (`verifyContents`)**: switch **Verify file
+  contents** has helper "Requires Propagate edits" and is disabled unless
+  **Propagate edits** is on; turning propagation off resets/resaves it as
+  `verifyContents && propagateEdits`, and the folder chip/summary/inspector
+  show verification only when effective. Detection-only (not a `RuleIdentity`
+  field, so toggling does not clear records). When on, the engine hashes
+  extension-visible local files each sync (battery/IO cost) and the planner
+  treats a differing local hash (only when both record and current hashes are
+  non-null) as a local-side edit: two-way/upload-only replace the upload,
+  download-only becomes a conflict, both-sides changed becomes a conflict;
+  legacy null-hash or unreadable files fall back to metadata comparison.
+  Does not fix legacy migration laundering on first run and requires
+  Propagate edits. Expiry/delete/keep-both guards remain independently
+  hash-guarded; legacy null-hash/unreadable files fall back to metadata.
+  Newly seen matching files on both sides are recorded once
+  as `direction = "BASELINE"` records (one-time SHA-256 even when verification
+  is off; unreadable files skipped), so later hash/ETag/expiry guards apply;
+  `syncedAt = now` starts/resets the delete-after-sync expiry timer for those
+  files. Accepted baseline semantics: it snapshots metadata plus the local hash
+  without proving remote bytes equal local bytes, so a same-size create-both
+  or post-ambiguous-recovery pair with differing bytes can be recorded as
+  synced (later local deletion with deletion propagation could move the remote
+  copy to trash). Download temp
+  hash failure aborts fail-closed before backup/promote (temp cleaned, old
+  local/baseline preserved, no record); ambiguous PUT recovery requires the
+  captured uploaded-byte digest (missing digest fails closed and the next run
+  baselines instead; no post-PUT live re-read).
 - **Trash & retention before destructive deletes**: files removed by
   conflict resolution, deletion propagation, a replace without a usable
   ETag, replacing an existing download, or a remote edit propagated to the
   phone are moved to a hidden trash first — remote `<ruleRoot>/.wds-trash/`
   (WebDAV `MOVE` with `Overwrite: F` and optional `If-Match`) and local
-  `.wds-trash-<UTC>-<name>` siblings. If a trash move fails, nothing is
+  `.wds-trash-<UTC>-<name>` siblings. Remote trash basenames are hidden for
+  **any encrypted rule**: `<stamp>-<token>` when **Hide file names** is on,
+  `<stamp>-<randomHex(8)>` for content-only or folder-name-only encryption;
+  plaintext rules keep `<stamp>-<basename>`. Local `.wds-trash-*` siblings
+  stay plaintext on the device (local-only). If a trash move fails, nothing is
   deleted and the run logs an error. With a usable ETag, a propagated server
   edit replaces the remote file in place via conditional `PUT If-Match` and
   does not use trash. **Trash retention** (default 30 days, 0 = keep
@@ -277,17 +317,33 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   without `If-Match` re-probes stat). Uploads capture a best-effort post-upload
   baseline via Depth-0 PROPFIND `stat`; if `stat` is unavailable the baseline
   stays unknown until the next listing merge, so a same-size edit can go
-  undetected until then. Local-only same-size/same-mtime edits with remote
-  unchanged are still invisible to the planner, but destructive paths
-  (replace download, delete-local propagation, expiry, keep-both restore) are
-  hash-guarded; the local edit is not proactively uploaded until metadata or
-  remote changes or a transfer occurs. Other limitations: legacy migration
-  hashes a pre-existing same-size+mtime edit as baseline (laundering);
-  download-temp hash failure degrades to `localHash = null`; ambiguous PUT
-  recovery where HEAD confirms size without `writeTo` recording sets
-  `localHash = null`; blank-ETag stat fallback is size-only when listing mtime
-  is unknown; weak/missing ETag stat re-probe has a residual non-atomic race;
-  empty quoted ETags are rejected strictly; servers that list a weak ETag
+  undetected until then. By default (Verify file contents off), local-only
+  same-size/same-mtime edits with remote unchanged are still invisible to the
+  planner, but destructive paths (replace download, delete-local propagation,
+  expiry, keep-both restore) are hash-guarded; the local edit is not
+  proactively uploaded until metadata or remote changes or a transfer occurs.
+  With opt-in **Verify file contents** + **Propagate edits**, extension-visible
+  local files are hashed each sync (extra battery/IO) and hash mismatches become
+  local-side changes (two-way/upload-only replace upload, download-only/both
+  changed conflict); legacy migration still hashes a pre-existing same-size+mtime
+  edit as baseline on first run (laundering), and verifyContents does not fix
+  that. Download-temp hash failure aborts fail-closed before backup/promote
+  (temp cleaned, old local/baseline preserved, no record); ambiguous PUT
+  recovery requires the captured uploaded-byte digest, otherwise fails closed
+  (`cannot confirm uploaded content hash after recovery`) and the next run
+  creates a `BASELINE` record; no post-PUT live re-read. Residual caveat:
+  spooled digest is computed before the PUT, so recovery can still accept a
+  pre-existing same-size object if the request was never sent (digest present).
+  Other limitations: matching both-present files not yet tracked get a one-time
+  `BASELINE` record (hash cost even when verifyContents is off; `syncedAt = now`
+  starts/resets their delete-after-sync timer); a baseline snapshots metadata
+  plus the local hash without proving remote bytes equal local bytes — a
+  same-size create-both or post-ambiguous-recovery pair with differing bytes
+  can be recorded as synced (later local deletion with deletion propagation
+  could move the remote copy to trash), an accepted baseline consequence;
+  blank-ETag stat fallback is size-only when listing
+  mtime is unknown; weak/missing ETag stat re-probe has a residual non-atomic
+  race; empty quoted ETags are rejected strictly; servers that list a weak ETag
   but omit/alter it on GET fail replace downloads safely (response ETag
   required); expiry hash keep-skip may repeat until resolved; narrow
   backup→promote TOCTOU remains after the pre-backup check. Older records or
@@ -307,10 +363,13 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   keep-both copies for two-way rules only); there is no automatic newer-wins
   policy.
 - Coarse/same-size/same-mtime local edits may go undetected when no ETag
-  baseline is known (or a local edit keeps the same known size+mtime); the old
-  local copy is preserved in `.wds-trash-*` when replaced and hash-guarded
-  destructive paths keep it, but the edit is not proactively uploaded until
-  metadata/remote change/transfer. Renames are treated as
+  baseline is known (or a local edit keeps the same known size+mtime); with
+  default settings the old local copy is preserved in `.wds-trash-*` when
+  replaced and hash-guarded destructive paths keep it, but the edit is not
+  proactively uploaded until metadata/remote change/transfer. Enabling
+  **Verify file contents** with **Propagate edits** detects such edits for
+  extension-visible local files at extra hashing battery/IO cost; legacy
+  migration laundering still applies on first run. Renames are treated as
   delete + new file, so an old remote copy is moved to trash and orphaned if
   the new name cannot be uploaded.
 - Local folders are chosen with the Android folder picker (SAF) — there is
@@ -350,7 +409,10 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 - Uploads are plain `PUT`s (no Nextcloud chunked-upload API, no resumable
   uploads / generic WebDAV chunking); a failed large upload restarts from
   zero on the next run. Ambiguous PUT responses get one safe HEAD-based
-  recovery attempt.
+  recovery attempt; recovery requires the captured uploaded-byte digest
+  (missing digest fails closed and the next run creates a `BASELINE` record).
+  Spooled digests are computed before the PUT, so recovery can still accept a
+  pre-existing same-size object if the request was never sent (digest present).
 - Trash retention sweeps are best-effort and bounded per run (remote sweep
   capped per run, local sweep caps visits/entries/depth); failures never
   fail sync but may leave old trash entries for a later run. Retention is
@@ -359,6 +421,10 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   entries are swept (no mtime fallback; arbitrary files in `.wds-trash*` are
   left untouched). Delete-after-sync expiry still deletes the local copy
   directly (after its safety checks); it is intentionally not trashed.
+  Remote trash basenames are hidden under any encrypted rule (token when
+  file-name hiding is on, random hex for content-only/folder-name-only
+  encryption) so the shared remote trash does not leak plaintext names; local
+  `.wds-trash-<UTC>-<name>` siblings remain plaintext on the device.
 - **A file that is in conflict, or whose remote copy is missing/unconfirmed,
   is never expired/deleted; the log explains why.**
 - Manual "Sync now" and periodic runs are best-effort background work:
@@ -413,35 +479,41 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**468 tests** (`./gradlew :app:testDebugUnitTest`): 463 non-live tests plus
-5 opt-in `LiveWebDavTest` tests across 25 suites. Hash-baseline commit
-`af0315e` (base `82b255e`, pushed on main `880aa32` with CI green
-`52070898662`):
-merged-tree live-rclone verification (`:app:testDebugUnitTest :app:lintDebug
-:app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest
---rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone)
-**BUILD SUCCESSFUL: 468 total = 467 passed + 1 skipped, 0 failures** (463
-non-live pass + 4/5 live pass; 1 rclone precondition test skipped);
-`lintDebug` + `lintRelease` clean. Without live env: **463 passed + 5
-skipped, 0 failures**. This is +32 vs the 436-test prior docs baseline, +29
-vs `82b255e`; new `HashHardeningTest` 25, `ContentHashTest` 2;
-`WebDavClientTest` 65 including 3 from `82b255e`, `FinalReviewFixesTest` 43,
-`WebDavUrlAndCodecTest` 10; `PlannerTest` 23, `TrashTest` 38,
-`EncryptedFoldersAndPaddingTest` 29. Historical main
-commit `82b255e` had **439 tests** (+3 `WebDavClientTest` weak-ETag
-response tests vs `b82a138`). The
-released v0.5.0 local
-verification at `a9e9a61` with live rclone was **419 tests = 418 passed, 1
-skipped, 0 failures** (414 non-live + 5 live; the `If-None-Match`
-precondition test skips on rclone because rclone ignores it; Nextcloud
-enforces it). Coverage includes pure-JVM logic, MockWebServer WebDAV client
-tests (65), crypto WDS2/WDS3/WDS4 and encrypted-name tests,
-parser/codec/presentation helpers, Keystore blob framing, trash/retention
-(38), Range resume (40), download caps (4), encrypted folders/padding (29),
-final review fixes (43), planner (23), hash hardening (25), content hash (2),
-and end-to-end `SyncEngine` tests (56)
-against in-memory SAF/WebDAV fakes. Lint debug + release (`abortOnError`,
-`warningsAsErrors`), R8 release builds and `:app:assembleDebugAndroidTest`
-compile run in CI. The 3 instrumented `androidTest` classes are compiled only
-(no device/KVM on host/CI); see TESTING.md for the on-device follow-up list
-and signed-release verification.
+**500 tests** (`./gradlew :app:testDebugUnitTest`): 495 non-live tests plus
+5 opt-in `LiveWebDavTest` tests across 26 suites. `feat/verify-contents` is
+merged locally as **`8b8c050`** on top of `f3502ad`/`727cb39`; main local HEAD
+is `8b8c050`, docs dirty pending commit/push/CI (supervisor). Version remains
+`0.5.1`/8; **v0.5.1 released 2026-12-28** at `727cb39`; PR #1 merged as
+`f3502ad` CI green; PR #3 deferred; next release **v0.5.2 pending owner**.
+Merged-tree live-rclone verification at `8b8c050`
+(`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
+:app:assembleDebugAndroidTest --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/
+`PASSWORD` against rclone): **BUILD SUCCESSFUL — 500 total = 499 passed + 1
+skipped, 0 failures** (4/5 live pass, 1 rclone precondition skip), 26 suites;
+`lintDebug` + `lintRelease` clean. Without live env: **495 passed + 5 skipped,
+0 failures/errors**. Delta verification complete: **no P0/P1**; remaining P2
+notes documented (BASELINE snapshot/diff-bytes semantics and expiry-timer
+reset, verifyContents dependency/visible-only/legacy fallback/laundering,
+local trash plaintext on device). This is +32 vs released v0.5.1 (468): new
+`VerifyContentsTest` 30, `ContentHashTest` 2→3, `WebDavUrlAndCodecTest`
+10→11; +12 since the 488 review pass (`VerifyContentsTest` 19→30,
+`WebDavUrlAndCodecTest` 10→11). Historical v0.5.1 live verification at
+`af0315e` (before PR #1): merged-tree live-rclone (same Gradle task command
+with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone) **BUILD SUCCESSFUL:
+468 total = 467 passed + 1 skipped, 0 failures** (463 non-live pass + 4/5 live
+pass; 1 rclone precondition test skipped); `lintDebug` + `lintRelease` clean.
+Historical main commit `82b255e` had **439 tests** (+3 `WebDavClientTest`
+weak-ETag response tests vs `b82a138`). The released v0.5.0 local verification
+at `a9e9a61` with live rclone was **419 tests = 418 passed, 1 skipped, 0
+failures** (414 non-live + 5 live; the `If-None-Match` precondition test skips
+on rclone because rclone ignores it; Nextcloud enforces it). Coverage includes
+pure-JVM logic, MockWebServer WebDAV client tests (65), crypto WDS2/WDS3/WDS4
+and encrypted-name tests, parser/codec/presentation helpers, Keystore blob
+framing, trash/retention (38), Range resume (40), download caps (4), encrypted
+folders/padding (29), final review fixes (43), planner (23), hash hardening
+(25), content hash (3), verify contents (30), and end-to-end `SyncEngine`
+tests (56) against in-memory SAF/WebDAV fakes. Lint debug + release
+(`abortOnError`, `warningsAsErrors`), R8 release builds and
+`:app:assembleDebugAndroidTest` compile run in CI. The 3 instrumented
+`androidTest` classes are compiled only (no device/KVM on host/CI); see
+TESTING.md for the on-device follow-up list and signed-release verification.

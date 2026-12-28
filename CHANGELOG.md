@@ -6,6 +6,91 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Opt-in content verification (`verifyContents`)**: new per-rule
+  `FolderRule.verifyContents` flag (default `false`, detection-only, NOT a
+  `RuleIdentity` field; `StateCodec` legacy rules default false and
+  round-trip true). UI switch **Verify file contents** is disabled with helper
+  "Requires Propagate edits" unless **Propagate edits** is on, resets when
+  propagation is turned off, and is saved as `verifyContents && propagateEdits`;
+  the folder chip/summary/inspector show verification only when effective.
+  When both flags are on, the engine streams SHA-256 of extension-visible local
+  files each sync and `Planner` treats a hash mismatch (only when both record
+  and local hashes are non-null) as `localChanged`: two-way/upload-only replace
+  the upload, download-only becomes a conflict, both-sides changed becomes a
+  conflict; legacy null-hash/unreadable metadata fallback still applies, and
+  unreadable hash read falls back to metadata. Hash guards for expiry,
+  deletion propagation and keep-both remain independent of `verifyContents`.
+  Cost: reads/hashes visible local files every sync (battery/IO). Limitation:
+  does not fix legacy migration laundering of a pre-existing same-size+mtime
+  edit on first run; requires Propagate edits. Expiry/deletion/keep-both guards
+  remain independently hash-guarded when verifyContents is on; legacy
+  null-hash/unreadable files fall back to metadata.
+- **BASELINE records for newly seen matching files**: engine now creates a
+  `direction = "BASELINE"` `SyncedFileRecord` for both-present, previously
+  unrecorded, visible, in-sync paths (no planned action and not a
+  conflict/protected path) using the precomputed verify hash or a one-time
+  SHA-256 (skips unreadable files). This closes the ambiguous-PUT recovery
+  one-shot (next run baselines instead of a silent no-op) and the pre-existing
+  "created on both sides at the same path/size was never baselined" gap.
+  Baseline records trigger normal hash/ETag/expiry protections thereafter;
+  `syncedAt = now` starts/resets the delete-after-sync expiry timer for
+  previously unrecorded matching files. One-time hashing cost applies even
+  with `verifyContents` off. Accepted baseline semantics: a baseline snapshots
+  local/remote metadata plus the local hash without proving remote bytes equal
+  local bytes — a same-size create-both or post-ambiguous-recovery pair with
+  differing bytes can be recorded as synced (a later local deletion with
+  deletion propagation could then move the remote copy to trash).
+
+### Changed
+- **Weak-ETag/content-hash robustness and cancellation**: pre-hash loop checks
+  cancellation per visible local file; `ContentHash.sha256` takes an optional
+  per-chunk callback (cancellation propagates mid-file); unreadable legacy
+  records are not re-opened during one-time migration (precomputed hashes are
+  reused, including null); `ContentHashTest` adds the per-chunk callback test.
+
+### Fixed
+- **Fail-closed download hash and ambiguous PUT recovery**: download temp hash
+  failure now aborts before backup/promote (`cannot verify content hash of
+  downloaded <name>`), cleans temp, preserves the old local file/baseline and
+  creates no record. Ambiguous PUT recovery is accepted only when the captured
+  uploaded-byte digest exists (digest from spool/encryption/request-body after
+  a full copy); missing digest throws `cannot confirm uploaded content hash
+  after recovery: <name>` and the next run creates a `BASELINE` record; there
+  is no post-PUT live re-read. Residual caveat: the spooled digest is computed
+  before the PUT, so recovery can still accept a pre-existing same-size object
+  if the request was never sent (digest present); the recovery flow is
+  documented.
+- **Trash basename privacy under any encrypted rule**: remote `.wds-trash/`
+  entries now hide plaintext basenames for every encrypted rule —
+  `<stamp>-<token>` when `encryptFilenames` is on (existing token path,
+  random-hex fallback if oversized), `<stamp>-<randomHex(8)>` (16 hex chars)
+  for content-only or folder-name-only encryption; plaintext rules keep
+  `<stamp>-<basename>`. Collision suffixes and retention stamp parsing are
+  unchanged. Local `.wds-trash-<UTC>-<name>` siblings remain plaintext on
+  device (documented local-only).
+
+### Documentation / tests
+- Version remains `0.5.1` (versionCode 8); next release **v0.5.2 pending
+  owner**. `v0.5.1` was released 2026-12-28 at `727cb39`; PR #1 (setup-gradle
+  SHA bump) merged as `f3502ad` with CI green; PR #3 (Gradle wrapper + 10 deps)
+  deferred. Branch `feat/verify-contents` was merged locally as **`8b8c050`**
+  on top of `f3502ad`/`727cb39`; main local HEAD is `8b8c050`, with docs dirty
+  pending commit/push/CI (supervisor).
+- Tests: **500 total = 499 passed + 1 skipped** with live rclone (4/5
+  `LiveWebDavTest` pass; 1 rclone precondition skip), 0 failures/errors across
+  26 suites; merged-tree `:app:testDebugUnitTest :app:lintDebug
+  :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest
+  --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone was
+  BUILD SUCCESSFUL at `8b8c050`; `lintDebug` + `lintRelease` clean. Without
+  live env: **495 passed + 5 skipped**, 0 failures/errors. +32 vs v0.5.1 468:
+  new `VerifyContentsTest` 30, `ContentHashTest` 2→3, `WebDavUrlAndCodecTest`
+  10→11; +12 since the 488 review pass: `VerifyContentsTest` 19→30,
+  `WebDavUrlAndCodecTest` 10→11. Delta verification is **complete: no P0/P1**;
+  remaining P2 notes documented (BASELINE snapshot/diff-bytes semantics and
+  expiry-timer reset, verifyContents Propagate-edits dependency/visible-only/
+  legacy fallback/laundering, local trash plaintext on device).
+
 ## [0.5.1] - 2026-12-28
 
 ### Changed

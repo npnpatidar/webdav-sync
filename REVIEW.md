@@ -643,18 +643,19 @@ downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, the
 instrumented `androidTest` suite (compile-only in CI) and completed
 dependency verification metadata.
 
-> **Post-v0.5.0 update (v0.5.1 release in progress):** the ETag
+> **Post-v0.5.0 update (v0.5.1 released 2026-12-28 at `727cb39`):** the ETag
 > edit-propagation policy described below was conservative in released v0.5.0
-> (an ETag mismatch always became a conflict). Post-v0.5.0 follow-ups are
-> pushed on main through `880aa32` (`b82a138` remote-edit auto-download +
-> safety, `1e4be0a` docs, `82b255e` weak-ETag GET response validation;
-> `af0315e` content-hash baselines + weak-ETag safeguards; `880aa32` docs;
-> CI `Build & Test` green `52070898662`; 468 tests) — see §10–§11. The v0.5.0
-> statements remain historical for that release; deletion propagation still
-> blocks on an ETag mismatch. Remote-edit delta review complete (§10).
-> Content-hash/weak-ETag hardening: 3 initial reviewers + delta safety
-> verification complete — no P0 open, P1s fixed, P2 limitations documented;
-> merged and pushed at `af0315e` (§11).
+> (an ETag mismatch always became a conflict). Post-v0.5.0 follow-ups
+> `b82a138` remote-edit auto-download + safety, `1e4be0a` docs,
+> `82b255e` weak-ETag GET response validation, `af0315e` content-hash
+> baselines + weak-ETag safeguards, `880aa32` docs were released in v0.5.1
+> at `727cb39`; PR #1 merged as `f3502ad` (CI green); PR #3 deferred. See
+> §10–§11 for historical v0.5.1 review records; `feat/verify-contents`
+> (merged locally as `8b8c050`) is §12. The v0.5.0 statements remain historical for
+> that release; deletion propagation still blocks on an ETag mismatch.
+> Remote-edit delta review complete (§10). Content-hash/weak-ETag hardening:
+> 3 reviewers + delta safety verification complete — no P0 open, P1s fixed,
+> P2 limitations documented; merged at `af0315e` (§11).
 
 Findings raised in the independent review rounds on these features and
 fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
@@ -789,12 +790,13 @@ Fix commits since `8d2e96c`:
   No debug-key substitution; private key details are not recorded here.
 - CI runs on pushed `8d2e96c` (`Build & Test`, including live-webdav) were
   green; v0.5.0 was subsequently released from `4649bfe` (tag `v0.5.0`).
-  Post-v0.5.0 follow-ups are pushed on main through `880aa32` (`b82a138`,
-  `1e4be0a`, `82b255e`, `af0315e`, `880aa32`; CI `Build & Test` green
-  `52070898662`; 468 tests; remote-edit delta review complete, §10;
-  content-hash + weak-ETag hardening 3 reviews + delta verification complete,
-  merged at `af0315e`, §11; v0.5.1 release in progress — version `0.5.1`/8 and
-  changelog `[0.5.1]` prepared, tag pending owner).
+  Post-v0.5.0 follow-ups `b82a138`, `1e4be0a`, `82b255e`, `af0315e`, `880aa32`
+  were released in **v0.5.1 on 2026-12-28 at `727cb39`** (tag `v0.5.1`;
+  468 tests; remote-edit delta review complete, §10; content-hash + weak-ETag
+  hardening 3 reviews + delta verification complete, merged at `af0315e`,
+  §11). PR #1 (setup-gradle SHA bump) merged as `f3502ad` (CI green); PR #3
+  (Gradle wrapper + 10 deps) deferred. `feat/verify-contents` merged locally
+  as `8b8c050` (§12).
 
 **Remaining documented P2s / limitations (not fixed):**
 
@@ -802,9 +804,10 @@ Fix commits since `8d2e96c`:
   (test-only hardening).
 - Release workflow least-privilege split (workflow-level `contents: write`
   not narrowed).
-- Open Dependabot PRs #1 (setup-gradle SHA bump, safe) and #3 (Gradle wrapper
-  + 10 deps group; #2 wrapper-only bump was closed/superseded by #3); regenerate
-  `gradle/verification-metadata.xml` before merging.
+- Dependabot PR #1 (setup-gradle SHA bump) was merged as `f3502ad` (CI
+  green); PR #3 (Gradle wrapper + 10 deps group; #2 wrapper-only bump was
+  closed/superseded by #3) is **deferred**; regenerate
+  `gradle/verification-metadata.xml` before ever merging PR #3.
 - `v0.4.0` tag exists on origin without a GitHub release (predates metadata
   fix; leave tag alone).
 - Cross-run resume not implemented; automatic newer-wins conflict policy not
@@ -814,7 +817,7 @@ Fix commits since `8d2e96c`:
 
 ---
 
-## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged, v0.5.1 release in progress, 2026-12-27)
+## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (historical; released in v0.5.1 at `727cb39`, 2026-12-28)
 
 **Status:** merged at `b82a138` on top of released v0.5.0 commit `4649bfe`
 (docs committed in `1e4be0a`; v0.5.1 version bumped in the release commit).
@@ -823,8 +826,9 @@ unknown metadata P1, P2 test gaps) are **fixed**. **Delta review complete:** no
 P0 remaining; the unknown-metadata keep-both edge P1 was fixed; P2 notes remain
 documented below. Subsequent main commits: `82b255e` weak-ETag GET response
 validation (3 new `WebDavClientTest` tests → 439 total) and `af0315e` content-hash
-hardening (§11); pushed through `880aa32`, CI green `52070898662`. v0.5.1 tag
-pending owner.
+hardening (§11); pushed through `880aa32`, CI green `52070898662`. **v0.5.1
+released 2026-12-28 at `727cb39`** (tag `v0.5.1`); PR #1 merged `f3502ad`
+(CI green); PR #3 deferred. The `feat/verify-contents` branch is §12.
 
 **Change:** with **Propagate edits** on, a baseline ETag mismatch (only when
 both baseline and listing ETags are non-empty) is now folded into
@@ -888,7 +892,7 @@ changed; remote-only edits should propagate like remote size/mtime edits.
   metadata (`keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown`,
   unknown size and unknown mtime) are covered.
 
-**Tests (historical `b82a138` stage; current v0.5.1 total is 468 — see §11):**
+**Tests (historical `b82a138` stage; released v0.5.1 total was 468 — see §11; merged `8b8c050` is 500 — see §12):**
 merged-tree results without live env (`TEST-*.xml`): **436 total
 = 431 passed + 5 live skipped, 0 failures/errors** — 17 new tests vs v0.5.0:
 `FinalReviewFixesTest` 28→42 (remote-only ETag edit auto-download in
@@ -912,11 +916,13 @@ live rclone at `a9e9a61`).
 
 ---
 
-## 11. Content-hash baselines and weak-ETag hardening (merged and pushed at `af0315e`, base `82b255e`)
+## 11. Content-hash baselines and weak-ETag hardening (historical; merged at `af0315e`, released in v0.5.1 at `727cb39`)
 
 **Status:** merged at commit `af0315e` on top of main `82b255e` (which follows
 `b82a138`/`1e4be0a` on v0.5.0 `4649bfe`); pushed through `880aa32` with CI
-`Build & Test` green `52070898662`. Three initial independent reviewers found
+`Build & Test` green `52070898662`; **released in v0.5.1 on 2026-12-28 at
+`727cb39`** (tag `v0.5.1`; PR #1 merged `f3502ad` CI green; PR #3 deferred).
+Three initial independent reviewers found
 **no P0**; P1/P2 fixes applied (upload digest timing, expiry hash guard,
 migrated hash same-run use, fail-closed stat/expectedEtag, malformed test parity,
 tests). **Delta safety verification complete:** no P0; remaining P1 fixed —
@@ -925,8 +931,8 @@ tests). **Delta safety verification complete:** no P0; remaining P1 fixed —
 so legacy null-hash expired records edited in the same run after start-of-run
 migration are kept (file+record, no tombstone/deletion, content-changed log)
 while unchanged legacy still expires/deletes; P2 limitations documented below.
-No P0 open. v0.5.1 release in progress (version `0.5.1`/8 and changelog
-`[0.5.1]` prepared; tag pending owner).
+No P0 open. Subsequent changes for `verifyContents`, `BASELINE` records,
+fail-closed download/PUT hashes and trash privacy are reviewed in §12.
 
 **Changes:**
 
@@ -985,19 +991,22 @@ No P0 open. v0.5.1 release in progress (version `0.5.1`/8 and changelog
   (trash preserves old copy); servers without working Depth-0 stat fail
   weak/no-ETag remote mutation/resolution paths safely.
 
-**Remaining limitations (P2, documented):** local-only same-size/same-mtime
-edits with remote unchanged remain invisible to the planner (destructive paths
-replace download, delete-locals, expiry, keep-both restore are hash-guarded,
-but the local edit is not proactively uploaded until metadata/remote
-change/transfer); legacy migration can launder a pre-existing same-size+mtime
-edit into the baseline; download-temp hash failure degrades to `localHash =
-null`; ambiguous PUT recovery where HEAD confirms size without `writeTo`
-recording may record null hash; blank-ETag stat fallback is size-only when
-listing mtime is unknown; stat re-probe non-atomic residual race; empty quoted
-ETags are rejected strictly; replace downloads against weak server ETags
-require a compatible GET response ETag; expiry hash keep-skip may repeat until
-resolved; narrow backup→promote TOCTOU remains after the pre-backup snapshot
-check.
+**Remaining limitations (P2, documented at v0.5.1):** local-only same-size/same-mtime
+edits with remote unchanged remain invisible to the planner when
+`verifyContents` is off (destructive paths replace download, delete-locals,
+expiry, keep-both restore are hash-guarded, but the local edit is not
+proactively uploaded until metadata/remote change/transfer); legacy migration
+can launder a pre-existing same-size+mtime edit into the baseline; v0.5.1
+download-temp hash failure degraded to `localHash = null` and ambiguous PUT
+recovery could record null hash (**fixed fail-closed in §12, merged at `8b8c050`**);
+blank-ETag stat fallback is size-only when listing mtime is unknown; stat
+re-probe non-atomic residual race; empty quoted ETags are rejected strictly;
+replace downloads against weak server ETags require a compatible GET response
+ETag; expiry hash keep-skip may repeat until resolved; narrow backup→promote
+TOCTOU remains after the pre-backup snapshot check. §12 (`8b8c050`) adds opt-in
+`verifyContents` + `propagateEdits` detection for extension-visible local files
+and `BASELINE` records (one-time hash cost; `syncedAt = now` starts/resets expiry
+timer).
 
 **Tests:** merged-tree live-rclone verification at `af0315e` (`TEST-*.xml`):
 `:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
@@ -1015,3 +1024,102 @@ the prior 436 docs baseline / +29 vs `82b255e` (+49 vs v0.5.0 419): new
 `TrashTest` 38, `EncryptedFoldersAndPaddingTest` 29. Verified live at
 `af0315e` (4/5 live pass, 1 rclone precondition skip), `lintDebug` +
 `lintRelease` clean; without live env 463 passed + 5 skipped.
+
+---
+
+## 12. Verify contents, BASELINE records, fail-closed hashes and trash privacy (merged locally at `8b8c050`, 2026-12-28)
+
+**Status:** merged locally as **`8b8c050`** on top of `f3502ad` (PR #1) and
+`727cb39` (released v0.5.1); main local HEAD is `8b8c050`, docs are dirty on
+top pending commit/push/CI (supervisor). Version remains `0.5.1`/8; next
+release v0.5.2 pending owner. **Three reviewers found no P0**; 3 initial
+reviewers + **delta verification complete: no P0/P1** (P1/P2 fixes applied:
+verifyContents gating/scope, BASELINE records, unreadable legacy double-open,
+pre-hash cancellation, test tightening). **Merged-tree live-rclone
+verification passed at `8b8c050`**; remaining P2 notes documented below. No
+source/build/version/CI changes beyond `8b8c050`.
+
+**Changes reviewed:**
+
+- **Opt-in `FolderRule.verifyContents`** (default false; detection-only; NOT
+  in `RuleIdentity`; `StateCodec` legacy rules default false and round-trip
+  true). UI switch **Verify file contents** disabled with helper "Requires
+  Propagate edits", resets when propagation is off, saved as
+  `verifyContents && propagateEdits`; chip/summary/inspector only when
+  effective. Engine hashes only extension-visible local files each sync when
+  `verifyContents && propagateEdits`; `Planner` extends `localChanged` only
+  when both record and local hashes are non-null: two-way/upload-only →
+  `replaceUploads`, download-only → conflict, both/changed → conflict; legacy
+  null/unreadable metadata fallback. Hash read failure/null metadata falls
+  back; verifyContents does not affect expiry/delete/keep-both guards (always
+  hash-guarded separately). Cost: reads/hashes visible local files each sync
+  (battery/IO). Limitation: legacy migration can still launder a pre-existing
+  same-size+mtime edit on first run; verifyContents+propagateEdits does not
+  fix that and requires Propagate edits.
+- **BASELINE records**: engine creates `direction = "BASELINE"`
+  `SyncedFileRecord` for both-present, previously unrecorded, visible,
+  in-sync paths (no planned action, no conflict/protected path) using
+  precomputed verify hash or one-time SHA-256 (skips unreadable). One-time
+  hash cost even with verifyContents off. Closes ambiguous-PUT recovery
+  one-shot (next run baselines instead of silent no-op) and pre-existing
+  "created both sides same path/size never baselined" gap; baseline records
+  trigger normal hash/ETag/expiry guards thereafter (`syncedAt = now`
+  starts/resets delete-after-sync expiry timer for previously untracked
+  matching files). Accepted P2 semantics: snapshots local/remote metadata +
+  local hash without proving remote bytes equal local — a same-size
+  create-both or post-ambiguous-recovery pair with differing bytes can be
+  recorded as synced (later local deletion with deletion propagation could
+  then move the remote copy to trash).
+- **Fail-closed null-hash handling**: download temp hash failure aborts before
+  backup/promote (`cannot verify content hash of downloaded <name>`), temp
+  cleaned, old local/baseline preserved, no record. Ambiguous PUT recovery
+  accepted only with captured uploaded-byte digest (digest from
+  spool/encryption/RequestBody after full copy); missing digest throws
+  (`cannot confirm uploaded content hash after recovery: <name>`) — next run
+  creates a `BASELINE` record; no post-PUT live re-read. Residual caveat:
+  spooled digest is computed before PUT, so recovery can still accept a
+  pre-existing same-size object if the request never sent (digest present);
+  recovery flow documented.
+- **Trash privacy**: remote `.wds-trash/` basename hidden for ANY encrypted
+  rule: `<stamp>-<token>` when `encryptFilenames` on; `<stamp>-<randomHex(8)>`
+  (16 hex chars) when content-only or folder-name-only encryption; plaintext
+  rules keep `<stamp>-<basename>`. Collision suffix/retention stamp parsing
+  unchanged. Local `.wds-trash-<UTC>-<name>` siblings remain plaintext on
+  device (documented local-only).
+- **Cancellation/robustness**: pre-hash loop `ensureActive` per file;
+  `ContentHash.sha256` optional per-chunk callback; unreadable legacy records
+  not re-opened during migration.
+
+**Tests:** **500 total = 499 passed + 1 skipped** with live rclone at
+`8b8c050` (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip), 0
+failures/errors across **26 suites**; merged-tree `:app:testDebugUnitTest
+:app:lintDebug :app:lintRelease :app:assembleDebug
+:app:assembleDebugAndroidTest --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/
+`PASSWORD` against rclone was BUILD SUCCESSFUL; without live env **495
+non-live passed + 5 live skipped**, 0 failures. `VerifyContentsTest` 30 (was 19
+at the 488 review pass), `ContentHashTest` 3 (was 2), `WebDavUrlAndCodecTest`
+11 (was 10), `SyncEngineTest` 56, other suites unchanged from v0.5.1 468.
++32 vs v0.5.1: new `VerifyContentsTest` 30, `ContentHashTest` 2→3,
+`WebDavUrlAndCodecTest` 10→11; +12 since the 488 review pass
+(`VerifyContentsTest` 19→30, `WebDavUrlAndCodecTest` 10→11). `lintDebug` +
+`lintRelease` clean.
+
+**Remaining limitations (P2, documented):** verifyContents requires Propagate
+edits, hashes only extension-visible local files, costs a read/hash of each
+visible local file every sync, does not affect expiry/delete/keep-both guards
+(always hash-guarded), and legacy null/unreadable hashes fall back to metadata;
+legacy migration laundering of pre-existing same-size+mtime edits is not fixed.
+BASELINE records hash unseen matching files once even when verifyContents is
+off (`syncedAt = now` starts/resets delete-after-sync timer; unreadable local
+skipped) and snapshot metadata + local hash without proving remote bytes equal
+local — a same-size create-both or post-ambiguous-recovery pair with differing
+bytes can be recorded as synced (later local deletion with deletion propagation
+could move the remote copy to trash); accepted baseline consequence. Ambiguous
+PUT recovery uses a pre-PUT spooled digest so a pre-existing same-size object
+can still be accepted if the request was never sent. Remote trash basenames are
+hidden under any encrypted rule, but local `.wds-trash-*` siblings remain
+plaintext on device. Earlier v0.5.1 P2 limits remain unless superseded
+(blank-ETag stat fallback size-only when listing mtime unknown, stat residual
+race, strict empty quoted ETags, weak server ETag response requirement, expiry
+skip repeat, backup→promote TOCTOU, replace rename support, no cross-run
+resume, no newer-wins policy). Delta verification complete: no P0/P1.
