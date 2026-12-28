@@ -37,8 +37,8 @@ android {
         targetSdk = 36
         // Keep in sync with the release tag (vX.Y.Z == versionName) — the CI
         // release workflow fails if they differ.
-        versionCode = 7
-        versionName = "0.5.0"
+        versionCode = 8
+        versionName = "0.5.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

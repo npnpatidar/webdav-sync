@@ -210,13 +210,14 @@ The exact byte layout precedes each chunk; see `FileCrypto.kt` constants and
 See `TESTING.md` for the matrix. Released v0.5.0 verification at `a9e9a61`:
 419 tests total = 418 passed + 1 skipped, 0 failures (live rclone run; 414
 non-live + 5 live, the `If-None-Match` precondition test skips on rclone).
-Local main HEAD is `af0315e` (follow-ups `b82a138`, `1e4be0a`, `82b255e`,
-`af0315e` on `4649bfe`; docs pending commit; push/CI pending) with 468 tests
+Pushed main HEAD is `880aa32` (follow-ups `b82a138`, `1e4be0a`, `82b255e`,
+`af0315e`, `880aa32` on `4649bfe`; CI `Build & Test` green `52070898662`;
+v0.5.1 release in progress) with 468 tests
 (463 non-live + 5 live; +3 `WebDavClientTest` weak-ETag response tests over
 `b82a138`'s 436 and +29 hash-worktree tests over `82b255e`'s 439). Released
 v0.5.0 baseline was 419 = 414 non-live + 5 live.
-Hash hardening merged locally (`af0315e` on `82b255e`; docs pending commit;
-push/CI pending; delta verification complete; release v0.5.1 pending owner)
+Hash hardening merged and pushed (`af0315e` on `82b255e`; delta verification
+complete; v0.5.1 version `0.5.1`/8 prepared, tag pending owner)
 has 468 tests (463 non-live + 5 live) across 25 suites; merged-tree live-rclone
 verification at `af0315e`: **BUILD SUCCESSFUL — 468 total = 467 passed + 1
 skipped, 0 failures** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip),
@@ -275,9 +276,9 @@ suite compiles only, no emulator/KVM on this host or CI.
 14. ✅ v0.3.0: per-folder conditions (schedule/network/charging/notifications), guided add wizard, Folders labels, hidden files, encrypted filenames, Digest auth, pinned certificates, retries/upload recovery, conflict review, theme preference/tokens/reduced motion/previews, version catalog; 215 tests. v0.3.1 explicit conflict resolution.
 15. ✅ v0.4.0: opt-in edit and deletion/rename propagation with ETag baselines/conditionals; conditional download replace; keep-both conflict copies.
 16. ✅ v0.5.0 (released): trash & retention before destructive deletes, within-run Range-resume downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, ETag/MOVE hardening, post-upload `stat` baselines, direction-aware one-way deletion propagation, shared stamp-only trash retention, strict If-Match/206/200 validation, instrumented `androidTest` suite compiled in CI, fresh-CI dependency verification metadata; 419 tests (414 non-live + 5 live). Final review round complete with no P0 unfixed; signed release CN verified locally.
-17. ✅ Post-v0.5.0 follow-ups on local main (`b82a138` + docs `1e4be0a` + `82b255e`; pending release; v0.5.1 pending owner): remote-edit auto-download/ETag policy, P0 baseline integrity, P1 mid-sync local-edit guard; `82b255e` weak-ETag GET response validation (3 `WebDavClientTest` tests → 439 total = 434 non-live + 5 live).
-18. ✅ Hash hardening merged locally at `af0315e` on `82b255e` (docs pending commit; push/CI pending; release v0.5.1 pending owner): `localHash` content baselines (uploads/replace/conflict-copy/downloads; one-time strict-metadata migration; legacy null fallback), replace-download pre-check late conflict, hash-confirmed keep-both restore even with unknown provider metadata, delete-local/expiry hash guards (expiry uses `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]` to catch same-run legacy edits while unchanged legacy still expires/deletes), expectedEtag weak-ETag GET response validation, fail-closed Depth-0 stat re-probe for weak/no-ETag replace-upload fallback/delete-remote/KEEP_LOCAL MOVE; 3 initial reviewers + delta verification complete (no P0 open; remaining P1 fixed; P2 documented); 468 tests total (467 passed + 1 skipped with live rclone; 463 passed + 5 skipped without live env); `HashHardeningTest` 25; lint clean; merged-tree live-rclone verification passed at `af0315e`.
-19. ⏳ Remaining optional/P2: automatic newer-wins conflict policy (with loser saved to trash/conflict copy), running instrumented tests on a device/KVM emulator, on-device verification of SAF/Keystore/WorkManager/real TLS pinning, Dependabot PRs #1/#2 after v0.5.0, MockWebServer `takeRequest()` short timeout, release workflow least-privilege split; replace-existing downloads require provider rename support; local-only same-size/same-mtime edits with remote unchanged not proactively uploaded, migration laundering, download-temp hash failure null, ambiguous PUT localHash null, blank-ETag stat fallback size-only when listing mtime unknown, stat residual race, empty quoted ETags rejected strictly, weak server ETag response requirement, expiry skip repeat, backup→promote TOCTOU.
+17. ✅ Post-v0.5.0 follow-ups on main (`b82a138` + docs `1e4be0a` + `82b255e`; v0.5.1 release in progress): remote-edit auto-download/ETag policy, P0 baseline integrity, P1 mid-sync local-edit guard; `82b255e` weak-ETag GET response validation (3 `WebDavClientTest` tests → 439 total = 434 non-live + 5 live).
+18. ✅ Hash hardening merged and pushed at `af0315e` on `82b255e` (v0.5.1 version `0.5.1`/8 and changelog `[0.5.1]` prepared; tag pending owner): `localHash` content baselines (uploads/replace/conflict-copy/downloads; one-time strict-metadata migration; legacy null fallback), replace-download pre-check late conflict, hash-confirmed keep-both restore even with unknown provider metadata, delete-local/expiry hash guards (expiry uses `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]` to catch same-run legacy edits while unchanged legacy still expires/deletes), expectedEtag weak-ETag GET response validation, fail-closed Depth-0 stat re-probe for weak/no-ETag replace-upload fallback/delete-remote/KEEP_LOCAL MOVE; 3 initial reviewers + delta verification complete (no P0 open; remaining P1 fixed; P2 documented); 468 tests total (467 passed + 1 skipped with live rclone; 463 passed + 5 skipped without live env); `HashHardeningTest` 25; lint clean; merged-tree live-rclone verification passed at `af0315e`.
+19. ⏳ Remaining optional/P2: automatic newer-wins conflict policy (with loser saved to trash/conflict copy), running instrumented tests on a device/KVM emulator, on-device verification of SAF/Keystore/WorkManager/real TLS pinning, open Dependabot PRs #1/#3 (PR #2 closed/superseded; regenerate metadata before merging), MockWebServer `takeRequest()` short timeout, release workflow least-privilege split; replace-existing downloads require provider rename support; local-only same-size/same-mtime edits with remote unchanged not proactively uploaded, migration laundering, download-temp hash failure null, ambiguous PUT localHash null, blank-ETag stat fallback size-only when listing mtime unknown, stat residual race, empty quoted ETags rejected strictly, weak server ETag response requirement, expiry skip repeat, backup→promote TOCTOU.
 
 
 ## v0.2.0 architecture and review resolution (2026-12-26)
@@ -442,18 +443,19 @@ download replacement with backup/restore. v0.5.0 builds on that:
   SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`.
 - **Remaining optional/P2 work**: automatic newer-wins conflict policy (must
   still save the loser safely), running androidTest on device/KVM, real
-  device verification (SAF/Keystore/WorkManager/TLS pinning), Dependabot
-  PRs #1/#2 after v0.5.0, MockWebServer `takeRequest()` short timeout,
+  device verification (SAF/Keystore/WorkManager/TLS pinning), open Dependabot
+  PRs #1/#3 (#2 closed/superseded; regenerate metadata before merging),
+  MockWebServer `takeRequest()` short timeout,
   release workflow least-privilege split; replace-existing downloads require
   provider rename support; post-upload `stat` unavailable leaves baseline
   unknown until next listing merge. `v0.4.0` tag has no GitHub release
   (leave tag alone).
 
-### Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged locally, v0.5.1 pending owner, 2026-12-27)
+### Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged, v0.5.1 release in progress, 2026-12-27)
 
-Merged local follow-up `b82a138` (on released v0.5.0 commit `4649bfe`;
-subsequently `82b255e`; see the content-hash/weak-ETag section below; release
-v0.5.1 pending owner) changes the `Propagate edits` ETag policy plus safety
+Merged follow-up `b82a138` (on released v0.5.0 commit `4649bfe`;
+subsequently `82b255e`; see the content-hash/weak-ETag section below; v0.5.1
+release in progress, tag pending owner) changes the `Propagate edits` ETag policy plus safety
 fixes:
 
 - A baseline ETag mismatch (only when both baseline and listing ETags are
@@ -498,7 +500,8 @@ fixes:
   ETag/size validation and local snapshot protection rather than conditional
   GET; narrow backup→promote TOCTOU remains possible after the pre-backup
   snapshot check.
-- Tests: 436 total (431 non-live + 5 live; without live env 431 passed +
+- Tests (historical `b82a138` stage; v0.5.1 total is 468 — see below):
+  436 total (431 non-live + 5 live; without live env 431 passed +
   5 skipped, 0 failures); +17 tests vs v0.5.0 (`FinalReviewFixesTest` 28→42,
   `PlannerTest` 20→23), changed-ETag tests updated in `TrashTest` (38) and
   `EncryptedFoldersAndPaddingTest` (29); includes
@@ -508,12 +511,12 @@ fixes:
   reports `lintDebug` + `lintRelease` clean. Delta review complete
   (`REVIEW.md` §10).
 
-### Content-hash and weak-ETag hardening (merged locally at `af0315e`, base `82b255e`, docs pending commit; push/CI pending)
+### Content-hash and weak-ETag hardening (merged and pushed at `af0315e`, base `82b255e`)
 
-Hash hardening merged into local main at `af0315e` on `82b255e` (3 initial
+Hash hardening merged into main at `af0315e` on `82b255e` (3 initial
 reviewers + delta safety verification complete: no P0 open, P1s fixed, P2
-documented; release v0.5.1 pending owner; docs pending commit; push/CI
-pending) adds:
+documented; v0.5.1 release in progress, tag pending owner; CI green
+`52070898662` at `880aa32`) adds:
 
 - `SyncedFileRecord.localHash: String?` = SHA-256 hex of local plaintext at
   sync; stored on uploads (hash of bytes actually uploaded during
@@ -572,4 +575,4 @@ pending) adds:
   merged-tree live-rclone verification at `af0315e`: BUILD SUCCESSFUL, 468
   total = 467 passed + 1 skipped, 0 failures (4/5 live pass, 1 rclone
   precondition skip); without live env 463 passed + 5 skipped. Delta
-  verification complete; merged locally at `af0315e` (`REVIEW.md` §11).
+  verification complete; merged and pushed at `af0315e` (`REVIEW.md` §11).

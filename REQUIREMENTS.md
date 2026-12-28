@@ -282,16 +282,17 @@ Refined into two layers:
   and generic WebDAV resumable uploads/chunking; cross-run download resume.
 - iOS/desktop clients.
 
-## Status (v0.5.0, 2026-12-26; post-v0.5.0 follow-ups through local `af0315e`, docs pending commit)
+## Status (v0.5.1 release in progress, 2026-12-28; v0.5.0 released 2026-12-26)
 Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
 trash/retention, within-run Range-resume downloads, WDS4 size padding,
 encrypted folder names, ETag conditionals with post-upload baselines,
 keep-both conflict copies, explicit conflict resolution, and an instrumented
 `androidTest` suite that compiles in CI. Final review round complete (all
 findings fixed, no P0 unfixed; see `REVIEW.md` §9). Released v0.5.0 has 419
-tests (414 non-live + 5 live). Local main HEAD `af0315e` (follow-ups
-`b82a138`, `1e4be0a`, `82b255e`, `af0315e` on `4649bfe`; docs pending commit;
-push/CI pending) has 468 tests (463 non-live + 5 live; +32 vs 436 docs
+tests (414 non-live + 5 live). Pushed main HEAD `880aa32` (follow-ups
+`b82a138`, `1e4be0a`, `82b255e`, `af0315e`, `880aa32` on `4649bfe`; CI
+`Build & Test` green `52070898662`; v0.5.1 version `0.5.1`/8 and changelog
+`[0.5.1]` prepared, tag pending owner) has 468 tests (463 non-live + 5 live; +32 vs 436 docs
 baseline, +29 vs `82b255e`, +49 vs v0.5.0; merged-tree live-rclone
 verification at `af0315e`: BUILD SUCCESSFUL, 467 passed + 1 skipped, 0
 failures, 4/5 live pass with 1 rclone precondition skip; without live env 463

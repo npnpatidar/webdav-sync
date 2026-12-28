@@ -63,9 +63,10 @@ is skipped on rclone and passes on servers that enforce preconditions
 
 ## Current suite: 468 tests (463 non-live + 5 opt-in live)
 
-Hash-baseline hardening merged into local main at `af0315e` (on `82b255e`,
-which follows `1e4be0a`/`b82a138` on released v0.5.0 `4649bfe`; docs pending
-commit; push/CI pending): **468 tests total** across 25 suites. Hash-worktree
+Hash-baseline hardening merged and pushed at `af0315e` (on `82b255e`,
+which follows `1e4be0a`/`b82a138` on released v0.5.0 `4649bfe`; pushed main
+HEAD `880aa32` with CI `Build & Test` green `52070898662`; v0.5.1 release in
+progress): **468 tests total** across 25 suites. Hash-worktree
 verification without live env (`app/build/test-results/testDebugUnitTest/
 TEST-*.xml` in `/tmp/opencode/wt/hash-baseline`): **463 passed, 5 skipped,
 0 failures/errors** — all 463 non-live tests pass and all 5 `LiveWebDavTest`
@@ -256,11 +257,12 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 - Dependency verification metadata is committed and covers unit, debug,
   release and androidTest configurations; fresh-cache CI runs are the
   practical validation. Released v0.5.0 (`4649bfe`, tag `v0.5.0`) is released;
-  post-v0.5.0 follow-ups `b82a138`, `1e4be0a`, `82b255e` are on main, and hash
-  hardening merged locally at `af0315e` (468 tests = 463 non-live + 5 live;
-  docs pending commit; push/CI pending). Merged-tree live-rclone verification
-  at `af0315e`: **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0
-  failures** (4/5 `LiveWebDavTest` pass; 1 rclone precondition skip),
-  `lintDebug` + `lintRelease` clean; without live env 463 passed + 5 skipped.
-  Delta verification complete; no P0 open, P1s fixed. v0.5.1 release pending
-  owner decision.
+  post-v0.5.0 follow-ups `b82a138`, `1e4be0a`, `82b255e`, `af0315e`, `880aa32`
+  are pushed on main, and hash hardening merged at `af0315e` (468 tests =
+  463 non-live + 5 live; CI `Build & Test` green `52070898662`). Merged-tree
+  live-rclone verification at `af0315e`: **BUILD SUCCESSFUL — 468 total =
+  467 passed + 1 skipped, 0 failures** (4/5 `LiveWebDavTest` pass; 1 rclone
+  precondition skip), `lintDebug` + `lintRelease` clean; without live env 463
+  passed + 5 skipped. Delta verification complete; no P0 open, P1s fixed.
+  v0.5.1 release in progress (version `0.5.1`/8 and changelog `[0.5.1]`
+  prepared; tag pending owner).

@@ -643,17 +643,18 @@ downloads, WDS4 padded encryption, `wdsd1-` encrypted folder names, the
 instrumented `androidTest` suite (compile-only in CI) and completed
 dependency verification metadata.
 
-> **Post-v0.5.0 update:** the ETag edit-propagation policy described below
-> was conservative in released v0.5.0 (an ETag mismatch always became a
-> conflict). Post-v0.5.0 follow-ups are on local main at `82b255e`
-> (`b82a138` remote-edit auto-download + safety, `1e4be0a` docs, `82b255e`
-> weak-ETag GET response validation; 439 tests; `af0315e` content-hash
-> baselines + weak-ETag safeguards merged locally; docs pending commit;
-> push/CI pending; 468 tests) — see §10–§11. The v0.5.0 statements remain
-> historical for that release; deletion propagation still blocks on an ETag
-> mismatch. Remote-edit delta review complete (§10). Content-hash/weak-ETag
-> hardening: 3 initial reviewers + delta safety verification complete — no P0
-> open, P1s fixed, P2 limitations documented; merged locally at `af0315e` (§11).
+> **Post-v0.5.0 update (v0.5.1 release in progress):** the ETag
+> edit-propagation policy described below was conservative in released v0.5.0
+> (an ETag mismatch always became a conflict). Post-v0.5.0 follow-ups are
+> pushed on main through `880aa32` (`b82a138` remote-edit auto-download +
+> safety, `1e4be0a` docs, `82b255e` weak-ETag GET response validation;
+> `af0315e` content-hash baselines + weak-ETag safeguards; `880aa32` docs;
+> CI `Build & Test` green `52070898662`; 468 tests) — see §10–§11. The v0.5.0
+> statements remain historical for that release; deletion propagation still
+> blocks on an ETag mismatch. Remote-edit delta review complete (§10).
+> Content-hash/weak-ETag hardening: 3 initial reviewers + delta safety
+> verification complete — no P0 open, P1s fixed, P2 limitations documented;
+> merged and pushed at `af0315e` (§11).
 
 Findings raised in the independent review rounds on these features and
 fixed in the tree (commit hashes in `git log v0.4.0..8d2e96c`):
@@ -788,11 +789,12 @@ Fix commits since `8d2e96c`:
   No debug-key substitution; private key details are not recorded here.
 - CI runs on pushed `8d2e96c` (`Build & Test`, including live-webdav) were
   green; v0.5.0 was subsequently released from `4649bfe` (tag `v0.5.0`).
-  Post-v0.5.0 follow-ups are on local main through `af0315e` (`b82a138`,
-  `1e4be0a`, `82b255e`, `af0315e`; docs dirty/pending commit; push/CI
-  pending; 468 tests; remote-edit delta review complete, §10; content-hash +
-  weak-ETag hardening 3 reviews + delta verification complete, merged locally
-  at `af0315e`, §11; v0.5.1 pending owner).
+  Post-v0.5.0 follow-ups are pushed on main through `880aa32` (`b82a138`,
+  `1e4be0a`, `82b255e`, `af0315e`, `880aa32`; CI `Build & Test` green
+  `52070898662`; 468 tests; remote-edit delta review complete, §10;
+  content-hash + weak-ETag hardening 3 reviews + delta verification complete,
+  merged at `af0315e`, §11; v0.5.1 release in progress — version `0.5.1`/8 and
+  changelog `[0.5.1]` prepared, tag pending owner).
 
 **Remaining documented P2s / limitations (not fixed):**
 
@@ -800,8 +802,9 @@ Fix commits since `8d2e96c`:
   (test-only hardening).
 - Release workflow least-privilege split (workflow-level `contents: write`
   not narrowed).
-- Dependabot PRs #1 (setup-gradle SHA bump, safe) and #2 (Gradle wrapper
-  9.9.4) deferred until after v0.5.0.
+- Open Dependabot PRs #1 (setup-gradle SHA bump, safe) and #3 (Gradle wrapper
+  + 10 deps group; #2 wrapper-only bump was closed/superseded by #3); regenerate
+  `gradle/verification-metadata.xml` before merging.
 - `v0.4.0` tag exists on origin without a GitHub release (predates metadata
   fix; leave tag alone).
 - Cross-run resume not implemented; automatic newer-wins conflict policy not
@@ -811,16 +814,17 @@ Fix commits since `8d2e96c`:
 
 ---
 
-## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged locally, v0.5.1 pending owner, 2026-12-27)
+## 10. Post-v0.5.0 follow-up — edit-propagation ETag policy and safety fixes (merged, v0.5.1 release in progress, 2026-12-27)
 
 **Status:** merged at `b82a138` on top of released v0.5.0 commit `4649bfe`
-(docs committed in `1e4be0a`; version stays 0.5.0). Follow-up review findings
-(P0 baseline refresh, P1 mid-sync replace guard, unknown metadata P1, P2 test
-gaps) are **fixed**. **Delta review complete:** no P0 remaining; the
-unknown-metadata keep-both edge P1 was fixed; P2 notes remain documented below.
-Subsequent local main commits: `82b255e` weak-ETag GET response validation
-(3 new `WebDavClientTest` tests → 439 total) and pending hash worktree §11.
-Owner decides v0.5.1 release (pending; no version bump).
+(docs committed in `1e4be0a`; v0.5.1 version bumped in the release commit).
+Follow-up review findings (P0 baseline refresh, P1 mid-sync replace guard,
+unknown metadata P1, P2 test gaps) are **fixed**. **Delta review complete:** no
+P0 remaining; the unknown-metadata keep-both edge P1 was fixed; P2 notes remain
+documented below. Subsequent main commits: `82b255e` weak-ETag GET response
+validation (3 new `WebDavClientTest` tests → 439 total) and `af0315e` content-hash
+hardening (§11); pushed through `880aa32`, CI green `52070898662`. v0.5.1 tag
+pending owner.
 
 **Change:** with **Propagate edits** on, a baseline ETag mismatch (only when
 both baseline and listing ETags are non-empty) is now folded into
@@ -884,7 +888,8 @@ changed; remote-only edits should propagate like remote size/mtime edits.
   metadata (`keepBothCanonicalRestoreAbortsWhenLocalSnapshotMetadataUnknown`,
   unknown size and unknown mtime) are covered.
 
-**Tests:** merged-tree results without live env (`TEST-*.xml`): **436 total
+**Tests (historical `b82a138` stage; current v0.5.1 total is 468 — see §11):**
+merged-tree results without live env (`TEST-*.xml`): **436 total
 = 431 passed + 5 live skipped, 0 failures/errors** — 17 new tests vs v0.5.0:
 `FinalReviewFixesTest` 28→42 (remote-only ETag edit auto-download in
 two-way/download-only, upload-only conflict, both-changed same-size conflict,
@@ -907,19 +912,21 @@ live rclone at `a9e9a61`).
 
 ---
 
-## 11. Content-hash baselines and weak-ETag hardening (merged locally at `af0315e`, base `82b255e`, docs pending commit)
+## 11. Content-hash baselines and weak-ETag hardening (merged and pushed at `af0315e`, base `82b255e`)
 
-**Status:** merged locally at commit `af0315e` on top of local main `82b255e`
-(which follows `b82a138`/`1e4be0a` on v0.5.0 `4649bfe`); docs dirty/pending
-commit, push/CI pending. Three initial independent reviewers found **no P0**;
-P1/P2 fixes applied (upload digest timing, expiry hash guard, migrated hash
-same-run use, fail-closed stat/expectedEtag, malformed test parity, tests).
-**Delta safety verification complete:** no P0; remaining P1 fixed — `applyExpiry`
-now uses `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`
+**Status:** merged at commit `af0315e` on top of main `82b255e` (which follows
+`b82a138`/`1e4be0a` on v0.5.0 `4649bfe`); pushed through `880aa32` with CI
+`Build & Test` green `52070898662`. Three initial independent reviewers found
+**no P0**; P1/P2 fixes applied (upload digest timing, expiry hash guard,
+migrated hash same-run use, fail-closed stat/expectedEtag, malformed test parity,
+tests). **Delta safety verification complete:** no P0; remaining P1 fixed —
+`applyExpiry` now uses
+`effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]`
 so legacy null-hash expired records edited in the same run after start-of-run
 migration are kept (file+record, no tombstone/deletion, content-changed log)
 while unchanged legacy still expires/deletes; P2 limitations documented below.
-No P0 open. Owner decides v0.5.1 release (pending; version stays 0.5.0/7).
+No P0 open. v0.5.1 release in progress (version `0.5.1`/8 and changelog
+`[0.5.1]` prepared; tag pending owner).
 
 **Changes:**
 

@@ -6,9 +6,11 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-28
+
 ### Changed
-- **Propagate edits: ETag mismatch is a remote-side change**: with
-  **Propagate edits** on, a baseline ETag mismatch (both ETags present) is
+- **Propagate edits: ETag mismatch is a remote-side change (commit
+  `b82a138`)**: with **Propagate edits** on, a baseline ETag mismatch (both ETags present) is
   folded into `remoteChanged` alongside size/mtime changes instead of
   immediately forcing a conflict. In two-way and download-only rules, a
   remote-only edit auto-downloads (`REPL↓`) when local is provably unchanged
@@ -46,7 +48,7 @@ and versions use [Semantic Versioning](https://semver.org/).
   that list a weak ETag but omit/alter it on GET fail replace downloads safely.
   Added 3 `WebDavClientTest` weak-ETag response tests (62→65).
 - **Content-hash local baselines (`localHash`) and hash-guarded safety**
-  (merged locally at `af0315e`; push/CI pending): `SyncedFileRecord.localHash`
+  (commit `af0315e`): `SyncedFileRecord.localHash`
   stores SHA-256 hex of local plaintext content
   captured at sync — uploads (hash of bytes actually uploaded, computed during
   spool/encryption/request-body streaming), replace uploads, conflict-copy
@@ -83,9 +85,17 @@ and versions use [Semantic Versioning](https://semver.org/).
   using `If-Match`. A residual non-atomic race between stat and MOVE/PUT remains
   (trash preserves the old copy), and servers without working Depth-0 stat fail
   weak/no-ETag remote mutation/resolution paths safely.
+- **Cancellation safety**: `CancellationException` is rethrown rather than
+  swallowed as an I/O error in content-hash and pre-mutation stat probe paths,
+  and completed rule records are persisted before the expiry sweep so partial
+  progress survives cancellation.
+- **Documentation / UI status**: README, HANDOFF, PLAN, REQUIREMENTS, REVIEW
+  and TESTING were refreshed for the edit-propagation/hash policy, release
+  status and PR state (commits `1e4be0a`, `880aa32`); UI behaviour is
+  unchanged beyond the documented sync policy (no new UI features in 0.5.1).
 - Test suite expanded to 468 tests (463 non-live + 5 opt-in live tests skipped
   without live env; +32 vs the 436-test prior main docs baseline, +29 vs commit
-  `82b255e`, +49 vs v0.5.0; merged locally at `af0315e`, push/CI pending):
+  `82b255e`, +49 vs v0.5.0):
   new `HashHardeningTest` (25) and `ContentHashTest` (2), expanded
   `WebDavClientTest` (65, +3 from `82b255e`), `FinalReviewFixesTest` (43),
   `WebDavUrlAndCodecTest` (10); `PlannerTest` 23, `TrashTest` 38,
@@ -463,6 +473,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.5.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.5.1
 [0.5.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.5.0
 [0.4.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.4.0
 [0.3.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.3.1

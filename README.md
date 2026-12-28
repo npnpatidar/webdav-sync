@@ -5,19 +5,20 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.5.0 (versionCode 7) — v0.5.0 released at `4649bfe`.
-Local main HEAD is `af0315e` (follow-ups `b82a138`, `1e4be0a`, `82b255e`,
-`af0315e`; docs pending commit; push/CI pending; 468 tests). `af0315e` adds
-content-hash local baselines and weak-ETag hardening (delta verification
-complete; no P0 open, P1s fixed; merged-tree live-rclone verification passed
-at `af0315e`: 468 = 467 passed + 1 skipped, 0 failures, lint clean). Version
-stays 0.5.0/7; v0.5.1 release pending owner decision. With **Propagate edits** on,
+**Current version:** 0.5.1 (versionCode 8) — v0.5.1 release in progress (tag
+pending owner). Pushed main HEAD `880aa32` (CI `Build & Test` green
+`52070898662`) contains the post-v0.5.0 follow-ups `b82a138`, `1e4be0a`,
+`82b255e`, `af0315e`, `880aa32`; 468 tests. `af0315e` adds content-hash local
+baselines and weak-ETag hardening (delta verification complete; no P0 open, P1s
+fixed; merged-tree live-rclone verification passed at `af0315e`: 468 = 467
+passed + 1 skipped, 0 failures, lint clean). With **Propagate edits** on,
 a remote ETag mismatch is treated as a remote-side edit and remote-only edits
 auto-download in two-way/download-only rules when local is provably unchanged;
 failed/conflicted paths keep their prior baseline, replace downloads guard
 against mid-sync local edits (hash confirmation or known size/mtime snapshot),
 and hash-guarded delete-local/expiry/keep-both paths avoid overwriting local
-edits. See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]`.
+edits. See [CHANGELOG.md](CHANGELOG.md) `[0.5.1] - 2026-12-28` (v0.5.0 remains
+available as `[0.5.0]`).
 
 ## Features
 
@@ -413,8 +414,9 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 ## Testing status
 
 **468 tests** (`./gradlew :app:testDebugUnitTest`): 463 non-live tests plus
-5 opt-in `LiveWebDavTest` tests across 25 suites. Merged local hash-baseline
-commit `af0315e` (base `82b255e`; docs pending commit; push/CI pending):
+5 opt-in `LiveWebDavTest` tests across 25 suites. Hash-baseline commit
+`af0315e` (base `82b255e`, pushed on main `880aa32` with CI green
+`52070898662`):
 merged-tree live-rclone verification (`:app:testDebugUnitTest :app:lintDebug
 :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest
 --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone)
@@ -425,8 +427,8 @@ skipped, 0 failures**. This is +32 vs the 436-test prior docs baseline, +29
 vs `82b255e`; new `HashHardeningTest` 25, `ContentHashTest` 2;
 `WebDavClientTest` 65 including 3 from `82b255e`, `FinalReviewFixesTest` 43,
 `WebDavUrlAndCodecTest` 10; `PlannerTest` 23, `TrashTest` 38,
-`EncryptedFoldersAndPaddingTest` 29. Prior main
-local HEAD `82b255e` has **439 tests** (+3 `WebDavClientTest` weak-ETag
+`EncryptedFoldersAndPaddingTest` 29. Historical main
+commit `82b255e` had **439 tests** (+3 `WebDavClientTest` weak-ETag
 response tests vs `b82a138`). The
 released v0.5.0 local
 verification at `a9e9a61` with live rclone was **419 tests = 418 passed, 1
