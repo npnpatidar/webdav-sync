@@ -6,7 +6,9 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineRules
 import com.webdavsync.sync.MimeTypes
@@ -14,6 +16,8 @@ import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.worker.ScheduleReschedule
+import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerDeferrals
 import com.webdavsync.worker.WorkerGate
@@ -22,6 +26,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneOffset
 
 class RulesAndWorkerTest {
 
@@ -431,5 +436,243 @@ class RulesAndWorkerTest {
         )
         assertFalse(notDueGate.hasEligible)
         assertTrue(notDueGate.blocked.isEmpty())
+    }
+
+    // ---- schedule/condition fields: identity, priority, diagnostics, scheduler ----
+
+    @Test
+    fun ruleIdentityIgnoresSchedulePriorityAndConditionFlags() {
+        val base = rule()
+        val changed = base.copy(
+            scheduleSpec = ScheduleSpec(
+                intervalMinutes = 15,
+                weekdays = setOf(1, 3, 5),
+                windows = listOf(TimeWindow(9 * 60, 17 * 60)),
+                cron = null,
+                skipIfRecentMinutes = 30,
+            ),
+            priority = 7,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 500,
+        )
+        assertTrue(RuleIdentity.sameIdentity(base, changed))
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base.copy(perFolderConditions = true, scheduleHours = 4),
+                base.copy(perFolderConditions = false, scheduleHours = 0),
+            ),
+        )
+    }
+
+    @Test
+    fun workerGateOrdersEligibleRulesByPriorityDescendingThenStoredOrder() {
+        val now = 100_000_000_000L
+        val rules = listOf(
+            rule("r1").copy(priority = 0),
+            rule("r2").copy(priority = 5),
+            rule("r3").copy(priority = 5),
+            rule("r4").copy(priority = -2),
+            rule("off").copy(priority = 10, enabled = false),
+        )
+        val gate = WorkerGate.evaluate(
+            rules = rules,
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertEquals(setOf("r1", "r2", "r3", "r4"), gate.eligibleRuleIds)
+        assertEquals(listOf("r2", "r3", "r1", "r4"), gate.orderedEligibleRuleIds)
+    }
+
+    @Test
+    fun workerGateBlocksAndDiagnosesNewDeferralStatuses() {
+        // Monday 2026-01-05 11:00 UTC.
+        val now = java.time.ZonedDateTime.of(2026, 1, 5, 11, 0, 0, 0, ZoneOffset.UTC)
+            .toInstant().toEpochMilli()
+        val minute = 60_000L
+        fun perFolder(id: String) = rule(id).copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+        )
+        val vpnRule = perFolder("vpn").copy(allowVpn = false)
+        val powerRule = perFolder("power").copy(pauseInPowerSave = true)
+        val thermalRule = perFolder("thermal").copy(pauseOnThermalStress = true)
+        val speedRule = perFolder("speed").copy(minNetworkSpeedKbps = 1000)
+        val windowRule = perFolder("window").copy(
+            scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60))),
+        )
+        val weekdayRule = perFolder("weekday").copy(
+            scheduleSpec = ScheduleSpec(weekdays = setOf(2)),
+        )
+        val skipRule = perFolder("skip").copy(
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15, skipIfRecentMinutes = 60),
+        )
+        val invalidRule = perFolder("invalid").copy(
+            scheduleSpec = ScheduleSpec(cron = "not a cron"),
+        )
+        val notDueRule = perFolder("notDue").copy(
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val logs = listOf(
+            SyncLogEntry(
+                "s1", now - 10 * minute, "Sync: Rule skip", "done", true,
+                LogOutcome.SUCCESS, "skip",
+            ),
+            SyncLogEntry(
+                "s2", now - 5 * minute, "Sync: Rule notDue", "done", true,
+                LogOutcome.SUCCESS, "notDue",
+            ),
+        )
+        val settings = AppSettings(scheduleHours = 0)
+        val network = RuleConditions.NetworkSnapshot(
+            connected = true,
+            unmetered = true,
+            vpn = true,
+            powerSave = true,
+            thermalStatus = 2,
+            networkSpeedKbps = 500,
+        )
+        val gate = WorkerGate.evaluate(
+            rules = listOf(
+                vpnRule, powerRule, thermalRule, speedRule, windowRule,
+                weekdayRule, skipRule, invalidRule, notDueRule,
+            ),
+            logs = logs,
+            settings = settings,
+            batteryPercent = 80,
+            charging = false,
+            network = network,
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertFalse(gate.hasEligible)
+        val blockedById = gate.blocked.associate { (rule, status) -> rule.id to status }
+        assertEquals(RuleConditions.Status.VPN, blockedById["vpn"])
+        assertEquals(RuleConditions.Status.POWER_SAVE, blockedById["power"])
+        assertEquals(RuleConditions.Status.THERMAL, blockedById["thermal"])
+        assertEquals(RuleConditions.Status.SPEED, blockedById["speed"])
+        assertEquals(RuleConditions.Status.SCHEDULE_WINDOW, blockedById["window"])
+        assertEquals(RuleConditions.Status.SCHEDULE_WEEKDAY, blockedById["weekday"])
+        assertEquals(RuleConditions.Status.SKIP_RECENT, blockedById["skip"])
+        assertEquals(RuleConditions.Status.INVALID_SCHEDULE, blockedById["invalid"])
+        // NOT_DUE remains an ordinary non-blocked status (no retry/deferred log).
+        assertFalse(blockedById.containsKey("notDue"))
+
+        val notices = WorkerDeferrals.notices(gate.blocked, settings, runAttemptCount = 0)
+        val summary = notices.first()
+        assertNull(summary.ruleId)
+        assertTrue(summary.message.contains("outside schedule window"))
+        assertTrue(summary.message.contains("waiting for allowed weekday"))
+        assertTrue(summary.message.contains("skip-if-recent"))
+        assertTrue(summary.message.contains("VPN"))
+        assertTrue(summary.message.contains("battery saver"))
+        assertTrue(summary.message.contains("thermal"))
+        assertTrue(summary.message.contains("kbps"))
+        assertTrue(summary.message.contains("invalid schedule"))
+        assertEquals(gate.blocked.size + 1, notices.size)
+    }
+
+    @Test
+    fun schedulerPlanComputesMinimumIntervalAndConstraintsFromLegacyAndSpecs() {
+        val legacyGlobal = AppSettings(
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+        )
+        val p1 = SyncScheduler.plan(legacyGlobal, emptyList())
+        assertTrue(p1.scheduled)
+        assertEquals(240, p1.intervalMinutes)
+        assertTrue(p1.requireNetworkConnected)
+        assertTrue(p1.requiresCharging)
+
+        // Spec governs instead of scheduleHours for its scope.
+        val specGlobal = AppSettings(
+            scheduleHours = 1,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val p2 = SyncScheduler.plan(specGlobal, emptyList())
+        assertEquals(15, p2.intervalMinutes)
+        assertFalse(p2.requireNetworkConnected)
+        assertFalse(p2.requiresCharging)
+
+        // Per-folder minimum wins; cron/window-only specs tick at the 15-min floor.
+        val perFolder = rule("short").copy(perFolderConditions = true, scheduleHours = 2)
+        assertEquals(120, SyncScheduler.plan(AppSettings(scheduleHours = 12), listOf(perFolder)).intervalMinutes)
+        assertEquals(
+            15,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 12),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(cron = "*/15 * * * *"))),
+            ).intervalMinutes,
+        )
+        assertEquals(
+            15,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(540, 600))))),
+            ).intervalMinutes,
+        )
+        // A per-folder spec interval overrides its legacy scheduleHours.
+        assertEquals(
+            60,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleHours = 1, scheduleSpec = ScheduleSpec(intervalMinutes = 60))),
+            ).intervalMinutes,
+        )
+        // Disabled rules do not schedule; constraints relax when any source allows.
+        val disabled = perFolder.copy(id = "off", enabled = false, scheduleSpec = ScheduleSpec(intervalMinutes = 15))
+        val p3 = SyncScheduler.plan(AppSettings(scheduleHours = 12), listOf(disabled))
+        assertEquals(720, p3.intervalMinutes)
+        val relaxed = rule("any").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = false,
+        )
+        val p4 = SyncScheduler.plan(
+            AppSettings(scheduleHours = 12, networkMode = NetworkMode.WIFI_ONLY, chargingOnly = true),
+            listOf(relaxed),
+        )
+        assertEquals(240, p4.intervalMinutes)
+        assertTrue(p4.requireNetworkConnected)
+        assertFalse(p4.requiresCharging)
+
+        // Invalid specs are not scheduled.
+        assertFalse(
+            SyncScheduler.plan(
+                AppSettings(scheduleSpec = ScheduleSpec(cron = "bad")),
+                emptyList(),
+            ).scheduled,
+        )
+        assertFalse(
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(intervalMinutes = 5))),
+            ).scheduled,
+        )
+        assertFalse(SyncScheduler.plan(AppSettings(), emptyList()).scheduled)
+    }
+
+    @Test
+    fun rescheduleReceiverActionFilterCoversBootPackageUpdateTimeAndTimezone() {
+        assertTrue(ScheduleReschedule.shouldReschedule(ScheduleReschedule.ACTION_BOOT_COMPLETED))
+        assertTrue(ScheduleReschedule.shouldReschedule(ScheduleReschedule.ACTION_MY_PACKAGE_REPLACED))
+        assertTrue(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_SET"))
+        assertTrue(ScheduleReschedule.shouldReschedule("android.intent.action.TIMEZONE_CHANGED"))
+        assertTrue(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_CHANGED"))
+        assertFalse(ScheduleReschedule.shouldReschedule(null))
+        assertFalse(ScheduleReschedule.shouldReschedule(""))
+        assertFalse(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_TICK"))
+        assertFalse(ScheduleReschedule.shouldReschedule("com.example.UNRELATED"))
     }
 }

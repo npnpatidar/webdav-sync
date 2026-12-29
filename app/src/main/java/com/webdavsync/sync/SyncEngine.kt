@@ -146,9 +146,16 @@ class SyncEngine(private val deps: EngineDeps) {
             // Only rule ids are taken from the initial snapshot; each rule's
             // definition and the record list are re-loaded fresh when it runs.
             val initial = deps.store.load()
-            val enabledIds = initial.rules
-                .filter { it.enabled && (onlyRuleIds == null || it.id in onlyRuleIds) }
-                .map { it.id }
+            // Priority descending, ties preserving stored rule order. Manual
+            // and scheduled runs share this ordering; default priority 0
+            // preserves the historical store order.
+            val enabledIds = initial.rules.withIndex()
+                .filter { it.value.enabled && (onlyRuleIds == null || it.value.id in onlyRuleIds) }
+                .sortedWith(
+                    compareByDescending<IndexedValue<FolderRule>> { it.value.priority }
+                        .thenBy { it.index },
+                )
+                .map { it.value.id }
             var total = RunSummary()
             for (ruleId in enabledIds) {
                 val fresh = deps.store.load()

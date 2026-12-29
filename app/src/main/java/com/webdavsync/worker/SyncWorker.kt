@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.time.ZoneId
 
 /** Pure worker result mapping (unit-testable on the JVM). */
 object WorkerDecision {
@@ -59,6 +61,8 @@ object WorkerGate {
     data class Decision(
         val eligibleRuleIds: Set<String>,
         val blocked: List<Pair<FolderRule, RuleConditions.Status>>,
+        /** Eligible ids ordered by priority descending, ties in stored rule order. */
+        val orderedEligibleRuleIds: List<String> = eligibleRuleIds.toList(),
     ) {
         val hasEligible: Boolean get() = eligibleRuleIds.isNotEmpty()
     }
@@ -71,10 +75,11 @@ object WorkerGate {
         charging: Boolean,
         network: RuleConditions.NetworkSnapshot,
         nowMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
     ): Decision {
         val lastRuns = RuleConditions.latestRunByRule(logs)
-        val statuses = rules.filter { it.enabled }.associateWith { rule ->
-            RuleConditions.status(
+        val evaluated = rules.filter { it.enabled }.map { rule ->
+            rule to RuleConditions.status(
                 rule = rule,
                 settings = settings,
                 lastRunAtMs = lastRuns[rule.id],
@@ -82,18 +87,24 @@ object WorkerGate {
                 batteryPercent = batteryPercent,
                 charging = charging,
                 network = network,
+                zone = zone,
             )
         }
-        val eligible = statuses.filterValues { it == RuleConditions.Status.ELIGIBLE }
-            .keys.map { it.id }.toSet()
+        val orderedEligible = evaluated.withIndex()
+            .filter { it.value.second == RuleConditions.Status.ELIGIBLE }
+            .sortedWith(
+                compareByDescending<IndexedValue<Pair<FolderRule, RuleConditions.Status>>> {
+                    it.value.first.priority
+                }.thenBy { it.index },
+            )
+            .map { it.value.first.id }
+        val eligible = orderedEligible.toSet()
         val blocked = if (eligible.isEmpty()) {
-            statuses.filterValues {
-                it == RuleConditions.Status.NETWORK || it == RuleConditions.Status.BATTERY
-            }.map { (rule, status) -> rule to status }
+            evaluated.filter { (_, status) -> RuleConditions.isDeferralStatus(status) }
         } else {
             emptyList()
         }
-        return Decision(eligible, blocked)
+        return Decision(eligible, blocked, orderedEligible)
     }
 }
 
@@ -367,11 +378,28 @@ class SyncWorker(
             val caps = cm.getNetworkCapabilities(network)
                 ?: return RuleConditions.NetworkSnapshot(connected = false)
             val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val usb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)
+            } else {
+                false
+            }
             val unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val roaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
             } else {
                 false
+            }
+            val speedKbps = runCatching { caps.linkDownstreamBandwidthKbps }
+                .getOrNull()
+                ?.takeIf { it > 0 }
+            val powerManager = applicationContext.getSystemService(PowerManager::class.java)
+            val powerSave = runCatching { powerManager?.isPowerSaveMode ?: false }.getOrDefault(false)
+            val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { powerManager?.currentThermalStatus ?: 0 }.getOrDefault(0)
+            } else {
+                0
             }
             val wifiName = if (wifi) {
                 runCatching {
@@ -395,6 +423,13 @@ class SyncWorker(
                 unmetered = unmetered,
                 wifiName = wifiName,
                 roaming = roaming,
+                ethernet = ethernet,
+                vpn = vpn,
+                metered = !unmetered,
+                usb = usb,
+                networkSpeedKbps = speedKbps,
+                powerSave = powerSave,
+                thermalStatus = thermalStatus,
             )
         }.getOrDefault(RuleConditions.NetworkSnapshot(connected = false))
     }
