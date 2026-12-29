@@ -183,9 +183,10 @@ import com.webdavsync.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Base64
@@ -1860,51 +1861,76 @@ private fun normalizedBaseForCompare(raw: String): String {
 
 private enum class ServerRemoveTarget { PIN, CA, CLIENT_CERT }
 
-private data class ServerFormSnapshot(
-    val url: String,
-    val username: String,
-    val password: String,
-    val auth: WebDavAuth,
-    val pinnedCertSha256: String,
-    val customCaPem: String?,
-    val clientP12Base64: String?,
-    val clientCertPassword: String?,
-    val proxyType: String?,
-    val proxyHost: String?,
-    val proxyPort: Int?,
-    val proxyUsername: String?,
-    val proxyPassword: String?,
-    val transport: TransportInputs,
-) {
-    fun newClient(): WebDavClient = WebDavClientConfig(
-        baseUrl = url,
-        username = username,
-        password = password,
-        auth = auth,
-        maxRequestAttempts = transport.maxRequestAttempts,
-        pinnedCertSha256 = pinnedCertSha256,
-        connectTimeoutSeconds = transport.connectTimeoutSeconds,
-        readTimeoutSeconds = transport.readTimeoutSeconds,
-        writeTimeoutSeconds = transport.writeTimeoutSeconds,
-        expectContinue = transport.expectContinue,
-        http2Enabled = transport.http2Enabled,
-        requireHttps = transport.requireHttps,
-        customCaPem = customCaPem,
-        clientP12Base64 = clientP12Base64,
-        clientCertPassword = clientCertPassword,
-        proxyType = proxyType,
-        proxyHost = proxyHost,
-        proxyPort = proxyPort,
-        proxyUsername = proxyUsername,
-        proxyPassword = proxyPassword,
-    ).create()
-}
-
 private data class CapabilityReportUi(
     val caps: ServerCapabilities,
     val probedAt: Long,
     val serverName: String,
 )
+
+private data class CertificateParseState(
+    val infos: List<CertificateInfo>?,
+    val error: String?,
+)
+
+private data class StoredServerSecretsState(
+    val serverPassword: String?,
+    val serverUnreadable: Boolean,
+    val clientP12: String?,
+    val clientCertPassword: String,
+    val clientCertUnreadable: Boolean,
+    val proxyPassword: String?,
+    val proxyUnreadable: Boolean,
+)
+
+/** Decrypts stored profile secrets off the main thread; never logs values. */
+private fun loadStoredServerSecrets(existing: ServerProfile?): StoredServerSecretsState {
+    if (existing == null) {
+        return StoredServerSecretsState(
+            serverPassword = null,
+            serverUnreadable = false,
+            clientP12 = null,
+            clientCertPassword = "",
+            clientCertUnreadable = false,
+            proxyPassword = null,
+            proxyUnreadable = false,
+        )
+    }
+    val passwordResult = if (existing.encryptedPassword.isEmpty()) {
+        null
+    } else {
+        KeystoreCrypto.tryDecrypt(existing.encryptedPassword, ServerSecretContexts.password(existing.id))
+    }
+    val p12Cipher = existing.encryptedClientP12?.takeIf { it.isNotEmpty() }
+    val p12Result = p12Cipher?.let {
+        KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.clientP12(existing.id))
+    }
+    val certPwCipher = existing.encryptedClientCertPassword?.takeIf { it.isNotEmpty() }
+    val certPwResult = certPwCipher?.let {
+        KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.clientCertPassword(existing.id))
+    }
+    val p12 = p12Result?.getOrNull()
+    val certPassword = when {
+        p12Cipher == null -> ""
+        certPwCipher == null -> ""
+        certPwResult?.isSuccess == true -> certPwResult.getOrNull() ?: ""
+        else -> null
+    }
+    val clientCertUnreadable = p12Cipher != null && (p12Result?.isFailure == true || certPassword == null)
+    val proxyCipher = existing.encryptedProxyPassword?.takeIf { it.isNotEmpty() }
+    val proxyActive = !existing.proxyType.isNullOrBlank()
+    val proxyResult = proxyCipher?.let {
+        KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.proxyPassword(existing.id))
+    }
+    return StoredServerSecretsState(
+        serverPassword = passwordResult?.getOrNull(),
+        serverUnreadable = existing.encryptedPassword.isNotEmpty() && passwordResult?.isFailure == true,
+        clientP12 = if (clientCertUnreadable) null else p12,
+        clientCertPassword = if (clientCertUnreadable) "" else certPassword.orEmpty(),
+        clientCertUnreadable = clientCertUnreadable,
+        proxyPassword = proxyResult?.getOrNull(),
+        proxyUnreadable = proxyActive && proxyCipher != null && proxyResult?.isFailure == true,
+    )
+}
 
 private fun normalizedProxyType(raw: String?): String = when (raw?.trim()?.uppercase(Locale.US)) {
     "HTTP" -> "HTTP"
@@ -1912,6 +1938,7 @@ private fun normalizedProxyType(raw: String?): String = when (raw?.trim()?.upper
     else -> ""
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerForm(
     store: Store,
@@ -1935,7 +1962,7 @@ private fun ServerForm(
     var pendingPin by remember { mutableStateOf<String?>(null) }
     var pendingRemove by remember { mutableStateOf<ServerRemoveTarget?>(null) }
     // Failure text is persisted across rotation; testedKey is NOT saveable
-    // because it contains the typed password.
+    // because it fingerprints the typed password.
     var testFailure by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Transport settings (DAV-06).
@@ -1959,62 +1986,112 @@ private fun ServerForm(
     // Custom CA (public certificate material, canonical PEM).
     var customCaPem by remember(existing?.id) { mutableStateOf(existing?.customCaPem.orEmpty()) }
     var caImportError by remember { mutableStateOf<String?>(null) }
-    val caParseResult = remember(customCaPem) {
+    var caParseState by remember(customCaPem) { mutableStateOf<CertificateParseState?>(null) }
+    LaunchedEffect(customCaPem) {
         val pem = customCaPem.trim()
-        if (pem.isEmpty()) null else runCatching { TlsCertificates.customCaInfo(pem) }
+        caParseState = if (pem.isEmpty()) {
+            CertificateParseState(emptyList(), null)
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching { TlsCertificates.customCaInfo(pem) }.fold(
+                    onSuccess = { CertificateParseState(it, null) },
+                    onFailure = { CertificateParseState(null, it.message ?: "Invalid custom CA certificate.") },
+                )
+            }
+        }
     }
-    val caError = caImportError ?: caParseResult?.exceptionOrNull()?.message
+    val caError = caImportError ?: caParseState?.error
+    val caInfos = caParseState?.infos?.takeIf { it.isNotEmpty() }
 
-    // Android Keystore keys are device-bound: after a restore/reset the stored
-    // ciphertext exists but cannot be decrypted. Detect that and ask for the
-    // password again instead of testing/saving with an empty password.
-    val storedDecryptable = remember(existing?.id, existing?.encryptedPassword) {
-        when {
-            existing == null || existing.encryptedPassword.isEmpty() -> null
-            else -> KeystoreCrypto.tryDecrypt(
-                existing.encryptedPassword,
-                ServerSecretContexts.password(existing.id),
-            ).getOrNull()
+    // Stored secrets are decrypted off the main thread; UI actions that need
+    // them stay disabled until loading completes.
+    var storedSecrets by remember(existing?.id) {
+        mutableStateOf(if (existing == null) loadStoredServerSecrets(null) else null)
+    }
+    LaunchedEffect(
+        existing?.id,
+        existing?.encryptedPassword,
+        existing?.encryptedClientP12,
+        existing?.encryptedClientCertPassword,
+        existing?.encryptedProxyPassword,
+    ) {
+        if (existing != null) {
+            storedSecrets = withContext(Dispatchers.IO) { loadStoredServerSecrets(existing) }
         }
     }
-    val storedUnreadable = existing != null && existing.encryptedPassword.isNotEmpty() && storedDecryptable == null
-    val storedReadable = !storedUnreadable
-
-    // Client certificate (PKCS#12): ciphertext decrypts into memory only.
-    val existingClientP12Cipher = existing?.encryptedClientP12?.takeIf { it.isNotEmpty() }
-    val existingClientCertPwCipher = existing?.encryptedClientCertPassword?.takeIf { it.isNotEmpty() }
-    val storedClientP12Result = remember(existing?.id, existing?.encryptedClientP12) {
-        existingClientP12Cipher?.let {
-            KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.clientP12(existing.id))
-        }
-    }
-    val storedClientCertPwResult = remember(existing?.id, existing?.encryptedClientCertPassword) {
-        existingClientCertPwCipher?.let {
-            KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.clientCertPassword(existing.id))
-        }
-    }
-    val storedClientP12: String? = storedClientP12Result?.getOrNull()
-    val storedClientCertPassword: String? = when {
-        existingClientP12Cipher == null -> null
-        existingClientCertPwCipher == null -> ""
-        storedClientCertPwResult?.isSuccess == true -> storedClientCertPwResult.getOrNull()
-        else -> null
-    }
-    val certStoredUnreadable = existingClientP12Cipher != null &&
-        (storedClientP12Result?.isFailure == true || storedClientCertPassword == null)
-    var clientP12Base64 by remember(existing?.id) {
-        mutableStateOf(if (certStoredUnreadable) null else storedClientP12)
-    }
-    var clientCertPassword by remember(existing?.id) {
-        mutableStateOf(if (certStoredUnreadable) "" else storedClientCertPassword.orEmpty())
-    }
+    val secretsReady = storedSecrets != null
+    var storedPassword by remember(existing?.id) { mutableStateOf<String?>(null) }
+    var storedUnreadable by remember(existing?.id) { mutableStateOf(false) }
+    var storedClientP12 by remember(existing?.id) { mutableStateOf<String?>(null) }
+    var storedClientCertPassword by remember(existing?.id) { mutableStateOf("") }
+    var certStoredUnreadable by remember(existing?.id) { mutableStateOf(false) }
+    var storedProxyPassword by remember(existing?.id) { mutableStateOf<String?>(null) }
+    var proxyStoredUnreadable by remember(existing?.id) { mutableStateOf(false) }
+    var clientP12Base64 by remember(existing?.id) { mutableStateOf<String?>(null) }
+    var clientCertPassword by remember(existing?.id) { mutableStateOf("") }
     var clientP12Name by remember { mutableStateOf<String?>(null) }
     var clientCertRemoved by remember(existing?.id) { mutableStateOf(false) }
     var clientCertImportError by remember { mutableStateOf<String?>(null) }
-    val clientCertResult = remember(clientP12Base64, clientCertPassword) {
+    var tlsValidationError by remember { mutableStateOf<String?>(null) }
+    var existingBaselineFingerprint by remember(existing?.id) { mutableStateOf<String?>(null) }
+    var secretsApplied by remember(existing?.id) { mutableStateOf(existing == null) }
+    var testedKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(storedSecrets, existing?.id) {
+        val secrets = storedSecrets ?: return@LaunchedEffect
+        if (secretsApplied) return@LaunchedEffect
+        secretsApplied = true
+        storedPassword = secrets.serverPassword
+        storedUnreadable = secrets.serverUnreadable
+        storedClientP12 = secrets.clientP12
+        storedClientCertPassword = secrets.clientCertPassword
+        certStoredUnreadable = secrets.clientCertUnreadable
+        storedProxyPassword = secrets.proxyPassword
+        proxyStoredUnreadable = secrets.proxyUnreadable
+        if (existing != null) {
+            if (!secrets.clientCertUnreadable) {
+                clientP12Base64 = secrets.clientP12
+                clientCertPassword = secrets.clientCertPassword
+            }
+            val baseline = ServerSettingsUi.existingConfigFingerprint(
+                profile = existing,
+                storedPassword = secrets.serverPassword,
+                storedClientP12 = if (secrets.clientCertUnreadable) null else secrets.clientP12,
+                storedClientCertPassword = if (secrets.clientCertUnreadable) "" else secrets.clientCertPassword,
+                storedProxyPassword = secrets.proxyPassword,
+            )
+            existingBaselineFingerprint = baseline
+            if (secrets.serverPassword != null && !secrets.serverUnreadable &&
+                !secrets.clientCertUnreadable && !secrets.proxyUnreadable
+            ) {
+                // Existing unchanged profile stays saveable without re-testing,
+                // preserving the previous "blank password keeps current" flow.
+                testedKey = baseline
+            }
+        }
+    }
+
+    // Client certificate metadata/validation: debounced and off the main thread
+    // (never parse PKCS#12 on every password keystroke).
+    var clientCertValidation by remember { mutableStateOf<Result<List<CertificateInfo>>?>(null) }
+    var clientCertValidating by remember { mutableStateOf(false) }
+    LaunchedEffect(clientP12Base64, clientCertPassword) {
         val p12 = clientP12Base64
-        if (p12.isNullOrEmpty()) null else runCatching {
-            TlsCertificates.clientCertificateInfo(p12, clientCertPassword)
+        val passwordAtStart = clientCertPassword
+        if (p12.isNullOrEmpty()) {
+            clientCertValidation = null
+            clientCertValidating = false
+            return@LaunchedEffect
+        }
+        clientCertValidating = true
+        clientCertValidation = null
+        try {
+            delay(350)
+            clientCertValidation = withContext(Dispatchers.IO) {
+                runCatching { TlsCertificates.validateClientCertificate(p12, passwordAtStart) }
+            }
+        } finally {
+            clientCertValidating = false
         }
     }
     val clientCertError = when {
@@ -2022,11 +2099,11 @@ private fun ServerForm(
         certStoredUnreadable && clientP12Base64 == null && !clientCertRemoved ->
             "Saved client certificate cannot be read on this device (Android Keystore keys are " +
                 "device-bound). Import the .p12/.pfx file again or remove the client certificate."
-        clientCertResult?.isFailure == true ->
-            clientCertResult.exceptionOrNull()?.message ?: "Invalid client certificate."
+        clientCertValidation?.isFailure == true ->
+            clientCertValidation?.exceptionOrNull()?.message ?: "Invalid client certificate."
         else -> null
     }
-    var tlsValidationError by remember { mutableStateOf<String?>(null) }
+    val clientCertInfos = clientCertValidation?.getOrNull()
 
     // Proxy (DAV-05).
     var proxyType by rememberSaveable { mutableStateOf(normalizedProxyType(existing?.proxyType)) }
@@ -2037,196 +2114,64 @@ private fun ServerForm(
     var proxyError by remember { mutableStateOf<String?>(null) }
     val existingProxyActive = !existing?.proxyType.isNullOrBlank()
     val existingProxyPasswordCipher = existing?.encryptedProxyPassword?.takeIf { it.isNotEmpty() }
-    val storedProxyPasswordResult = remember(existing?.id, existing?.encryptedProxyPassword) {
-        existingProxyPasswordCipher?.let {
-            KeystoreCrypto.tryDecrypt(it, ServerSecretContexts.proxyPassword(existing.id))
-        }
-    }
-    val proxyStoredUnreadable = existingProxyActive && existingProxyPasswordCipher != null &&
-        storedProxyPasswordResult?.isFailure == true
-    val storedProxyPassword: String? = storedProxyPasswordResult?.getOrNull()
-    val proxyHasStoredPassword = existingProxyActive && existingProxyPasswordCipher != null && !proxyStoredUnreadable
+    val proxyHasStoredPassword = existingProxyActive && existingProxyPasswordCipher != null &&
+        !proxyStoredUnreadable && proxyUsername.isNotBlank() && proxyType.isNotEmpty()
 
-    // Capability report (DAV-01/UX-06).
-    var pendingCapabilities by remember { mutableStateOf<ServerCapabilities?>(null) }
-    var pendingCapabilitiesAt by remember { mutableStateOf<Long?>(null) }
+    // Capability report (DAV-01/UX-06): held only in form state until Save.
+    var pendingCapability by remember { mutableStateOf<PendingCapability?>(null) }
     var reportDialog by remember { mutableStateOf<CapabilityReportUi?>(null) }
 
-    val trustedExistingKey = if (existing != null && storedDecryptable != null &&
-        !certStoredUnreadable && !proxyStoredUnreadable
-    ) {
-        TRUSTED_EXISTING_KEY
+    fun captureDraft(): ServerFormDraft = ServerFormDraft(
+        existing = existing,
+        url = url,
+        username = username,
+        typedPassword = password,
+        storedPassword = storedPassword,
+        storedPasswordUnreadable = storedUnreadable,
+        auth = auth,
+        pinnedCertSha256 = pinnedSha256,
+        connectTimeoutText = connectTimeoutText,
+        readTimeoutText = readTimeoutText,
+        writeTimeoutText = writeTimeoutText,
+        attemptsText = attemptsText,
+        expectContinue = expectContinue,
+        http2Enabled = http2Enabled,
+        requireHttps = requireHttps,
+        customCaPem = customCaPem,
+        clientP12Base64 = clientP12Base64,
+        clientCertPassword = clientCertPassword,
+        storedClientP12 = storedClientP12,
+        storedClientCertPassword = storedClientCertPassword,
+        certStoredUnreadable = certStoredUnreadable,
+        clientCertRemoved = clientCertRemoved,
+        proxyType = proxyType,
+        proxyHost = proxyHost,
+        proxyPort = proxyPort,
+        proxyUsername = proxyUsername,
+        proxyPassword = proxyPassword,
+        storedProxyPassword = storedProxyPassword,
+        proxyStoredUnreadable = proxyStoredUnreadable,
+    )
+
+    fun applyValidation(validation: ServerFormValidation) {
+        urlError = validation.urlError
+        transportError = validation.transportError
+        proxyError = validation.proxyError
+        tlsValidationError = validation.tlsError
+        validation.statusMessage?.let { setStatus(it) }
+    }
+
+    val currentDraftFingerprint = if (secretsReady) {
+        ServerSettingsUi.draftConfigFingerprint(captureDraft())
     } else {
-        null
+        existingBaselineFingerprint ?: ""
     }
-    var testedKey by remember { mutableStateOf(trustedExistingKey) }
-
-    fun currentKey(): String {
-        val transportKey = listOf(
-            connectTimeoutText.trim(),
-            readTimeoutText.trim(),
-            writeTimeoutText.trim(),
-            attemptsText.trim(),
-            expectContinue.toString(),
-            http2Enabled.toString(),
-            requireHttps.toString(),
-        ).joinToString(",")
-        val unchanged = existing != null &&
-            password.isBlank() && existing.encryptedPassword.isNotEmpty() && storedReadable &&
-            normalizedBaseForCompare(url) == normalizedBaseForCompare(existing.baseUrl) &&
-            username.trim() == existing.username &&
-            auth == existing.auth &&
-            pinnedSha256 == existing.pinnedCertSha256 &&
-            customCaPem.trim() == existing.customCaPem.orEmpty().trim() &&
-            clientP12Base64 == storedClientP12 &&
-            clientCertPassword == storedClientCertPassword.orEmpty() &&
-            !certStoredUnreadable &&
-            normalizedProxyType(proxyType) == normalizedProxyType(existing.proxyType) &&
-            proxyHost.trim() == existing.proxyHost.orEmpty().trim() &&
-            proxyPort.trim() == existing.proxyPort?.toString().orEmpty() &&
-            proxyUsername.trim() == existing.proxyUsername.orEmpty().trim() &&
-            proxyPassword.isBlank() && !proxyStoredUnreadable &&
-            transportKey == listOf(
-                existing.connectTimeoutSeconds.toString(),
-                existing.readTimeoutSeconds.toString(),
-                existing.writeTimeoutSeconds.toString(),
-                existing.maxRequestAttempts.toString(),
-                existing.expectContinue.toString(),
-                existing.http2Enabled.toString(),
-                existing.requireHttps.toString(),
-            ).joinToString(",")
-        if (unchanged) return TRUSTED_EXISTING_KEY
-        return listOf(
-            url.trim(),
-            username.trim(),
-            password,
-            auth.name,
-            pinnedSha256,
-            customCaPem.trim(),
-            clientP12Base64.orEmpty(),
-            clientCertPassword,
-            proxyType,
-            proxyHost.trim(),
-            proxyPort.trim(),
-            proxyUsername.trim(),
-            proxyPassword,
-            transportKey,
-        ).joinToString("\u001f")
-    }
-
-    fun buildSnapshot(): ServerFormSnapshot? {
-        val urlV = url.trim()
-        val userV = username.trim()
-        val parsedUrl = WebDavUrl.validateAndNormalize(urlV)
-        if (parsedUrl.error != null || parsedUrl.normalized == null) {
-            urlError = parsedUrl.error
-            setStatus(parsedUrl.error ?: "Enter a valid Base URL.")
-            return null
+    LaunchedEffect(currentDraftFingerprint, secretsReady) {
+        // A pending report is tied to the exact config that produced it; any
+        // config edit clears/ignores it immediately.
+        if (secretsReady && pendingCapability != null && pendingCapability?.fingerprint != currentDraftFingerprint) {
+            pendingCapability = null
         }
-        urlError = null
-        if (userV.isBlank()) {
-            setStatus("Enter the username.")
-            return null
-        }
-        val needsPassword = existing == null || existing.encryptedPassword.isEmpty() || storedUnreadable
-        if (password.isBlank() && needsPassword) {
-            setStatus("Enter the server password.")
-            return null
-        }
-        val pwForTest = password.ifBlank { storedDecryptable ?: "" }
-        if (pwForTest.isEmpty()) {
-            setStatus("Enter the server password.")
-            return null
-        }
-
-        val transportV = ServerSettingsUi.parseTransport(
-            connectTimeoutText,
-            readTimeoutText,
-            writeTimeoutText,
-            attemptsText,
-            expectContinue,
-            http2Enabled,
-            requireHttps,
-        )
-        transportError = transportV.error
-        if (transportV.inputs == null) {
-            setStatus(transportV.error ?: "Check the transport settings.")
-            return null
-        }
-
-        val proxyV = ServerSettingsUi.parseProxy(
-            proxyType.ifEmpty { null },
-            proxyHost,
-            proxyPort,
-            proxyUsername,
-        )
-        proxyError = proxyV.error
-        if (proxyV.inputs == null) {
-            setStatus(proxyV.error ?: "Check the proxy settings.")
-            return null
-        }
-        val proxyInputs = proxyV.inputs
-        var proxyPasswordForUse: String? = null
-        if (proxyInputs.type != null) {
-            proxyPasswordForUse = when {
-                proxyPassword.isNotBlank() -> proxyPassword
-                proxyStoredUnreadable -> {
-                    proxyError = "Saved proxy password for this server cannot be read on this device — " +
-                        "re-enter it in Servers or turn the proxy off."
-                    setStatus(proxyError!!)
-                    return null
-                }
-                storedProxyPassword != null -> storedProxyPassword
-                else -> null
-            }
-        }
-
-        tlsValidationError = null
-        val caRaw = customCaPem.trim().takeIf { it.isNotEmpty() }
-        val canonicalCa = if (caRaw != null) {
-            try {
-                TlsCertificates.normalizeCustomCaPem(caRaw)
-            } catch (e: Exception) {
-                tlsValidationError = e.message ?: "Invalid custom CA certificate."
-                setStatus(tlsValidationError!!)
-                return null
-            }
-        } else {
-            null
-        }
-        if (certStoredUnreadable && clientP12Base64 == null && !clientCertRemoved) {
-            tlsValidationError = "Saved client certificate cannot be read on this device " +
-                "(Android Keystore keys are device-bound). Import the .p12/.pfx file again or remove it."
-            setStatus(tlsValidationError!!)
-            return null
-        }
-        val p12V = clientP12Base64
-        if (p12V != null) {
-            try {
-                TlsCertificates.clientCertificateInfo(p12V, clientCertPassword)
-            } catch (e: Exception) {
-                tlsValidationError = e.message ?: "Invalid client certificate."
-                setStatus(tlsValidationError!!)
-                return null
-            }
-        }
-
-        return ServerFormSnapshot(
-            url = parsedUrl.normalized,
-            username = userV,
-            password = pwForTest,
-            auth = auth,
-            pinnedCertSha256 = pinnedSha256,
-            customCaPem = canonicalCa,
-            clientP12Base64 = p12V,
-            clientCertPassword = if (p12V != null) clientCertPassword else null,
-            proxyType = proxyInputs.type,
-            proxyHost = proxyInputs.host,
-            proxyPort = proxyInputs.port,
-            proxyUsername = proxyInputs.username,
-            proxyPassword = proxyPasswordForUse,
-            transport = transportV.inputs,
-        )
     }
 
     val caPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -2235,10 +2180,8 @@ private fun ServerForm(
             busyLabel = "Reading CA certificate…"
             scope.launch {
                 try {
-                    val normalized = withContext(Dispatchers.IO) {
-                        val bytes = readUriCapped(context, uri, MAX_CA_CERT_FILE_BYTES)
-                        TlsCertificates.normalizePem(bytes)
-                    }
+                    val bytes = readUriCapped(context, uri, ServerSettingsUi.MAX_CA_CERT_FILE_BYTES)
+                    val normalized = withContext(Dispatchers.IO) { TlsCertificates.normalizePem(bytes) }
                     customCaPem = normalized
                     caImportError = null
                     tlsValidationError = null
@@ -2260,13 +2203,12 @@ private fun ServerForm(
             busyLabel = "Reading client certificate…"
             scope.launch {
                 try {
-                    val result = withContext(Dispatchers.IO) {
-                        val bytes = readUriCapped(context, uri, MAX_CLIENT_P12_FILE_BYTES)
-                        val label = runCatching { DocumentFile.fromSingleUri(context, uri)?.name }.getOrNull()
-                        Base64.getEncoder().encodeToString(bytes) to label
+                    val bytes = readUriCapped(context, uri, ServerSettingsUi.MAX_CLIENT_P12_FILE_BYTES)
+                    val label = withContext(Dispatchers.IO) {
+                        runCatching { DocumentFile.fromSingleUri(context, uri)?.name }.getOrNull()
                     }
-                    clientP12Base64 = result.first
-                    clientP12Name = result.second
+                    clientP12Base64 = Base64.getEncoder().encodeToString(bytes)
+                    clientP12Name = label
                     clientCertRemoved = false
                     clientCertImportError = null
                     tlsValidationError = null
@@ -2284,24 +2226,44 @@ private fun ServerForm(
     }
 
     fun save() {
-        // Snapshot every field before launching: edits made while the IO
-        // runs must never be persisted against the old validation/test.
+        // Capture every mutable Compose value on the main thread; all
+        // validation/encryption/IO below uses only immutable snapshots.
+        if (busy || !secretsReady) return
         val nameV = name.trim()
         if (nameV.isBlank()) {
             setStatus("Enter a server name.")
             return
         }
-        if (busy) return
-        val snapshot = buildSnapshot() ?: return
-        if (testedKey == null || testedKey != currentKey()) {
+        val draft = captureDraft()
+        val fingerprintAtStart = ServerSettingsUi.draftConfigFingerprint(draft)
+        if (testedKey == null || testedKey != fingerprintAtStart) {
             setStatus("Test the connection with the current values before saving.")
             return
         }
+        val existingAtStart = existing
+        val baselineAtStart = existingBaselineFingerprint
+        val pendingAtStart = pendingCapability
         busy = true
         scope.launch {
+            val validation = withContext(Dispatchers.IO) {
+                ServerSettingsUi.validateFormDraft(draft)
+            }
+            applyValidation(validation)
+            val snapshot = validation.snapshot
+            if (snapshot == null) {
+                busy = false
+                return@launch
+            }
+            val resolvedCaps = ServerSettingsUi.resolveCapabilitiesForSave(
+                pending = pendingAtStart,
+                finalFingerprint = fingerprintAtStart,
+                existingFingerprint = baselineAtStart,
+                existingCaps = existingAtStart?.lastCapabilities,
+                existingAtEpochMs = existingAtStart?.lastCapabilitiesAtEpochMs,
+            )
             try {
                 withContext(Dispatchers.IO) {
-                    val id = existing?.id ?: UUID.randomUUID().toString()
+                    val id = existingAtStart?.id ?: UUID.randomUUID().toString()
                     val hasClientCert = snapshot.clientP12Base64 != null
                     val encryptedClientP12 = if (hasClientCert) {
                         KeystoreCrypto.encrypt(
@@ -2328,10 +2290,10 @@ private fun ServerForm(
                         name = nameV,
                         baseUrl = snapshot.url,
                         username = snapshot.username,
-                        encryptedPassword = if (password.isNotBlank()) {
-                            KeystoreCrypto.encrypt(password, ServerSecretContexts.password(id))
+                        encryptedPassword = if (snapshot.passwordChanged) {
+                            KeystoreCrypto.encrypt(snapshot.password, ServerSecretContexts.password(id))
                         } else {
-                            existing?.encryptedPassword ?: ""
+                            existingAtStart?.encryptedPassword ?: ""
                         },
                         auth = snapshot.auth,
                         pinnedCertSha256 = snapshot.pinnedCertSha256,
@@ -2350,12 +2312,12 @@ private fun ServerForm(
                         proxyPort = snapshot.proxyPort,
                         proxyUsername = snapshot.proxyUsername,
                         encryptedProxyPassword = encryptedProxyPassword,
-                        lastCapabilities = pendingCapabilities ?: existing?.lastCapabilities,
-                        lastCapabilitiesAtEpochMs = pendingCapabilitiesAt ?: existing?.lastCapabilitiesAtEpochMs,
+                        lastCapabilities = resolvedCaps.caps,
+                        lastCapabilitiesAtEpochMs = resolvedCaps.atEpochMs,
                     )
-                    val accountChanged = existing != null &&
-                        (normalizedBaseForCompare(existing.baseUrl) != profile.baseUrl ||
-                            existing.username != profile.username)
+                    val accountChanged = existingAtStart != null &&
+                        (normalizedBaseForCompare(existingAtStart.baseUrl) != profile.baseUrl ||
+                            existingAtStart.username != profile.username)
                     store.saveProfile(profile, clearRecordsForProfile = accountChanged)
                 }
                 setStatus("Server saved.")
@@ -2375,8 +2337,16 @@ private fun ServerForm(
             normalizedBaseForCompare(it.baseUrl) == normalizedBaseForCompare(url) &&
             it.username.trim() == username.trim() && url.isNotBlank() && username.isNotBlank()
     }
-    val lastCapsForDisplay = pendingCapabilities ?: existing?.lastCapabilities
-    val lastCapsAtForDisplay = pendingCapabilitiesAt ?: existing?.lastCapabilitiesAtEpochMs
+    val pendingReportForCurrentConfig = pendingCapability?.takeIf {
+        secretsReady && it.fingerprint == currentDraftFingerprint
+    }
+    val existingReportMatchesConfig = secretsReady &&
+        existingBaselineFingerprint != null &&
+        existingBaselineFingerprint == currentDraftFingerprint
+    val lastCapsForDisplay = pendingReportForCurrentConfig?.caps
+        ?: existing?.lastCapabilities?.takeIf { pendingReportForCurrentConfig == null && existingReportMatchesConfig }
+    val lastCapsAtForDisplay = pendingReportForCurrentConfig?.probedAt
+        ?: existing?.lastCapabilitiesAtEpochMs?.takeIf { pendingReportForCurrentConfig == null && existingReportMatchesConfig }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -2479,22 +2449,24 @@ private fun ServerForm(
                 Spacer(Modifier.height(6.dp))
                 WarningCard(it)
             }
-            caParseResult?.getOrNull()?.forEachIndexed { index, info ->
+            caInfos?.forEachIndexed { index, info ->
                 Spacer(Modifier.height(4.dp))
                 CertificateInfoBlock(
                     info = info,
-                    title = if (caParseResult.getOrNull()!!.size > 1) "CA certificate ${index + 1}" else null,
+                    title = if ((caInfos?.size ?: 0) > 1) "CA certificate ${index + 1}" else null,
                 )
             }
-            Row {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = { caPicker.launch(arrayOf("*/*")) },
                 ) { Text(if (customCaPem.isBlank()) "Import CA certificate…" else "Replace CA certificate…") }
                 if (customCaPem.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
                     TextButton(
-                        enabled = !busy,
+                        enabled = !busy && secretsReady,
                         onClick = { pendingRemove = ServerRemoveTarget.CA },
                     ) { Text("Remove CA", color = MaterialTheme.colorScheme.error) }
                 }
@@ -2526,34 +2498,45 @@ private fun ServerForm(
                 Spacer(Modifier.height(6.dp))
                 WarningCard(it)
             }
-            clientCertResult?.getOrNull()?.let { infos ->
-                infos.forEachIndexed { index, info ->
-                    CertificateInfoBlock(
-                        info = info,
-                        title = if (infos.size > 1) "Client certificate ${index + 1}" else null,
-                    )
-                }
+            if (clientCertValidating) {
+                Text(
+                    "Checking client certificate…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            clientCertInfos?.forEachIndexed { index, info ->
+                CertificateInfoBlock(
+                    info = info,
+                    title = if ((clientCertInfos?.size ?: 0) > 1) {
+                        if (index == 0) "Client certificate" else "Certificate chain ${index + 1}"
+                    } else {
+                        null
+                    },
+                )
             }
             if (clientP12Base64 != null || certStoredUnreadable) {
                 Field(
                     "Client certificate password",
                     clientCertPassword,
                     password = true,
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     supportingText = "Password for the PKCS#12/.pfx file (blank if the file has no password).",
                 ) { clientCertPassword = it }
             }
-            Row {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = { p12Picker.launch(arrayOf("*/*")) },
                 ) {
                     Text(if (clientP12Base64 == null) "Import client certificate…" else "Replace client certificate…")
                 }
                 if (clientP12Base64 != null || certStoredUnreadable) {
-                    Spacer(Modifier.width(8.dp))
                     TextButton(
-                        enabled = !busy,
+                        enabled = !busy && secretsReady,
                         onClick = { pendingRemove = ServerRemoveTarget.CLIENT_CERT },
                     ) { Text("Remove client cert", color = MaterialTheme.colorScheme.error) }
                 }
@@ -2583,13 +2566,15 @@ private fun ServerForm(
                 SelectableRow(
                     title = "Direct (no proxy)",
                     selected = proxyType.isEmpty(),
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = {
                         proxyType = ""
                         proxyHost = ""
                         proxyPort = ""
                         proxyUsername = ""
                         proxyPassword = ""
+                        storedProxyPassword = null
+                        proxyStoredUnreadable = false
                         proxyError = null
                     },
                 )
@@ -2597,30 +2582,42 @@ private fun ServerForm(
                     title = "HTTP proxy",
                     subtitle = "Use for most corporate/home proxies; HTTPS uses CONNECT",
                     selected = proxyType == "HTTP",
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = { proxyType = "HTTP"; proxyError = null },
                 )
                 SelectableRow(
                     title = "SOCKS proxy",
                     subtitle = "SOCKS5 routing (username/password auth not supported by OkHttp)",
                     selected = proxyType == "SOCKS",
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = { proxyType = "SOCKS"; proxyError = null },
                 )
             }
             if (proxyType.isNotEmpty()) {
-                Field("Proxy host", proxyHost, enabled = !busy, supportingText = "Host name or IP address") {
-                    proxyHost = it
-                }
+                Field(
+                    "Proxy host",
+                    proxyHost,
+                    enabled = !busy && secretsReady,
+                    supportingText = "Host name or IP address",
+                ) { proxyHost = it }
                 Field(
                     "Proxy port",
                     proxyPort,
                     keyboardType = KeyboardType.Number,
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     isError = proxyError != null,
                     supportingText = "1–65535",
                 ) { proxyPort = it.filter { ch -> ch.isDigit() }.take(5) }
-                Field("Proxy username (optional)", proxyUsername, enabled = !busy) { proxyUsername = it }
+                Field("Proxy username (optional)", proxyUsername, enabled = !busy && secretsReady) { newValue ->
+                    proxyUsername = newValue
+                    if (newValue.isBlank()) {
+                        // Clearing the username also clears any stored proxy
+                        // password so it cannot silently reappear or persist.
+                        proxyPassword = ""
+                        storedProxyPassword = null
+                        proxyStoredUnreadable = false
+                    }
+                }
                 if (proxyStoredUnreadable) {
                     Spacer(Modifier.height(6.dp))
                     WarningCard(
@@ -2632,7 +2629,7 @@ private fun ServerForm(
                     if (proxyHasStoredPassword) "Proxy password (blank = keep current)" else "Proxy password (optional)",
                     proxyPassword,
                     password = true,
-                    enabled = !busy,
+                    enabled = !busy && secretsReady && proxyUsername.isNotBlank(),
                     supportingText = if (proxyType == "SOCKS") {
                         "SOCKS credentials are not used by OkHttp; routing still works."
                     } else {
@@ -2709,17 +2706,30 @@ private fun ServerForm(
             )
 
             Spacer(Modifier.height(12.dp))
-            Row {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = {
-                        if (busy) return@OutlinedButton
-                        val snapshot = buildSnapshot() ?: return@OutlinedButton
-                        val keyAtStart = currentKey()
+                        if (busy || !secretsReady) return@OutlinedButton
+                        val draft = captureDraft()
+                        val keyAtStart = ServerSettingsUi.draftConfigFingerprint(draft)
                         busy = true
                         busyLabel = "Testing connection…"
                         testFailure = null
                         scope.launch {
+                            val validation = withContext(Dispatchers.IO) {
+                                ServerSettingsUi.validateFormDraft(draft)
+                            }
+                            applyValidation(validation)
+                            val snapshot = validation.snapshot
+                            if (snapshot == null) {
+                                busy = false
+                                busyLabel = "Testing connection…"
+                                return@launch
+                            }
                             val detail = try {
                                 withContext(Dispatchers.IO) {
                                     snapshot.newClient().testConnectionDetailed()
@@ -2746,18 +2756,27 @@ private fun ServerForm(
                     Spacer(Modifier.width(8.dp))
                     Text("Test connection")
                 }
-                Spacer(Modifier.width(8.dp))
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = {
-                        if (busy) return@OutlinedButton
-                        val snapshot = buildSnapshot() ?: return@OutlinedButton
-                        val keyAtStart = currentKey()
-                        val displayName = name.trim().ifBlank { snapshot.url }
+                        if (busy || !secretsReady) return@OutlinedButton
+                        val draft = captureDraft()
+                        val keyAtStart = ServerSettingsUi.draftConfigFingerprint(draft)
+                        val displayName = name.trim().ifBlank { draft.url.trim() }
                         busy = true
                         busyLabel = "Testing and inspecting server…"
                         testFailure = null
                         scope.launch {
+                            val validation = withContext(Dispatchers.IO) {
+                                ServerSettingsUi.validateFormDraft(draft)
+                            }
+                            applyValidation(validation)
+                            val snapshot = validation.snapshot
+                            if (snapshot == null) {
+                                busy = false
+                                busyLabel = "Testing connection…"
+                                return@launch
+                            }
                             var detail: String? = null
                             var caps: ServerCapabilities? = null
                             try {
@@ -2783,33 +2802,13 @@ private fun ServerForm(
                                 testedKey = keyAtStart
                                 testFailure = null
                                 val now = System.currentTimeMillis()
-                                pendingCapabilities = probed
-                                pendingCapabilitiesAt = now
+                                pendingCapability = PendingCapability(
+                                    caps = probed,
+                                    probedAt = now,
+                                    fingerprint = keyAtStart,
+                                )
                                 reportDialog = CapabilityReportUi(probed, now, displayName)
-                                if (existing != null) {
-                                    val profileId = existing.id
-                                    try {
-                                        store.updateProfiles { list ->
-                                            list.map { profile ->
-                                                if (profile.id == profileId) {
-                                                    profile.copy(
-                                                        lastCapabilities = probed,
-                                                        lastCapabilitiesAtEpochMs = now,
-                                                    )
-                                                } else {
-                                                    profile
-                                                }
-                                            }
-                                        }
-                                        setStatus("Connection OK — capability report saved.")
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        setStatus("Connection OK — report shown, but could not be saved: ${e.message}")
-                                    }
-                                } else {
-                                    setStatus("Connection OK — report will be saved with the server.")
-                                }
+                                setStatus("Connection OK — capability report ready; save to keep it.")
                             }
                         }
                     },
@@ -2817,6 +2816,14 @@ private fun ServerForm(
                     Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Test connection & inspect server")
+                }
+            }
+            if (!secretsReady) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Reading saved security settings…", style = MaterialTheme.typography.bodyMedium)
                 }
             }
             if (busy) {
@@ -2838,23 +2845,39 @@ private fun ServerForm(
                     )
                 if (certIssue) {
                     OutlinedButton(
-                        enabled = !busy,
+                        enabled = !busy && secretsReady,
                         onClick = {
-                            val parsed = WebDavUrl.validateAndNormalize(url)
-                            val target = parsed.normalized
-                            if (target == null) {
-                                urlError = parsed.error
-                            } else {
-                                busy = true
-                                busyLabel = "Reading server certificate…"
-                                scope.launch {
+                            if (busy || !secretsReady) return@OutlinedButton
+                            val draft = captureDraft()
+                            busy = true
+                            busyLabel = "Reading server certificate…"
+                            scope.launch {
+                                try {
+                                    val validation = withContext(Dispatchers.IO) {
+                                        ServerSettingsUi.validateFormDraft(draft)
+                                    }
+                                    applyValidation(validation)
+                                    val snapshot = validation.snapshot
+                                    if (snapshot == null) {
+                                        busy = false
+                                        busyLabel = "Testing connection…"
+                                        return@launch
+                                    }
                                     val result = withContext(Dispatchers.IO) {
-                                        TlsCertificates.fetchServerCertificateSha256(target)
+                                        // TOFU fetch uses the current proxy/client-cert/
+                                        // transport config, only server trust is unverified.
+                                        TlsCertificates.fetchServerCertificateSha256(snapshot.toConfig())
                                     }
                                     busy = false
                                     busyLabel = "Testing connection…"
                                     result.onSuccess { pendingPin = it }
                                         .onFailure { setStatus("Could not read server certificate: ${it.message}") }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    busy = false
+                                    busyLabel = "Testing connection…"
+                                    setStatus("Could not read server certificate: ${e.message}")
                                 }
                             }
                         },
@@ -2870,7 +2893,7 @@ private fun ServerForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedButton(
-                    enabled = !busy,
+                    enabled = !busy && secretsReady,
                     onClick = {
                         lastCapsForDisplay?.let { caps ->
                             reportDialog = CapabilityReportUi(
@@ -2882,7 +2905,7 @@ private fun ServerForm(
                     },
                 ) { Text("View last capability report") }
             }
-            if (!busy && testedKey != null && testedKey == currentKey()) {
+            if (!busy && secretsReady && testedKey != null && testedKey == currentDraftFingerprint) {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
@@ -2903,7 +2926,7 @@ private fun ServerForm(
         }
         StickyActionBar(
             saveLabel = "Save server",
-            saveEnabled = !busy,
+            saveEnabled = !busy && secretsReady,
             cancelEnabled = !busy,
             onCancel = onDone,
             onSave = { save() },
@@ -3090,26 +3113,15 @@ private fun CapabilityReportDialog(report: CapabilityReportUi, onDismiss: () -> 
     )
 }
 
-private const val TRUSTED_EXISTING_KEY = "existing-unchanged"
-private const val MAX_CA_CERT_FILE_BYTES = 256 * 1024
-private const val MAX_CLIENT_P12_FILE_BYTES = 512 * 1024
-
-/** Reads a picked document into memory with a strict size cap (no unbounded files). */
-private fun readUriCapped(context: Context, uri: Uri, maxBytes: Int): ByteArray {
-    val stream = context.contentResolver.openInputStream(uri)
-        ?: throw IOException("Could not open the selected file.")
-    return stream.use { input ->
-        val out = ByteArrayOutputStream()
-        val buffer = ByteArray(8 * 1024)
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            if (out.size() + read > maxBytes) {
-                throw IOException("Selected file is too large (limit ${maxBytes / 1024} KiB).")
-            }
-            out.write(buffer, 0, read)
+/** Reads a picked document off the main thread with a strict cap + cancellation. */
+private suspend fun readUriCapped(context: Context, uri: Uri, maxBytes: Int): ByteArray {
+    val job = kotlin.coroutines.coroutineContext[Job]
+    return withContext(Dispatchers.IO) {
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Could not open the selected file.")
+        stream.use { input ->
+            ServerSettingsUi.readStreamCapped(input, maxBytes) { job?.isActive == false }
         }
-        out.toByteArray()
     }
 }
 

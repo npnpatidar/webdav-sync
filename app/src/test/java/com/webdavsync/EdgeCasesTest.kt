@@ -46,7 +46,7 @@ class EdgeCasesTest {
     fun propfindWithoutNamespacePrefix() {
         val xml = "<multistatus><response><href>/dav/x.txt</href>" +
             "<propstat><prop><getcontentlength>9</getcontentlength>" +
-            "<resourcetype/></prop></propstat></response></multistatus>"
+            "<resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"
         val entries = PropfindParser.parse(xml)
         assertEquals(1, entries.size)
         assertEquals(9L, entries[0].size)

@@ -1,6 +1,7 @@
 package com.webdavsync
 
 import com.webdavsync.sync.EtagStrength
+import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.PropfindParser
 import com.webdavsync.sync.RetryAfter
 import com.webdavsync.sync.WebDavClient
@@ -427,24 +428,57 @@ class Phase1bFixesTest {
     }
 
     @Test
-    fun explicit417_424_207UploadFailuresAreNeverTreatedAsRecovered() {
-        val failuresByCode = mapOf(
-            417 to "PUT sync/a.txt: server rejected the Expect header (417) — retry without Expect failed",
-            424 to "PUT sync/a.txt: failed dependency (424) — a required precondition or parent operation failed",
-            207 to "PUT sync/a.txt: partial failure (207): /dav/a.txt: HTTP 403 Forbidden",
+    fun allNonRetryable4xxAnd207RealHttpStatusFailuresAreNeverRecovered() {
+        val explicitCodes = listOf(
+            207, 400, 401, 403, 404, 405, 407, 409, 411, 412, 413, 415, 416,
+            417, 422, 423, 424, 426, 428, 429, 431, 451, 507,
         )
-        for ((code, message) in failuresByCode) {
+        for (code in explicitCodes) {
             val f = EngineFixture()
             val root = f.tree()
             val rule = f.rule(mode = com.webdavsync.data.SyncMode.UPLOAD_ONLY, remotePath = "sync")
             f.setState(listOf(rule))
             f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
-            f.remote.beforePut = { path -> f.remote.files[path] = "hello".toByteArray() }
-            f.remote.failPut = { IOException(message) }
+            // The body was fully sent and the server stored identical bytes,
+            // yet an explicit status must never be "recovered" via HEAD.
+            f.remote.failPutAfterBody = { path, written ->
+                f.remote.files[path] = written
+                HttpStatusException(code, "PUT sync/a.txt: HTTP $code")
+            }
             val summary = runBlocking { f.engine.runAll() }
             assertEquals("code $code uploaded", 0, summary.uploaded)
             assertEquals("code $code errors", 1, summary.errors)
             assertTrue("code $code records", f.store.state.syncedFiles.isEmpty())
+            val log = f.store.state.logs.single().message
+            assertFalse(
+                "code $code should not run ambiguous hash-recovery: $log",
+                log.contains("cannot confirm uploaded content hash after recovery"),
+            )
+        }
+    }
+
+    @Test
+    fun timeout5xxAndNetworkUploadFailuresRemainAmbiguousAndCanRecover() {
+        val ambiguous = listOf(
+            HttpStatusException(408, "PUT sync/a.txt: timeout (408)"),
+            HttpStatusException(500, "PUT sync/a.txt: server answered HTTP 500"),
+            HttpStatusException(503, "PUT sync/a.txt: unavailable (503)"),
+            IOException("network timeout"),
+        )
+        for (failure in ambiguous) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = com.webdavsync.data.SyncMode.UPLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+            f.remote.failPutAfterBody = { path, written ->
+                f.remote.files[path] = written
+                failure
+            }
+            val summary = runBlocking { f.engine.runAll() }
+            assertEquals("${failure::class.simpleName}/${failure.message} uploaded", 1, summary.uploaded)
+            assertEquals("${failure::class.simpleName}/${failure.message} errors", 0, summary.errors)
+            assertEquals(1, f.store.state.syncedFiles.size)
         }
     }
 
@@ -501,6 +535,120 @@ class Phase1bFixesTest {
         assertNotNull(WebDavClientConfig.fromProfile(profile, "pw").create())
     }
 
+    // ---- strict parser consistency + batching caps --------------------------
+
+    @Test
+    fun listingParserRequiresStrictHttpStatusLines() {
+        fun entry(statusXml: String): String =
+            "<d:response><d:href>/dav/a.txt</d:href><d:propstat><d:prop>" +
+                "<d:getcontentlength>42</d:getcontentlength><d:resourcetype/>" +
+                "</d:prop>$statusXml</d:propstat></d:response>"
+
+        val valid = PropfindParser.parse(
+            multistatus(entry("<d:status>HTTP/1.1 200 OK</d:status>")),
+        ).single()
+        assertEquals(42L, valid.size)
+
+        val notFound = PropfindParser.parse(
+            multistatus(entry("<d:status>HTTP/1.1 404 Not Found</d:status>")),
+        ).single()
+        assertEquals(-1L, notFound.size)
+
+        val malformed = PropfindParser.parse(
+            multistatus(entry("<d:status>garbage 200 OK</d:status>")),
+        ).single()
+        assertEquals(-1L, malformed.size)
+
+        val missingStatus = PropfindParser.parse(
+            multistatus(entry("")),
+        ).single()
+        assertEquals(-1L, missingStatus.size)
+
+        val rootMalformed = multistatus(
+            "<d:response><d:href>/dav/</d:href><d:propstat><d:prop>" +
+                "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
+                "<d:status>not-http</d:status></d:propstat></d:response>",
+        )
+        val rootBad = PropfindParser.parseRootCapabilityResult(rootMalformed, "/dav")
+        assertEquals(true, rootBad.rootEntryFound)
+        assertNull(rootBad.props)
+        assertTrue(rootBad.diagnosis!!.contains("malformed propstat status"))
+
+        val rootMissingStatus = multistatus(
+            "<d:response><d:href>/dav/</d:href><d:propstat><d:prop>" +
+                "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
+                "</d:propstat></d:response>",
+        )
+        val rootMissing = PropfindParser.parseRootCapabilityResult(rootMissingStatus, "/dav")
+        assertNull(rootMissing.props)
+        assertTrue(rootMissing.diagnosis!!.contains("missing its status line"))
+
+        val rootValid = PropfindParser.parseRootCapabilityResult(
+            multistatus(
+                "<d:response><d:href>/dav/</d:href><d:propstat><d:prop>" +
+                    "<d:resourcetype><d:collection/></d:resourcetype></d:prop>" +
+                    "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            ),
+            "/dav",
+        )
+        assertTrue(rootValid.props!!.isCollection)
+    }
+
+    @Test
+    fun multistatusFailureMessageCapsCountAndTotalDetailLength() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val responses = buildString {
+                repeat(40) { i ->
+                    append(
+                        "<d:response><d:href>/dav/item-$i.txt</d:href>" +
+                            "<d:status>HTTP/1.1 423 Locked</d:status></d:response>",
+                    )
+                }
+            }
+            val body = """<d:multistatus xmlns:d="DAV:">$responses</d:multistatus>"""
+            server.enqueue(MockResponse().setResponseCode(207).setBody(body))
+            val client = WebDavClient(server.url("/dav").toString(), "u", "p")
+            val e = assertThrows(IOException::class.java) { client.delete("a.txt") }
+            val message = e.message!!
+            assertTrue(message.contains("partial failure (207)"))
+            assertTrue(message.contains("more failure(s)"))
+            assertTrue("message too long: ${message.length}", message.length <= 4096 + 120)
+            val listed = Regex("/dav/item-\\d+\\.txt").findAll(message).count()
+            assertTrue("expected <=10 listed failures, got $listed", listed <= 10)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun requireHttpsAndEmbeddedCredentialsAreValidatedBeforeTlsProxyOrKeyMaterial() {
+        val httpsError = assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient(
+                "http://example.com/dav", "u", "p",
+                requireHttps = true,
+                proxyType = "FTP", proxyHost = "bad", proxyPort = 1,
+                customCaPem = "not a ca",
+                clientP12Base64 = "not base64 p12",
+                clientCertPassword = "pw",
+                pinnedCertSha256 = "not-a-pin",
+            )
+        }
+        assertTrue(httpsError.message!!.contains("HTTPS is required"))
+        assertFalse(httpsError.message!!.contains("proxy", ignoreCase = true))
+
+        val credsError = assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient(
+                "https://alice:secret@example.com/dav", "alice", "secret",
+                requireHttps = true,
+                proxyType = "HTTP", proxyHost = "proxy", proxyPort = 8080,
+                customCaPem = "not a ca",
+            )
+        }
+        assertTrue(credsError.message!!.contains("must not contain a username or password"))
+    }
+
     // ---- raw 417 listener ---------------------------------------------------
 
     private data class CapturedPut(
@@ -542,7 +690,39 @@ class Phase1bFixesTest {
                     val requestIndex = requests.size
                     val force417 = if (requestIndex == 0) expect != null else respond417OnFallback
                     if (force417) {
-                        if (requestIndex == 0) firstConnectionBodyBytes = 0
+                        if (requestIndex == 0) {
+                            // Actually probe whether any body bytes were sent
+                            // before we answer 417 (OkHttp waits for 100/417).
+                            socket.soTimeout = 150
+                            val captured = ByteArrayOutputStream()
+                            try {
+                                val first = input.read()
+                                if (first >= 0) {
+                                    captured.write(first)
+                                    while (true) {
+                                        val available = input.available()
+                                        if (available > 0) {
+                                            val buf = ByteArray(available)
+                                            val n = input.read(buf, 0, available)
+                                            if (n <= 0) break
+                                            captured.write(buf, 0, n)
+                                        } else {
+                                            try {
+                                                val b = input.read()
+                                                if (b < 0) break
+                                                captured.write(b)
+                                            } catch (_: java.net.SocketTimeoutException) {
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
+                                // Expected: client sends no body until 100 Continue.
+                            }
+                            socket.soTimeout = 5_000
+                            firstConnectionBodyBytes = captured.size()
+                        }
                         requests += CapturedPut(headers, "")
                         socket.getOutputStream().write(
                             ("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n" +

@@ -155,6 +155,23 @@ class WebDavClient(
         it.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
     } ?: baseUrl.trim().trimEnd('/')
 
+    init {
+        // Validate Base URL/credentials/HTTPS BEFORE constructing any derived
+        // OkHttp client, proxy authenticator or TLS/key material so the most
+        // fundamental configuration error is reported first.
+        // Reject legacy profiles that still embed credentials in the URL so
+        // they are never sent/displayed as plaintext credentials. Store.load
+        // migrates such profiles into the proper account fields.
+        require(parsedBase?.username?.isNotEmpty() != true && parsedBase?.password?.isNotEmpty() != true) {
+            "Base URL must not contain a username or password — remove them from the URL and use the account fields."
+        }
+        if (requireHttps) {
+            require(parsedBase?.isHttps == true) {
+                "HTTPS is required for this profile — Base URL must start with https://"
+            }
+        }
+    }
+
     // Transport controls, digest auth, retries and pinned TLS live on a
     // derived client sharing the connection pool/dispatcher.
     private val client: OkHttpClient = http.newBuilder().apply {
@@ -181,20 +198,6 @@ class WebDavClient(
             hostnameVerifier(tls.hostnameVerifier)
         }
     }.build()
-
-    init {
-        // Reject legacy profiles that still embed credentials in the URL so
-        // they are never sent/displayed as plaintext credentials. Store.load
-        // migrates such profiles into the proper account fields.
-        require(parsedBase?.username?.isNotEmpty() != true && parsedBase?.password?.isNotEmpty() != true) {
-            "Base URL must not contain a username or password — remove them from the URL and use the account fields."
-        }
-        if (requireHttps) {
-            require(parsedBase?.isHttps == true) {
-                "HTTPS is required for this profile — Base URL must start with https://"
-            }
-        }
-    }
 
     private fun request(url: String, method: String, body: RequestBody? = null): Request =
         Request.Builder()
@@ -272,7 +275,8 @@ class WebDavClient(
             throw IOException("$method $path: HTTP 207 response contained no resource statuses")
         }
         if (outcome.failures.isNotEmpty()) {
-            val details = outcome.failures.joinToString("; ") { failure ->
+            val shown = outcome.failures.take(MAX_MULTISTATUS_FAILURES)
+            val details = shown.joinToString("; ") { failure ->
                 // Server-controlled href/reason values are sanitized to prevent
                 // UI/log injection and unbounded messages.
                 val href = sanitizeForMessage(failure.href, 200).ifEmpty { "resource" }
@@ -283,7 +287,10 @@ class WebDavClient(
                     "$href: ${sanitizeForMessage(failure.reason, 120).ifEmpty { "invalid status" }}"
                 }
             }
-            throw IOException("$method $path: partial failure (207): $details")
+            val omitted = outcome.failures.size - shown.size
+            val suffix = if (omitted > 0) "; … and $omitted more failure(s)" else ""
+            val capped = (details + suffix).take(MAX_MULTISTATUS_DETAIL_CHARS)
+            throw IOException("$method $path: partial failure (207): $capped")
         }
     }
 
@@ -1035,6 +1042,10 @@ class WebDavClient(
         const val MAX_TIMEOUT_SECONDS = 600
         const val MIN_RETRIES = 0
         const val MAX_RETRIES = 10
+        /** Maximum 207 per-resource failures listed in one exception message. */
+        const val MAX_MULTISTATUS_FAILURES = 10
+        /** Maximum detail text length for 207 failures in one exception message. */
+        const val MAX_MULTISTATUS_DETAIL_CHARS = 4096
 
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 

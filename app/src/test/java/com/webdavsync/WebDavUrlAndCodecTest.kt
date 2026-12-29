@@ -387,6 +387,30 @@ class WebDavUrlAndCodecTest {
     }
 
     @Test
+    fun legacyRetryCountDecodesIntoMaxRequestAttemptsAndEncodesOnlyNewField() {
+        val legacy = StateCodec.decodeProfiles(
+            """[
+                {"id":"p0","name":"Zero","baseUrl":"https://h/dav","username":"me","encryptedPassword":"e","retryCount":0},
+                {"id":"p1","name":"One","baseUrl":"https://h/dav","username":"me","encryptedPassword":"e","retryCount":1},
+                {"id":"p5","name":"Five","baseUrl":"https://h/dav","username":"me","encryptedPassword":"e","retryCount":5},
+                {"id":"pnew","name":"NewWins","baseUrl":"https://h/dav","username":"me","encryptedPassword":"e","retryCount":9,"maxRequestAttempts":3}
+            ]""",
+        )
+        assertTrue(legacy.ok)
+        assertEquals(listOf(1, 1, 5, 3), legacy.value.map { it.maxRequestAttempts })
+        val encoded = StateCodec.encodeProfiles(legacy.value)
+        assertFalse(encoded.contains("retryCount"))
+        assertEquals(legacy.value, StateCodec.decodeProfiles(encoded).value)
+
+        // Released v0.6.0 profiles have neither field -> default 2 attempts.
+        val v060 = StateCodec.decodeProfiles(
+            """[{"id":"old","name":"V06","baseUrl":"https://h/dav","username":"me","encryptedPassword":"e"}]""",
+        )
+        assertTrue(v060.ok)
+        assertEquals(2, v060.value.single().maxRequestAttempts)
+    }
+
+    @Test
     fun baseUrlUnicodeAndEdgeEncodingNormalisesOnce() {
         val unicode = WebDavUrl.validateAndNormalize("https://host/dav/José/")
         assertEquals("https://host/dav/Jos%C3%A9", unicode.normalized)

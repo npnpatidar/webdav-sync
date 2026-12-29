@@ -105,10 +105,6 @@ data class EngineDeps(
  * On success the record is kept as a tombstone so download modes do not
  * pull the just-deleted file back while the remote is unchanged.
  */
-private val EXPLICIT_UPLOAD_FAILURE_CODES = setOf(
-    207, 401, 403, 404, 405, 409, 412, 413, 417, 423, 424, 429, 507,
-)
-
 private fun productionDeps(context: Context, store: Store): EngineDeps {
     val secretCrypto = SecretCrypto { encoded, context ->
         KeystoreCrypto.decrypt(encoded, context)
@@ -1479,22 +1475,23 @@ class SyncEngine(private val deps: EngineDeps) {
     }
 
     private fun isAmbiguousUploadFailure(e: Exception): Boolean {
-        if (e is HttpStatusException && e.code in EXPLICIT_UPLOAD_FAILURE_CODES) return false
+        if (e is HttpStatusException) {
+            // 207 (per-resource multistatus failure) and 507 (insufficient
+            // storage quota) are explicit rejections. Every non-retryable 4xx
+            // except 408 Request Timeout is also explicit; 408/other 5xx stay
+            // ambiguous.
+            if (e.code == 207 || e.code == 507) return false
+            if (e.code in 400..499 && e.code != 408) return false
+            return true
+        }
         val message = e.message ?: return true
-        // Explicit client-side/HTTP rejections are not ambiguous. 207 (per-
-        // resource multistatus), 417 (Expectation Failed) and 424 (Failed
-        // Dependency) are explicit non-ambiguous failures too. Match both
-        // "HTTP 417"/" 417" and parenthesized "(417)" error formats.
-        val explicitCodes = listOf(
-            " 207", " 401", " 403", " 404", " 405", " 409", " 412", " 413",
-            " 417", " 423", " 424", " 429", " 507",
-        )
-        val parenthesized = listOf(
-            "(207)", "(401)", "(403)", "(404)", "(405)", "(409)", "(412)",
-            "(413)", "(417)", "(423)", "(424)", "(429)", "(507)",
-        )
-        return explicitCodes.none { message.contains(it) } &&
-            parenthesized.none { message.contains(it) }
+        // Legacy fallback for non-HttpStatusException wrappers/fakes: all 4xx
+        // except 408 plus 207 count as explicit failures, matched as
+        // " 417", "(417)" or "HTTP 417".
+        val explicitCodes = (400..499).filter { it != 408 } + 207
+        return explicitCodes.none { code ->
+            message.contains(" $code") || message.contains("($code)") || message.contains("HTTP $code")
+        }
     }
 
     private fun uploadFile(

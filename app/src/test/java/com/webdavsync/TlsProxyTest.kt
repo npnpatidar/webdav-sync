@@ -11,6 +11,12 @@ import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.sync.TlsConfigurationException
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -163,6 +169,195 @@ class TlsProxyTest {
     }
 
     @Test
+    fun clientPkcs12ChainInfoAndFullPrivateKeyValidation() {
+        val base64 = clientP12Base64()
+        val chain = TlsCertificates.clientCertificateInfo(base64, "clientpass")
+        assertEquals("expected leaf + CA chain from fixture", 2, chain.size)
+        assertTrue(chain.first().subject.contains("WebDAV Sync Test Client"))
+        assertTrue(chain.any { it.subject.contains("WebDAV Sync Test CA") })
+        val validated = TlsCertificates.validateClientCertificate(base64, "clientpass")
+        assertEquals(chain.map { it.sha256Fingerprint }, validated.map { it.sha256Fingerprint })
+
+        // Certificate-only PKCS#12 (no private key) must fail full validation.
+        val certOnlyStore = KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            val cert = TlsCertificates.parseCertificates(resourceBytes("tls/server.crt")).single()
+            setCertificateEntry("server", cert)
+        }
+        val out = ByteArrayOutputStream()
+        certOnlyStore.store(out, "pw".toCharArray())
+        val certOnlyBase64 = Base64.getEncoder().encodeToString(out.toByteArray())
+        val err = assertThrows(TlsConfigurationException::class.java) {
+            TlsCertificates.validateClientCertificate(certOnlyBase64, "pw")
+        }
+        assertTrue(err.message!!.contains("private key"))
+    }
+
+    @Test
+    fun certificateAndPkcs12ParserCapsAreEnforcedInCoreNotOnlyUi() {
+        val hugeCert = ByteArray(TlsCertificates.MAX_CERTIFICATE_INPUT_BYTES + 1)
+        val certErr = assertThrows(TlsConfigurationException::class.java) {
+            TlsCertificates.parseCertificates(hugeCert)
+        }
+        assertTrue(certErr.message!!.contains("too large"))
+
+        val tooMany = (0..TlsCertificates.MAX_CERTIFICATE_COUNT)
+            .joinToString("\n") { caPem().trim() }
+        val countErr = assertThrows(TlsConfigurationException::class.java) {
+            TlsCertificates.parseCustomCaPem(tooMany)
+        }
+        assertTrue(countErr.message!!.contains("too many certificates"))
+
+        val hugeP12 = Base64.getEncoder().encodeToString(ByteArray(TlsCertificates.MAX_PKCS12_INPUT_BYTES + 1))
+        val p12Err = assertThrows(TlsConfigurationException::class.java) {
+            TlsCertificates.clientCertificateInfo(hugeP12, "pw")
+        }
+        assertTrue(p12Err.message!!.contains("too large"))
+    }
+
+    @Test
+    fun pinnedFingerprintMustBe64HexAndPinnedLeafMustBeTimeValid() {
+        val badPin = assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient("https://example.com/dav", "u", "p", pinnedCertSha256 = "abc")
+        }
+        assertTrue(badPin.message!!.contains("64 hex"))
+        val nonHex = assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient("https://example.com/dav", "u", "p", pinnedCertSha256 = "zz".repeat(32))
+        }
+        assertTrue(nonHex.message!!.contains("64 hex"))
+
+        val expiredPin = TlsCertificates.sha256Hex(
+            TlsCertificates.parseCertificates(resourceBytes("tls/expired-server.crt")).single().encoded,
+        )
+        withTlsServer(
+            needClientAuth = false,
+            serverResource = "tls/expired-server.p12",
+        ) { port ->
+            val result = WebDavClient(
+                "https://localhost:$port/dav/", "alice", "s3cret",
+                pinnedCertSha256 = expiredPin,
+                connectTimeoutSeconds = 5,
+                readTimeoutSeconds = 5,
+            ).testConnectionDetailed()
+            assertNotNull(result)
+            assertTrue("message=$result", result!!.contains("expired", ignoreCase = true) ||
+                result.contains("NotAfter", ignoreCase = true) ||
+                result.contains("validity", ignoreCase = true) ||
+                result.contains("certificate", ignoreCase = true))
+        }
+
+        val futurePin = TlsCertificates.sha256Hex(
+            TlsCertificates.parseCertificates(resourceBytes("tls/future-server.crt")).single().encoded,
+        )
+        withTlsServer(
+            needClientAuth = false,
+            serverResource = "tls/future-server.p12",
+        ) { port ->
+            val result = WebDavClient(
+                "https://localhost:$port/dav/", "alice", "s3cret",
+                pinnedCertSha256 = futurePin,
+                connectTimeoutSeconds = 5,
+                readTimeoutSeconds = 5,
+            ).testConnectionDetailed()
+            assertNotNull(result)
+            assertTrue("message=$result", result!!.contains("NotBefore", ignoreCase = true) ||
+                result.contains("not valid", ignoreCase = true) ||
+                result.contains("certificate", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun tofusCertificateFetchUsesClientCertProxyAndIsCancellable() {
+        val serverPin = serverPin()
+        withTlsServer(needClientAuth = false) { port ->
+            val simple = runBlocking {
+                TlsCertificates.fetchServerCertificateSha256(
+                    WebDavClientConfig(
+                        baseUrl = "https://localhost:$port/dav/",
+                        username = "",
+                        password = "",
+                        connectTimeoutSeconds = 5,
+                        readTimeoutSeconds = 5,
+                    ),
+                )
+            }
+            assertTrue("simple fetch failed: ${simple.exceptionOrNull()}", simple.isSuccess)
+            assertEquals(serverPin, simple.getOrNull())
+        }
+        withTlsServer(needClientAuth = true) { port ->
+            val baseConfig = WebDavClientConfig(
+                baseUrl = "https://localhost:$port/dav/",
+                username = "",
+                password = "",
+                connectTimeoutSeconds = 5,
+                readTimeoutSeconds = 5,
+            )
+            val noCert = runBlocking { TlsCertificates.fetchServerCertificateSha256(baseConfig) }
+            assertTrue("mTLS fetch without client cert must fail", noCert.isFailure)
+
+            val withCert = baseConfig.copy(
+                clientP12Base64 = clientP12Base64(),
+                clientCertPassword = "clientpass",
+            )
+            val fetched = runBlocking { TlsCertificates.fetchServerCertificateSha256(withCert) }
+            assertTrue("fetch failed: ${fetched.exceptionOrNull()}", fetched.isSuccess)
+            assertEquals(serverPin, fetched.getOrNull())
+        }
+
+        withTlsServer(needClientAuth = false) { port ->
+            val proxy = ConnectProxy()
+            try {
+                val config = WebDavClientConfig(
+                    baseUrl = "https://localhost:$port/dav/",
+                    username = "",
+                    password = "",
+                    proxyType = "HTTP",
+                    proxyHost = "127.0.0.1",
+                    proxyPort = proxy.port,
+                    connectTimeoutSeconds = 5,
+                    readTimeoutSeconds = 5,
+                )
+                val fetched = runBlocking { TlsCertificates.fetchServerCertificateSha256(config) }
+                assertTrue("proxied fetch failed: ${fetched.exceptionOrNull()}", fetched.isSuccess)
+                assertEquals(serverPin, fetched.getOrNull())
+                val request = proxy.awaitRequests(1).single()
+                assertTrue(request.requestLine.startsWith("CONNECT localhost:$port HTTP/1.1"))
+            } finally {
+                proxy.close()
+            }
+        }
+
+        // Cancellation closes/aborts an in-flight fetch against a silent socket.
+        val silent = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val holder = java.util.concurrent.atomic.AtomicReference<Socket?>()
+        val acceptThread = Thread {
+            runCatching { holder.set(silent.accept()) }
+        }.also { it.isDaemon = true; it.start() }
+        try {
+            runBlocking {
+                val job = launch(Dispatchers.IO) {
+                    TlsCertificates.fetchServerCertificateSha256(
+                        WebDavClientConfig(
+                            baseUrl = "https://127.0.0.1:${silent.localPort}/dav/",
+                            username = "",
+                            password = "",
+                            connectTimeoutSeconds = 30,
+                            readTimeoutSeconds = 30,
+                        ),
+                    )
+                }
+                delay(250)
+                withTimeout(3_000) { job.cancelAndJoin() }
+                assertTrue(job.isCancelled)
+            }
+        } finally {
+            runCatching { holder.get()?.close() }
+            runCatching { silent.close() }
+            acceptThread.join(1_000)
+        }
+    }
+
+    @Test
     fun secretResolverUsesContextsAndReportsUnreadableSecretsClearly() {
         val profile = ServerProfile(
             "p1", "Home NAS", "https://nas/dav", "me", "enc-password",
@@ -302,7 +497,10 @@ class TlsProxyTest {
         }
     }
 
-    private class TlsTestServer(needClientAuth: Boolean) : Closeable {
+    private class TlsTestServer(
+        needClientAuth: Boolean,
+        serverResource: String = "tls/server.p12",
+    ) : Closeable {
         private val serverSocket: SSLServerSocket
         private val requests = CopyOnWriteArrayList<CapturedHttpRequest>()
         @Volatile
@@ -313,7 +511,7 @@ class TlsProxyTest {
             fun bytes(name: String): ByteArray =
                 TlsTestServer::class.java.classLoader!!.getResourceAsStream(name)!!.use { it.readBytes() }
             val serverStore = KeyStore.getInstance("PKCS12").apply {
-                load(bytes("tls/server.p12").inputStream(), "serverpass".toCharArray())
+                load(bytes(serverResource).inputStream(), "serverpass".toCharArray())
             }
             val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             kmf.init(serverStore, "serverpass".toCharArray())
@@ -384,8 +582,12 @@ class TlsProxyTest {
         }
     }
 
-    private fun withTlsServer(needClientAuth: Boolean, block: (Int) -> Unit) {
-        val server = TlsTestServer(needClientAuth)
+    private fun withTlsServer(
+        needClientAuth: Boolean,
+        serverResource: String = "tls/server.p12",
+        block: (Int) -> Unit,
+    ) {
+        val server = TlsTestServer(needClientAuth, serverResource)
         try {
             block(server.port)
         } finally {
@@ -454,6 +656,35 @@ class TlsProxyTest {
             assertTrue(request.requestLine.startsWith("PROPFIND http://dav.example.invalid/dav/ HTTP/1.1"))
             assertNull(request.headers["proxy-authorization"])
             assertNotNull(request.headers["authorization"])
+        } finally {
+            proxy.close()
+        }
+    }
+
+    @Test
+    fun persistentProxy407StopsAfterChallengeResponseWithoutLoop() {
+        val proxy = LocalProxy(auth = "puser" to "ppass")
+        try {
+            val client = WebDavClient(
+                "http://dav.example.invalid/dav",
+                "alice", "serverpass",
+                proxyType = "HTTP",
+                proxyHost = "127.0.0.1",
+                proxyPort = proxy.port,
+                proxyUsername = "puser",
+                proxyPassword = "wrong-password",
+                connectTimeoutSeconds = 5,
+                readTimeoutSeconds = 5,
+            )
+            val detail = client.testConnectionDetailed()
+            assertNotNull(detail)
+            assertTrue(detail!!.contains("407") || detail.contains("failed", ignoreCase = true))
+            val requests = proxy.awaitRequests(2)
+            assertEquals(2, requests.size)
+            assertNull(requests.first().headers["proxy-authorization"])
+            assertNotNull(requests.last().headers["proxy-authorization"])
+            Thread.sleep(150)
+            assertEquals("must not loop forever on persistent 407", 2, proxy.requestCount)
         } finally {
             proxy.close()
         }
@@ -626,6 +857,7 @@ class TlsProxyTest {
         }.also { it.isDaemon = true; it.start() }
 
         val port: Int get() = serverSocket.localPort
+        val requestCount: Int get() = requests.size
 
         private fun handle(socket: Socket) {
             socket.soTimeout = 5_000
@@ -751,10 +983,55 @@ class TlsProxyTest {
         val profileProxyAddr = http.proxy!!.address() as java.net.InetSocketAddress
         assertEquals("proxy.local", profileProxyAddr.hostString)
         assertEquals(8080, profileProxyAddr.port)
-        // Pinned leaf is wired (pin takes precedence); client cert and proxy auth
-        // were accepted by the SSL/proxy configuration.
-        assertNotNull(http.sslSocketFactory)
-        assertNotNull(http.proxyAuthenticator)
+        // Behavioral factory checks: custom CA + client cert + requireHttps work
+        // against an mTLS server, and proxy credentials are actually sent.
+        withTlsServer(needClientAuth = true) { tlsPort ->
+            val tlsProfile = profile.copy(
+                baseUrl = "https://localhost:$tlsPort/dav/",
+                pinnedCertSha256 = "",
+                customCaPem = caPem(),
+                proxyType = null,
+                proxyHost = null,
+                proxyPort = null,
+                proxyUsername = null,
+                encryptedProxyPassword = null,
+                requireHttps = true,
+            )
+            val factoryClient = WebDavClient.fromProfile(tlsProfile, "server-password", secrets)
+            assertNull(factoryClient.testConnectionDetailed())
+        }
+        val proxy = LocalProxy(auth = "puser" to "ppass")
+        try {
+            val proxyProfile = profile.copy(
+                baseUrl = "http://dav.example.invalid/dav",
+                auth = WebDavAuth.BASIC,
+                pinnedCertSha256 = "",
+                customCaPem = null,
+                encryptedClientP12 = null,
+                encryptedClientCertPassword = null,
+                requireHttps = false,
+                proxyUsername = "puser",
+                encryptedProxyPassword = "enc-proxy-pw",
+                proxyHost = "127.0.0.1",
+                proxyPort = proxy.port,
+            )
+            val proxyClient = WebDavClient.fromProfile(
+                proxyProfile,
+                "server-password",
+                ServerSecrets(proxyPassword = "ppass"),
+            )
+            assertNull(proxyClient.testConnectionDetailed())
+            val requests = proxy.awaitRequests(2)
+            assertEquals(
+                Credentials.basic("puser", "ppass", Charsets.UTF_8),
+                requests.last().headers["proxy-authorization"],
+            )
+            assertTrue(
+                requests.first().requestLine.startsWith("PROPFIND http://dav.example.invalid/dav/ HTTP/1.1"),
+            )
+        } finally {
+            proxy.close()
+        }
     }
 
 }

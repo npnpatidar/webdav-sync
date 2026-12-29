@@ -225,24 +225,16 @@ object PropfindParser {
             val href = response.child("href")?.textValue() ?: continue
             if (href.isEmpty()) continue
 
-            // Only 200-status propstat blocks carry trustworthy values. Some
-            // minimal/non-standard servers omit <status>; treat a missing
-            // status as OK, but never a present non-200 status (e.g. 404).
-            val okPropBlocks = response.childrenNamed("propstat").mapNotNull { propstat ->
-                val statusNode = propstat.child("status")
-                val status = statusNode?.textValue()
-                if (statusNode == null || status == null || status.contains(" 200 ")) {
-                    propstat.child("prop")
-                } else {
-                    null
-                }
+            // Only propstat blocks whose <status> parses strictly as a 2xx
+            // HTTP status line carry trustworthy values. Missing/malformed
+            // statuses are ignored (never guessed as 200). A direct <prop>
+            // without any propstat remains tolerated for minimal test fixtures.
+            val propstatNodes = response.childrenNamed("propstat")
+            val okPropBlocks = propstatNodes.mapNotNull { propstat ->
+                val status = parseStatusLine(propstat.child("status")?.textValue()) ?: return@mapNotNull null
+                if (status.first in 200..299) propstat.child("prop") else null
             }.ifEmpty {
-                // Tolerant fallback for servers that omit propstat (non-standard).
-                if (response.childrenNamed("propstat").isEmpty()) {
-                    listOfNotNull(response.child("prop"))
-                } else {
-                    emptyList()
-                }
+                if (propstatNodes.isEmpty()) listOfNotNull(response.child("prop")) else emptyList()
             }
 
             var size: Long? = null
@@ -434,20 +426,22 @@ object PropfindParser {
         val propstatNodes = response.childrenNamed("propstat")
         val okProps = mutableListOf<Node>()
         var firstFailure: Pair<Int, String>? = null
+        var missingStatus = false
         if (propstatNodes.isEmpty()) {
             response.child("prop")?.let { okProps += it }
         } else {
             for (propstat in propstatNodes) {
                 val statusNode = propstat.child("status")
                 val statusText = statusNode?.textValue()
-                val parsed = if (statusNode == null || statusText == null) {
-                    200 to ""
-                } else {
-                    parseStatusLine(statusText) ?: return RootCapabilityResult(
-                        true, true, null,
-                        "root entry has a malformed propstat status line",
-                    )
+                if (statusNode == null || statusText == null) {
+                    // Strict: a missing propstat status is not guessed as 200.
+                    missingStatus = true
+                    continue
                 }
+                val parsed = parseStatusLine(statusText) ?: return RootCapabilityResult(
+                    true, true, null,
+                    "root entry has a malformed propstat status line",
+                )
                 if (parsed.first in 200..299) {
                     propstat.child("prop")?.let { okProps += it }
                 } else if (firstFailure == null) {
@@ -456,11 +450,13 @@ object PropfindParser {
             }
         }
         if (okProps.isEmpty()) {
-            val diagnosis = if (firstFailure != null) {
-                val reason = firstFailure.second.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
-                "root entry found but all requested properties failed (HTTP ${firstFailure.first}$reason)"
-            } else {
-                "root entry found but no properties returned"
+            val diagnosis = when {
+                firstFailure != null -> {
+                    val reason = firstFailure.second.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+                    "root entry found but all requested properties failed (HTTP ${firstFailure.first}$reason)"
+                }
+                missingStatus -> "root entry found but a propstat is missing its status line"
+                else -> "root entry found but no properties returned"
             }
             return RootCapabilityResult(true, true, null, diagnosis)
         }

@@ -1,15 +1,25 @@
 package com.webdavsync
 
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.CertificateInfo
 import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.ServerCapabilities
+import com.webdavsync.sync.TlsCertificates
+import com.webdavsync.ui.PendingCapability
+import com.webdavsync.ui.ServerFormDraft
 import com.webdavsync.ui.ServerSettingsUi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.security.KeyStore
+import java.util.Base64
 
 class ServerSettingsUiHelpersTest {
 
@@ -102,6 +112,236 @@ class ServerSettingsUiHelpersTest {
         val missing = ServerSettingsUi.capabilitySummary(missingProps)
         assertTrue(missing.recommendations.any { it.contains("Allow weak/missing ETag servers") })
         assertTrue(missing.recommendations.any { it.contains("Depth 0", ignoreCase = true) && it.contains("failed", ignoreCase = true) })
+
+        // Unknown ETag support (probe failed/unavailable) must not trigger the
+        // weak/missing ETag recommendation.
+        val unknownEtag = ServerCapabilities(
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            etagSupported = null,
+            etagStrength = null,
+            syncCollectionSupported = true,
+        )
+        assertFalse(
+            ServerSettingsUi.recommendedActions(unknownEtag).any {
+                it.contains("Allow weak/missing ETag servers")
+            },
+        )
+    }
+
+    @Test
+    fun capabilityReportLinesAreCappedAndSanitized() {
+        val huge = List(50) { i -> "line$i " + "x".repeat(600) + "\nINJECT" }
+        val capped = ServerSettingsUi.capReportLines(huge)
+        assertTrue(capped.size <= ServerSettingsUi.MAX_REPORT_LINES + 1)
+        assertTrue(capped.joinToString("\n").length <= ServerSettingsUi.MAX_REPORT_TOTAL_CHARS + 40)
+        assertTrue(capped.none { it.contains('\n') || it.contains('\r') })
+        assertTrue(capped.all { it.length <= ServerSettingsUi.MAX_REPORT_LINE_CHARS + 1 })
+        assertTrue(capped.any { it.contains("more entries omitted") })
+    }
+
+    @Test
+    fun readStreamCappedEnforcesLimitAndCooperativeCancellation() {
+        val okBytes = ByteArray(128) { it.toByte() }
+        val read = ServerSettingsUi.readStreamCapped(ByteArrayInputStream(okBytes), 128)
+        assertEquals(okBytes.toList(), read.toList())
+
+        val capError = assertThrows(java.io.IOException::class.java) {
+            ServerSettingsUi.readStreamCapped(ByteArrayInputStream(ByteArray(129)), 128)
+        }
+        assertTrue(capError.message!!.contains("too large"))
+
+        var checks = 0
+        val cancelError = assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+            ServerSettingsUi.readStreamCapped(ByteArrayInputStream(ByteArray(64)), 128) {
+                checks++
+                checks > 1
+            }
+        }
+        assertTrue(cancelError.message!!.contains("cancelled", ignoreCase = true))
+    }
+
+    private fun validDraft(existing: ServerProfile? = null): ServerFormDraft = ServerFormDraft(
+        existing = existing,
+        url = "https://nas.example.com/dav",
+        username = "alice",
+        typedPassword = if (existing == null) "secret" else "",
+        storedPassword = if (existing == null) null else "secret",
+        storedPasswordUnreadable = false,
+        auth = WebDavAuth.BASIC,
+        pinnedCertSha256 = "",
+        connectTimeoutText = "15",
+        readTimeoutText = "120",
+        writeTimeoutText = "120",
+        attemptsText = "2",
+        expectContinue = false,
+        http2Enabled = true,
+        requireHttps = false,
+        customCaPem = "",
+        clientP12Base64 = null,
+        clientCertPassword = "",
+        storedClientP12 = null,
+        storedClientCertPassword = "",
+        certStoredUnreadable = false,
+        clientCertRemoved = false,
+        proxyType = "",
+        proxyHost = "",
+        proxyPort = "",
+        proxyUsername = "",
+        proxyPassword = "",
+        storedProxyPassword = null,
+        proxyStoredUnreadable = false,
+    )
+
+    @Test
+    fun formDraftValidationNormalizesAndHandlesProxyAndTlsErrors() {
+        val valid = ServerSettingsUi.validateFormDraft(validDraft())
+        assertNull(valid.statusMessage)
+        val snapshot = valid.snapshot!!
+        assertEquals("https://nas.example.com/dav", snapshot.url)
+        assertEquals("secret", snapshot.password)
+        assertTrue(snapshot.passwordChanged)
+        assertNull(snapshot.proxyType)
+
+        // Clearing proxy username drops both typed and stored proxy password.
+        val clearedProxy = validDraft().copy(
+            proxyType = "HTTP",
+            proxyHost = "proxy.local",
+            proxyPort = "8080",
+            proxyUsername = "",
+            proxyPassword = "typed",
+            storedProxyPassword = "stored",
+        )
+        val cleared = ServerSettingsUi.validateFormDraft(clearedProxy)
+        assertNull(cleared.statusMessage)
+        assertEquals("HTTP", cleared.snapshot!!.proxyType)
+        assertNull(cleared.snapshot!!.proxyUsername)
+        assertNull(cleared.snapshot!!.proxyPassword)
+
+        val badUrl = ServerSettingsUi.validateFormDraft(validDraft().copy(url = "ftp://bad"))
+        assertNotNull(badUrl.urlError)
+        assertNull(badUrl.snapshot)
+
+        val badTransport = ServerSettingsUi.validateFormDraft(validDraft().copy(readTimeoutText = "abc"))
+        assertNotNull(badTransport.transportError)
+        assertNull(badTransport.snapshot)
+
+        val badProxy = ServerSettingsUi.validateFormDraft(validDraft().copy(proxyType = "HTTP", proxyHost = "", proxyPort = "80"))
+        assertNotNull(badProxy.proxyError)
+        assertNull(badProxy.snapshot)
+
+        val badCa = ServerSettingsUi.validateFormDraft(validDraft().copy(customCaPem = "not a certificate"))
+        assertNotNull(badCa.tlsError)
+        assertNull(badCa.snapshot)
+
+        val badP12 = ServerSettingsUi.validateFormDraft(
+            validDraft().copy(clientP12Base64 = "not base64", clientCertPassword = "x"),
+        )
+        assertNotNull(badP12.tlsError)
+        assertNull(badP12.snapshot)
+
+        // PKCS#12 containing only a certificate (no private key) must fail
+        // snapshot validation, not just metadata parsing.
+        val certBytes = javaClass.classLoader!!.getResourceAsStream("tls/server.crt")!!.use { it.readBytes() }
+        val certOnlyStore = KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setCertificateEntry("server", TlsCertificates.parseCertificates(certBytes).single())
+        }
+        val certOnlyOut = ByteArrayOutputStream()
+        certOnlyStore.store(certOnlyOut, "pw".toCharArray())
+        val certOnlyBase64 = Base64.getEncoder().encodeToString(certOnlyOut.toByteArray())
+        val noKeyDraft = ServerSettingsUi.validateFormDraft(
+            validDraft().copy(clientP12Base64 = certOnlyBase64, clientCertPassword = "pw"),
+        )
+        assertNotNull(noKeyDraft.tlsError)
+        assertTrue(noKeyDraft.tlsError!!.contains("private key"))
+        assertNull(noKeyDraft.snapshot)
+
+        val unreadableCert = ServerSettingsUi.validateFormDraft(
+            validDraft(existing = ServerProfile("p1", "N", "https://h/dav", "u", "enc")).copy(
+                certStoredUnreadable = true,
+            ),
+        )
+        assertNotNull(unreadableCert.tlsError)
+        assertNull(unreadableCert.snapshot)
+
+        val existing = ServerProfile(
+            "p1", "NAS", "https://nas.example.com/dav", "alice", "enc-password",
+            proxyType = "HTTP", proxyHost = "proxy.local", proxyPort = 8080,
+            proxyUsername = "puser",
+        )
+        val baseline = ServerSettingsUi.existingConfigFingerprint(
+            existing,
+            storedPassword = "secret",
+            storedClientP12 = null,
+            storedClientCertPassword = "",
+            storedProxyPassword = "ppass",
+        )
+        val matchingDraft = validDraft(existing).copy(
+            proxyType = "HTTP",
+            proxyHost = "proxy.local",
+            proxyPort = "8080",
+            proxyUsername = "puser",
+            storedProxyPassword = "ppass",
+        )
+        assertEquals(baseline, ServerSettingsUi.draftConfigFingerprint(matchingDraft))
+        assertTrue(
+            baseline != ServerSettingsUi.draftConfigFingerprint(
+                matchingDraft.copy(proxyPassword = "different"),
+            ),
+        )
+        assertTrue(
+            baseline != ServerSettingsUi.draftConfigFingerprint(matchingDraft.copy(readTimeoutText = "300")),
+        )
+        assertTrue(
+            baseline != ServerSettingsUi.draftConfigFingerprint(matchingDraft.copy(customCaPem = "different")),
+        )
+    }
+
+    @Test
+    fun capabilitySaveResolutionOnlyUsesMatchingFingerprintAndClearsStale() {
+        val caps = ServerCapabilities(propfindRootOk = true, depth0Supported = true, etagSupported = false)
+        val pending = PendingCapability(caps, 1234L, "fp-new")
+        val matches = ServerSettingsUi.resolveCapabilitiesForSave(
+            pending = pending,
+            finalFingerprint = "fp-new",
+            existingFingerprint = "fp-old",
+            existingCaps = ServerCapabilities(serverHeader = "old"),
+            existingAtEpochMs = 99L,
+        )
+        assertEquals(caps, matches.caps)
+        assertEquals(1234L, matches.atEpochMs)
+
+        val stalePending = ServerSettingsUi.resolveCapabilitiesForSave(
+            pending = pending,
+            finalFingerprint = "fp-changed",
+            existingFingerprint = "fp-old",
+            existingCaps = ServerCapabilities(serverHeader = "old"),
+            existingAtEpochMs = 99L,
+        )
+        assertNull(stalePending.caps)
+        assertNull(stalePending.atEpochMs)
+
+        val existing = ServerSettingsUi.resolveCapabilitiesForSave(
+            pending = null,
+            finalFingerprint = "fp-same",
+            existingFingerprint = "fp-same",
+            existingCaps = caps,
+            existingAtEpochMs = 77L,
+        )
+        assertEquals(caps, existing.caps)
+        assertEquals(77L, existing.atEpochMs)
+
+        val changedExisting = ServerSettingsUi.resolveCapabilitiesForSave(
+            pending = null,
+            finalFingerprint = "fp-different",
+            existingFingerprint = "fp-same",
+            existingCaps = caps,
+            existingAtEpochMs = 77L,
+        )
+        assertNull(changedExisting.caps)
+        assertNull(changedExisting.atEpochMs)
     }
 
     @Test

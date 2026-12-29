@@ -1,12 +1,19 @@
 package com.webdavsync.ui
 
 import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.CertificateInfo
 import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.ProxyConfig
 import com.webdavsync.sync.ServerCapabilities
+import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
+import com.webdavsync.sync.WebDavUrl
+import kotlinx.coroutines.CancellationException
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,8 +61,108 @@ data class ProxyInputs(
 
 data class ProxyValidation(val inputs: ProxyInputs?, val error: String?)
 
+/** Persisted form values validated/off-main converted into a client snapshot. */
+data class ServerFormSnapshot(
+    val url: String,
+    val username: String,
+    val password: String,
+    val passwordChanged: Boolean,
+    val auth: WebDavAuth,
+    val pinnedCertSha256: String,
+    val customCaPem: String?,
+    val clientP12Base64: String?,
+    val clientCertPassword: String?,
+    val proxyType: String?,
+    val proxyHost: String?,
+    val proxyPort: Int?,
+    val proxyUsername: String?,
+    val proxyPassword: String?,
+    val transport: TransportInputs,
+) {
+    fun toConfig(): WebDavClientConfig = WebDavClientConfig(
+        baseUrl = url,
+        username = username,
+        password = password,
+        auth = auth,
+        maxRequestAttempts = transport.maxRequestAttempts,
+        pinnedCertSha256 = pinnedCertSha256,
+        connectTimeoutSeconds = transport.connectTimeoutSeconds,
+        readTimeoutSeconds = transport.readTimeoutSeconds,
+        writeTimeoutSeconds = transport.writeTimeoutSeconds,
+        expectContinue = transport.expectContinue,
+        http2Enabled = transport.http2Enabled,
+        requireHttps = transport.requireHttps,
+        customCaPem = customCaPem,
+        clientP12Base64 = clientP12Base64,
+        clientCertPassword = clientCertPassword,
+        proxyType = proxyType,
+        proxyHost = proxyHost,
+        proxyPort = proxyPort,
+        proxyUsername = proxyUsername,
+        proxyPassword = proxyPassword,
+    )
+
+    fun newClient(): WebDavClient = toConfig().create()
+}
+
+/** All mutable server-form values captured on the main thread before IO work. */
+data class ServerFormDraft(
+    val existing: ServerProfile?,
+    val url: String,
+    val username: String,
+    val typedPassword: String,
+    val storedPassword: String?,
+    val storedPasswordUnreadable: Boolean,
+    val auth: WebDavAuth,
+    val pinnedCertSha256: String,
+    val connectTimeoutText: String,
+    val readTimeoutText: String,
+    val writeTimeoutText: String,
+    val attemptsText: String,
+    val expectContinue: Boolean,
+    val http2Enabled: Boolean,
+    val requireHttps: Boolean,
+    val customCaPem: String,
+    val clientP12Base64: String?,
+    val clientCertPassword: String,
+    val storedClientP12: String?,
+    val storedClientCertPassword: String,
+    val certStoredUnreadable: Boolean,
+    val clientCertRemoved: Boolean,
+    val proxyType: String,
+    val proxyHost: String,
+    val proxyPort: String,
+    val proxyUsername: String,
+    val proxyPassword: String,
+    val storedProxyPassword: String?,
+    val proxyStoredUnreadable: Boolean,
+)
+
+data class ServerFormValidation(
+    val snapshot: ServerFormSnapshot?,
+    val urlError: String? = null,
+    val transportError: String? = null,
+    val proxyError: String? = null,
+    val tlsError: String? = null,
+    val statusMessage: String? = null,
+)
+
+data class PendingCapability(
+    val caps: ServerCapabilities,
+    val probedAt: Long,
+    /** [ServerSettingsUi.draftConfigFingerprint] of the config that produced it. */
+    val fingerprint: String,
+)
+
+data class ResolvedCapabilities(val caps: ServerCapabilities?, val atEpochMs: Long?)
+
 /** Pure UI helpers (no Android imports; unit-testable on the JVM). */
 object ServerSettingsUi {
+    const val MAX_CA_CERT_FILE_BYTES = 256 * 1024
+    const val MAX_CLIENT_P12_FILE_BYTES = 512 * 1024
+    const val MAX_REPORT_LINES = 20
+    const val MAX_REPORT_LINE_CHARS = 400
+    const val MAX_REPORT_TOTAL_CHARS = 4096
 
     fun capabilitySummary(caps: ServerCapabilities): CapabilitySummary {
         val sections = mutableListOf<CapabilitySection>()
@@ -156,10 +263,10 @@ object ServerSettingsUi {
         }
 
         if (caps.notes.isNotEmpty()) {
-            sections += CapabilitySection("Notes", caps.notes)
+            sections += CapabilitySection("Notes", capReportLines(caps.notes))
         }
         if (caps.errors.isNotEmpty()) {
-            sections += CapabilitySection("Errors", caps.errors)
+            sections += CapabilitySection("Errors", capReportLines(caps.errors))
         }
 
         return CapabilitySummary(
@@ -169,7 +276,9 @@ object ServerSettingsUi {
     }
 
     fun recommendedActions(caps: ServerCapabilities): List<String> = buildList {
-        if (caps.etagSupported != true || caps.etagStrength == EtagStrength.WEAK) {
+        // Only recommend weak-ETag compatibility when an ETag was actually
+        // observed as weak/missing/malformed; unknown (null) is not evidence.
+        if (caps.etagSupported == false || caps.etagStrength == EtagStrength.WEAK) {
             add(
                 "ETags are weak, missing or unusable on this server. In each folder rule enable " +
                     "\"Allow weak/missing ETag servers\" so safe replacement fallbacks can run.",
@@ -223,6 +332,331 @@ object ServerSettingsUi {
         "Expires" to formatEpoch(info.notAfterEpochMs),
         "SHA-256 fingerprint" to info.sha256Fingerprint,
     )
+
+    /** Caps/sanitizes server-controlled notes/errors displayed in the report. */
+    fun capReportLines(lines: List<String>): List<String> {
+        if (lines.isEmpty()) return emptyList()
+        val capped = mutableListOf<String>()
+        var total = 0
+        var truncated = false
+        for (raw in lines) {
+            if (capped.size >= MAX_REPORT_LINES) {
+                truncated = true
+                break
+            }
+            val clean = raw.replace('\r', ' ').replace('\n', ' ')
+                .map { ch -> if (ch.isISOControl()) ' ' else ch }
+                .joinToString("")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val remaining = MAX_REPORT_TOTAL_CHARS - total
+            if (remaining <= 0) {
+                truncated = true
+                break
+            }
+            val piece = if (clean.length > MAX_REPORT_LINE_CHARS) {
+                clean.take(MAX_REPORT_LINE_CHARS - 1) + "…"
+            } else {
+                clean
+            }
+            val bounded = if (piece.length > remaining) piece.take((remaining - 1).coerceAtLeast(0)) + "…" else piece
+            capped += bounded
+            total += bounded.length + 2
+        }
+        if (truncated) {
+            val marker = "… more entries omitted"
+            if (capped.size >= MAX_REPORT_LINES && capped.isNotEmpty()) {
+                capped.removeAt(capped.lastIndex)
+            }
+            while (capped.isNotEmpty() &&
+                capped.joinToString("\n").length + marker.length + 1 > MAX_REPORT_TOTAL_CHARS
+            ) {
+                capped.removeAt(capped.lastIndex)
+            }
+            if (capped.joinToString("\n").length + marker.length + 1 <= MAX_REPORT_TOTAL_CHARS) {
+                capped += marker
+            }
+        }
+        return capped
+    }
+
+    /** Reads a stream with a strict byte cap and cooperative cancellation check. */
+    fun readStreamCapped(
+        input: InputStream,
+        maxBytes: Int,
+        checkCancelled: () -> Boolean = { false },
+    ): ByteArray {
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val buffer = ByteArray(8 * 1024)
+        while (true) {
+            if (checkCancelled()) throw CancellationException("File read cancelled")
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (out.size() + read > maxBytes) {
+                throw java.io.IOException("Selected file is too large (limit ${maxBytes / 1024} KiB).")
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Stable fingerprint of every server-config field that affects wire
+     * behavior (URL/auth/transport/TLS/proxy and secrets in memory). Used to
+     * tie a capability report and connection-test verification to the exact
+     * config that produced it.
+     */
+    fun draftConfigFingerprint(draft: ServerFormDraft): String {
+        val normalizedUrl = WebDavUrl.validateAndNormalize(draft.url.trim()).normalized
+            ?: draft.url.trim().trimEnd('/')
+        val proxyType = draft.proxyType.trim().uppercase(Locale.US)
+        val effectiveProxyPassword = if (proxyType.isNotEmpty() && draft.proxyUsername.trim().isNotEmpty()) {
+            draft.proxyPassword.ifBlank { draft.storedProxyPassword.orEmpty() }
+        } else {
+            ""
+        }
+        val effectivePassword = draft.typedPassword.ifBlank { draft.storedPassword.orEmpty() }
+        val payload = listOf(
+            normalizedUrl,
+            draft.username.trim(),
+            effectivePassword,
+            draft.auth.name,
+            draft.pinnedCertSha256.trim().lowercase(Locale.US),
+            draft.connectTimeoutText.trim(),
+            draft.readTimeoutText.trim(),
+            draft.writeTimeoutText.trim(),
+            draft.attemptsText.trim(),
+            draft.expectContinue.toString(),
+            draft.http2Enabled.toString(),
+            draft.requireHttps.toString(),
+            draft.customCaPem.trim(),
+            draft.clientP12Base64.orEmpty(),
+            draft.clientCertPassword,
+            proxyType,
+            draft.proxyHost.trim(),
+            draft.proxyPort.trim(),
+            draft.proxyUsername.trim(),
+            effectiveProxyPassword,
+        ).joinToString("\u001f")
+        return MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /** Fingerprint of an already-saved profile using decrypted stored secrets. */
+    fun existingConfigFingerprint(
+        profile: ServerProfile,
+        storedPassword: String?,
+        storedClientP12: String?,
+        storedClientCertPassword: String,
+        storedProxyPassword: String?,
+    ): String = draftConfigFingerprint(
+        ServerFormDraft(
+            existing = profile,
+            url = profile.baseUrl,
+            username = profile.username,
+            typedPassword = "",
+            storedPassword = storedPassword,
+            storedPasswordUnreadable = false,
+            auth = profile.auth,
+            pinnedCertSha256 = profile.pinnedCertSha256,
+            connectTimeoutText = profile.connectTimeoutSeconds.toString(),
+            readTimeoutText = profile.readTimeoutSeconds.toString(),
+            writeTimeoutText = profile.writeTimeoutSeconds.toString(),
+            attemptsText = profile.maxRequestAttempts.toString(),
+            expectContinue = profile.expectContinue,
+            http2Enabled = profile.http2Enabled,
+            requireHttps = profile.requireHttps,
+            customCaPem = profile.customCaPem.orEmpty(),
+            clientP12Base64 = storedClientP12,
+            clientCertPassword = storedClientCertPassword,
+            storedClientP12 = storedClientP12,
+            storedClientCertPassword = storedClientCertPassword,
+            certStoredUnreadable = false,
+            clientCertRemoved = false,
+            proxyType = profile.proxyType.orEmpty(),
+            proxyHost = profile.proxyHost.orEmpty(),
+            proxyPort = profile.proxyPort?.toString().orEmpty(),
+            proxyUsername = profile.proxyUsername.orEmpty(),
+            proxyPassword = "",
+            storedProxyPassword = storedProxyPassword,
+            proxyStoredUnreadable = false,
+        ),
+    )
+
+    /**
+     * Pure form validation/CA and PKCS#12 parsing. Safe to run on
+     * Dispatchers.IO; never touches Android/Compose state.
+     */
+    fun validateFormDraft(draft: ServerFormDraft): ServerFormValidation {
+        val urlV = draft.url.trim()
+        val userV = draft.username.trim()
+        val parsedUrl = WebDavUrl.validateAndNormalize(urlV)
+        if (parsedUrl.error != null || parsedUrl.normalized == null) {
+            val error = parsedUrl.error ?: "Enter a valid Base URL."
+            return ServerFormValidation(snapshot = null, urlError = parsedUrl.error, statusMessage = error)
+        }
+        if (userV.isBlank()) {
+            return ServerFormValidation(snapshot = null, statusMessage = "Enter the username.")
+        }
+        val needsPassword = draft.existing == null ||
+            draft.existing.encryptedPassword.isEmpty() ||
+            draft.storedPasswordUnreadable
+        if (draft.typedPassword.isBlank() && needsPassword) {
+            return ServerFormValidation(snapshot = null, statusMessage = "Enter the server password.")
+        }
+        val pwForTest = draft.typedPassword.ifBlank { draft.storedPassword ?: "" }
+        if (pwForTest.isEmpty()) {
+            return ServerFormValidation(snapshot = null, statusMessage = "Enter the server password.")
+        }
+
+        val transportV = parseTransport(
+            draft.connectTimeoutText,
+            draft.readTimeoutText,
+            draft.writeTimeoutText,
+            draft.attemptsText,
+            draft.expectContinue,
+            draft.http2Enabled,
+            draft.requireHttps,
+        )
+        if (transportV.inputs == null) {
+            val error = transportV.error ?: "Check the transport settings."
+            return ServerFormValidation(
+                snapshot = null,
+                transportError = transportV.error,
+                statusMessage = error,
+            )
+        }
+
+        val proxyV = parseProxy(
+            draft.proxyType.ifEmpty { null },
+            draft.proxyHost,
+            draft.proxyPort,
+            draft.proxyUsername,
+        )
+        if (proxyV.inputs == null) {
+            val error = proxyV.error ?: "Check the proxy settings."
+            return ServerFormValidation(
+                snapshot = null,
+                transportError = transportV.error,
+                proxyError = proxyV.error,
+                statusMessage = error,
+            )
+        }
+        val proxyInputs = proxyV.inputs
+        var proxyPasswordForUse: String? = null
+        if (proxyInputs.type != null && proxyInputs.username != null) {
+            proxyPasswordForUse = when {
+                draft.proxyPassword.isNotBlank() -> draft.proxyPassword
+                draft.proxyStoredUnreadable -> {
+                    val error = "Saved proxy password for this server cannot be read on this device — " +
+                        "re-enter it in Servers or turn the proxy off."
+                    return ServerFormValidation(
+                        snapshot = null,
+                        transportError = transportV.error,
+                        proxyError = error,
+                        tlsError = null,
+                        statusMessage = error,
+                    )
+                }
+                draft.storedProxyPassword != null -> draft.storedProxyPassword
+                else -> null
+            }
+        }
+
+        val caRaw = draft.customCaPem.trim().takeIf { it.isNotEmpty() }
+        val canonicalCa = if (caRaw != null) {
+            try {
+                TlsCertificates.normalizeCustomCaPem(caRaw)
+            } catch (e: Exception) {
+                val error = e.message ?: "Invalid custom CA certificate."
+                return ServerFormValidation(
+                    snapshot = null,
+                    transportError = transportV.error,
+                    proxyError = proxyV.error,
+                    tlsError = error,
+                    statusMessage = error,
+                )
+            }
+        } else {
+            null
+        }
+        if (draft.certStoredUnreadable && draft.clientP12Base64 == null && !draft.clientCertRemoved) {
+            val error = "Saved client certificate cannot be read on this device " +
+                "(Android Keystore keys are device-bound). Import the .p12/.pfx file again or remove it."
+            return ServerFormValidation(
+                snapshot = null,
+                transportError = transportV.error,
+                proxyError = proxyV.error,
+                tlsError = error,
+                statusMessage = error,
+            )
+        }
+        val p12V = draft.clientP12Base64
+        if (p12V != null) {
+            try {
+                // Full validation: PKCS#12 load + private key + KMF init.
+                TlsCertificates.validateClientCertificate(p12V, draft.clientCertPassword)
+            } catch (e: Exception) {
+                val error = e.message ?: "Invalid client certificate."
+                return ServerFormValidation(
+                    snapshot = null,
+                    transportError = transportV.error,
+                    proxyError = proxyV.error,
+                    tlsError = error,
+                    statusMessage = error,
+                )
+            }
+        }
+
+        return ServerFormValidation(
+            snapshot = ServerFormSnapshot(
+                url = parsedUrl.normalized,
+                username = userV,
+                password = pwForTest,
+                passwordChanged = draft.typedPassword.isNotBlank(),
+                auth = draft.auth,
+                pinnedCertSha256 = draft.pinnedCertSha256,
+                customCaPem = canonicalCa,
+                clientP12Base64 = p12V,
+                clientCertPassword = if (p12V != null) draft.clientCertPassword else null,
+                proxyType = proxyInputs.type,
+                proxyHost = proxyInputs.host,
+                proxyPort = proxyInputs.port,
+                proxyUsername = proxyInputs.username,
+                proxyPassword = proxyPasswordForUse,
+                transport = transportV.inputs,
+            ),
+        )
+    }
+
+    /**
+     * Resolves which capability report to persist on save. A pending report
+     * is used only when its fingerprint still matches the final validated
+     * config; a stale pending report clears stale stored reports. With no
+     * pending report, an existing report is preserved only if the config is
+     * unchanged from the loaded profile.
+     */
+    fun resolveCapabilitiesForSave(
+        pending: PendingCapability?,
+        finalFingerprint: String,
+        existingFingerprint: String?,
+        existingCaps: ServerCapabilities?,
+        existingAtEpochMs: Long?,
+    ): ResolvedCapabilities {
+        if (pending != null) {
+            return if (pending.fingerprint == finalFingerprint) {
+                ResolvedCapabilities(pending.caps, pending.probedAt)
+            } else {
+                ResolvedCapabilities(null, null)
+            }
+        }
+        if (existingCaps != null && existingFingerprint != null && existingFingerprint == finalFingerprint) {
+            return ResolvedCapabilities(existingCaps, existingAtEpochMs)
+        }
+        return ResolvedCapabilities(null, null)
+    }
 
     /**
      * Parses transport fields, clamping ranges exactly like the client
