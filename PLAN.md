@@ -6,6 +6,356 @@ AGP 9.4.1, Kotlin 2.2.10, Compose BOM 2026.09.00, compileSdk 37 / targetSdk
 36 / minSdk 26, JDK 17, `~/android-sdk`, QEMU AAPT2 override on this ARM64
 NixOS host via `apk-build/env.sh` (see `BUILDING.md`).
 
+---
+
+# WebDAV best-in-class feature plan (living document)
+
+**Last updated:** 2026-12-29 (IST) · **Baseline:** v0.6.0 (`f4ce09a`, 557 tests) · **Research basis:** competitor comparison dated 2026-12-29 (FolderSync 4.17.0, Autosync Universal, EasySync 1.29, ArrowLoop 3.5.0, Round Sync forks, Syncthing-Fork 2.2.0.2, Nextcloud Android 35.1.1, ownCloud Android 5.0.0, Material Files 1.7.5, rclone 1.76.1, Unison 2.54.0).
+
+## 0. Goal, scope and owner decisions
+
+**Goal:** make WebDAV Sync the **best-in-class Android app for generic WebDAV folder sync** — across data safety, protocol correctness, performance/large files, automation, filtration, versioning/restore, security/TLS, accessibility and operability.
+
+**Owner scope decisions (2026-12-29):**
+1. **Distribution is out of scope** — no Play Store/F-Droid listing, ASO, marketing, store screenshots, staged rollout or in-app review prompts. Signed GitHub releases + CI remain.
+2. **Non-WebDAV backends are out of scope** — no FTP/SFTP/SMB/S3/cloud drives/Nextcloud-ownCloud-specific APIs/OAuth/provider chunked upload/rclone wrapping/P2P Syncthing/cloud-to-cloud. Everything must work against **generic WebDAV** (HTTP/HTTPS + WebDAV methods) plus optional standard extension discovery.
+3. Everything else from the 2026-12-29 research comparison is in scope, whether or not a competitor already ships it.
+
+**Non-negotiable invariants (must remain true for every feature):**
+- Generic WebDAV only; no Nextcloud-specific protocols/OAuth/provider chunked-upload endpoints (guidance text only).
+- Data safety first: default sync never deletes remote files; destructive actions opt-in/explicit with confirmation; overwritten/deleted copies go to trash/versioning first where feasible; failed trash/protect step aborts safely; never silently overwrite both-sides edits.
+- No ads, telemetry, analytics or cloud crash reporting; open source (MIT); signed releases with `SHA256SUMS`; dependency verification metadata maintained.
+- Every feature ships with unit tests (positive + negative + regression), lint clean, review pass (3 specialist reviewers for significant/domain changes; delta review for fixes), live rclone WebDAV verification where transport is touched, docs/HANDOFF/CHANGELOG updates.
+- No new third-party dependency without owner approval; if approved, regenerate `gradle/verification-metadata.xml` and verify on a fresh Gradle home.
+
+## 1. Status legend and maintenance protocol
+
+| Status | Meaning |
+|---|---|
+| **Done** | Implemented, tested, reviewed, merged and released/current |
+| **Partial** | Core exists; scope below lists the missing extension |
+| **Next** | Highest-priority ready-to-start work |
+| **Planned** | Committed backlog item with acceptance criteria; not yet started |
+| **Research** | Design/spike required (server support/format/trade-off not settled) |
+| **Deferred** | Known good idea, explicitly postponed (dependency/owner decision) |
+| **Out of scope** | Excluded by §0 or by WebDAV/Android constraints |
+
+**Maintenance rules**
+- IDs are stable; add rows rather than renumber. Move status forward only when merged; record commit/release in the status note at bottom.
+- Every **Planned** item has an acceptance-criteria cell that is testable. If a design changes, update the row and the milestone table together.
+- Keep the **Research/Traceability** sections aligned with new competitor findings; record research date and URLs in §10.
+- Priority: **P0** required for “best-in-class” claim; **P1** major differentiator/power-user need; **P2** polish/advanced; **P3** optional/experimental. Effort: **S** ≤1 day, **M** 2–4 days, **L** 1–2 weeks, **XL** multi-week/architecture change (rough, includes tests).
+- Append a dated line to §9 when items complete.
+
+## 2. Baseline — already implemented in v0.6.0 (Done)
+
+| Area | Shipped capability |
+|---|---|
+| WebDAV protocol | Generic WebDAV: PROPFIND Depth 0/1, MKCOL, PUT (`If-None-Match:*` create; `If-Match` replace), GET (plain/conditional/`Range`), HEAD, DELETE, MOVE (`Overwrite:F`, `If-Match`, trash/rename); Basic UTF-8 + Digest; TLS leaf pinning (TOFU SHA-256); identity encoding; redirects refused; retries for idempotent 429/502/503/504/network; `Retry-After` seconds; 8 GiB download / 512 MiB unknown-size caps; WDS4 max 8 GiB − 8 MiB; weak/missing-ETag compat mode + Depth-0 `stat` probe; malformed/wildcard `If-Match` rejected. |
+| Rules & sync | Multiple profiles/rules; SAF tree folders; upload-only/download-only/two-way; extension include/exclude, recursive, hidden; missing-files-only default; per-rule + global coarse schedules (manual/1/4/6/12/24 h), network unmetered, Wi-Fi SSID allow-list, roaming, charging, battery %, notifications; manual WorkManager run + periodic work + foreground service; process-wide mutex; sequential transfers; rename/delete propagation opt-in (delete+create); delete-after-sync guarded expiry; post-upload stat baseline; BASELINE records; migration. |
+| Conflict/data safety | ETag + SHA-256 `localHash` baselines; remote-only edit auto-download when local provably unchanged; both-changed conflict; keep-both conflict copies (two-way); manual conflict review Keep local/remote; failed/conflicted paths keep old baseline; hash-checked replace/delete/expiry/keep-both restore; mid-sync edit guards; fail-closed download/PUT hash; ambiguous PUT recovery; copy-promote fallback; trash retention (30 d default, 0 forever, shared max, stamp-only sweep, download-only no remote sweep); reserved `.wds-*`; opt-in `verifyContents` (requires Propagate edits; visible files); opt-in `allowWeakServerEtags`. |
+| Transfers | Download Range resume within-run; cross-run resume (strong ETag + known size; `.wds-part-<key>` + strict `.wds-resume-<key>` sidecar; 7-day expiry; orphan sweep); encrypted two-temp download; upload spool for encrypted/unknown; plain PUT only; no chunking/resume for upload. |
+| Encryption | Per-rule opt-in AES-256-GCM streaming WDS3 (600k PBKDF2); legacy WDS2; opt-in WDS4 4 KiB padded (encrypted exact length); encrypted file names (`wds1-`) + folder names (`wdsd1-`, domain-separated 600k KDF); Keystore-protected passwords/passphrases; random trash names for content/folder-only encryption. |
+| UI/UX/tests | Material 3 adaptive shell, light/dark/system, edge-to-edge, wizard, labels/chips, remote folder picker (breadcrumbs/search/MKCOL), logs search/filter/conflict review, inspector, storage summary, reduced motion, `FLAG_SECURE`; 557 tests (29 suites; live WebDAV suite 4/5 on rclone), lintDebug/lintRelease clean, androidTest compiles, signed releases. |
+
+## 3. Feature catalogue (backlog)
+
+### 3.1 Sync engine, integrity & conflict policy
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| SYNC-01 | Progressive/background hash baseline: cache local hashes/index, hash in background with progress, opt-in default strategy; avoid repeated reads where metadata already proves change | Planned | P1 | L | Our verifyContents/BASELINE costs; FolderSync/Round Sync analysis | Large library (10k files) first baseline hash resumes after interruption; hash cache reused when size+mtime unchanged; no UI jank; tests/fakes. |
+| SYNC-02 | Remote content verification: optionally verify remote bytes at BASELINE / post-resume / post-ambiguous-PUT recovery / before destructive ops (download+hash compare or server checksum, DAV-09) | Planned | P1 | L | BASELINE byte-proof limitation; rclone/Nextcloud checksum | Baseline/recovery can prove remote plaintext/ciphertext hash matches local when enabled; mismatch becomes conflict/error; capped streaming, no temp leak; tests. |
+| SYNC-03 | Partial-content digest in resume sidecar (per-chunk/full digest) and sidecar HMAC/tamper hardening | Planned | P1 | M | Design review P2 resume tamper gap | Corrupted/forged partial detected before splice; legacy sidecar rejected/migrated; tests tamper/truncation. |
+| SYNC-04 | Rename tracking (local + remote): detect renames and propagate via MOVE when supported instead of delete+create; heuristics hash/size/mtime; fallback delete+create | Planned | P1 | L | rclone track-renames; Syncthing; FolderSync lacks rename detection | Rename on either side appears as MOVE on the other (no duplicate upload); collisions/ambiguous renames fall back safely to delete+create; one-way modes per matrix; tests. |
+| SYNC-05 | Case-insensitive / Unicode-normalization collision detection & resolution (NFC/NFD, Windows/macOS servers, trailing spaces) | Planned | P1 | M | Syncthing case conflicts; WebDAV server differences | Colliding logical names flagged safely before transfer; no silent overwrite; option/conflict UI; tests Unicode/whitespace/case. |
+| SYNC-06 | Empty-directory sync option (create/remove empty folders locally/remotely) with trash-backed delete | Planned | P2 | M | rclone `--create-empty-src-dirs`; file-manager expectations | Option off by default; with it on empty dirs created/removed symmetrically; deletion goes to trash where applicable; tests. |
+| SYNC-07 | ETag/hash-aware tombstone resurrection: same-size remote edit after delete-after-sync expiry re-downloads when ETag/hash changed | Planned | P2 | S | Earlier review gap | Expired file re-downloads if remote ETag/hash changes; unchanged stays suppressed; tests. |
+| SYNC-08 | Delete-after-sync "move to trash" option (instead of direct local delete) & configurable expiry behavior | Planned | P1 | S | Research data-safety comparison (FolderSync no trash) | Opt-in per rule: expired files go to local trash then retention; default preserved; tests guards/trash. |
+| SYNC-09 | Conflict policy engine: per-rule `MANUAL` (default), `KEEP_BOTH`, `NEWER_WINS`, `PREFER_LOCAL`, `PREFER_REMOTE`, `SKIP`; overwrite choices trash-backed + explicit opt-in; equal-mtime fallback | Planned | P1 | M | FolderSync newest/left/right/overwrite; Autosync keep-both; rclone conflict-resolve; Nextcloud/ownCloud conflict dialogs | Policy applied consistently in all modes; loser always saved to trash/conflict copy for destructive policies; equal mtime defaults to manual/keep-both; tests matrix. |
+| SYNC-10 | Conflict-copy customization: configurable suffix/location/pattern (timestamp/device), optional "both conflict copies" for newest-wins | Planned | P2 | S | rclone conflict-suffix; Autosync naming | Per-rule pattern validated; collision-safe; encrypted-name token limits respected; tests. |
+| SYNC-11 | Mass-delete / mass-change safety brakes: empty-side guard, max-delete % / count per run, confirmation for mass renames/deletes, anomaly log | Planned | P1 | M | ArrowLoop brakes; rclone max-delete 50%; EasySync 404 wipe incident | Default threshold blocks/defer with confirmation; remote deletion/trash only after approve; tests 404-empty-listing/proxy scenarios. |
+| SYNC-12 | Dry-run / pre-sync analysis: compute full plan, display uploads/downloads/replaces/deletes/conflicts with sizes and reasons, allow selective apply/exclude | Planned | P1 | L | FolderSync Analyze; ArrowLoop preview | Preview matches actual plan for all modes; selective run skips unchecked paths safely; no state mutation before apply; tests. |
+| SYNC-13 | Undo last sync / sync journal: persisted per-run operations with reverse actions (restore trash/versions) and crash-safe transaction recovery | Planned | P2 | L | ArrowLoop transaction resume; trash/versioning | "Undo" restores replaced/deleted files from trash/versions where possible, refuses unsafe reversals with explanation; tests. |
+| SYNC-14 | Additional one-way modes with safeguards: upload-mirror (delete remote extras, trash-backed), download-mirror (delete local extras, trash-backed), upload-and-clean (move/delete local after verified upload) | Planned | P2 | M | Autosync 7 methods; FolderSync mirror/cleanup | Opt-in modes with destructive confirmations/brakes; per-rule direction matrix documented/tested; default unchanged. |
+| SYNC-15 | Rule-root & never-synced protection: never cascade-delete rule root or remote/local files with no baseline; explicit warnings | Partial | P1 | S | FolderSync/Autosync top-level folder guards; EasySync incident | Existing protections audited; root/top-pair/untracked deletion blocked or requires explicit confirmation; tests. |
+| SYNC-16 | Pinned/"available offline" files or folders: always keep local copy, exempt from expiry/delete-after-sync, auto-download | Planned | P2 | M | Nextcloud/ownCloud offline favourites | Per-file/folder pin UI; pins survive sync; unpin respects normal rules; tests. |
+| SYNC-17 | Optional direct filesystem access for folders SAF cannot handle (all-files / MediaStore; root/Shizuku optional) | Research | P3 | L | FolderSync/EasySync/ArrowLoop/Syncthing direct access | Decision on permission model/privacy; SAF remains default & supported; tests where feasible. |
+
+### 3.2 Transfers, performance & large files
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| XFER-01 | Configurable parallel transfers: upload/download worker pool, per-rule/global concurrency, bounded queue, fair scheduling; default safe value with battery/thermal awareness | Planned | P1 | XL | FolderSync parallel analysis/transfers; rclone `--transfers`; Round Sync forced 1 | N files transfer with configurable concurrency; deterministic tests; no regression on single file; per-rule mutual exclusion respected. |
+| XFER-02 | Pause / resume / cancel active sync & individual transfers, including process restart recovery | Planned | P1 | L | FolderSync progress control; ArrowLoop transaction resume | User can pause/cancel; completed records persist; queued transfer resumes after restart where safe; tests cancellation. |
+| XFER-03 | Per-file & overall progress UI/notification: bytes, %, speed, ETA, current file, retry/errors, completion summary; big-file throttled updates | Planned | P1 | M | FolderSync/Nextcloud/Autosync progress | Foreground notification + in-app dashboard update ≤1/s; no jank/battery; tests via fake clock. |
+| XFER-04 | Bandwidth limits: global/per-rule upload & download limits, Wi-Fi vs mobile profiles, optional schedule | Planned | P2 | M | Syncthing-Fork rate limits; rclone bwlimit | Token-bucket limiter measurable in tests/fakes; applies to PUT/GET streams; no effect on control requests; docs. |
+| XFER-05a | Server capability probe for RFC 9110 partial `PUT`/`Content-Range` upload resume + `If-Range`/`If-Match` | Research | P1 | M | FolderSync/Nextcloud chunking; generic WebDAV unclear | Probe via OPTIONS/documented trial; if unsupported falls back; no data corruption on servers ignoring range (restart verify); tests mock. |
+| XFER-05b | App-managed resumable upload container (opt-in): chunk parts + manifest under hidden remote prefix, cross-run resume, reassembly on download, cleanup/orphan sweep, compatibility note (app-only files) | Research | P1 | XL | rclone chunker; Nextcloud chunked upload (provider-specific excluded) | 50 MB/large upload interrupted/resumed across runs, checksum verified, orphan cleanup, encrypted+plain support; visible-server docs/warnings; tests. |
+| XFER-05c | Upload retry/backoff configuration and ambiguous-response verification (HEAD/stat/content compare); never duplicate-corrupt | Partial | P1 | M | FolderSync/rclone retries; our ambiguous-PUT caveat | Per-profile retries/timeouts; ambiguous PUT verified by size/stat/hash or fails safe; no silent overwrite; tests. |
+| XFER-06 | Remove/raise hard caps via streaming & preflight: >8 GiB files when server/local support; configurable safety caps; free-space preflight; progress; unknown-size cap configurable | Planned | P2 | M | FolderSync no app cap; Nextcloud large files | Large file streaming memory-bounded; disk-space check errors clear before download/spool; caps documented & tested. |
+| XFER-07 | Crash-safe transfer queue/journal: persist pending/completed actions, recover temp/sidecar/chunk state, orphan cleanup scheduled | Planned | P2 | L | ArrowLoop resume; our sidecar | Kill/restart mid-queue resumes safely; no duplicate uploads (create-only/preconditions); tests simulated crashes. |
+| XFER-08 | Server-side COPY/MOVE/DirMove usage where advertised (conflict copies, versions, rename, trash) with fallback | Planned | P2 | M | rclone WebDAV COPY/MOVE/DirMove | Capability-gated; fallback to client copy; tests encoded/unicode paths. |
+| XFER-09 | Transfer diagnostics: per-transfer timing/retry/bytes stats in sync logs (local only), optional debug bundle; server error mapping improvements | Planned | P2 | S | FolderSync history/debug export; our logs | Logs include optional structured transfer entries; export sanitized; tests redaction. |
+
+### 3.3 WebDAV protocol, auth, TLS & server compatibility
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| DAV-01 | Server capability discovery & health screen: DAV compliance classes, OPTIONS methods, PROPFIND depths, ETag strength/missing, Depth-0 stat, quota, checksums, sync-collection, lock, COPY/MOVE, partial PUT, server type/version; recommendations (e.g., enable weak compat) | Planned | P0 | M | FolderSync settings/FAQ; our weak-ETag diagnostics | "Test connection" produces structured report persisted per profile; drives capability-aware behavior/fallbacks; tests MockWebServer matrix. |
+| DAV-02 | RFC 6578 WebDAV `REPORT sync-collection` + `DAV:sync-token`/ctag incremental listings, with periodic full PROPFIND reconciliation & fallback | Planned | P1 | L | Research: no reviewed WebDAV client implements it | Unchanged/unlisted files skipped via token; detected changes/deletions applied safely; token expiry/full resync; tests mock + live server if supported. |
+| DAV-03 | TLS/auth expansion: custom CA import (user/PEM), client certificate (PKCS#12/Keystore-backed), certificate expiry/rotation UI, configurable hostname verification policy, TLS version hints | Planned | P1 | L | FolderSync custom CA/client cert; Material Files user CA; EasySync user CA | Profiles with client cert/custom CA work against test TLS server; pinning still supported; clear errors/expiry; tests. |
+| DAV-04 | Additional auth: NTLM/Negotiate (optional), Bearer token/custom headers, Digest SHA-512/`auth-int` support; auth preference order | Research | P2 | L | FolderSync NTLM/auth types; Material Files Bearer; rclone bearer | Each auth path tested against mock (and live where available); secrets Keystore-stored; no downgrade; docs. |
+| DAV-05 | Proxy support: global/per-profile HTTP/HTTPS/SOCKS proxy, proxy auth, PAC not required; connect/test through proxy | Planned | P1 | M | Standard Android/OkHttp need; absent in reviewed apps | Proxy applies to all WebDAV calls/TLS; credentials encrypted; test proxy MockWebServer; UI validation. |
+| DAV-06 | Transport controls: `Expect: 100-continue`, HTTP/1.1 vs HTTP/2 toggle, connect/read/write timeout overrides, retry/backoff counts, HTTPS-only enforcement option, keep-alive tuning | Planned | P1 | S | FolderSync expect-continue/HTTP toggles; rclone retries | Settings persisted per profile; honored by client; tests header/timeout/retry behavior. |
+| DAV-07 | WebDAV `LOCK`/`UNLOCK` optional mutation coordination with lock tokens in `If` header when server supports | Research | P2 | L | Research: none reviewed implement; RFC 4918 | Optional per rule; lock acquired/released around mutations; timeout/lock-lost handling; fallback no-lock; tests. |
+| DAV-08 | Quota & server storage: PROPFIND quota-used/available, preflight large uploads, storage UI per profile/rule | Planned | P2 | S | Competitors none documented; best-in-class | Quota shown in UI when available; upload blocked/warned when insufficient; tests. |
+| DAV-09 | Checksum property support: RFC 3230 `Digest`/`Want-Digest`, `getcontentmd5`, optional vendor checksum props; verify transfer integrity / enable SYNC-02 | Planned | P2 | M | rclone checksum option; Nextcloud checksum props (optional metadata) | Detects mismatch without full download where property present; gracefully ignores unsupported; tests. |
+| DAV-10 | Full RFC 4918/9110 status handling: `If` header (tagged/no-tag lists, lock tokens), 207 Multi-Status parsing for MOVE/DELETE/COPY/PUT, 423/424/507/413 mapping, HTTP-date `Retry-After`, `If-Unmodified-Since` fallback, 429 global backoff | Planned | P1 | M | FolderSync/Nextcloud edge bugs; RFC specs; our weak-ETag review | 207 per-resource failures surface accurately without losing data; header syntax validated; retry-after date honored; tests MockWebServer. |
+| DAV-11 | Optional PROPPATCH metadata support (e.g., last-modified/mtime where standard/allowed) for drift reduction | Research | P3 | M | rclone/Nextcloud mtime handling; generic servers vary | Only when server supports; never required for correctness; tests. |
+| DAV-12 | URL/path/Unicode edge hardening: percent-encoding, long paths, trailing spaces/dots, root-prefix paths, case variants, multi-level remote roots; cross-server conformance tests | Planned | P1 | M | Our whitespace bugs/reviews; server diversity | Fuzz/edge suite passes; MKCOL/PUT/MOVE/GET round-trip exact names; no double encoding. |
+| DAV-13 | Capability-aware automatic fallbacks and profile presets (e.g., auto-enable weak compat recommendation, no Depth-0 stat fallback, legacy server mode) driven by DAV-01, always visible/explainable | Partial | P1 | M | Our weak compat; FolderSync/compat settings | No silent weakening; default safety retained; UI offers/explains per-profile choices; tests. |
+
+### 3.4 Deletions, trash, versioning & restore
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| TRASH-01 | In-app trash browser & restore (local + remote `.wds-trash`): list entries per rule, metadata/size/time/original path if known, restore (overwrite/rename/skip), purge, filter/search | Planned | P0 | L | FolderSync lacks trash; ArrowLoop trash UI; Syncthing versions | Restores local/remote trashed files safely with conflict guard; works encrypted/folder-token rules; retention/countdown shown; tests. |
+| TRASH-02 | File version history/versioning: configurable retention per rule (`last N versions`, age, staggered 1h/1d/1w/1m, trash-can style) for replaced/deleted files, local and/or remote, browse/restore/compare | Planned | P1 | XL | Syncthing 4 versioning modes; rclone backup-dir; ArrowLoop versions | Version entries on overwrite/delete; rotation bounded; restore verified; encrypted names handled; tests rotation/restore. |
+| TRASH-03 | Undo last sync / snapshot rollback UI tied to SYNC-13 journal | Planned | P2 | M | ArrowLoop transaction resume; user safety | Undo shows exactly reversible ops, restores from trash/versions, aborts safely if remote changed; tests. |
+| TRASH-04 | Trash/version storage governance: per-rule/global size/count quotas, retention policies, cleanup reporting, local encrypted trash names/contents option, remote trash folder privacy option | Planned | P2 | M | Privacy limitations; FolderSync no trash | Quotas enforced without deleting newest/needed; local trash optional encryption; docs; tests. |
+| TRASH-05 | Conflict-copy management: list conflict copies, preview/compare with canonical, apply-to-canonical (trash canonical first), delete, auto-merge for text optional | Planned | P2 | M | ArrowLoop compare UI; Nextcloud/ownCloud conflict dialog | Conflict copy actions safe/undoable; encrypted names robust; tests. |
+| TRASH-06 | Restore/import from external trash/version backups (encrypted app backup format) | Research | P3 | M | Config/backup portability expectation | Export/import format versioned, integrity-checked, Keystore/passphrase protected; tests. |
+
+### 3.5 Scheduling, automation, watchers, notifications
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| AUTO-01 | Instant/local change sync: optional watcher (foreground service while active/charging + lightweight polling/workmanager backstop) with debounce, per-rule; clearly documented SAF/Android limits; manual/periodic always works | Planned | P1 | L | FolderSync instant sync; Autosync FileObserver; Syncthing-Fork watcher; ArrowLoop real-time | Local changes sync within configured debounce when watcher active; battery/charging/network gates; backstop WorkManager; tests with fake clock + device test. |
+| AUTO-02 | Flexible schedules: multiple windows per day, weekdays, time-of-day ranges, interval from 15 min, cron-like custom expression with validation/preview, skip-if-recent, per-rule priority | Planned | P1 | L | FolderSync cron/windows; ArrowLoop weekday/cron; Syncthing-Fork hourly | Schedule evaluator pure/JVM-tested across DST/timezones; WorkManager next-run computation; UI validation; no missed/duplicate runs on boot. |
+| AUTO-03 | Expanded network/device conditions: Ethernet/USB, VPN, metered/unmetered, roaming, Wi-Fi SSID allow-list (done), charging/battery (done), power-save/thermal awareness, network-speed minimum optional | Partial | P1 | M | FolderSync network options; Syncthing-Fork run conditions | Evaluator tests all transport/status combos; worker diagnostics show why deferred; API 26+ safe. |
+| AUTO-04 | External automation: exported broadcast/service intents with permission protection (sync rule/all, pause/cancel), Tasker/MacroDroid/Locale plugin-compatible bundles, deep links (`webdavsync://...`) for rule/settings | Planned | P1 | M | FolderSync Tasker/deep links; Autosync Tasker intents; Round Sync START_TASK | Documented contract, signature/permission restricted; triggers respect or explicitly bypass conditions per param; tests instrumentation/broadcast. |
+| AUTO-05 | Shortcuts, widgets & Quick Settings tile: static/dynamic per-rule Sync now/status shortcuts, home widget (last sync/status/conflicts/quick sync), QS tile | Planned | P2 | M | FolderSync launcher shortcuts; gap in competitors | Widget/tile update state; sync actions wake engine safely; tests/glance? (no new deps without approval). |
+| AUTO-06 | Outbound webhooks/notifications on sync events (success/conflict/error/deferred): configurable URL/method/headers/secret, signed payload option, retry | Planned | P3 | M | FolderSync webhook (paid) | Off by default; secrets encrypted; retry/backoff; no blocking sync; tests MockWebServer. |
+| AUTO-07 | Rich notifications: progress/speed/ETA, pause/cancel/retry actions, conflict review action, error remediation hints, grouping per rule, content privacy/lock-screen redaction option | Planned | P1 | M | FolderSync/Autosync/Nextcloud notifications; our per-rule flags | Actions work via BroadcastReceiver/WorkManager; no leaked paths when privacy enabled; notification channel config; tests. |
+| AUTO-08 | Background reliability & diagnostics: reschedule on boot/package update/time change, battery-optimisation onboarding, exact/inexact alarm/WorkManager deferral reason UI, "force run now" bypass, watchdog log | Planned | P2 | M | FolderSync boot/wake-lock/battery exemption; our deferred logs | Deterministic scheduling across reboot/timezone; user-visible reasons/actions; tests WorkerDecision. |
+| AUTO-09 | Media/camera backup templates + optional MediaStore source (photos/videos) integrated with rules | Planned | P1 | M | Nextcloud/ownCloud auto-upload; FolderSync presets | Preset creates SAF/MediaStore-backed rule with sensible filters/schedule; dedupe by hash; works two-way/one-way; tests. |
+
+### 3.6 Filters, rules & templates
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| RULE-01 | Advanced filters: filename glob/regex include/exclude, path-depth/subpath patterns, size min/max, age/modified-date ranges, combined AND/OR groups, filter tester/preview | Partial | P1 | L | FolderSync size/age/regex/path filters; rclone/Syncthing filters; Autosync max-size | Pure filter engine with validation/ReDoS-safe regex limits; live preview counts/matches; applied consistently to local+remote+deletions; tests. |
+| RULE-02 | Ignore-pattern file (`.wdsignore`/custom) per folder with documented syntax (gitignore-like/glob), comments, negations where safe; not uploaded or optional upload | Planned | P2 | M | Syncthing `.stignore`; rclone filters-file | Editing ignore file updates plan; ignore file itself never recursed accidentally; tests. |
+| RULE-03 | Rule templates/presets: Photos backup (one-way upload, hidden/exclusions, battery/charging), Documents two-way, Offline mirror, Large media library; custom save/apply templates | Planned | P1 | M | FolderSync presets; Nextcloud/ownCloud auto-upload; our wizard | Wizard offers templates with clear summaries; validation/overlap checks identical; tests. |
+| RULE-04 | Include/exclude subpaths per rule (prefix/path patterns) and per-rule remote root mapping improvements | Partial | P2 | M | FolderSync path filters; rclone filters | Subpath includes/excludes apply to bidirectional sync with correct remote mapping; tests encrypted/legacy folders. |
+| RULE-05 | Large-rule performance: rule filter indices, skip unchanged scans, scan results cache | Planned | P2 | M | FolderSync/our large tree concerns | 50k-file scan with unchanged data below benchmark; correctness tests; no stale cache after edits. |
+| RULE-06 | Rule health dashboard: last success/error/deferred, bytes/files, next schedule, conflicts, storage/quota, quick actions (sync/preview/pause/edit) | Planned | P1 | M | FolderSync dashboard; our home screen | Accurate per-rule status in UI; updates after runs; tests presentation helpers. |
+
+*(Existing extension include/exclude, recursion, hidden-file option, direction/mode, per-rule conditions, delete-after-days, opt-in propagation/keep-both/verifyContents/weak-compat are Done in v0.6.0; the rows above extend them.)*
+
+### 3.7 Security, privacy & configuration
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| SEC-01 | App lock: BiometricPrompt and/or PIN/pattern, lock on launch/resume after timeout, lock/sensitive-screen handling; optional per-profile audit | Planned | P1 | M | ownCloud passcode/biometric; RSAF biometric; Round Sync PR | Lock gate tested with BiometricPrompt wrapper/fakes; no bypass via intents/widgets; settings; tests. |
+| SEC-02 | Encrypted configuration export/import/backup: profiles/rules/settings/records/trash-version metadata, versioned format, passphrase/Keystore protection, selective secret inclusion, merge/restore validation | Planned | P1 | L | FolderSync config backup/restore; Round Sync encrypted config; RSAF | Export/import round-trip on device tests; tamper/wrong password fails safely; never leaks secrets in logs; schema versioned; tests. |
+| SEC-03 | Local trash/version/sidecar privacy hardening: optional encrypted local trash names/contents, sidecar integrity digest/HMAC, configurable local metadata retention | Planned | P2 | M | Review privacy notes; Syncthing versions | Old local files optionally encrypted/hidden; sidecar tamper detected (SYNC-03); retention/config; tests. |
+| SEC-04 | Privacy controls & sanitized diagnostics: log redaction levels (paths/names/URLs), optional notification content hiding, one-tap sanitized debug bundle export (no secrets), local-only sync metrics | Planned | P2 | M | FolderSync debug export; privacy comparison | Export never contains passwords/passphrases/ETags/names unless explicitly chosen; tests scanner; logs searchable. |
+| SEC-05 | Certificate & secret management UI: view/rotate/forget pinned cert, expiry/SHA-256, custom CA store, client cert import/delete, Keystore key status, password re-entry flows | Planned | P1 | M | FolderSync cert options; MaterialFiles user CA; our TOFU | All cert operations safe/confirmed; profile uses updated cert; unreadable secret guidance; tests. |
+| SEC-06 | Stronger KDF/cipher options: evaluate Argon2id/scrypt KDF and ChaCha20-Poly1305/NIST options in a versioned WDS5 format with benchmarks, backward compatibility WDS2/3/4; document security rationale | Research | P3 | L | FolderSync Argon2id/ChaCha20; rclone scrypt/SecretBox; OWASP | Design doc + benchmarks; optional per-rule/format version; legacy decrypt preserved; crypto tests/vectors; no silent downgrade. |
+| SEC-07 | Optional encrypted rule-root name / parent path privacy beyond plaintext rule root (e.g., encrypted child root folder token) | Research | P3 | M | FolderSync encrypts path names; our root-visible limitation | Opt-in, backward compatible, clear migration warning; tests cross-device. |
+| SEC-08 | Permission-protected automation surface (signature/custom permission) + audit log for intent-triggered runs | Planned | P1 | S | Our auto intents | Foreign apps cannot trigger without permission; audit entries; tests. |
+| SEC-09 | Optional Cryptomator/vault-like compatibility or documented export? | Research | P3 | XL | ArrowLoop Cryptomator; user portability | Decision document; only pursue if format/spec stable and no security downgrade. |
+
+### 3.8 UI/UX, accessibility & localization
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| UX-01 | Transfer dashboard & active queue screen: progress/speed/ETA, pause/resume/cancel per transfer, retries, queued/in-progress/done, expandable errors | Planned | P1 | M | FolderSync/ArrowLoop/Syncthing progress; our sequential UX | Real-time updates ≤1s throttled; actions safe; works large font/tablet; tests VM/presentation. |
+| UX-02 | Pre-sync preview/selective apply screen (SYNC-12) | Planned | P1 | M | FolderSync Analyze; ArrowLoop preview | Clear grouped diffs, reasons, warnings, selectable; accessible; tests. |
+| UX-03 | Conflict compare & resolution workspace: side-by-side metadata, hash/size/mtime/ETag, text/image diff preview where feasible, keep local/remote/both, rename, bulk resolve, apply-to-canonical | Planned | P1 | L | FolderSync conflict review weak; ArrowLoop compare; Nextcloud/ownCloud dialogs | Preview safe/capped; bulk actions protected by confirmation when deleting; encrypted rules handled; tests. |
+| UX-04 | Trash & version browser/restore UI (TRASH-01/02) | Planned | P1 | L | FolderSync none; ArrowLoop/Syncthing versions | Browse/search/filter, restore with conflict guard, retention/countdown; tests. |
+| UX-05 | Logs & diagnostics upgrade: structured transfer events, filters by rule/outcome/date/text (done baseline extended), export/import sanitized debug bundle, retention/archive, "why didn't it run?" explanations | Partial | P1 | M | FolderSync history/debug export; our logs | Export shareable, redacted; log retention bounded; tests. |
+| UX-06 | Server capability/health screen (DAV-01) with actionable recommendations | Planned | P0 | M | FolderSync/our weak etag diagnostics | Readable report, per-check pass/fail/hint, copy/share; tests. |
+| UX-07 | Schedule/filter/rule editor UX: visual schedule picker (days/time ranges/cron preview), filter builder with live match count, overlap/diff preview, templates | Planned | P1 | L | FolderSync/Autosync UI; our current coarse schedule/filter | Validation/preview; no destructive save without summary; tests/presentation. |
+| UX-08 | Widgets/shortcuts/Quick Settings/share target ("Save to WebDAV Sync" / open remote file from other apps via SAF export) | Planned | P2 | M | FolderSync shortcuts; Android integration best practice | Share/OPEN_DOCUMENT flows write safely into a chosen synced folder; tests/instrumentation. |
+| UX-09 | Remote file browser/inspector: browse directories, metadata/checksum, single-file download/pin/preview (no destructive editing unless opt-in) | Planned | P3 | M | Round Sync file manager; Material Files browsing; not just folder picker | Read-only browse + download/pin; path encoding/encryption-aware; tests. |
+| UX-10 | Storage & sync dashboard: per-profile quota, local/remote sizes, last run, history chart (local), storage savings; accessible | Partial | P2 | M | FolderSync dashboard; Nextcloud quota | Accurate stats; no telemetry; tests helpers. |
+| UX-11 | Onboarding/help & error remediation: guided generic WebDAV setup, capability check, Nextcloud guidance copy, battery-optimisation/permission/weak-server guidance, conflict/tutorial help | Planned | P1 | M | FolderSync/our wizard; EasySync incidents | User can resolve common failures from UI; docs links; tests strings maybe. |
+| UX-12 | Accessibility & internationalization: TalkBack/roles/state/live regions audit, large-font/contrast/reduced-motion (baseline done), RTL, string resources/localization, localized dates/sizes, keyboard/D-pad focus for tablet | Planned | P2 | L | Material/Android accessibility; research UI gaps | Accessibility scanner clean; all user strings in resources; at least English + one RTL/locale test; instrumented UI checks. |
+| UX-13 | Material 3 / adaptive polish: foldable/tablet pane layouts, dynamic color option, widgets/theme consistency, transitions respecting reduced motion, previews | Planned | P2 | M | FolderSync M3; our base adaptive | Responsive at compact/medium/expanded; tests screenshots/previews compile. |
+| UX-14 | Plan/apply rule change confirmation summary (show what changes/reset records, identity effects) | Partial | P2 | S | Our identity warnings | Save shows explicit impact list for identity/data-affecting changes; tests. |
+
+### 3.9 Architecture, persistence, performance & maintainability
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| ARCH-01 | Split `App.kt` (~5.7k lines) into screens/forms/components packages; keep previews/tokens; no behavior change | Planned | P1 | L | Maintainability; research UI growth | Files ≤~500 lines; compile/lint/tests unchanged; no UI regressions. |
+| ARCH-02 | Move sync records/logs/trash/version metadata from Preferences DataStore JSON to indexed storage (SQLite/Room decision with owner; avoid new deps unless approved), schema migration + import/export; keep backward-compatible upgrade | Planned | P1 | XL | Large-library performance; FolderSync/ArrowLoop state DB | 100k records open/edit/query fast; upgrade from v0.6.0 lossless; corruption recovery; tests/migration fixtures. |
+| ARCH-03 | Engine job/queue abstraction: per-transfer state machine, worker pool, pause/cancel, crash journal, cancellation correctness, reentrancy tests | Planned | P1 | L | XFER-01/02/07; Syncthing/ArrowLoop architecture | Concurrency stress tests; no lost records; deterministic cancellation; no DataStore write races. |
+| ARCH-04 | Incremental hashing/index cache (SYNC-01) integrated with storage | Planned | P1 | M | Performance/verifyContents cost | Hash cache consistent after edits/renames; bounded storage; tests. |
+| ARCH-05 | Protocol client modularization: split WebDavClient into transport/auth/TLS/retry/capability/property modules with a conformance contract/tests | Planned | P1 | M | Maturity/readability; new DAV features | Same behavior via tests; per-module unit tests; fakes updated. |
+| ARCH-06 | State/schema versioning & migrations framework (AppState, records, trash, sidecars, config export); corruption backup already exists | Planned | P1 | M | New fields/DB/export growth | Versioned migrations tested from v0.5/v0.6 fixtures; downgrade-safe read; migration failures preserve data. |
+| ARCH-07 | Performance harness & benchmark fixtures: 10k/100k trees, large files, encrypted, conflict-heavy; regression thresholds in CI/local | Planned | P2 | M | Best-in-class performance goal | Reproducible benchmark script/report; thresholds enforced for planner/hash/DB/UI helpers. |
+| ARCH-08 | Local observability: sync metrics/history summaries (bytes, durations, retries, conflicts, deferred reasons) stored locally, exportable; no telemetry | Planned | P2 | S | FolderSync history; privacy | Metrics local-only; dashboard uses them; export sanitized; tests. |
+| ARCH-09 | Build/dependency maintenance: merge/dependabot PR #3 (Gradle wrapper + deps) after verification-metadata regeneration + full CI; routine SDK/AGP/Kotlin upgrade cadence | Planned | P2 | M | Research/maintenance; current PR #3 | Fresh-cache strict verification green; full live+device tests pass. |
+| ARCH-10 | Documentation-as-code & feature flags: keep HANDOFF/REQUIREMENTS/this plan/README consistent per release; feature flags/defaults documented | Partial | P2 | S | Maintained plan requirement | Every feature release updates docs/counts; grep checks; no stale active claims. |
+
+### 3.10 Testing, QA & release engineering
+
+| ID | Feature / scope | Status | Pri | Effort | Basis | Acceptance criteria |
+|---|---|---|---|---|---|---|
+| QA-01 | Real-device/emulator instrumented test execution in CI (device farm or self-hosted emulator with KVM if available): Keystore, SAF/DocumentFile, WorkManager/FGS, Compose UI flows, notifications, TLS pinning, file watcher, app lock, config export | Planned | P1 | L | Current androidTest compile-only; research maturity gap | Green nightly/scheduled CI on at least one API 26 + one API 36 device image; results archived; failures block release. |
+| QA-02 | Multi-server live WebDAV conformance matrix (scheduled CI + local harness): Apache mod_dav, nginx DAV, SabreDAV/Nextcloud generic WebDAV, ownCloud generic, rclone, IIS if available; Basic/Digest/custom CA/client cert; weak/no ETag; Unicode/whitespace/long names; 207/423/507; quota; checksums; csync; LOCK; partial PUT/chunker; partial failures | Planned | P1 | L | Research: weak server diversity; our rclone-only live suite | Each server scenario automated/skipped if unavailable with report; protocol regressions caught before release; docs matrix. |
+| QA-03 | Protocol conformance tests for new DAV features (csync, LOCK, COPY/MOVE, 207 multi-status, If header/quoted ETags, quota, checksum, partial PUT, chunk container) with MockWebServer + live | Planned | P1 | M | Feature acceptance | Tests cover success/malformed/hostile/limits for each; no leaks/hangs; request counts exact. |
+| QA-04 | Property-based/fuzz tests: planner diff invariants, filter engine, XML parser, URL encoding, sidecar/chunk manifests, config import, conflict policy matrix, version rotation | Planned | P2 | M | Robustness targets; prior parser hardening | Deterministic seeds; no crashes/OOM on hostile inputs; invariants checked. |
+| QA-05 | Security test suite: crypto vectors/KDF options, tamper tests, TLS client cert/CA, app lock, intent permission, config backup encryption, log redaction, dependency verification | Planned | P1 | M | Security best-in-class | Automated tests in CI; no plaintext secret leakage; negative tests. |
+| QA-06 | Device/OS compatibility matrix: API 26–37, OEM SAF providers (AOSP DocumentsUI, Samsung, Google, Syncthing-SAF?), storage permission variants, battery savers, foldable/tablet | Planned | P2 | M | Android real-world reliability | Documented tested matrix; known issues captured; regression tests where automatable. |
+| QA-07 | Release checklist automation: tag/version, changelog, docs freshness, tests/lint/live, signed APK CN/SHA256, artifact verification; keep manual owner gate | Partial | P1 | S | Existing release flow; docs drift observed | Script/CI check for docs stale status? at least checklist enforced each release; verification artifacts. |
+
+## 4. Research → coverage traceability matrix
+
+Every capability identified in the 2026-12-29 comparison maps to Done, a plan ID, or an explicit exclusion.
+
+| Competitor capability (source) | v0.6.0 status | Covered by |
+|---|---|---|
+| Two-way selective sync over generic WebDAV (FolderSync, Autosync, EasySync, ArrowLoop) | **Done** (SAF arbitrary folders) | Baseline |
+| One-way upload/download (all) | **Done** | Baseline |
+| Mirror/cleanup/delete-extra modes (Autosync 7 methods, FolderSync) | Missing | SYNC-14 |
+| Instant/local file watcher (FolderSync, Autosync, Syncthing-Fork, ArrowLoop) | Missing | AUTO-01 |
+| Cron/time windows/weekdays/multiple schedules (FolderSync, ArrowLoop) | Partial (fixed intervals only) | AUTO-02 |
+| Network conditions Ethernet/VPN/metered/roaming/SSID/charging/battery (FolderSync, Syncthing-Fork, Autosync) | Partial (SSID/roaming/charging/battery/unmetered done) | AUTO-03 |
+| Tasker/MacroDroid/intents/deep links (FolderSync, Autosync, Round Sync) | Missing | AUTO-04, SEC-08 |
+| Webhooks on events (FolderSync paid) | Missing | AUTO-06 |
+| Shortcuts/widgets/Quick Settings (FolderSync shortcuts; research no widget found) | Missing | AUTO-05 |
+| Rich filters: size/age/date/path/regex/glob (FolderSync, rclone, Syncthing, Autosync max-size) | Partial (extension only) | RULE-01, RULE-04 |
+| Ignore-pattern file (Syncthing `.stignore`, rclone filters) | Missing | RULE-02 |
+| Rule templates/camera backup/auto-upload presets (Nextcloud/ownCloud, FolderSync) | Missing (wizard only) | RULE-03, AUTO-09 |
+| Offline/always-available pins (Nextcloud/ownCloud) | Missing | SYNC-16 |
+| Direct filesystem/all-files/root access (FolderSync, EasySync, ArrowLoop, Syncthing) | Missing (SAF only) | SYNC-17 (Research, P3) |
+| Parallel analysis/transfers (FolderSync, rclone; Round Sync forces 1) | Missing (sequential) | XFER-01 |
+| Pre-sync analyze/dry-run preview (FolderSync, ArrowLoop) | Missing | SYNC-12, UX-02 |
+| Bandwidth limits (Syncthing-Fork, rclone) | Missing | XFER-04 |
+| Download resume (our cross-run; Autosync Pro resumable) | **Done** (strong ETag + known size) | Baseline, SYNC-03 |
+| Upload chunking/resume (Nextcloud/ownCloud native provider-specific; rclone chunker; generic WebDAV unclear) | Missing | XFER-05a/b/c (generic partial PUT/app container; provider-specific excluded) |
+| Server-side COPY/MOVE/DirMove (rclone WebDAV) | Partial (MOVE for trash; no COPY/DirMove) | XFER-08 |
+| Conflict default skip/newest/left/right/overwrite/rename (FolderSync) | Partial (manual/keep-both/auto remote edit; no newer/prefer/skip policy) | SYNC-09, SYNC-10 |
+| Keep-both conflict copies & compare UI (Autosync, Nextcloud/ownCloud, ArrowLoop) | **Partial** (keep-both done; compare UI missing) | Baseline, UX-03, TRASH-05 |
+| Conflict review dialog keep local/remote/both (Nextcloud/ownCloud, ours) | **Done** (our dialog; "both" = keep-both) | Baseline; UX-03 enhancement |
+| Trash/recycle bin (ArrowLoop; Syncthing trash-can versioning) | **Partial** (trash engine done; no browser/restore UI) | Baseline, TRASH-01, TRASH-03 |
+| File version history/staggered/simple versioning (Syncthing, ArrowLoop, rclone backup-dir) | Missing | TRASH-02, TRASH-04, TRASH-06 |
+| Mass-delete brakes/anomaly guard/preview (ArrowLoop, rclone max-delete, EasySync incident) | Partial (delete guard/opt-in; no %-brakes) | SYNC-11 |
+| Transaction resume/undo (ArrowLoop) | Missing | SYNC-13, TRASH-03, XFER-07 |
+| Track renames (rclone `--track-renames`; Syncthing block hashes) | Missing (rename=delete+create) | SYNC-04 |
+| Case/Unicode conflict handling (Syncthing) | Missing | SYNC-05 |
+| Empty dir sync option (rclone) | Missing | SYNC-06 |
+| Client-side file encryption (FolderSync one-way ChaCha20/Argon2id; rclone crypt; ArrowLoop overlay; ours two-way WDS3/WDS4) | **Done** (ours two-way + padding + folder names + Keystore) | Baseline; SEC-06 KDF/cipher research; SEC-07 root privacy |
+| Encrypted names + folder/path names (FolderSync, rclone, ours) | **Done** (below plaintext rule root) | Baseline; SEC-07 optional root |
+| Size padding / hide exact size (FolderSync no, rclone no; ours WDS4) | **Done** (opt-in) | Baseline |
+| E2EE / vault compatibility (Nextcloud E2EE server-specific; ArrowLoop Cryptomator) | Not applicable cloud-specific; vault interop optional | Out of scope (E2EE server API); SEC-09 research |
+| Biometric/passcode app lock (ownCloud, RSAF) | Missing | SEC-01 |
+| Encrypted config backup/export/import (FolderSync, Round Sync, RSAF) | Missing | SEC-02 |
+| Client certificate & custom CA & NTLM (FolderSync; Material Files/EasySync user CA) | Missing (leaf pinning/Basic/Digest done) | DAV-03, DAV-04, SEC-05 |
+| Bearer token/custom headers (Material Files, rclone) | Missing | DAV-04 |
+| Proxy support | Missing | DAV-05 |
+| Expect: 100-continue / HTTP toggles / timeout retries config (FolderSync, rclone) | Partial (fixed timeouts/retries) | DAV-06, XFER-05c |
+| Quota display/preflight | Missing | DAV-08 |
+| Server checksum properties / checksum verify (rclone, Nextcloud optional props) | Partial (local hash + expected sizes) | DAV-09, SYNC-02 |
+| RFC 6578 sync-collection delta (none reviewed) | Missing | DAV-02 (first-mover) |
+| WebDAV LOCK coordination (none reviewed) | Missing | DAV-07 |
+| 207 multi-status/423/424/HTTP-date retry-after/If header (edge correctness) | Partial | DAV-10 |
+| Server capability diagnostics | Partial (connection test only) | DAV-01, UX-06 |
+| Progress/speed/ETA/pause/cancel UI & notification (FolderSync, Nextcloud, Syncthing, ArrowLoop) | Partial (busy indicator; per-file missing) | XFER-02/03, UX-01, AUTO-07 |
+| Logs/history/debug bundle/export (FolderSync, Round Sync, ArrowLoop) | Partial (search/filter done; export missing) | UX-05, SEC-04, XFER-09 |
+| Large file handling: no low caps, disk preflight, chunking (FolderSync/Nextcloud) | Partial (8 GiB/512 MiB caps, plain PUT) | XFER-05, XFER-06 |
+| Battery/charging/network scheduling & foreground reliability (all) | **Done/Partial** (WorkManager/FGS; boot reschedule/diagnostics missing) | Baseline, AUTO-08 |
+| Background deferral diagnostics | **Done** (deferred logs) | Baseline; UX-05/AUTO-08 polish |
+| Self-hosted privacy/no ads/no telemetry (ours vs FolderSync free ads/Firebase) | **Done** | Baseline/invariants |
+| Android accessibility/tablet/M3 (ours: adaptive shell, reduced motion, etc.) | **Done/Partial** (localization, UI audit missing) | UX-12, UX-13 |
+| Automated tests/live suite/signed release (ours: 557 tests; folder sync closed/proprietary) | **Done** (live matrix/device tests missing) | Baseline, QA-01/02, QA-07 |
+| Media streaming/DLNA serving (Round Sync/RCX) | Excluded (not sync) | Out of scope |
+| File manager/remote browsing (Round Sync, Material Files) | Partial (picker only) | UX-09 optional P3 |
+| Cloud-to-cloud / other protocols (FolderSync, Round Sync, rclone) | Excluded by owner | Out of scope |
+| Play/F-Droid distribution/marketing | Excluded by owner | Out of scope |
+| Ads/analytics/crash SDKs (FolderSync free) | Rejected by design | Invariant |
+
+## 5. Explicitly out of scope / rejected
+
+| Item | Reason |
+|---|---|
+| Play Store/F-Droid distribution, ASO, marketing, store screenshots, staged rollouts, in-app review prompts | Owner decision (2026-12-29); signed GitHub releases + CI stay |
+| Other protocols/backends/cloud providers: FTP, SFTP, SMB, S3, Google Drive/Dropbox/OneDrive, rclone config/CLI wrapping, Syncthing P2P, WebDAV server, desktop/iOS apps | Owner decision (2026-12-29); generic WebDAV only |
+| Nextcloud/ownCloud server-specific APIs, OAuth login flows, provider chunked-upload endpoints, Spaces/sharing features | Prior owner decision; generic WebDAV only (guidance copy allowed) |
+| Cloud-to-cloud copy/proxy | Requires other backends; excluded |
+| Ads, telemetry, analytics, cloud crash reporting | Privacy invariant |
+| Media streaming/serving/DLNA/FTP server (Round Sync/RCX) | Not WebDAV sync |
+| Syncthing P2P block-level delta, untrusted-device encryption | Non-WebDAV protocol; app chunk container covers resumable large transfers generically |
+| Full dual-pane multi-protocol file manager | Out of product scope; limited remote browser UX-09 optional |
+| Non-Android platforms | Product is Android |
+| Server-side features requiring non-standard/vendor protocols (beyond optional standard/extension properties) | Generic WebDAV constraint; optional properties only if graceful fallback |
+
+## 6. Milestones (suggested; owner decides release numbers)
+
+| Milestone | Theme | Primary items |
+|---|---|---|
+| **v0.7.0** | Everyday power & server compatibility | DAV-01, DAV-03, DAV-05, DAV-06, DAV-10, DAV-12; AUTO-02, AUTO-03, AUTO-04, AUTO-07, AUTO-08, AUTO-09; RULE-01, RULE-03, RULE-06; SEC-01, SEC-02, SEC-04, SEC-05, SEC-08; UX-05, UX-06, UX-07, UX-11; XFER-02/03 foundations (ARCH-03 as needed); QA-07; SYNC-11, SYNC-15 |
+| **v0.8.0** | Protocol depth & performance | DAV-02, DAV-07 (research), DAV-08, DAV-09, DAV-13; XFER-01, XFER-04, XFER-07, XFER-08, XFER-05a; ARCH-01, ARCH-02, ARCH-03, ARCH-05, ARCH-06; SYNC-01, SYNC-02, SYNC-03; QA-01, QA-02, QA-03; UX-01, UX-12 (incremental) |
+| **v0.9.0** | Safety, versioning & automation | SYNC-04, SYNC-05, SYNC-06, SYNC-07, SYNC-08, SYNC-09, SYNC-10, SYNC-12, SYNC-13, SYNC-14; TRASH-01, TRASH-02, TRASH-03, TRASH-04, TRASH-05; UX-02, UX-03, UX-04, UX-09, UX-10; XFER-05b (spike→build), XFER-06; AUTO-01, AUTO-05; RULE-02, RULE-04, RULE-05; SEC-03, SEC-06 research, SEC-07 research; QA-04, QA-05; ARCH-04, ARCH-07, ARCH-08 |
+| **v1.0.0** | Best-in-class hardening | Remaining P0/P1: AUTO-01/02 polish, DAV-04/07/11 decisions, XFER-05c, TRASH-06, SYNC-16/17 decision, SEC-09 decision, UX-08/13/14, QA-06, ARCH-09/10, performance targets, docs/HANDOFF/requirements complete; full device + multi-server live matrix green |
+
+**Dependencies / sequencing notes**
+- DAV-01 capability probe is a prerequisite for DAV-02/07/08/09, XFER-05a/b, XFER-08 and parts of DAV-13.
+- ARCH-03 (job/queue model) precedes XFER-01/02/07 reliably; ARCH-02 (indexed storage) precedes large-scale versioning/trash UI TRASH-01/02 and RULE-05.
+- QA-01/QA-02 should start before large protocol/transfer work; tests for each feature in its own PR.
+- SYNC-01/02/03 harden the existing hash/resume/BASELINE layer that new features (rename, versioning, dry-run, newer-wins) rely on.
+- SEC-02 config export depends on ARCH-06 schema versioning; TRASH-02 depends on trash/version storage design + ARCH-02.
+- Avoid risky big-bang changes: ship in feature-flagged slices with backward-compatible state migrations and legacy crypto compatibility (WDS2/WDS3/WDS4).
+
+## 7. Definition of done (per feature)
+
+1. Spec/acceptance in this plan updated (status → In progress/Done; note commit/release in §9).
+2. Implementation follows invariants in §0; docs (README/REQUIREMENTS/HANDOFF/CHANGELOG/this plan) updated.
+3. Tests added: positive, negative, edge/regression; existing tests unchanged or intentional expectation updates documented; live WebDAV test where transport/protocol touched; device/instrumented where Android APIs touched (or clearly noted pending QA-01).
+4. `:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest` green; live rclone suite green (4 pass, 1 expected skip) where applicable; no new lint warnings; `gradle/verification-metadata.xml` regenerated if deps changed.
+5. Independent review: 3 specialist reviewers for significant/domain/schema/format/security changes; delta review after fixes; no open P0/P1.
+6. Signed release build verified when releasing (`apksigner` CN, SHA256SUMS) and artifacts archived.
+
+## 8. Open decisions for owner (when reached)
+
+- **SYNC-17** direct all-files/root access vs SAF-only privacy stance.
+- **ARCH-02** storage engine choice (platform SQLite vs approved Room dependency).
+- **XFER-05b** app-specific chunk container compatibility trade-off vs plain PUT-only.
+- **DAV-04** NTLM/Bearer auth demand and **SEC-06** KDF/cipher upgrade (WDS5) scope.
+- **SEC-09** vault/Cryptomator interop and **DAV-11** PROPPATCH/checksum vendor properties.
+- **Milestone/version numbering** (v0.7→v1.0 or different).
+
+## 9. Change log for this plan
+
+- **2026-12-29:** Created comprehensive best-in-class feature plan from competitor research (FolderSync 4.17.0, Autosync, EasySync 1.29, ArrowLoop 3.5.0, Round Sync forks, Syncthing-Fork 2.2.0.2, Nextcloud 35.1.1, ownCloud 5.0.0, Material Files 1.7.5, rclone 1.76.1, Unison 2.54.0) at baseline v0.6.0 (`f4ce09a`). Distribution and non-WebDAV backends excluded per owner. Statuses: baseline Done; all backlog items Planned/Research/Partial as marked.
+
+## 10. Research sources (comparison 2026-12-29)
+
+- **FolderSync:** https://foldersync.io/changelog/ · https://foldersync.io/docs/help/ · https://foldersync.io/docs/help/v2/encryption/ · https://foldersync.io/docs/help/v2/scheduling/ · https://foldersync.io/docs/help/automation/ · https://foldersync.io/docs/help/v2/filters/ · https://foldersync.io/docs/help/v2/folderpairs/ · Play listings `dk.tacit.android.foldersync.lite` / `.full`
+- **Autosync Universal:** https://play.google.com/store/apps/details?id=com.ttxapps.autosync · https://metactrl.com/autosync/userguide/ · https://metactrl.com/autosync/license/ · https://metactrl.com/autosync/automation/
+- **EasySync:** https://github.com/phpbg/easysync · issues #64/#59/#42 · https://f-droid.org/en/packages/com.phpbg.easysync/
+- **ArrowLoop:** https://github.com/junkerderprovinz/arrowloop · https://junkerderprovinz.github.io/arrowloop/safety/ · https://junkerderprovinz.github.io/arrowloop/jobs/conflicts/ · https://junkerderprovinz.github.io/arrowloop/jobs/modes/
+- **Round Sync / RCX:** https://github.com/newhinton/Round-Sync · issues/258 · https://github.com/gulp79/Round-Sync · https://github.com/thies2005/CloudBridge · https://github.com/x0b/rcx
+- **Syncthing / Fork:** https://docs.syncthing.net/users/versioning.html · https://docs.syncthing.net/users/syncing.html · https://docs.syncthing.net/users/foldertypes.html · https://github.com/researchxxl/syncthing-android
+- **Nextcloud Android:** https://github.com/nextcloud/android · https://docs.nextcloud.com/server/stable/user_manual/en/files/using_e2ee.html · issues 17570/16996/18045/18159
+- **ownCloud Android:** https://github.com/owncloud/android · https://github.com/owncloud/android/releases/tag/v5.0.0
+- **Material Files:** https://github.com/zhanghai/MaterialFiles · https://github.com/zhanghai/MaterialFiles/releases/tag/v1.7.0
+- **rclone:** https://rclone.org/bisync/ · https://rclone.org/crypt/ · https://rclone.org/webdav/ · https://rclone.org/chunker/ · https://github.com/rclone/rclone/releases/tag/v1.76.1
+- **Unison:** https://github.com/bcpierce00/unison · https://github.com/bcpierce00/unison/releases/tag/v2.54.0
+- **RSAF:** https://github.com/chenxiaolong/RSAF
+- **Nextcloud Native (nati.ve):** https://github.com/Obiente/native · https://nati.ve/guides/android/folder-sync
+
+---
+
+## Historical design log — v0.1 to v0.6 (preserved below)
+
+> Everything below this line documents earlier designs/reviews (v0.1–v0.6) and is **historical**. Where it conflicts with the living plan above or later sections, the living plan and latest release notes (v0.6.0, `f4ce09a`) are authoritative.
+
 ## Review log (what changed after independent reviews)
 
 > Historical v1 design notes. Where the text below conflicts with the code
