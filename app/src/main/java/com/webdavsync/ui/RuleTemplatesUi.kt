@@ -1,0 +1,115 @@
+package com.webdavsync.ui
+
+import com.webdavsync.data.SyncMode
+
+/**
+ * Pure, JVM-testable built-in rule templates (RULE-03). Templates only set
+ * sync direction, file-type filters, subfolder/hidden options and optional
+ * exclude patterns; they never touch encryption, server/folder paths,
+ * schedules, battery settings or notifications.
+ */
+object RuleTemplatesUi {
+
+    const val PHOTO_PRESET_CSV = "jpg,jpeg,png,gif,webp,heic,mp4,mov,mkv"
+    const val DOCUMENT_PRESET_CSV = "pdf,txt,md,doc,docx,xls,xlsx,ppt,pptx,odt,ods,odp,csv"
+
+    val PHOTO_EXTENSIONS: List<String> =
+        listOf("jpg", "jpeg", "png", "gif", "webp", "heic", "mp4", "mov", "mkv")
+    val DOCUMENT_EXTENSIONS: List<String> =
+        listOf("pdf", "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "csv")
+    val LARGE_MEDIA_EXTENSIONS: List<String> = PHOTO_EXTENSIONS +
+        listOf("dng", "raw", "arw", "cr2", "nef", "mts", "m4v")
+
+    /** Existing file-type preset chips (kept byte-for-byte compatible). */
+    val fileTypePresets: List<Pair<String, String>> = listOf(
+        "" to "All file types",
+        PHOTO_PRESET_CSV to "Photos & videos",
+        DOCUMENT_PRESET_CSV to "Documents",
+    )
+
+    data class RuleTemplate(
+        val id: String,
+        val title: String,
+        val description: String,
+        val mode: SyncMode,
+        val includeExtensions: List<String>,
+        val excludeExtensions: List<String> = emptyList(),
+        val recursive: Boolean = true,
+        val includeHidden: Boolean = false,
+        val excludePatterns: List<String> = emptyList(),
+    )
+
+    /** Form fields a template can overwrite; all other form state stays unchanged. */
+    data class FormValues(
+        val mode: SyncMode = SyncMode.TWO_WAY,
+        val includeExtensionsText: String = "",
+        val excludeExtensionsText: String = "",
+        val recursive: Boolean = true,
+        val includeHidden: Boolean = false,
+        val filterDraft: FilterFormUi.AdvancedFilterDraft = FilterFormUi.AdvancedFilterDraft(),
+    )
+
+    val templates: List<RuleTemplate> = listOf(
+        RuleTemplate(
+            id = "all_files",
+            title = "All files (two-way)",
+            description = "Complete two-way sync of every file type in subfolders; hidden files stay skipped.",
+            mode = SyncMode.TWO_WAY,
+            includeExtensions = emptyList(),
+            recursive = true,
+            includeHidden = false,
+        ),
+        RuleTemplate(
+            id = "photos_backup",
+            title = "Photos backup",
+            description = "Upload-only backup of photos and videos in subfolders; hidden files and temp files skipped.",
+            mode = SyncMode.UPLOAD_ONLY,
+            includeExtensions = PHOTO_EXTENSIONS,
+            recursive = true,
+            includeHidden = false,
+            excludePatterns = listOf("*.tmp", "*.part"),
+        ),
+        RuleTemplate(
+            id = "documents_two_way",
+            title = "Documents two-way",
+            description = "Two-way sync of common document types in subfolders; hidden files skipped.",
+            mode = SyncMode.TWO_WAY,
+            includeExtensions = DOCUMENT_EXTENSIONS,
+            recursive = true,
+            includeHidden = false,
+        ),
+        RuleTemplate(
+            id = "offline_mirror",
+            title = "Offline mirror",
+            description = "Download-only copy of all server files and subfolders to this phone; pick the remote folder first.",
+            mode = SyncMode.DOWNLOAD_ONLY,
+            includeExtensions = emptyList(),
+            recursive = true,
+            includeHidden = false,
+        ),
+        RuleTemplate(
+            id = "large_media_backup",
+            title = "Large media backup",
+            description = "Upload-only backup of photos, videos and RAW files in subfolders; hidden and temp files skipped.",
+            mode = SyncMode.UPLOAD_ONLY,
+            includeExtensions = LARGE_MEDIA_EXTENSIONS,
+            recursive = true,
+            includeHidden = false,
+            excludePatterns = listOf("*.tmp", "*.part"),
+        ),
+    )
+
+    fun templateById(id: String): RuleTemplate? = templates.firstOrNull { it.id == id }
+
+    /** Applies a template over the template-managed form fields. */
+    fun apply(template: RuleTemplate, current: FormValues): FormValues = current.copy(
+        mode = template.mode,
+        includeExtensionsText = template.includeExtensions.joinToString(","),
+        excludeExtensionsText = template.excludeExtensions.joinToString(","),
+        recursive = template.recursive,
+        includeHidden = template.includeHidden,
+        filterDraft = FilterFormUi.AdvancedFilterDraft(
+            excludePatternsText = FilterFormUi.formatPatternLines(template.excludePatterns),
+        ),
+    )
+}

@@ -2,6 +2,7 @@ package com.webdavsync.ui
 
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
 import java.time.Instant
 import java.time.ZoneId
@@ -161,5 +162,110 @@ object SyncPresentation {
             val matchesQuery = q.isEmpty() || log.title.lowercase().contains(q) || log.message.lowercase().contains(q)
             matchesFilter && matchesQuery
         }
+    }
+
+    // ---- RULE-06 rule health dashboard helpers -----------------------------
+
+    data class TrackedTotals(val files: Int, val bytes: Long)
+
+    data class RuleHealthSummary(
+        val health: SyncHealth,
+        val lastRunAtEpochMs: Long?,
+        val lastOutcome: String?,
+        val statusLabel: String,
+        val conflictCount: Int,
+        val nextRunLabel: String,
+        val nextRunAtEpochMs: Long?,
+        val trackedFiles: Int,
+        val trackedBytes: Long,
+    )
+
+    /** Effective interval for a rule: per-folder override when enabled, else app-wide. */
+    fun effectiveScheduleHours(rule: FolderRule, appScheduleHours: Int): Int =
+        if (rule.perFolderConditions) rule.scheduleHours else appScheduleHours
+
+    /** Active (non-tombstone) synced files, optionally for one rule, with local-size bytes. */
+    fun trackedTotals(syncedFiles: List<SyncedFileRecord>, ruleId: String? = null): TrackedTotals {
+        var files = 0
+        var bytes = 0L
+        for (record in syncedFiles) {
+            if (record.tombstone) continue
+            if (ruleId != null && record.ruleId != ruleId) continue
+            files++
+            val size = if (record.localSize > 0) record.localSize else record.remoteSize.coerceAtLeast(0L)
+            bytes += size.coerceAtLeast(0L)
+        }
+        return TrackedTotals(files, bytes)
+    }
+
+    /** Text status for a log outcome (never colour-only). */
+    fun outcomeStatus(outcome: String?): String = when (outcome) {
+        null -> "No runs"
+        LogOutcome.SUCCESS -> "Clean"
+        LogOutcome.CONFLICTS -> "Conflict"
+        LogOutcome.DEFERRED -> "Deferred"
+        LogOutcome.ERROR -> "Error"
+        else -> "Other"
+    }
+
+    /**
+     * Approximate next-run label from the latest run plus a fixed interval.
+     * "Manual" for interval 0, "Disabled" when the rule is off, and
+     * "After first run" before any log exists. No schedule-engine dependency.
+     */
+    fun nextRunExpectation(
+        nowMs: Long,
+        lastRunAtEpochMs: Long?,
+        scheduleHours: Int,
+        enabled: Boolean,
+    ): Pair<String, Long?> {
+        if (!enabled) return "Disabled" to null
+        if (scheduleHours <= 0) return "Manual" to null
+        if (lastRunAtEpochMs == null) return "After first run" to null
+        val next = lastRunAtEpochMs + scheduleHours * 3_600_000L
+        if (next <= nowMs) return "Due now" to next
+        val diff = next - nowMs
+        val minutes = diff / 60_000L
+        val hours = diff / 3_600_000L
+        val days = diff / 86_400_000L
+        val label = when {
+            minutes < 60L -> "in ${minutes.coerceAtLeast(1)} min"
+            hours < 24L -> "in $hours h"
+            days == 1L -> "in 1 day"
+            days < 7L -> "in $days days"
+            else -> "on " + java.text.SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+                .format(java.util.Date(next))
+        }
+        return label to next
+    }
+
+    /** Per-rule health summary for cards and the inspector overview. */
+    fun ruleHealthSummary(
+        rule: FolderRule,
+        logs: List<SyncLogEntry>,
+        syncedFiles: List<SyncedFileRecord>,
+        busy: Boolean,
+        nowMs: Long,
+        effectiveScheduleHours: Int,
+    ): RuleHealthSummary {
+        val lastRun = latestLogForRule(logs, rule.id)
+        val next = nextRunExpectation(
+            nowMs = nowMs,
+            lastRunAtEpochMs = lastRun?.timestampEpochMs,
+            scheduleHours = effectiveScheduleHours,
+            enabled = rule.enabled,
+        )
+        val tracked = trackedTotals(syncedFiles, rule.id)
+        return RuleHealthSummary(
+            health = health(rule, lastRun, busy),
+            lastRunAtEpochMs = lastRun?.timestampEpochMs,
+            lastOutcome = lastRun?.outcome,
+            statusLabel = outcomeStatus(lastRun?.outcome),
+            conflictCount = lastRun?.conflicts?.size ?: 0,
+            nextRunLabel = next.first,
+            nextRunAtEpochMs = next.second,
+            trackedFiles = tracked.files,
+            trackedBytes = tracked.bytes,
+        )
     }
 }

@@ -161,11 +161,13 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
+import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.sync.CertificateInfo
 import com.webdavsync.sync.ExtensionFilter
+import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
@@ -882,6 +884,8 @@ private fun HomeScreen(
     val headline = SyncPresentation.dashboardHeadline(state.profiles.size, state.rules, state.logs, busy)
     val needsReview = SyncPresentation.rulesNeedingReview(state.rules, state.logs)
     val lastSuccess = state.logs.lastOrNull { it.outcome == LogOutcome.SUCCESS }
+    val nowMs = System.currentTimeMillis()
+    val tracked = SyncPresentation.trackedTotals(state.syncedFiles)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1013,6 +1017,13 @@ private fun HomeScreen(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     OverviewRow(
+                        icon = Icons.Filled.CheckCircle,
+                        label = "Tracked files",
+                        value = "${tracked.files} · ${SyncPresentation.formatBytes(tracked.bytes)}",
+                        onClick = { onOpenTab(Screen.FOLDERS) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OverviewRow(
                         icon = Icons.Filled.Settings,
                         label = "Schedule",
                         value = if (state.settings.scheduleHours <= 0) "Manual" else "Every ${state.settings.scheduleHours} h",
@@ -1072,7 +1083,9 @@ private fun HomeScreen(
                     Text(
                         "Sync now runs immediately, bypassing schedule, network and battery settings. " +
                             "Scheduled runs are best-effort — exempt this app from battery optimisation " +
-                            "(Settings → Battery → open battery optimisation settings) for reliable background runs.",
+                            "(Settings → Battery → open battery optimisation settings) for reliable background runs. " +
+                            "On Servers, Test connection checks WebDAV capabilities and ETag support so you can " +
+                            "enable weak-ETag compatibility only when your server needs it.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                     )
@@ -1123,11 +1136,21 @@ private fun HomeScreen(
             items(state.rules.take(3), key = { "home-rule-${it.id}" }) { rule ->
                 val profileName = state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "?"
                 val (health, lastRun) = SyncPresentation.healthLastRun(rule, state.logs, busy)
+                val healthSummary = SyncPresentation.ruleHealthSummary(
+                    rule = rule,
+                    logs = state.logs,
+                    syncedFiles = state.syncedFiles,
+                    busy = busy,
+                    nowMs = nowMs,
+                    effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(rule, state.settings.scheduleHours),
+                )
                 FolderCard(
                     rule = rule,
                     profileName = profileName,
                     health = health,
                     lastRun = lastRun,
+                    healthSummary = healthSummary,
+                    nowMs = nowMs,
                     onClick = { onOpenTab(Screen.FOLDERS) },
                     onClickLabel = "Open folders",
                     modifier = Modifier.animateItem(),
@@ -1319,6 +1342,7 @@ private fun FolderCard(
     trailing: (@Composable () -> Unit)? = null,
     health: SyncHealth = SyncHealth.NO_RUN,
     lastRun: com.webdavsync.data.SyncLogEntry? = null,
+    healthSummary: SyncPresentation.RuleHealthSummary? = null,
     nowMs: Long = System.currentTimeMillis(),
     onClickLabel: String = "Open folder details",
 ) {
@@ -1377,6 +1401,15 @@ private fun FolderCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = if (health == SyncHealth.NEEDS_REVIEW) colors.error else colors.onSurfaceVariant,
                     )
+                    if (healthSummary != null) {
+                        Text(
+                            "Tracked ${healthSummary.trackedFiles} file${if (healthSummary.trackedFiles == 1) "" else "s"} · " +
+                                "${SyncPresentation.formatBytes(healthSummary.trackedBytes)} · " +
+                                "Next run: ${healthSummary.nextRunLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 SyncBadge(health)
@@ -1433,6 +1466,13 @@ private fun FolderCard(
                     containerColor = colors.surfaceContainerHighest,
                     contentColor = colors.onSurfaceVariant,
                 )
+                FilterFormUi.chipSummary(FileFilter.fromRule(rule))?.let { filterChip ->
+                    StatusChip(
+                        text = filterChip,
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 StatusChip(
                     text = if (rule.includeHidden) "Hidden included" else "Hidden skipped",
                     containerColor = colors.surfaceContainerHighest,
@@ -3147,6 +3187,7 @@ private fun FoldersScreen(
     var pendingDelete by remember { mutableStateOf<FolderRule?>(null) }
     var confirmDiscard by remember { mutableStateOf(false) }
     var formSaving by remember { mutableStateOf(false) }
+    var formDirty by remember { mutableStateOf(false) }
     val hasServer = state.profiles.isNotEmpty()
 
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
@@ -3181,15 +3222,29 @@ private fun FoldersScreen(
 
     val editing = state.rules.firstOrNull { it.id == editingId }
     val formOpen = (adding && hasServer) || editing != null
-    LaunchedEffect(formOpen) { onFormOpenChange(formOpen) }
-    BackHandler(enabled = formOpen) { if (!formSaving) confirmDiscard = true }
+    LaunchedEffect(formOpen, formDirty) { onFormOpenChange(formOpen && formDirty) }
+    DisposableEffect(Unit) { onDispose { onFormOpenChange(false) } }
+    BackHandler(enabled = formOpen) {
+        if (formSaving) return@BackHandler
+        if (formDirty) {
+            confirmDiscard = true
+        } else {
+            adding = false
+            editingId = null
+        }
+    }
 
     if (adding && hasServer) {
         key("new-rule") {
             FolderForm(
                 store = store, state = state, existing = null, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDone = { adding = false; formSaving = false; onChanged() }, setStatus = setStatus,
+                onDirtyChange = { formDirty = it },
+                onDone = {
+                    adding = false; formSaving = false; formDirty = false
+                    onFormOpenChange(false); onChanged()
+                },
+                setStatus = setStatus,
             )
         }
     } else if (editing != null) {
@@ -3197,7 +3252,12 @@ private fun FoldersScreen(
             FolderForm(
                 store = store, state = state, existing = editing, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDone = { editingId = null; formSaving = false; onChanged() }, setStatus = setStatus,
+                onDirtyChange = { formDirty = it },
+                onDone = {
+                    editingId = null; formSaving = false; formDirty = false
+                    onFormOpenChange(false); onChanged()
+                },
+                setStatus = setStatus,
             )
         }
     } else {
@@ -3240,12 +3300,25 @@ private fun FoldersScreen(
                         val profileName =
                             state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "(missing server)"
                         val (health, lastRun) = SyncPresentation.healthLastRun(rule, state.logs, busy)
+                        val nowMs = System.currentTimeMillis()
+                        val healthSummary = SyncPresentation.ruleHealthSummary(
+                            rule = rule,
+                            logs = state.logs,
+                            syncedFiles = state.syncedFiles,
+                            busy = busy,
+                            nowMs = nowMs,
+                            effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(
+                                rule, state.settings.scheduleHours,
+                            ),
+                        )
                         FolderCard(
                             rule = rule,
                             profileName = profileName,
                             modifier = Modifier.animateItem(),
                             health = health,
                             lastRun = lastRun,
+                            healthSummary = healthSummary,
+                            nowMs = nowMs,
                             onClick = { inspectingId = rule.id },
                             onLongClick = { menuExpanded = true },
                             trailing = {
@@ -3330,6 +3403,7 @@ private fun FoldersScreen(
                         confirmDiscard = false
                         adding = false
                         editingId = null
+                        formDirty = false
                         onFormOpenChange(false)
                     },
                 ) { Text("Discard", color = MaterialTheme.colorScheme.error) }
@@ -3398,6 +3472,10 @@ private fun FoldersScreen(
             rule = inspected,
             profileName = profileName,
             logs = state.logs,
+            syncedFiles = state.syncedFiles,
+            effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(
+                inspected, state.settings.scheduleHours,
+            ),
             busy = busy,
             onClose = { inspectingId = null },
             onEdit = { inspectingId = null; editingId = inspected.id },
@@ -3414,6 +3492,8 @@ private fun FolderInspectorSheet(
     rule: FolderRule,
     profileName: String,
     logs: List<com.webdavsync.data.SyncLogEntry>,
+    syncedFiles: List<SyncedFileRecord>,
+    effectiveScheduleHours: Int,
     busy: Boolean,
     onClose: () -> Unit,
     onEdit: () -> Unit,
@@ -3425,6 +3505,15 @@ private fun FolderInspectorSheet(
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState) {
         var tab by rememberSaveable(rule.id) { mutableStateOf(0) }
         val (health, lastRun) = SyncPresentation.healthLastRun(rule, logs, busy)
+        val nowMs = System.currentTimeMillis()
+        val healthSummary = SyncPresentation.ruleHealthSummary(
+            rule = rule,
+            logs = logs,
+            syncedFiles = syncedFiles,
+            busy = busy,
+            nowMs = nowMs,
+            effectiveScheduleHours = effectiveScheduleHours,
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3465,7 +3554,17 @@ private fun FolderInspectorSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 when (tab) {
-                    0 -> InspectorOverview(rule, profileName, lastRun, busy, onSyncNow, onEdit, onDelete)
+                    0 -> InspectorOverview(
+                        rule = rule,
+                        profileName = profileName,
+                        lastRun = lastRun,
+                        healthSummary = healthSummary,
+                        nowMs = nowMs,
+                        busy = busy,
+                        onSyncNow = onSyncNow,
+                        onEdit = onEdit,
+                        onDelete = onDelete,
+                    )
                     1 -> InspectorActivity(
                         logs.filter { it.ruleId == rule.id }.takeLast(10).reversed(),
                         onOpenLogs,
@@ -3494,15 +3593,57 @@ private fun InspectorMappingRow(label: String, value: String, icon: ImageVector)
 }
 
 @Composable
+private fun InspectorInfoRow(label: String, value: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
 private fun InspectorOverview(
     rule: FolderRule,
     profileName: String,
     lastRun: com.webdavsync.data.SyncLogEntry?,
+    healthSummary: SyncPresentation.RuleHealthSummary,
+    nowMs: Long,
     busy: Boolean,
     onSyncNow: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Health", style = MaterialTheme.typography.titleSmall)
+            InspectorInfoRow("Status", healthSummary.health.label)
+            InspectorInfoRow(
+                "Last run",
+                if (lastRun == null) {
+                    "No run recorded yet"
+                } else {
+                    "${SyncPresentation.relativeTime(nowMs, lastRun.timestampEpochMs)} · ${outcomeLabel(lastRun.outcome)}"
+                },
+            )
+            if (healthSummary.conflictCount > 0) {
+                InspectorInfoRow(
+                    "Conflicts",
+                    "${healthSummary.conflictCount} file${if (healthSummary.conflictCount == 1) "" else "s"} in last run",
+                )
+            }
+            if (healthSummary.lastOutcome == LogOutcome.DEFERRED) {
+                InspectorInfoRow("Deferred", "Last scheduled run was deferred (battery or charging gate)")
+            }
+            InspectorInfoRow("Next run", healthSummary.nextRunLabel)
+            InspectorInfoRow(
+                "Tracked files",
+                "${healthSummary.trackedFiles} · ${SyncPresentation.formatBytes(healthSummary.trackedBytes)}",
+            )
+        }
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
@@ -3631,6 +3772,7 @@ private fun InspectorRules(rule: FolderRule, profileName: String) {
         add("Local folder" to rule.localLabel)
         add("Remote directory" to "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}")
         add("File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions))
+        add("Advanced filters" to (FilterFormUi.summary(FileFilter.fromRule(rule)) ?: "None"))
         add("Subfolders" to if (rule.recursive) "Included" else "Not included")
         if (rule.propagateEdits && rule.verifyContents) {
             add("Content verification" to "On (hashes visible local files each sync)")
@@ -3681,6 +3823,43 @@ private fun releasePersistedGrant(context: android.content.Context, treeUri: Str
     }
 }
 
+private data class FolderFormSnapshot(
+    val name: String,
+    val profileId: String,
+    val localTreeUri: String,
+    val localLabel: String,
+    val remotePath: String,
+    val mode: SyncMode,
+    val includeText: String,
+    val excludeText: String,
+    val recursive: Boolean,
+    val includeHidden: Boolean,
+    val propagateEdits: Boolean,
+    val verifyContents: Boolean,
+    val propagateDeletions: Boolean,
+    val allowWeakServerEtags: Boolean,
+    val keepBothConflictCopies: Boolean,
+    val deleteDaysText: String,
+    val trashDaysText: String,
+    val encryption: Boolean,
+    val encryptFilenames: Boolean,
+    val padEncryptedSizes: Boolean,
+    val encryptFolderNames: Boolean,
+    val passphraseCleared: Boolean,
+    val perFolderConditions: Boolean,
+    val ruleScheduleHours: Int,
+    val ruleNetworkMode: NetworkMode,
+    val allowedWifiText: String,
+    val syncOnRoaming: Boolean,
+    val ruleChargingOnly: Boolean,
+    val ruleMinBatteryText: String,
+    val notifySuccess: Boolean,
+    val notifyChanges: Boolean,
+    val notifyErrors: Boolean,
+    val enabled: Boolean,
+    val filterDraft: FilterFormUi.AdvancedFilterDraft,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FolderForm(
@@ -3692,6 +3871,7 @@ private fun FolderForm(
     onDone: () -> Unit,
     setStatus: (String) -> Unit,
     onSavingChange: (Boolean) -> Unit = {},
+    onDirtyChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -3705,6 +3885,29 @@ private fun FolderForm(
     var mode by rememberSaveable { mutableStateOf(existing?.mode ?: SyncMode.TWO_WAY) }
     var includeText by rememberSaveable { mutableStateOf(existing?.includeExtensions?.joinToString(",") ?: "") }
     var excludeText by rememberSaveable { mutableStateOf(existing?.excludeExtensions?.joinToString(",") ?: "") }
+    val baselineFilterDraft = remember(existing?.id) {
+        FilterFormUi.AdvancedFilterDraft.fromRule(existing)
+    }
+    var includePatternsText by rememberSaveable { mutableStateOf(baselineFilterDraft.includePatternsText) }
+    var excludePatternsText by rememberSaveable { mutableStateOf(baselineFilterDraft.excludePatternsText) }
+    var includeRegex by rememberSaveable { mutableStateOf(baselineFilterDraft.includeRegex) }
+    var excludeRegex by rememberSaveable { mutableStateOf(baselineFilterDraft.excludeRegex) }
+    var minSizeText by rememberSaveable { mutableStateOf(baselineFilterDraft.minSizeText) }
+    var minSizeUnit by rememberSaveable { mutableStateOf(baselineFilterDraft.minSizeUnit) }
+    var maxSizeText by rememberSaveable { mutableStateOf(baselineFilterDraft.maxSizeText) }
+    var maxSizeUnit by rememberSaveable { mutableStateOf(baselineFilterDraft.maxSizeUnit) }
+    var modifiedAfterText by rememberSaveable { mutableStateOf(baselineFilterDraft.modifiedAfterText) }
+    var modifiedBeforeText by rememberSaveable { mutableStateOf(baselineFilterDraft.modifiedBeforeText) }
+    var advancedExpanded by rememberSaveable {
+        mutableStateOf(baselineFilterDraft.configuredCount() > 0)
+    }
+    var testPath by rememberSaveable { mutableStateOf("") }
+    var testSizeText by rememberSaveable { mutableStateOf("") }
+    var testSizeUnit by rememberSaveable { mutableStateOf(FilterFormUi.SizeUnit.BYTES) }
+    var testDateText by rememberSaveable { mutableStateOf("") }
+    var testResult by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastTemplateId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingTemplate by remember { mutableStateOf<RuleTemplatesUi.RuleTemplate?>(null) }
     var recursive by rememberSaveable { mutableStateOf(existing?.recursive ?: true) }
     var includeHidden by rememberSaveable { mutableStateOf(existing?.includeHidden ?: false) }
     var propagateEdits by rememberSaveable { mutableStateOf(existing?.propagateEdits ?: false) }
@@ -3750,6 +3953,7 @@ private fun FolderForm(
     var enabled by rememberSaveable { mutableStateOf(existing?.enabled ?: true) }
     var showDisableEncryptionConfirm by remember { mutableStateOf(false) }
     var showPassphraseChangeConfirm by remember { mutableStateOf(false) }
+    var showCancelConfirm by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var folderAccessWarning by rememberSaveable { mutableStateOf<String?>(null) }
     var remotePickerOpen by rememberSaveable { mutableStateOf(false) }
@@ -3846,6 +4050,22 @@ private fun FolderForm(
 
     val parsedInclude = ExtensionFilter.parseExtensionList(includeText)
     val parsedExclude = ExtensionFilter.parseExtensionList(excludeText)
+    val filterDraft = FilterFormUi.AdvancedFilterDraft(
+        includePatternsText = includePatternsText,
+        excludePatternsText = excludePatternsText,
+        includeRegex = includeRegex,
+        excludeRegex = excludeRegex,
+        minSizeText = minSizeText,
+        minSizeUnit = minSizeUnit,
+        maxSizeText = maxSizeText,
+        maxSizeUnit = maxSizeUnit,
+        modifiedAfterText = modifiedAfterText,
+        modifiedBeforeText = modifiedBeforeText,
+    )
+    val filterBuild = filterDraft.buildFilter(parsedInclude, parsedExclude)
+    val filterErrors = filterBuild.errors
+    val filterValid = filterErrors.isEmpty()
+    val currentFilter = filterBuild.filter
     val deleteDays = deleteDaysText.trim().toIntOrNull()
     val trashDays = trashDaysText.trim().toIntOrNull()
     val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
@@ -3860,6 +4080,116 @@ private fun FolderForm(
         else -> null
     }
     val passphraseChanged = encryption && passphrase.isNotBlank() && passphrase != storedPassphrase
+
+    val baselineSnapshot = remember(existing?.id) {
+        val baseFilter = FilterFormUi.AdvancedFilterDraft.fromRule(existing)
+        FolderFormSnapshot(
+            name = existing?.name ?: "",
+            profileId = existing?.profileId ?: state.profiles.firstOrNull()?.id ?: "",
+            localTreeUri = existing?.localTreeUri ?: "",
+            localLabel = existing?.localLabel ?: "",
+            remotePath = existing?.remotePath ?: "",
+            mode = existing?.mode ?: SyncMode.TWO_WAY,
+            includeText = existing?.includeExtensions?.joinToString(",") ?: "",
+            excludeText = existing?.excludeExtensions?.joinToString(",") ?: "",
+            recursive = existing?.recursive ?: true,
+            includeHidden = existing?.includeHidden ?: false,
+            propagateEdits = existing?.propagateEdits ?: false,
+            verifyContents = existing?.let { it.propagateEdits && it.verifyContents } ?: false,
+            propagateDeletions = existing?.propagateDeletions ?: false,
+            allowWeakServerEtags = existing?.allowWeakServerEtags ?: false,
+            keepBothConflictCopies = existing?.keepBothConflictCopies ?: false,
+            deleteDaysText = (existing?.deleteAfterDays ?: 0).toString(),
+            trashDaysText = (existing?.trashRetentionDays ?: 30).toString(),
+            encryption = existing?.encryptionEnabled ?: false,
+            encryptFilenames = existing?.encryptFilenames ?: false,
+            padEncryptedSizes = existing?.padEncryptedSizes ?: false,
+            encryptFolderNames = existing?.encryptFolderNames ?: false,
+            passphraseCleared = existing?.encryptionEnabled == true && existing.encryptedPassphrase.isEmpty(),
+            perFolderConditions = existing?.perFolderConditions ?: false,
+            ruleScheduleHours = existing?.scheduleHours ?: 0,
+            ruleNetworkMode = existing?.networkMode ?: NetworkMode.WIFI_ONLY,
+            allowedWifiText = existing?.allowedWifiNames?.joinToString(", ") ?: "",
+            syncOnRoaming = existing?.syncOnRoaming ?: false,
+            ruleChargingOnly = existing?.chargingOnly ?: false,
+            ruleMinBatteryText = (existing?.minBatteryPercent ?: 0).toString(),
+            notifySuccess = existing?.notifySuccess ?: true,
+            notifyChanges = existing?.notifyChanges ?: true,
+            notifyErrors = existing?.notifyErrors ?: true,
+            enabled = existing?.enabled ?: true,
+            filterDraft = baseFilter,
+        )
+    }
+    val currentSnapshot = FolderFormSnapshot(
+        name = name,
+        profileId = profileId,
+        localTreeUri = localTreeUri,
+        localLabel = localLabel,
+        remotePath = remotePath,
+        mode = mode,
+        includeText = includeText,
+        excludeText = excludeText,
+        recursive = recursive,
+        includeHidden = includeHidden,
+        propagateEdits = propagateEdits,
+        verifyContents = verifyContents,
+        propagateDeletions = propagateDeletions,
+        allowWeakServerEtags = allowWeakServerEtags,
+        keepBothConflictCopies = keepBothConflictCopies,
+        deleteDaysText = deleteDaysText,
+        trashDaysText = trashDaysText,
+        encryption = encryption,
+        encryptFilenames = encryptFilenames,
+        padEncryptedSizes = padEncryptedSizes,
+        encryptFolderNames = encryptFolderNames,
+        passphraseCleared = passphraseCleared,
+        perFolderConditions = perFolderConditions,
+        ruleScheduleHours = ruleScheduleHours,
+        ruleNetworkMode = ruleNetworkMode,
+        allowedWifiText = allowedWifiText,
+        syncOnRoaming = syncOnRoaming,
+        ruleChargingOnly = ruleChargingOnly,
+        ruleMinBatteryText = ruleMinBatteryText,
+        notifySuccess = notifySuccess,
+        notifyChanges = notifyChanges,
+        notifyErrors = notifyErrors,
+        enabled = enabled,
+        filterDraft = filterDraft,
+    )
+    val dirty = currentSnapshot != baselineSnapshot || passphrase.isNotEmpty() || passphraseConfirm.isNotEmpty()
+    LaunchedEffect(dirty) { onDirtyChange(dirty) }
+
+    fun applyTemplateFields(template: RuleTemplatesUi.RuleTemplate) {
+        val applied = RuleTemplatesUi.apply(
+            template,
+            RuleTemplatesUi.FormValues(
+                mode = mode,
+                includeExtensionsText = includeText,
+                excludeExtensionsText = excludeText,
+                recursive = recursive,
+                includeHidden = includeHidden,
+                filterDraft = filterDraft,
+            ),
+        )
+        mode = applied.mode
+        if (mode != SyncMode.TWO_WAY) keepBothConflictCopies = false
+        includeText = applied.includeExtensionsText
+        excludeText = applied.excludeExtensionsText
+        recursive = applied.recursive
+        includeHidden = applied.includeHidden
+        includePatternsText = applied.filterDraft.includePatternsText
+        excludePatternsText = applied.filterDraft.excludePatternsText
+        includeRegex = applied.filterDraft.includeRegex
+        excludeRegex = applied.filterDraft.excludeRegex
+        minSizeText = applied.filterDraft.minSizeText
+        minSizeUnit = applied.filterDraft.minSizeUnit
+        maxSizeText = applied.filterDraft.maxSizeText
+        maxSizeUnit = applied.filterDraft.maxSizeUnit
+        modifiedAfterText = applied.filterDraft.modifiedAfterText
+        modifiedBeforeText = applied.filterDraft.modifiedBeforeText
+        testResult = null
+        lastTemplateId = template.id
+    }
 
     fun validateSourceStep(): Boolean {
         if (name.isBlank() || profileId.isBlank() || localTreeUri.isBlank()) {
@@ -3880,6 +4210,10 @@ private fun FolderForm(
         }
         if (perFolderConditions && (ruleMinBattery == null || ruleMinBattery !in 0..100)) {
             setStatus("Per-folder minimum battery must be 0–100.")
+            return false
+        }
+        if (!filterValid) {
+            setStatus("Fix the advanced filter errors: ${filterErrors.first()}")
             return false
         }
         if (encryption) {
@@ -3909,6 +4243,8 @@ private fun FolderForm(
         val modeV = mode
         val incV = parsedInclude
         val excV = parsedExclude
+        val filterV = currentFilter
+        val filterErrorsV = filterErrors
         val recV = recursive
         val hiddenV = includeHidden
         val propagateEditsV = propagateEdits
@@ -3952,6 +4288,10 @@ private fun FolderForm(
         }
         if (perFolderV && minBatteryV !in 0..100) {
             setStatus("Per-folder minimum battery must be 0–100.")
+            return
+        }
+        if (filterErrorsV.isNotEmpty()) {
+            setStatus("Fix the advanced filter errors: ${filterErrorsV.first()}")
             return
         }
         if (encV) {
@@ -4002,6 +4342,14 @@ private fun FolderForm(
             notifyErrors = notifyErrorsV,
             encryptedPassphrase = existing?.encryptedPassphrase ?: "",
             enabled = enabledV,
+            includePatterns = filterV.includePatterns,
+            excludePatterns = filterV.excludePatterns,
+            includeRegex = filterV.includeRegex,
+            excludeRegex = filterV.excludeRegex,
+            minFileSizeBytes = filterV.minFileSizeBytes,
+            maxFileSizeBytes = filterV.maxFileSizeBytes,
+            modifiedAfterEpochMs = filterV.modifiedAfterEpochMs,
+            modifiedBeforeEpochMs = filterV.modifiedBeforeEpochMs,
         )
         val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
         if (clashesUi.isNotEmpty()) {
@@ -4091,8 +4439,8 @@ private fun FolderForm(
     }
 
     val isAdd = existing == null
-    val photoPreset = "jpg,jpeg,png,gif,webp,heic,mp4,mov,mkv"
-    val docsPreset = "pdf,txt,md,doc,docx,xls,xlsx,ppt,pptx,odt,ods,odp,csv"
+    val photoPreset = RuleTemplatesUi.PHOTO_PRESET_CSV
+    val docsPreset = RuleTemplatesUi.DOCUMENT_PRESET_CSV
     val visibleProfiles = if (serverQuery.isBlank()) {
         state.profiles
     } else {
@@ -4104,8 +4452,10 @@ private fun FolderForm(
         }
     }
     val remoteSummary = if (remotePath.isBlank()) "/ (account root)" else "/${WebDavPaths.normalizeRemotePath(remotePath)}"
+    val filterSummary = FilterFormUi.summary(currentFilter)
     val conditionsSummary = buildString {
         append(typesSummary(parsedInclude, parsedExclude))
+        if (filterSummary != null) append(" · $filterSummary")
         append(" · ")
         append(if (recursive) "includes subfolders" else "top-level files only")
         if (includeHidden) append(" · hidden files included")
@@ -4319,6 +4669,48 @@ private fun FolderForm(
 
         if (showDirection) {
             Text(
+                "Start from a template (optional)",
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                "Templates set direction, file types, subfolder/hidden options and clear custom filters. " +
+                    "Server, folder paths, encryption, schedule and notifications stay unchanged.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                RuleTemplatesUi.templates.forEach { template ->
+                    val selected = lastTemplateId == template.id
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            if (existing != null) pendingTemplate = template else applyTemplateFields(template)
+                        },
+                        enabled = !busy && !saving,
+                        label = { Text(template.title) },
+                        leadingIcon = if (selected) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+            RuleTemplatesUi.templateById(lastTemplateId ?: "")?.let { template ->
+                Text(
+                    "${template.title}: ${template.description}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
                 "Sync direction",
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.semantics { heading() },
@@ -4361,11 +4753,11 @@ private fun FolderForm(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                listOf("" to "All file types", photoPreset to "Photos & videos", docsPreset to "Documents").forEach { (preset, label) ->
+                RuleTemplatesUi.fileTypePresets.forEach { (preset, label) ->
                     val selected = includeText.trim() == preset
                     FilterChip(
                         selected = selected,
-                        onClick = { includeText = preset },
+                        onClick = { includeText = preset; testResult = null },
                         enabled = !busy && !saving,
                         label = { Text(label) },
                         leadingIcon = if (selected) {
@@ -4383,7 +4775,7 @@ private fun FolderForm(
                     includeText.isBlank() -> "Blank = all file types"
                     else -> "Matched extensions: " + parsedInclude.joinToString(", ") { ".$it" }
                 },
-            ) { includeText = it }
+            ) { includeText = it; testResult = null }
             Field(
                 "Exclude types", excludeText,
                 enabled = !busy && !saving,
@@ -4392,13 +4784,254 @@ private fun FolderForm(
                 } else {
                     "Excluded: " + parsedExclude.joinToString(", ") { ".$it" }
                 },
-            ) { excludeText = it }
+            ) { excludeText = it; testResult = null }
             Text(
                 "Tip: reuse the same local folder in another rule with different " +
                     "types to send them to a different remote directory.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            Spacer(Modifier.height(8.dp))
+            val includePatternsError = filterErrors.firstOrNull { it.startsWith("Include patterns") }
+            val excludePatternsError = filterErrors.firstOrNull { it.startsWith("Exclude patterns") }
+            val includeRegexError = filterErrors.firstOrNull { it.startsWith("Include regex") }
+            val excludeRegexError = filterErrors.firstOrNull { it.startsWith("Exclude regex") }
+            val minSizeError = filterErrors.firstOrNull {
+                it.startsWith("Minimum file size") && !it.startsWith("Minimum file size must not be greater")
+            }
+            val maxSizeError = filterErrors.firstOrNull {
+                it.startsWith("Maximum file size") || it.startsWith("Minimum file size must not be greater")
+            }
+            val afterError = filterErrors.firstOrNull {
+                it.startsWith("Modified-after time") && !it.startsWith("Modified-after time must not be later")
+            }
+            val beforeError = filterErrors.firstOrNull {
+                it.startsWith("Modified-before time") || it.startsWith("Modified-after time must not be later")
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "Advanced filters",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
+                )
+                TextButton(
+                    onClick = { advancedExpanded = !advancedExpanded },
+                    enabled = !busy && !saving,
+                ) {
+                    Text(
+                        if (advancedExpanded) {
+                            "Hide advanced"
+                        } else if (filterDraft.configuredCount() > 0) {
+                            "Show advanced (${filterDraft.configuredCount()})"
+                        } else {
+                            "Show advanced"
+                        },
+                    )
+                    Icon(
+                        if (advancedExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (!advancedExpanded && filterSummary != null) {
+                Text(
+                    "Active: $filterSummary",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (advancedExpanded) {
+                WarningCard(
+                    "Patterns (one per line): *.tmp matches temp files anywhere, docs/** matches everything under docs, " +
+                        "**/*.log matches logs at any depth. Leading / is ignored and excludes win over includes. " +
+                        "Regexes use Java syntax and must match the full relative path (e.g. docs/.*\\.pdf). " +
+                        "Size and date limits apply inclusively to each side's own metadata; unknown size/date fails an active limit.",
+                    isError = false,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = includePatternsText,
+                    onValueChange = { includePatternsText = it; testResult = null },
+                    label = { Text("Include glob patterns (one per line)") },
+                    enabled = !busy && !saving,
+                    isError = includePatternsError != null,
+                    minLines = 2,
+                    maxLines = 5,
+                    shape = RoundedCornerShape(12.dp),
+                    supportingText = {
+                        Text(
+                            includePatternsError ?: "Blank = no include path filter. Examples: docs/**",
+                            color = if (includePatternsError != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                )
+                OutlinedTextField(
+                    value = excludePatternsText,
+                    onValueChange = { excludePatternsText = it; testResult = null },
+                    label = { Text("Exclude glob patterns (one per line)") },
+                    enabled = !busy && !saving,
+                    isError = excludePatternsError != null,
+                    minLines = 2,
+                    maxLines = 5,
+                    shape = RoundedCornerShape(12.dp),
+                    supportingText = {
+                        Text(
+                            excludePatternsError ?: "Blank = no exclude path filter. Examples: **/*.tmp, private/**",
+                            color = if (excludePatternsError != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                )
+                Field(
+                    "Include regex (optional)", includeRegex,
+                    enabled = !busy && !saving,
+                    isError = includeRegexError != null,
+                    supportingText = includeRegexError ?: "Whole-path match, e.g. docs/.*\\.pdf",
+                ) { includeRegex = it; testResult = null }
+                Field(
+                    "Exclude regex (optional)", excludeRegex,
+                    enabled = !busy && !saving,
+                    isError = excludeRegexError != null,
+                    supportingText = excludeRegexError ?: "Whole-path match, e.g. .*\\.bak",
+                ) { excludeRegex = it; testResult = null }
+                SizeFilterField(
+                    label = "Minimum file size (optional)",
+                    value = minSizeText,
+                    unit = minSizeUnit,
+                    onValueChange = { minSizeText = it; testResult = null },
+                    onUnitChange = { minSizeUnit = it; testResult = null },
+                    onClear = { minSizeText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = minSizeError != null,
+                    supportingText = minSizeError ?: "Blank = no minimum size",
+                )
+                SizeFilterField(
+                    label = "Maximum file size (optional)",
+                    value = maxSizeText,
+                    unit = maxSizeUnit,
+                    onValueChange = { maxSizeText = it; testResult = null },
+                    onUnitChange = { maxSizeUnit = it; testResult = null },
+                    onClear = { maxSizeText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = maxSizeError != null,
+                    supportingText = maxSizeError ?: "Blank = no maximum size",
+                )
+                DateFilterField(
+                    label = "Modified after (optional, yyyy-MM-dd)",
+                    value = modifiedAfterText,
+                    onValueChange = { modifiedAfterText = it; testResult = null },
+                    onClear = { modifiedAfterText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = afterError != null,
+                    supportingText = afterError ?: "Blank = no lower date; includes the whole local day",
+                )
+                DateFilterField(
+                    label = "Modified before (optional, yyyy-MM-dd)",
+                    value = modifiedBeforeText,
+                    onValueChange = { modifiedBeforeText = it; testResult = null },
+                    onClear = { modifiedBeforeText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = beforeError != null,
+                    supportingText = beforeError ?: "Blank = no upper date; includes the whole local day",
+                )
+
+                Spacer(Modifier.height(8.dp))
+                Text("Filter tester", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    "Try a sample relative path (and optional size/date) against the filter above.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Field(
+                    "Sample relative path", testPath,
+                    enabled = !busy && !saving,
+                    supportingText = "e.g. docs/report.pdf or camera/IMG_0001.jpg",
+                ) { testPath = it; testResult = null }
+                SizeFilterField(
+                    label = "Sample size (optional)",
+                    value = testSizeText,
+                    unit = testSizeUnit,
+                    onValueChange = { testSizeText = it; testResult = null },
+                    onUnitChange = { testSizeUnit = it; testResult = null },
+                    onClear = { testSizeText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = FilterFormUi.parseSize(testSizeText, testSizeUnit).error != null,
+                    supportingText = FilterFormUi.parseSize(testSizeText, testSizeUnit).error
+                        ?: "Blank = unknown size (fails active size limits)",
+                )
+                DateFilterField(
+                    label = "Sample modified date (optional, yyyy-MM-dd)",
+                    value = testDateText,
+                    onValueChange = { testDateText = it; testResult = null },
+                    onClear = { testDateText = ""; testResult = null },
+                    enabled = !busy && !saving,
+                    isError = FilterFormUi.parseDateStart(testDateText).error != null,
+                    supportingText = FilterFormUi.parseDateStart(testDateText).error
+                        ?: "Blank = unknown date (fails active date limits)",
+                )
+                OutlinedButton(
+                    onClick = {
+                        val sampleSize = FilterFormUi.parseSize(testSizeText, testSizeUnit)
+                        val sampleDate = FilterFormUi.parseDateStart(testDateText)
+                        testResult = when {
+                            !filterValid -> "EXCLUDED — Fix the filter errors first: ${filterErrors.first()}"
+                            testPath.isBlank() -> "Enter a sample path relative to the folder."
+                            sampleSize.error != null -> "Sample size: ${sampleSize.error}"
+                            sampleDate.error != null -> "Sample date: ${sampleDate.error}"
+                            else -> {
+                                val result = FilterFormUi.evaluateFilter(
+                                    filter = currentFilter,
+                                    relativePath = testPath,
+                                    sizeBytes = sampleSize.bytes,
+                                    lastModifiedMs = sampleDate.epochMs,
+                                )
+                                "${result.label} — ${result.reason}"
+                            }
+                        }
+                    },
+                    enabled = !busy && !saving,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Test filter")
+                }
+                testResult?.let { result ->
+                    Text(
+                        result,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (result.startsWith("INCLUDED")) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
 
             Spacer(Modifier.height(8.dp))
             SwitchRow(
@@ -4443,7 +5076,7 @@ private fun FolderForm(
                 title = "Allow weak/missing ETag servers",
                 subtitle = "Compatibility for servers with weak/missing ETags or no Depth-0 PROPFIND stat. " +
                     "Concurrent remote changes may go undetected; replaced/deleted copies still go to trash. " +
-                    "Default off (fail closed).",
+                    "Default off (fail closed). Run Test connection on Servers to check whether this server needs it.",
                 checked = allowWeakServerEtags,
                 enabled = !busy && !saving,
                 onCheckedChange = { allowWeakServerEtags = it },
@@ -4548,7 +5181,9 @@ private fun FolderForm(
                     "the phone moves the old local file to trash first. When the server provides a usable " +
                     "ETag, an edit propagated to the server replaces the remote file in place with a " +
                     "conditional PUT (If-Match) and does not use trash. Trash entries older than this are " +
-                    "cleaned up during a sync; 0 keeps trashed files forever.",
+                    "cleaned up during a sync; 0 keeps trashed files forever. There is no in-app trash browser " +
+                    "yet: to restore, manually move files out of the hidden .wds-trash folder on the server " +
+                    "(or .wds-trash-* beside the local file) before retention cleanup.",
                 isError = false,
             )
 
@@ -4776,6 +5411,7 @@ private fun FolderForm(
                     SettingsSummaryRow("Remote Folder", remoteSummary)
                     SettingsSummaryRow("Direction", modeLabel(mode))
                     SettingsSummaryRow("Sync conditions", conditionsSummary)
+                    SettingsSummaryRow("Advanced filters", filterSummary ?: "None")
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -4802,8 +5438,12 @@ private fun FolderForm(
                 saveEnabled = !busy && !saving,
                 cancelEnabled = !busy && !saving,
                 onCancel = {
-                    releasePendingGrants()
-                    onDone()
+                    if (dirty) {
+                        showCancelConfirm = true
+                    } else {
+                        releasePendingGrants()
+                        onDone()
+                    }
                 },
                 onSave = { trySave() },
             )
@@ -4816,8 +5456,12 @@ private fun FolderForm(
                 saving = saving && step == 3,
                 onLeft = {
                     if (step == 0) {
-                        releasePendingGrants()
-                        onDone()
+                        if (dirty) {
+                            showCancelConfirm = true
+                        } else {
+                            releasePendingGrants()
+                            onDone()
+                        }
                     } else {
                         step -= 1
                     }
@@ -4833,6 +5477,61 @@ private fun FolderForm(
             )
         }
     } // end form column
+
+    if (showCancelConfirm) {
+        AlertDialog(
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("The folder rule form has not been saved. Discard it?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCancelConfirm = false
+                    releasePendingGrants()
+                    onDone()
+                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelConfirm = false }) { Text("Keep editing") }
+            },
+            onDismissRequest = { showCancelConfirm = false },
+        )
+    }
+
+    pendingTemplate?.let { template ->
+        AlertDialog(
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                )
+            },
+            title = { Text("Apply ${template.title} template?") },
+            text = {
+                Text(
+                    "${template.description}\n\nThis replaces the sync direction, file types, subfolder/hidden " +
+                        "options and advanced include/exclude filters (including regex, size and date limits) " +
+                        "with the template defaults. Folders, encryption, schedule and notifications are unchanged.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingTemplate = null
+                    applyTemplateFields(template)
+                }) { Text("Apply template") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTemplate = null }) { Text("Cancel") }
+            },
+            onDismissRequest = { pendingTemplate = null },
+        )
+    }
 
     if (showDisableEncryptionConfirm) {
         AlertDialog(
@@ -6272,6 +6971,118 @@ private fun Field(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SizeFilterField(
+    label: String,
+    value: String,
+    unit: FilterFormUi.SizeUnit,
+    onValueChange: (String) -> Unit,
+    onUnitChange: (FilterFormUi.SizeUnit) -> Unit,
+    onClear: () -> Unit,
+    enabled: Boolean,
+    isError: Boolean,
+    supportingText: String?,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        isError = isError,
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        trailingIcon = if (value.isNotEmpty()) {
+            {
+                TextButton(onClick = onClear, enabled = enabled) { Text("Clear") }
+            }
+        } else {
+            null
+        },
+        supportingText = supportingText?.let { hint ->
+            {
+                Text(
+                    hint,
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 4.dp),
+    ) {
+        FilterFormUi.SizeUnit.entries.forEach { candidate ->
+            val selected = unit == candidate
+            FilterChip(
+                selected = selected,
+                onClick = { onUnitChange(candidate) },
+                enabled = enabled,
+                label = { Text(candidate.label) },
+                leadingIcon = if (selected) {
+                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else {
+                    null
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DateFilterField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onClear: () -> Unit,
+    enabled: Boolean,
+    isError: Boolean,
+    supportingText: String?,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        isError = isError,
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        trailingIcon = if (value.isNotEmpty()) {
+            {
+                TextButton(onClick = onClear, enabled = enabled) { Text("Clear") }
+            }
+        } else {
+            null
+        },
+        supportingText = supportingText?.let { hint ->
+            {
+                Text(
+                    hint,
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        },
+    )
+}
+
 @Composable
 private fun WarningCard(message: String, isError: Boolean = true) {
     val container = if (isError) {
@@ -6607,6 +7418,8 @@ private fun FolderCardPreviewLight() {
                     localTreeUri = "content://preview/tree", localLabel = "DCIM/Camera",
                     remotePath = "photos/2026", mode = SyncMode.TWO_WAY,
                     includeExtensions = listOf("jpg", "png"), recursive = true,
+                    excludePatterns = listOf("*.tmp"),
+                    minFileSizeBytes = 1024L, maxFileSizeBytes = 5L * 1024 * 1024,
                     deleteAfterDays = 7, encryptionEnabled = true, encryptFilenames = true,
                     includeHidden = false, enabled = true,
                 ),
