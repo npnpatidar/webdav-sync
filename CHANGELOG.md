@@ -6,7 +6,164 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
+### v0.7 Phase 2 — current (advanced filters + UI/templates/rule health; merged locally on top of Phase 1 docs commit `677c09f`, pending docs commit/push/CI; live-rclone verification on main passed 709 total = 708 passed + 1 rclone skip, 0 failures/errors, 37 suites; focused final delta verification complete: no P0/P1 with P2 notes; version remains `0.6.0`/9; `v0.7.0` release pending owner)
+
+#### Added
+- **Advanced filters (RULE-01/RULE-04, `53c2e5b` + fixes `d772c00`/`64d5a2e`)**:
+  eight new `FolderRule` fields: `includePatterns`, `excludePatterns`,
+  `includeRegex`, `excludeRegex`, `minFileSizeBytes`, `maxFileSizeBytes`,
+  `modifiedAfterEpochMs`, `modifiedBeforeEpochMs`; pure `FileFilter` engine.
+  Glob semantics: `*`/`?` within one segment, `**` crosses `/` with DOTALL
+  and consecutive-star run collapse (`a***b` behaves as `a**b`), `**/` matches
+  zero or more directories, pattern without `/` matches basename at any depth,
+  leading `/` stripped, other whitespace significant, case-sensitive; regex
+  uses Java whole-path `matches()` with DOTALL. Limits: pattern/regex length
+  256, 100 glob patterns per list; validation rejects blank/oversized/
+  invalid regex/negative or inverted bounds. Deterministic per-match
+  character-access budget (`MAX_MATCH_STEPS = 100_000`) fails closed
+  (include budget-exceeded does not match; exclude budget-exceeded is treated
+  as excluded) — not a hard timeout and no absolute ReDoS guarantee. Bounds
+  inclusive; unknown size (`< 0`) or mtime (`<= 0`) fails an active bound;
+  metadata filters apply to file paths only (not directories). AND across
+  categories, OR across includes, excludes always win. `Planner` enforces
+  symmetrically before all plan categories.
+- **Symmetric planner/engine filter semantics (`53c2e5b`/`d772c00`/`64d5a2e`)**:
+  unencrypted rules require every present side to pass its own metadata
+  bounds (local plaintext / remote plaintext); encrypted rules let local
+  plaintext govern when a local copy exists (remote ciphertext size/server
+  mtime ignored; local-failing path hidden on both sides), while a remote-only
+  path skips metadata bounds until downloaded and local thereafter. Filtered
+  records are fully inert: no hash migration/pre-hash, no baseline refresh, no
+  expiry or deletion of filtered files, no delete propagation. Filtered paths
+  are never mutated or deleted. Conflict copies are created/uploaded only when
+  the current path + local metadata filters pass; otherwise the conflict stays
+  unresolved with a note. `resolveConflicts` validates the current filter,
+  uses fresh local metadata for `KEEP_LOCAL` and safety checks for
+  `KEEP_REMOTE`, and leaves filtered paths untouched with a failure log.
+  Invalid filters are pre-validated before any network or record mutation.
+  `RuleIdentity` includes all advanced fields: glob lists compare as
+  normalized sorted/deduped order-insensitive sets (leading `/` stripped,
+  whitespace significant, blank-only patterns preserved verbatim); regexes
+  and whitespace compare verbatim; changing any filter clears records.
+  `EngineRules.recordBelongsToRule` checks path filters (metadata-filtered
+  records stay inert; if they become visible again a conflict is detected).
+  `RuleOverlap` stays conservative for advanced filters (extension overlap is
+  still required; no false-negative relaxation, possible false positives).
+- **Filter editor/tester UI (RULE-01/RULE-04/UX-07, `e505a24` + `5a27d4d`/`64d5a2e`)**:
+  collapsible **Advanced filters** section in `FolderForm` (new/edit/wizard):
+  include/exclude pattern fields one per line (whitespace preserved, blank
+  lines dropped, CRLF safe), optional include/exclude regex, min/max size with
+  Bytes/KiB/MiB/GiB (binary 1024) and decimal/whole-byte validation, modified
+  after/before validated `yyyy-MM-dd` text fields (no date picker; year
+  range, explicit-zone helpers, endpoint local start/end-of-day, minimum 1970
+  epoch >= 0; unchanged text preserves stored non-aligned epochs losslessly).
+  Filter tester/preview with sample path/size/date shows **INCLUDED** or
+  **EXCLUDED** plus reason using shared `FileFilter` semantics, with an
+  encrypted-metadata note/warning when metadata bounds are active (tester
+  models single-side local metadata). Inline validation blocks wizard
+  Continue/Save; errors auto-expand the advanced section and show an error
+  count header; summaries/chips/cards/inspector reflect advanced filters;
+  dirty/discard/snapshot preservation; large-font FlowRow/scroll.
+- **Built-in rule templates (RULE-03, `e505a24` + fixes)**:
+  `RuleTemplatesUi` with five built-in templates — **All files (two-way)**,
+  **Photos backup** (upload-only photos/videos, temp exclusions), **Documents
+  two-way**, **Offline mirror** (download-only all files), **Large media
+  backup** (upload-only photos/videos/RAW, temp exclusions). Legacy wizard
+  preset labels/CSV kept byte-compatible. Wizard/edit picker confirms on an
+  edited draft and warns on overwrite in edit mode; active selection tracks
+  template-managed fields and clears on manual edits; templates never touch
+  encryption, schedule, notifications, paths/server or other non-managed
+  fields. Custom saved templates are NOT persisted.
+- **Rule health helpers/UI (RULE-06, `e505a24` + `5a27d4d`/`64d5a2e`)**:
+  pure `SyncPresentation` health helpers/UI in folder cards, Home and
+  inspector: latest outcome/status (`Clean`, `Conflict`, `Deferred`, `Error`,
+  `No runs`, disabled/syncing/no-run states), latest-log ordering shared by
+  Home/Logs/Inspector (newest timestamp, later-index tie-break), conflict
+  count, tracked active files and plaintext bytes (known local size including
+  real 0; encrypted unknown local contributes 0 not ciphertext; metadata-
+  filtered inert records skipped when rules supplied; legacy/incomplete
+  snapshots approximated). Approximate next-run wording: global rules show
+  `Background schedule (approx.) · about every X h` using the effective
+  worker interval `min(global, per-folder)` matching `SyncScheduler`;
+  per-folder rules derive from latest actual run vs `scheduleHours`
+  (disabled/manual/no-log eligible/due/overdue). WorkManager/Doze may delay
+  runs, so wording is heuristic. Worker emits per-rule `DEFERRED` logs plus an
+  app-level summary via pure `WorkerGate`/`WorkerDeferrals`; mixed runs log
+  only actual rule runs. `RuleConditions.latestRunByRule` ignores `DEFERRED`
+  for scheduling so deferred rules retry with backoff (not `NOT_DUE`), while
+  the latest DEFERRED log shows **Deferred** in health. No storage/quota
+  summary or quick actions.
+- **Help guidance snippets (UX-07/UX-11, Phase 2)**: filter syntax/examples,
+  encrypted metadata note, weak-ETag/capability pointer, conflict-copy filter
+  note, and trash manual-restore note. Schedule picker/visual cron preview and
+  full guided onboarding/remediation are not complete.
+- **Tests (Phase 2 final worktree `/tmp/opencode/wt/v07-filters-final`,
+  `64d5a2e`)**: **709 total = 704 non-live passed + 5 `LiveWebDavTest`
+  skipped, 0 failures, 37 suites**; +78 tests/+3 suites vs Phase 1 631/34 —
+  new `FileFilterTest` 19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 8;
+  changed `PlannerTest` 23→30, `RuleConditionsTest` 6→7, `RuleOverlapTest`
+  6→7, `RulesAndWorkerTest` 8→12, `SyncEngineTest` 56→68,
+  `SyncPresentationTest` 9→16, `WebDavUrlAndCodecTest` 16→17; lint
+  debug+release clean; debug+androidTest APKs built. **Live-rclone
+  verification on main (`64d5a2e`) passed** (`/tmp/opencode/
+  v07-filters-final-live.log`, `EXIT:0`): **709 total = 708 passed + 1
+  rclone skip, 0 failures/errors, 37 suites**; **focused final delta
+  verification of `64d5a2e` complete: no P0/P1** (P2 notes below).
+
+#### Changed / fixed (Phase 2)
+- **Backend (`53c2e5b`, `d772c00`, `64d5a2e`)**: `FileFilter.kt` added;
+  `Models.kt` 8 fields; `Planner.kt` symmetric path/metadata enforcement and
+  inert excluded records; `SyncEngine.kt` pre-validation, filtered conflict
+  copies, `resolveConflicts` fresh local metadata + filter validation,
+  record pruning/migration/expiry/baseline guards; `LocalFs.kt`
+  `EngineRules.recordBelongsToRule` path checks; `RuleOverlap.kt`
+  `RuleIdentity` all fields + conservative overlap; `WebDavClient.kt`
+  buffer-limit label corrected to MiB.
+- **UI/worker (`e505a24`, `5a27d4d`, `64d5a2e`)**: new `ui/FilterFormUi.kt`,
+  `ui/RuleTemplatesUi.kt`; `ui/SyncPresentation.kt` health/latest-log/next-run/
+  tracked totals; `ui/App.kt` advanced filter editor/tester/templates/health/
+  help/summaries/chips/dirty preservation/FlowRow large font; `worker/
+  SyncWorker.kt` `WorkerGate`/`WorkerDeferrals` per-rule DEFERRED logs;
+  `RuleConditions.kt` `latestRunByRule` ignores DEFERRED for scheduling.
+- **Review/fixes**: Phase 2a backend 3 reviews + Phase 2b UI 3 reviews (no P0;
+  P1s fixed in `d772c00`, `5a27d4d`, `64d5a2e`); two delta reviews
+  (backend/UI) found P1s fixed in `64d5a2e` (`resolveConflicts` fresh local
+  metadata, deferred-log scheduling). Focused final delta verification of
+  `64d5a2e` **complete: no P0/P1**; P2 notes = DEFERRED log volume on
+  persistent deferrals (up to `MAX_DEFERRALS` retries per period; 30-min
+  backoff, deliberate trade-off; could rotate 200-entry log cap),
+  pre-existing manual/global scheduling edge now reflected in UI wording
+  (KDoc at `SyncPresentation.kt:304-305` slightly broader than global branch
+  — known note), and no other issues. `origin/main` still `677c09f` until
+  push/CI; docs dirty pending supervisor commit.
+
+#### Limits of this Phase 2
+- Filters apply to file paths only, not directory pruning; overlap checks stay
+  conservative for advanced filters (may flag rules that advanced filters
+  could make disjoint, never relax extension safety).
+- Regex/glob matching uses a deterministic character-access budget, not a
+  hard timeout; no absolute ReDoS guarantee.
+- UI tests are pure-helper JVM tests only (no Compose/instrumented UI tests;
+  `androidTest` compile only). Filter tester models single-side local metadata
+  rather than two-sided unencrypted remote behavior. Android `Store`
+  persistence of `WorkerDeferrals` notices is not directly JVM-tested.
+- Rule health next-run wording is heuristic/approximate (WorkManager/Doze may
+  delay); no storage/quota summary, quick actions or history chart.
+- Built-in templates only: custom saved templates are not persisted.
+  Templates do not set encryption, schedule, notifications, paths or server.
+- Modified-date fields are validated text inputs, not date pickers.
+- Schedule visual picker/cron preview, full overlap/diff preview and full
+  guided onboarding/remediation remain incomplete (UX-07/UX-11 Partial).
+- `.wdsignore` (RULE-02) and rich notifications (AUTO-07) remain Planned.
+- Final-delta P2 notes: persistent deferrals can emit up to `MAX_DEFERRALS`
+  retries per period (30-min backoff, deliberate trade-off; could rotate the
+  200-entry log cap); pre-existing manual/global scheduling edge now reflected
+  in UI wording (KDoc at `SyncPresentation.kt:304-305` is slightly broader
+  than the global branch — known note). No other final-delta issues.
+
+### v0.7 Phase 1 — historical (unreleased; merged locally as `5f4442a` + `68dbb61` + `95416d5` on plan `2ea53d1`, docs `677c09f`; superseded as current main by Phase 2 above; Phase 1 live-rclone verification passed at that time, 631 total = 630 passed + 1 skipped, 34 suites; delta verification complete: no P0/P1, P2 notes in `REVIEW.md` §14)
+
+#### Added
 - **v0.7 Phase 1a — server capability probe and persisted report (DAV-01, `5f4442a`)**:
   `WebDavClient.probeCapabilities` + `ServerCapabilities` (DAV classes, OPTIONS
   `Allow` methods, `Server`/`MS-Author-Via`, root PROPFIND Depth-0 with Depth-1
@@ -54,7 +211,7 @@ and versions use [Semantic Versioning](https://semver.org/).
   locale-independent percent encoding and exact-once path/Unicode/whitespace/
   traversal encoding tests.
 
-### Changed / fixed
+#### Changed / fixed
 - **Shared server wiring (Phase 1a+1b, `5f4442a`/`68dbb61`/`95416d5`)**:
   `WebDavClientConfig.fromProfile` / `WebDavClient.fromProfile` are used by the
   sync engine, connection test, capability probe and remote folder picker;
@@ -67,19 +224,21 @@ and versions use [Semantic Versioning](https://semver.org/).
   `app/src/test/resources/tls/` (RSA-2048/SHA-256 CA/server/client incl.
   expired/future server fixtures; passwords `serverpass`/`clientpass`; valid to
   2036; not packaged).
-- **Still pending:** commits `5f4442a`, `68dbb61`, `95416d5` are merged on local
-  main on top of plan commit `2ea53d1`; `origin/main` is still `2ea53d1`.
-  Push/CI, Phase 1a 3 reviewers + Phase 1b 3 reviewers complete with fixes in
-  `95416d5`, **delta verification complete: no P0/P1** (only P2 notes: legacy
-  message fallback missing 507 code; direct-`<prop>` responses without status
-  line tolerated; capability report dropped on edit-and-revert; cert-chain
-  ordering edge; P12 base64 fingerprint/encode main-thread work), and v0.7.0
-  version bump/release (owner decision) remain. Full live-rclone verification on main
-  **passed** (BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0
-  failures, 34 suites; `/tmp/opencode/v07-merge-live.log`, `EXIT:0`). Version
-  stays `0.6.0`/9 until then.
+- **Historical Phase 1 status (at docs commit `677c09f`):** commits `5f4442a`,
+  `68dbb61`, `95416d5` were merged on local main on top of plan commit
+  `2ea53d1`; `origin/main` was still `2ea53d1` before Phase 1 docs push, then
+  `677c09f`; Phase 1a 3 reviewers + Phase 1b 3 reviewers complete with fixes
+  in `95416d5`; **delta verification complete: no P0/P1** (only P2 notes:
+  legacy message fallback missing 507 code; direct-`<prop>` responses without
+  status line tolerated; capability report dropped on edit-and-revert;
+  cert-chain ordering edge; P12 base64 fingerprint/encode main-thread work).
+  Full live-rclone verification on Phase 1 main **passed** at that time:
+  BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0 failures, 34 suites
+  (`/tmp/opencode/v07-merge-live.log`, `EXIT:0`). Phase 2 above is now merged
+  locally on `677c09f`; `origin/main` is still `677c09f` pending Phase 2 push;
+  version remains `0.6.0`/9 until owner-approved v0.7.0 release.
 
-### Limits of this Phase 1
+#### Limits of this Phase 1
 - Capability probe does not deep-probe csync/checksum/partial-PUT; capability
   copy/share absent; sync-collection is advertised-only.
 - Custom CA is added to system trust; pinned leaf overrides CA; hostname

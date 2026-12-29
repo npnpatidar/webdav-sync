@@ -1279,19 +1279,22 @@ policy.
 
 ---
 
-## 14. v0.7 Phase 1 review: capability probe/report/health UI, TLS/CA/client certs, proxy, transport controls, status/encoding hardening (merged locally as `5f4442a` + `68dbb61` + `95416d5` on `2ea53d1`, 2026-12-29)
+## 14. v0.7 Phase 1 review: capability probe/report/health UI, TLS/CA/client certs, proxy, transport controls, status/encoding hardening (historical; merged locally as `5f4442a` + `68dbb61` + `95416d5` on `2ea53d1`, docs `677c09f`, 2026-12-29; superseded as current by §15)
 
-**Status (current):** **Phase 1a+1b merged into local main** — `5f4442a`
+**Status (historical):** Phase 1 was merged into local main — `5f4442a`
 (Phase 1a protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI), and
-`95416d5` (review fixes) on plan commit `2ea53d1`. **`origin/main` is still
-`2ea53d1`** (pending push/CI); docs are dirty on top pending commit; version is
-still `0.6.0`/9 and `v0.7.0` release is pending owner. **Review status:
-Phase 1a 3 independent reviewers + Phase 1b 3 independent reviewers complete
-(6 total); review fixes applied in `95416d5`; delta verification complete:
-no P0/P1, only P2 notes documented** (legacy message fallback missing 507
-code; direct-`<prop>` responses without status line tolerated; capability
-report dropped on edit-and-revert; cert-chain ordering edge; P12 base64
-fingerprint/encode main-thread work). **Live-rclone verification on main completed: BUILD SUCCESSFUL —
+`95416d5` (review fixes) on plan commit `2ea53d1`; Phase 1 docs were committed
+at `677c09f` (pushed, CI green). At Phase 1 merge time `origin/main` was still
+`2ea53d1`; Phase 2 (§15) is now current local main and `origin/main` is still
+`677c09f` pending Phase 2 push/CI. Version is still `0.6.0`/9 and `v0.7.0`
+release is pending owner. **Review status: Phase 1a 3 independent reviewers +
+Phase 1b 3 independent reviewers complete (6 total); review fixes applied in
+`95416d5`; delta verification complete: no P0/P1, only P2 notes documented**
+(legacy message fallback missing 507 code; direct-`<prop>` responses without
+status line tolerated; capability report dropped on edit-and-revert;
+cert-chain ordering edge; P12 base64 fingerprint/encode main-thread work).
+**Live-rclone verification on Phase 1 main completed at that time: BUILD
+SUCCESSFUL —
 631 total = 630 passed + 1 skipped, 0 failures, 34 suites** (4/5
 `LiveWebDavTest` pass, 1 rclone precondition skip; `/tmp/opencode/
 v07-merge-live.log`, `EXIT:0`); without live env **631 total = 626 non-live
@@ -1391,3 +1394,151 @@ sleep capped 2 s; `If`/lock tokens, COPY 207, `If-Unmodified-Since`, global 429
 backoff not implemented; DAV-13 recommendations only; live cross-server/fuzz
 matrix QA-02/QA-04 pending. Prior v0.6.0 §13 P2s/limitations remain unless
 superseded.
+
+
+---
+
+## 15. v0.7 Phase 2 review: advanced filters, filter editor/tester, rule templates and rule health (current local main; merged as `53c2e5b` backend + `e505a24` UI/templates/health + `d772c00` backend fixes + `5a27d4d` UI/worker fixes + `64d5a2e` final review fixes on Phase 1 docs commit `677c09f`, 2026-12-30)
+
+**Status (current):** **Phase 2 merged into local main** — `53c2e5b`
+(advanced file filters backend), `e505a24` (filter UI, templates, rule
+health), `d772c00` (backend review fixes), `5a27d4d` (UI/worker review fixes)
+and `64d5a2e` (final review fixes) on Phase 1 docs commit `677c09f` (Phase 1
+code `5f4442a` + `68dbb61` + `95416d5` on `2ea53d1`; §14 historical).
+**`origin/main` is still `677c09f`** until push/CI; docs are dirty on top
+pending supervisor commit; version is still `0.6.0`/9 and `v0.7.0` release is
+pending owner. **Review status:** Phase 2a backend 3 independent reviewers +
+Phase 2b UI 3 independent reviewers complete (no P0; P1s fixed in `d772c00`,
+`5a27d4d`, `64d5a2e`); two delta reviews (backend/UI) found P1s fixed in
+`64d5a2e` (`resolveConflicts` fresh local metadata, deferred-log scheduling);
+**a focused final delta verification of `64d5a2e` is complete: no P0/P1** (P2
+notes: DEFERRED log volume on persistent deferrals — up to `MAX_DEFERRALS`
+retries per period, 30-min backoff, deliberate trade-off, could rotate the
+200-entry log cap; pre-existing manual/global scheduling edge now reflected in
+UI wording, KDoc at `SyncPresentation.kt:304-305` slightly broader than the
+global branch — known note; no other issues), and **live-rclone verification
+on main (`64d5a2e`) passed** (`/tmp/opencode/v07-filters-final-live.log`,
+`EXIT:0`): **709 total = 708 passed + 1 rclone skip, 0 failures/errors, 37
+suites**. At final worktree `/tmp/opencode/wt/v07-filters-final` (`64d5a2e`):
+**709 total = 704 non-live passed + 5 `LiveWebDavTest` skipped, 0 failures, 37
+suites**; lint debug+release clean; debug+androidTest APKs built.
+
+**Scope delivered (RULE-01/RULE-04 Done-with-limits, RULE-03 Done-with-limits,
+RULE-06 Partial/Done-with-limits, UX-07 Partial, UX-11 Partial):**
+- **Advanced filters backend (RULE-01/RULE-04, `53c2e5b`/`d772c00`/`64d5a2e`):**
+  eight new `FolderRule` fields (`includePatterns`, `excludePatterns`,
+  `includeRegex`, `excludeRegex`, `minFileSizeBytes`, `maxFileSizeBytes`,
+  `modifiedAfterEpochMs`, `modifiedBeforeEpochMs`) + pure `FileFilter.kt`.
+  Glob `*`/`?` within a segment, `**` crosses `/` with DOTALL and
+  consecutive-star run collapse, `**/` matches zero+ directories, slashless
+  patterns match basename at any depth, leading `/` stripped, whitespace
+  significant, case-sensitive; regex Java whole-path `matches()` DOTALL;
+  pattern/regex length 256 and 100 glob patterns/list; validation rejects
+  blank/oversized/invalid regex/negative or inverted bounds; deterministic
+  per-match char-access budget `MAX_MATCH_STEPS = 100_000` fails closed
+  (include budget-exceeded does not match; exclude budget-exceeded is treated
+  as excluded) — not a hard timeout/no absolute ReDoS guarantee. Bounds
+  inclusive; unknown size `<0`/mtime `<=0` fails active bounds; file paths
+  only (not directories); AND across categories, OR includes, excludes win.
+  `Planner` symmetric enforcement before all plan categories: unencrypted both
+  present sides must pass each side's own metadata; encrypted rules use local
+  plaintext when a local copy exists (remote wire size/server mtime ignored),
+  remote-only skips bounds until downloaded/local. Hidden records fully inert
+  (no hash migration/pre-hash/baseline refresh/expiry; no deletion of filtered
+  files); filtered paths untouched. Conflict copies created/uploaded only if
+  pass current path+local metadata filters else unresolved conflict with note;
+  `resolveConflicts` validates current filter, uses fresh local metadata for
+  KEEP_LOCAL/safety for KEEP_REMOTE, leaves filtered paths untouched with
+  failure log; invalid filters pre-validated before network/record mutation.
+  `RuleIdentity` includes all fields (glob lists normalized sorted/deduped
+  order-insensitive; regex/whitespace verbatim; blank patterns preserved);
+  changes clear records; `EngineRules.recordBelongsToRule` checks path
+  filters; metadata-filtered records stay inert even if remote changes while
+  hidden and re-visible conflict detected. Overlap stays conservative for
+  advanced filters (no false-negative relaxation).
+- **Filter editor/tester UI (RULE-01/RULE-04/UX-07, `e505a24`/`5a27d4d`/`64d5a2e`):**
+  collapsible Advanced filters in `FolderForm` (new/edit/wizard): patterns one
+  per line (whitespace preserved, blank lines dropped, CRLF safe), optional
+  include/exclude regex, min/max size with Bytes/KiB/MiB/GiB (binary 1024),
+  modified after/before validated `yyyy-MM-dd` text fields (no date picker;
+  minimum 1970 epoch >=0; non-aligned stored epochs preserved when text
+  unchanged; explicit-zone helpers). Tester/preview with sample path/size/date
+  shows INCLUDED/EXCLUDED + reason using shared `FileFilter` semantics
+  (single-side local metadata model; encrypted note/warning when metadata
+  bounds active). Inline validation blocks wizard Continue/Save; auto-expand
+  advanced section on error + error count header; summaries/chips/cards/
+  inspector; dirty/discard/snapshot preservation; large-font FlowRow/scroll.
+- **Rule templates (RULE-03, `e505a24` + fixes):** built-in templates All
+  files (two-way), Photos backup, Documents two-way, Offline mirror, Large
+  media backup; legacy wizard preset labels/CSV preserved; wizard/edit picker
+  with confirmation on edited drafts and edit overwrite warning; selection
+  tracking clears on manual managed-field edits; templates never touch
+  encryption/schedule/notifications/paths/server; custom saved templates NOT
+  persisted.
+- **Rule health (RULE-06, `e505a24`/`5a27d4d`/`64d5a2e`):** pure
+  `SyncPresentation` health helpers/UI in folder cards/Home/inspector: latest
+  outcome/status, conflict count, tracked files/plaintext bytes (local size
+  incl. real 0; encrypted unknown local contributes 0 not ciphertext;
+  metadata-filtered inert records skipped when rules supplied; legacy/
+  incomplete snapshots approximated), approximate next-run wording (global
+  rules `Background schedule (approx.) · about every X h` using effective
+  worker interval min(global, per-folder) matching `SyncScheduler`;
+  per-folder derives from latest actual run vs `scheduleHours` incl.
+  disabled/manual/no-log eligible/due/overdue; WorkManager/Doze may delay),
+  shared latest-log timestamp + later-index tie-break Home/Logs/Inspector;
+  worker per-rule `DEFERRED` logs with app-level summary via `WorkerGate` /
+  `WorkerDeferrals`; `RuleConditions.latestRunByRule` ignores DEFERRED for
+  scheduling so deferred rules retry with backoff (not `NOT_DUE`) while latest
+  DEFERRED log shows Deferred in health; mixed runs log only actual rule runs;
+  no storage/quota summary or quick actions.
+- **Help snippets (UX-07/UX-11):** filter syntax/examples, encrypted metadata
+  note, weak-ETag/capability pointer, conflict-copy filter note, trash manual
+  restore note. Schedule picker/visual cron and full guided onboarding/
+  remediation not complete. RULE-02 (`.wdsignore`) and AUTO-07 (rich
+  notifications) remain Planned.
+- **Files:** added `sync/FileFilter.kt`, `ui/FilterFormUi.kt`,
+  `ui/RuleTemplatesUi.kt`; changed `Models.kt`, `Planner.kt`, `SyncEngine.kt`,
+  `LocalFs.kt` (`EngineRules`), `RuleOverlap.kt`, `RuleConditions.kt`,
+  `worker/SyncWorker.kt` (`WorkerDeferrals`, `WorkerGate`), `WebDavClient.kt`
+  (buffer-limit label MiB), `ui/SyncPresentation.kt`, `ui/App.kt`.
+
+**Review findings / fixes:** Phase 2a backend 3 reviewers + Phase 2b UI 3
+reviewers completed with no P0; P1 findings fixed in `d772c00` (backend:
+keep filtered records inert, harden matcher) and `5a27d4d` (UI/worker: filter
+UI hardening, health timing, deferred attribution). Two delta reviews
+(backend/UI) found P1s fixed in `64d5a2e`: `resolveConflicts` checks fresh
+local metadata (including encrypted KEEP_LOCAL without record) instead of
+stale record metadata; DEFERRED logs no longer count as actual runs for
+scheduling so deferred rules retry with backoff rather than becoming NOT_DUE.
+A focused final delta verification of `64d5a2e` is **complete: no P0/P1**;
+only P2 notes remain: (1) DEFERRED log volume on persistent deferrals — up to
+`MAX_DEFERRALS` retries per period (30-min backoff, deliberate trade-off;
+could rotate the 200-entry log cap); (2) pre-existing manual/global scheduling
+edge is now reflected in UI wording (KDoc at `SyncPresentation.kt:304-305`
+slightly broader than the global branch — known note); no other issues.
+Live-rclone verification on main (`64d5a2e`) passed: **709 total = 708 passed
++ 1 rclone skip, 0 failures/errors, 37 suites** (`/tmp/opencode/
+v07-filters-final-live.log`, `EXIT:0`); lint debug+release clean; debug +
+androidTest APKs built.
+
+**Remaining P2/test gaps / limits:** pure-helper UI tests only — no Compose
+or instrumented UI tests for advanced filter editor/tester, template picker/
+dialogs, health cards/Home/inspector or help snippets (`androidTest` compile
+only); Android `Store` persistence of `WorkerDeferrals` notices not directly
+JVM-tested; filter tester models single-side local metadata rather than
+two-sided symmetric unencrypted remote behavior; deterministic char-access
+ReDoS budget not a hard time interrupt (no absolute ReDoS guarantee); no
+custom saved templates; modified-date inputs are validated text fields not
+date pickers; filters apply to file paths only, not directories; overlap
+checks conservative; next-run wording heuristic/approximate (WorkManager/Doze
+delays) with no storage/quota summary or quick actions; schedule picker/
+visual cron, full overlap/diff preview and full guided onboarding/remediation
+incomplete; final-delta P2 notes above (DEFERRED log volume on persistent
+deferrals up to `MAX_DEFERRALS` retries per period on 30-min backoff,
+deliberate trade-off, could rotate 200-entry log cap; pre-existing manual/
+global scheduling edge reflected in UI wording, KDoc at
+`SyncPresentation.kt:304-305` slightly broader than global branch; no other
+issues). Live-rclone verification on main (`64d5a2e`) passed 709 total = 708
+passed + 1 rclone skip, 0 failures/errors, 37 suites; lint clean; debug +
+androidTest APKs built. Prior §14 Phase 1 P2s/limitations and historical
+v0.6.0 P2s remain unless superseded.

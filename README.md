@@ -10,42 +10,68 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
 merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
 
-**v0.7 Phase 1a+1b is merged into local main** as commits **`5f4442a`**
-(Phase 1a protocol core), **`68dbb61`** (Phase 1b TLS/proxy/capability UI) and
-**`95416d5`** (review fixes) on plan commit `2ea53d1`. **`origin/main` is still
-`2ea53d1`** until push/CI; docs are dirty on top pending commit/push; version
-stays **`0.6.0`/9** and the **v0.7.0 release is pending owner**. Phase 1 adds:
-server capability probe + persisted per-profile report + health UI and
-recommendations (DAV-01/UX-06, partial), custom CA + system trust and PKCS#12
-client certificates encrypted in Keystore with cert metadata/remove UI
-(DAV-03/SEC-05, with limits), per-profile HTTP/SOCKS proxy with HTTP Basic 407
-auth (DAV-05, with limits), per-profile timeouts/retries/HTTP2/Expect/
-HTTPS-only transport controls (DAV-06, with limits), strict 207/HTTP-date
-Retry-After/status messages and encoding hardening (DAV-10 partial, DAV-12
-done), and capability-aware recommendations (DAV-13 partial). Details and
-limits are in [CHANGELOG.md](CHANGELOG.md) `[Unreleased]`.
+**v0.7 Phase 2 is merged into local main** as commits **`53c2e5b`**
+(advanced file filters backend), **`e505a24`** (filter UI, rule templates and
+rule health), **`d772c00`** (backend review fixes), **`5a27d4d`** (UI/worker
+review fixes) and **`64d5a2e`** (final review fixes) on Phase 1 docs commit
+`677c09f` (which sits on Phase 1 code commits `5f4442a` + `68dbb61` +
+`95416d5` on plan `2ea53d1`). **`origin/main` is still `677c09f`** until
+push/CI; docs are dirty on top pending commit/push; version stays
+**`0.6.0`/9** and the **v0.7.0 release is pending owner**. Phase 2 adds:
+advanced per-rule filters (include/exclude glob and regex patterns, min/max
+size, modified after/before; shared symmetric planner enforcement, inert
+filtered records, filter tester/preview and summaries; RULE-01/RULE-04
+done-with-limits), five built-in rule templates with wizard/edit picker and
+confirmation (RULE-03 done-with-limits; no custom saved templates), rule
+health in folder cards/Home/inspector (latest outcome/status, tracked
+files/plaintext bytes, approximate next-run wording, per-rule DEFERRED logs
+with `WorkerGate`; RULE-06 partial/done-with-limits), and help guidance
+snippets (UX-07/UX-11 partial). `.wdsignore` (RULE-02) and rich notifications
+(AUTO-07) remain Planned. Phase 1 (historical on local main) added server
+capability probe/report + health UI (DAV-01/UX-06 partial), custom CA +
+PKCS#12 client certificates in Keystore with cert management UI
+(DAV-03/SEC-05 with limits), per-profile HTTP/SOCKS proxy with HTTP Basic 407
+auth (DAV-05 with limits), per-profile transport controls (DAV-06 with
+limits), and strict 207/Retry-After/status/encoding hardening (DAV-10 partial,
+DAV-12 done). Details and limits are in [CHANGELOG.md](CHANGELOG.md)
+`[Unreleased]`.
 
-Review status: **Phase 1a 3 reviewers + Phase 1b 3 reviewers complete**, fixes
-applied in `95416d5`; **delta verification complete: no P0/P1** (only P2 notes:
-legacy message fallback missing 507 code; direct-`<prop>` responses without
-status line tolerated; capability report dropped on edit-and-revert; cert-chain
-ordering edge; P12 base64 fingerprint/encode main-thread work). Tests at the
-Phase 1 worktree after fixes: **631 total = 626 non-live passed + 5
-`LiveWebDavTest` skipped, 0 failures, 34 suites** (new `ServerCapabilitiesTest`
-10, `WebDavTransportAndStatusTest` 11, `TlsProxyTest` 15, `Phase1bFixesTest`
-17, `ServerSettingsUiHelpersTest` 9; `PropfindParserTest` 15→18,
-`WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest` 12→16); `lintDebug` +
-`lintRelease` clean; androidTest APK compiled. Full live-rclone verification on
-main **passed**: **BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0
-failures, 34 suites** (4/5 live pass, 1 rclone precondition skip;
-`/tmp/opencode/v07-merge-live.log`, `EXIT:0`).
-Historical v0.6.0 release verification at `f4ce09a`/`15ae7f8`: 557 total = 556
-passed + 1 skipped with live rclone, 552 non-live passed + 5 skipped without
-live env, 29 suites. See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for v0.7
-Phase 1, `[0.6.0] - 2026-12-29` for released v0.6.0 (`verifyContents`,
-`BASELINE` records, Batch A copy-promote fallback + cross-run download resume,
-Batch B weak/missing ETag compatibility), and `[0.5.1] - 2026-12-28` for prior
-history.
+Review status (Phase 2): **Phase 2a backend 3 + Phase 2b UI 3 reviewers
+complete**, no P0, P1s fixed in `d772c00`/`5a27d4d`/`64d5a2e`; **two delta
+reviews (backend/UI) found P1s fixed in `64d5a2e`** (fresh local metadata in
+`resolveConflicts`, deferred-log scheduling); **focused final delta
+verification of `64d5a2e` complete: no P0/P1** (P2 notes: DEFERRED log volume
+on persistent deferrals — up to `MAX_DEFERRALS` retries per period, 30-min
+backoff, deliberate trade-off, could rotate 200-entry log cap; pre-existing
+manual/global scheduling edge now reflected in UI wording, KDoc at
+`SyncPresentation.kt:304-305` slightly broader than global branch — known
+note; no other issues); **live-rclone verification on main (`64d5a2e`)
+passed** (`/tmp/opencode/v07-filters-final-live.log`, `EXIT:0`): **709 total
+= 708 passed + 1 rclone skip, 0 failures/errors, 37 suites**. Tests at the
+final Phase 2 worktree
+`/tmp/opencode/wt/v07-filters-final`: **709 total = 704 non-live passed + 5
+`LiveWebDavTest` skipped, 0 failures, 37 suites** (new `FileFilterTest` 19,
+`FilterFormUiTest` 18, `RuleTemplatesUiTest` 8; `PlannerTest` 23→30,
+`RuleConditionsTest` 6→7, `RuleOverlapTest` 6→7, `RulesAndWorkerTest` 8→12,
+`SyncEngineTest` 56→68, `SyncPresentationTest` 9→16,
+`WebDavUrlAndCodecTest` 16→17; +78 tests/+3 suites vs Phase 1 631/34);
+`lintDebug` + `lintRelease` clean; debug + androidTest APKs built. P2/test
+gaps: pure-helper UI tests only (no Compose/instrumented UI tests), Android
+`Store` persistence of `WorkerDeferrals` notices not directly JVM-tested,
+tester models single-side local metadata, deterministic char-access ReDoS
+budget not a time interrupt, no custom saved templates, date fields text not
+picker, filters file paths not directories, overlap conservative.
+Historical Phase 1 (`95416d5`): 3+3 reviewers complete, fixes in `95416d5`;
+delta verification complete no P0/P1 (P2 notes in `REVIEW.md` §14); 631
+total = 626 non-live passed + 5 skipped, 34 suites; live-rclone passed at that
+time (630 passed + 1 skipped). Historical v0.6.0 release verification at
+`f4ce09a`/`15ae7f8`: 557 total = 556 passed + 1 skipped with live rclone, 552
+non-live passed + 5 skipped without live env, 29 suites. See
+[CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for v0.7 Phase 2 (current) and
+Phase 1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0
+(`verifyContents`, `BASELINE` records, Batch A copy-promote fallback +
+cross-run download resume, Batch B weak/missing ETag compatibility), and
+`[0.5.1] - 2026-12-28` for prior history.
 
 ## Features
 
@@ -106,6 +132,52 @@ history.
   recursive on/off. Overlapping rules on one folder are rejected at save
   time unless their filters are disjoint; duplicate accounts for the same
   server URL + username are treated as one account for overlap checks.
+- **Advanced filters (v0.7 Phase 2, RULE-01/RULE-04)**: per-rule
+  include/exclude glob patterns (one per line; `*`/`?` within a segment,
+  `**` crosses `/` with DOTALL and star-run collapse, `**/` zero or more
+  directories, slashless patterns match basename at any depth; leading `/`
+  stripped, whitespace significant, case-sensitive), include/exclude Java
+  regex (whole-path `matches()`, DOTALL), min/max file size and modified
+  after/before bounds. Length limit 256 and 100 patterns per list;
+  validation rejects blank/oversized/invalid regex/inverted bounds;
+  deterministic per-match character-access budget fails closed on
+  pathological patterns (not a hard timeout). Bounds are inclusive, unknown
+  size/mtime fails an active bound, filters apply to file paths only (not
+  directories). Categories AND, includes OR, excludes win. Unencrypted rules
+  require both present sides to pass their own metadata; encrypted rules use
+  local plaintext metadata when a local copy exists (remote ciphertext size
+  and server mtime are ignored; remote-only skips bounds until
+  downloaded/local). Filtered records are inert (no hash migration, baseline
+  refresh, expiry or deletion); conflict copies and conflict resolution honor
+  current filters and fresh local metadata. Collapsible **Advanced filters**
+  editor in new/edit/wizard with filter tester/preview (sample path/size/date
+  → INCLUDED/EXCLUDED + reason, shared `FileFilter` semantics, encrypted
+  metadata note, single-side local model), summaries/chips/cards/inspector
+  and inline validation that blocks wizard Continue/Save. Limits: file paths
+  only not directories; overlap checks remain conservative; ReDoS budget is
+  deterministic char-access not timeout; date inputs are validated
+  `yyyy-MM-dd` text fields (no date picker).
+- **Rule templates (v0.7 Phase 2, RULE-03)**: built-in templates **All files
+  (two-way)**, **Photos backup** (upload-only photos/videos, temp
+  exclusions), **Documents two-way**, **Offline mirror** (download-only all
+  files) and **Large media backup** (upload-only photos/videos/RAW, temp
+  exclusions). Legacy wizard preset labels/CSV preserved; picker in wizard
+  and edit form confirms on edited drafts and warns before overwriting an
+  edited rule; selection clears when managed fields are manually edited;
+  templates never touch encryption, schedule, notifications, paths or
+  server. Custom saved templates are not persisted.
+- **Rule health (v0.7 Phase 2, RULE-06 partial)**: folder cards, Home and
+  inspector show latest outcome/status, conflict count, tracked active files
+  and plaintext bytes (local size including real 0; encrypted unknown local
+  counts 0 not ciphertext; metadata-filtered inert records skipped when rules
+  supplied; legacy/incomplete snapshots approximated), and approximate
+  next-run wording (global rules use `Background schedule (approx.) · about
+  every X h` from the effective worker interval min(global, per-folder);
+  per-folder derives from latest actual run vs `scheduleHours` including
+  disabled/manual/no-log eligible/due/overdue; WorkManager/Doze may delay).
+  Per-rule `DEFERRED` logs with app-level summary; deferred rules retry with
+  backoff (DEFERRED ignored for scheduling) while health/inspector shows
+  Deferred. No storage/quota summary or quick actions.
 - **Delete local after sync**: 0 = never, or N days counted from each
   file's successful, verified sync. Deletion happens only after a clean
   run with the remote copy confirmed unchanged; edited files are never
@@ -363,9 +435,11 @@ history.
   Failed / Conflicts / Success), outcome-aware icons, expandable cards,
   and per-folder attribution (each entry records its rule and outcome).
 - **Per-folder health** — every folder card shows a badge (Not synced yet
-  / Syncing / Last run clean / Needs review / Disabled) and its last-run
-  time. Home has a status headline, a "Needs attention" summary and a
-  setup checklist.
+  / Syncing / Last run clean / Needs review / Disabled), its last-run time,
+  and (v0.7 Phase 2) latest outcome, conflict count, tracked files/plaintext
+  bytes and approximate next-run expectation. Home has a status headline, a
+  "Needs attention" summary and a setup checklist; latest-log ordering is
+  shared across Home, Logs and Inspector (timestamp + later-index tie-break).
 - **Folder inspector** — tap a folder card to open a read-only sheet with
   Overview (local ↔ remote mapping, direction, last run), Activity (last
   10 runs for that folder) and Rules tabs, plus Sync now, Edit rule and
@@ -590,6 +664,28 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   fallbacks/presets). The Trust-server-certificate fetch temporarily disables
   trust and hostname checks only to display the fingerprint and sends no
   server credentials.
+- **Advanced-filter limits (v0.7 Phase 2)**: filters match file paths only and
+  do not prune directories; overlap checks stay conservative for advanced
+  filters (no false-negative relaxation, may still flag rules that advanced
+  filters could make disjoint); regex/glob matching uses a deterministic
+  character-access budget, not a hard timeout, so there is no absolute ReDoS
+  guarantee; modified-date fields are validated text inputs, not date pickers;
+  the filter tester models a single-side local path/size/date, not two-sided
+  symmetric unencrypted remote metadata.
+- **Template/health limits (v0.7 Phase 2)**: only built-in templates are
+  available (custom saved templates are not persisted); templates never touch
+  encryption, schedule, notifications, paths or server. Rule-health next-run
+  wording is heuristic/approximate because WorkManager/Doze may delay runs;
+  tracked totals are approximated for legacy/incomplete records; there is no
+  storage/quota summary or quick-action toolbar. UI helper tests are pure JVM
+  (no Compose/instrumented UI tests; `androidTest` compile-only), and Android
+  `Store` persistence of `WorkerDeferrals` notices is not directly JVM-tested.
+  `.wdsignore` (RULE-02) and rich notifications (AUTO-07) remain unimplemented.
+  Final-delta P2 notes: persistent deferrals can emit up to `MAX_DEFERRALS`
+  retries per period (30-min backoff, deliberate trade-off; could rotate the
+  200-entry log cap); pre-existing manual/global scheduling edge is now
+  reflected in UI wording (KDoc at `SyncPresentation.kt:304-305` is slightly
+  broader than the global branch — known note).
 - Instrumented `androidTest` tests compile in CI but are not executed on the
   build host/CI (no device/KVM); see TESTING.md for the on-device follow-up
   list.
@@ -631,39 +727,65 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**631 tests at v0.7 Phase 1 worktree** (`./gradlew :app:testDebugUnitTest`):
-**626 non-live passed + 5 opt-in `LiveWebDavTest` skipped, 0 failures across
-34 suites** (new `ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest`
-11, `TlsProxyTest` 15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9;
-`PropfindParserTest` 15→18, `WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest`
-12→16). Phase 1 commits `5f4442a`, `68dbb61`, `95416d5` are merged into local
-main on plan commit `2ea53d1`; **`origin/main` is still `2ea53d1`** (push/CI
-pending); docs are dirty on top pending supervisor commit. Version stays
-`0.6.0`/9; **v0.7.0 release pending owner**. Review: Phase 1a 3 + Phase 1b 3
-reviewers complete, fixes applied in `95416d5`, **delta verification
-complete: no P0/P1** (only P2 notes: legacy message fallback missing 507 code;
-direct-`<prop>` responses without status line tolerated; capability report
-dropped on edit-and-revert; cert-chain ordering edge; P12 base64
-fingerprint/encode main-thread work); lint debug+release clean; androidTest APK
-compiled. Full live-rclone
-verification on main **passed**: BUILD SUCCESSFUL — 631 total = 630 passed + 1
-skipped, 0 failures, 34 suites (`/tmp/opencode/v07-merge-live.log`, `EXIT:0`).
-Historical v0.6.0 release: `v0.6.0` released 2026-12-29 at `f4ce09a`
-(tag `v0.6.0`; release-prep docs `15ae7f8`); 557 tests across 29 suites, live
-rclone passed 556 passed + 1 skipped, no live env 552 passed + 5 skipped, lint
-clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests = 499 passed +
-1 skipped with live rclone, 26 suites. Historical v0.5.1 at `af0315e`: 468
-tests = 467 passed + 1 skipped with live rclone, 25 suites; `v0.5.0` at
-`a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone. Coverage
-includes pure-JVM logic, MockWebServer WebDAV client tests (65), capability
-probe/capability UI helpers, TLS/CA/client-cert/proxy tests, transport/status
-hardening, parser/codec/presentation helpers, Keystore blob framing,
-trash/retention (38), Range resume (40), download caps (4), encrypted
-folders/padding (29), final review fixes (43), planner (23), hash hardening
-(25), content hash (3), verify contents (30), cross-run resume (30), replace
-fallback (9), weak ETag compatibility (17), URL/codec (16), paths (9), and
-end-to-end `SyncEngine` tests (56) against in-memory SAF/WebDAV fakes. Lint
-debug + release (`abortOnError`, `warningsAsErrors`), R8 release builds and
-`:app:assembleDebugAndroidTest` compile run in CI. The 3 instrumented
-`androidTest` classes are compiled only (no device/KVM on host/CI); see
-TESTING.md for the on-device follow-up list and signed-release verification.
+**709 tests at v0.7 Phase 2 final worktree** (`./gradlew
+:app:testDebugUnitTest`): **704 non-live passed + 5 opt-in `LiveWebDavTest`
+skipped, 0 failures across 37 suites** (new `FileFilterTest` 19,
+`FilterFormUiTest` 18, `RuleTemplatesUiTest` 8; `PlannerTest` 23→30,
+`RuleConditionsTest` 6→7, `RuleOverlapTest` 6→7, `RulesAndWorkerTest` 8→12,
+`SyncEngineTest` 56→68, `SyncPresentationTest` 9→16,
+`WebDavUrlAndCodecTest` 16→17; +78 tests/+3 suites vs Phase 1 631/34;
+worktree `/tmp/opencode/wt/v07-filters-final`, `64d5a2e`). Phase 2 commits
+`53c2e5b`, `e505a24`, `d772c00`, `5a27d4d`, `64d5a2e` are merged into local
+main on Phase 1 docs commit `677c09f`; **`origin/main` is still `677c09f`**
+(push/CI pending); docs are dirty on top pending supervisor commit. Version
+stays `0.6.0`/9; **v0.7.0 release pending owner**. Review: Phase 2a backend 3
++ Phase 2b UI 3 reviewers complete (no P0; P1s fixed in
+`d772c00`/`5a27d4d`/`64d5a2e`); two delta reviews (backend/UI) P1s fixed in
+`64d5a2e`; **focused final delta verification of `64d5a2e` complete: no
+P0/P1** (P2 notes: DEFERRED log volume on persistent deferrals — up to
+`MAX_DEFERRALS` retries per period, 30-min backoff, deliberate trade-off,
+could rotate 200-entry log cap; pre-existing manual/global scheduling edge
+now reflected in UI wording, KDoc at `SyncPresentation.kt:304-305` slightly
+broader than global branch — known note; no other issues). **Live-rclone
+verification on main (`64d5a2e`) passed** (`/tmp/opencode/
+v07-filters-final-live.log`, `EXIT:0`): **709 total = 708 passed + 1 rclone
+skip, 0 failures/errors, 37 suites**. P2/test gaps: pure-helper UI tests only
+(no Compose/instrumented UI tests; `androidTest` compile only), Android
+`Store` persistence of `WorkerDeferrals` notices not directly JVM-tested,
+tester single-side local metadata, ReDoS budget deterministic char-access
+not time interrupt, no custom saved templates, date text not picker, filters
+file paths not directories, overlap conservative. Lint debug+release clean;
+debug + androidTest APKs built.
+Historical Phase 1 (`95416d5` on `2ea53d1`, docs `677c09f`): **631 total =
+626 non-live passed + 5 skipped, 0 failures, 34 suites** (new
+`ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest` 11,
+`TlsProxyTest` 15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9;
+`PropfindParserTest` 15→18, `WebDavPathsTest` 4→9,
+`WebDavUrlAndCodecTest` 12→16); Phase 1a 3 + Phase 1b 3 reviewers complete,
+fixes in `95416d5`, delta verification complete no P0/P1 (P2 notes in
+`REVIEW.md` §14); live-rclone verification on Phase 1 main passed at that
+time: 631 total = 630 passed + 1 skipped, 34 suites
+(`/tmp/opencode/v07-merge-live.log`, `EXIT:0`); lint clean; androidTest APK
+compiled. Historical v0.6.0 release: `v0.6.0` released 2026-12-29 at
+`f4ce09a` (tag `v0.6.0`; release-prep docs `15ae7f8`); 557 tests across 29
+suites, live rclone passed 556 passed + 1 skipped, no live env 552 passed + 5
+skipped, lint clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests
+= 499 passed + 1 skipped with live rclone, 26 suites. Historical v0.5.1 at
+`af0315e`: 468 tests = 467 passed + 1 skipped with live rclone, 25 suites;
+`v0.5.0` at `a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone.
+Coverage includes pure-JVM logic, MockWebServer WebDAV client tests (65),
+capability probe/capability UI helpers, TLS/CA/client-cert/proxy tests,
+transport/status hardening, parser/codec/presentation helpers, advanced
+filter engine/UI/template/health helpers (`FileFilterTest` 19,
+`FilterFormUiTest` 18, `RuleTemplatesUiTest` 8, `SyncPresentationTest` 16,
+`RulesAndWorkerTest` 12, `RuleConditionsTest` 7, `RuleOverlapTest` 7),
+Keystore blob framing, trash/retention (38), Range resume (40), download caps
+(4), encrypted folders/padding (29), final review fixes (43), planner (30),
+hash hardening (25), content hash (3), verify contents (30), cross-run resume
+(30), replace fallback (9), weak ETag compatibility (17), URL/codec (17),
+paths (9), and end-to-end `SyncEngine` tests (68) against in-memory
+SAF/WebDAV fakes. Lint debug + release (`abortOnError`,
+`warningsAsErrors`), R8 release builds and `:app:assembleDebugAndroidTest`
+compile run in CI. The 3 instrumented `androidTest` classes are compiled only
+(no device/KVM on host/CI); see TESTING.md for the on-device follow-up list
+and signed-release verification.
