@@ -5,6 +5,7 @@ import androidx.core.net.toUri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLDecoder
@@ -84,7 +85,14 @@ class SafLocalFs(context: Context) : LocalFs {
     override fun canRead(node: FsNode): Boolean = runCatching { node.doc().canRead() }.getOrDefault(false)
 
     override fun children(dir: FsNode): List<FsNode> =
-        runCatching { dir.doc().listFiles().map(::SafNode) }.getOrDefault(emptyList())
+        try {
+            dir.doc().listFiles().map(::SafNode)
+        } catch (e: Exception) {
+            throw IOException(
+                "Cannot list local folder '${dir.name ?: dir.uri}': ${e.message ?: e.javaClass.simpleName}",
+                e,
+            )
+        }
 
     override fun openInput(node: FsNode): InputStream? =
         runCatching { resolver.openInputStream(node.uri.toUri()) }.getOrNull()

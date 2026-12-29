@@ -217,6 +217,8 @@ class SyncEngine(private val deps: EngineDeps) {
                 var count = 0
                 val resolvedPaths = mutableSetOf<String>()
                 val failures = mutableListOf<String>()
+                val compatNotes = mutableListOf<String>()
+                val listingNotes = mutableListOf<String>()
                 var profileForRuleCheck: ServerProfile? = null
                 if (choice == ConflictChoice.KEEP_REMOTE) {
                     val root = deps.fs.tree(rule.localTreeUri)
@@ -285,6 +287,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         EncryptedNames.deriveFolderKey(passphrase)
                     } else null
                     val listing = listRemoteFiles(client, rule, key, folderKey)
+                    listingNotes += listing.notes
                     val recordEtags = state.syncedFiles
                         .filter { it.ruleId == rule.id && !it.tombstone }
                         .associate { it.relativePath to it.remoteEtag }
@@ -305,12 +308,15 @@ class SyncEngine(private val deps: EngineDeps) {
                             val strongEtag = strongEtagOrNull(etagCandidate)
                             if (strongEtag == null) {
                                 val entry = entriesByPath[path]
-                                verifyRemoteUnchangedBeforeMutation(
+                                val check = verifyRemoteUnchangedBeforeMutation(
                                     client, full,
                                     expectedSize = entry?.size,
                                     expectedModifiedMs = entry?.lastModifiedMs ?: 0L,
                                     expectedEtag = etags[path],
                                     action = "conflict resolution",
+                                )
+                                enforceRemoteUnchangedBeforeMutation(
+                                    check, rule, full, "conflict resolution", compatNotes,
                                 )
                             }
                             moveRemoteToTrash(
@@ -341,11 +347,28 @@ class SyncEngine(private val deps: EngineDeps) {
                         current.filterNot { it.ruleId == rule.id && it.relativePath in resolvedPaths }
                     }
                 }
+                val resolutionNotes = (compatNotes + listingNotes).distinct()
                 if (failures.isNotEmpty()) {
                     val detail = failures.joinToString("; ")
-                    logError("Conflict resolution failed: ${rule.name}", "Could not move to trash — $detail", rule.id)
+                    val noteText = if (resolutionNotes.isEmpty()) "" else "\n" + resolutionNotes.joinToString("\n")
+                    logError(
+                        "Conflict resolution failed: ${rule.name}",
+                        "Could not move to trash — $detail$noteText",
+                        rule.id,
+                    )
                     return@withContext Result.failure(
-                        IOException("Could not move to trash — $detail"),
+                        IOException("Could not move to trash — $detail$noteText"),
+                    )
+                }
+                if (resolutionNotes.isNotEmpty()) {
+                    deps.store.appendLog(
+                        newLog(
+                            title = "Conflict resolution: ${rule.name}",
+                            message = resolutionNotes.joinToString("\n"),
+                            success = true,
+                            outcome = LogOutcome.SUCCESS,
+                            ruleId = rule.id,
+                        ),
                     )
                 }
                 Result.success(count)
@@ -692,13 +715,14 @@ class SyncEngine(private val deps: EngineDeps) {
                         rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
                     )
                     val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                    verifyRemoteUnchangedBeforeMutation(
+                    val check = verifyRemoteUnchangedBeforeMutation(
                         client, full,
                         expectedSize = remoteByPath[relativePath],
                         expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
                         expectedEtag = remoteEtagByPath[relativePath],
                         action = "replace upload",
                     )
+                    enforceRemoteUnchangedBeforeMutation(check, rule, full, "replace upload", messages)
                     moveRemoteToTrash(
                         client, rule, full, relativePath.substringAfterLast('/'),
                         fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
@@ -759,6 +783,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     expectedLocalSize = local.size,
                     expectedLocalModified = local.lastModified,
                     expectedLocalHash = currentHash,
+                    messages = messages,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -786,13 +811,14 @@ class SyncEngine(private val deps: EngineDeps) {
                 val etagCandidate = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
                 val strongEtag = strongEtagOrNull(etagCandidate)
                 if (strongEtag == null) {
-                    verifyRemoteUnchangedBeforeMutation(
+                    val check = verifyRemoteUnchangedBeforeMutation(
                         client, full,
                         expectedSize = remoteByPath[relativePath],
                         expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
                         expectedEtag = remoteEtagByPath[relativePath],
                         action = "delete remote",
                     )
+                    enforceRemoteUnchangedBeforeMutation(check, rule, full, "delete remote", messages)
                 }
                 moveRemoteToTrash(
                     client, rule, full, relativePath.substringAfterLast('/'),
@@ -915,6 +941,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     expectedLocalSize = local.size,
                     expectedLocalModified = local.lastModified,
                     expectedLocalHash = conflictLocalHash,
+                    messages = messages,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -1039,7 +1066,17 @@ class SyncEngine(private val deps: EngineDeps) {
         val out = mutableListOf<LocalFile>()
         val now = deps.clock.now()
         fun walk(dir: FsNode, prefix: String) {
-            val children = runCatching { deps.fs.children(dir) }.getOrDefault(emptyList())
+            val children = try {
+                deps.fs.children(dir)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val label = if (prefix.isEmpty()) "/" else prefix.trimEnd('/')
+                throw IOException(
+                    "Cannot list local folder '$label': ${e.message ?: e.javaClass.simpleName}",
+                    e,
+                )
+            }
             val byName = children.groupBy { it.name }
             val handledKeys = mutableSetOf<String>()
             for (child in children) {
@@ -1062,9 +1099,10 @@ class SyncEngine(private val deps: EngineDeps) {
                     val sidecar = byName[RESUME_PREFIX + key]?.firstOrNull { it.isFile }
                     if (tempChild != null && sidecar != null) {
                         if (handledKeys.add(key)) {
-                            val newest = maxOf(tempChild.lastModified, sidecar.lastModified)
-                            val age = now - newest
-                            if (newest <= 0L || age > MAX_RESUME_AGE_MS) {
+                            val tempModified = tempChild.lastModified
+                            val sidecarModified = sidecar.lastModified
+                            val age = now - maxOf(tempModified, sidecarModified)
+                            if (tempModified <= 0L || sidecarModified <= 0L || age > MAX_RESUME_AGE_MS) {
                                 runCatching { deps.fs.delete(tempChild) }
                                 runCatching { deps.fs.delete(sidecar) }
                             }
@@ -1143,7 +1181,8 @@ class SyncEngine(private val deps: EngineDeps) {
         name == REMOTE_TRASH_DIR ||
             name.startsWith(LOCAL_TRASH_PREFIX) ||
             name.startsWith(".wds-old-") ||
-            name.startsWith(".wds-part-")
+            name.startsWith(TEMP_PREFIX) ||
+            name.startsWith(RESUME_PREFIX)
 
     private fun validatePlannedFolderNames(
         rule: FolderRule,
@@ -1354,6 +1393,18 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         if (ignoredPlaintext > 0) {
             notes += "${rule.name}: ignored $ignoredPlaintext remote file(s) without .enc (encryption is on for this rule)"
+        }
+        // One per listing/run: warn before propagation stops safely on a
+        // server that returns weak/missing/unusable file ETags.
+        if (files.isNotEmpty() && !rule.allowWeakServerEtags &&
+            (rule.propagateEdits || rule.propagateDeletions) &&
+            files.any { file ->
+                val tag = file.etag?.trim()
+                tag.isNullOrEmpty() || !isStrongEtag(tag)
+            }
+        ) {
+            notes += "${rule.name}: server returns weak/missing/unusable ETags; replace/delete propagation on this server " +
+                "may stop safely until 'Allow weak/missing ETag servers' is enabled"
         }
         return RemoteListing(files, notes, remotePaths, remoteDirs)
     }
@@ -1642,18 +1693,24 @@ class SyncEngine(private val deps: EngineDeps) {
                     val idx = line.indexOf('=')
                     if (idx <= 0) return null
                     val key = line.substring(0, idx)
-                    if (map.containsKey(key)) return null
+                    if (key !in RESUME_SIDECAR_KEYS || map.containsKey(key)) return null
                     map[key] = line.substring(idx + 1)
                 }
+                if (map.size != RESUME_SIDECAR_KEYS.size || map.keys != RESUME_SIDECAR_KEYS) return null
                 if (map["v"] != "1") return null
-                val size = map["size"]?.toLongOrNull() ?: return null
+                val sizeText = map["size"] ?: return null
+                if (sizeText.isEmpty() || !sizeText.all { it in '0'..'9' }) return null
+                val size = sizeText.toLongOrNull() ?: return null
                 if (size < 0L) return null
                 val encodedEtag = map["etag"] ?: return null
+                if (encodedEtag.isEmpty() || !encodedEtag.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                    return null
+                }
                 val etag = runCatching {
                     String(Base64.getUrlDecoder().decode(encodedEtag), Charsets.UTF_8)
                 }.getOrNull() ?: return null
                 if (etag.isEmpty() || etag.contains('\n') || etag.contains('\r')) return null
-                val encrypted = when (map["enc"] ?: "0") {
+                val encrypted = when (map["enc"]) {
                     "0" -> false
                     "1" -> true
                     else -> return null
@@ -1687,9 +1744,10 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         val tempSize = temp.size
         if (tempSize <= 0L || tempSize > expectedSize) return false
-        val newest = maxOf(temp.lastModified, sidecar.lastModified)
-        if (newest <= 0L) return false
-        val age = nowMs - newest
+        val tempModified = temp.lastModified
+        val sidecarModified = sidecar.lastModified
+        if (tempModified <= 0L || sidecarModified <= 0L) return false
+        val age = nowMs - maxOf(tempModified, sidecarModified)
         return age <= MAX_RESUME_AGE_MS
     }
 
@@ -1724,12 +1782,28 @@ class SyncEngine(private val deps: EngineDeps) {
         return expectedOpaque == actualOpaque
     }
 
+    /** Result of the weak/no-ETag pre-mutation stat re-probe. */
+    private sealed interface RemoteUnchangedCheck {
+        /** Server metadata confirms the remote file is unchanged. */
+        data object Confirmed : RemoteUnchangedCheck
+        /** Server metadata proves the remote file changed since listing. */
+        data class Changed(val reason: String) : RemoteUnchangedCheck
+        /**
+         * Server metadata is missing/unusable (no stat, no ETag, unknown
+         * size, missing mtime, malformed expected tag, ...). Fail-closed by
+         * default; only [FolderRule.allowWeakServerEtags] may proceed.
+         */
+        data class Unconfirmable(val reason: String) : RemoteUnchangedCheck
+    }
+
     /**
      * Pre-mutation stat re-probe for weak/no-ETag remote mutations where the
      * server cannot enforce If-Match. An ETag match (strong or weak per RFC
      * 9110) confirms identity; otherwise a known listing size must match and a
-     * known expected mtime must not differ. Missing/incompatible metadata fails
-     * closed before any MOVE/PUT.
+     * known expected mtime must not differ. Missing/incompatible metadata is
+     * reported as [RemoteUnchangedCheck.Unconfirmable] (or
+     * [RemoteUnchangedCheck.Changed] for a definite mismatch) so callers can
+     * apply the per-rule weak-server compatibility option.
      */
     private fun verifyRemoteUnchangedBeforeMutation(
         client: RemoteApi,
@@ -1738,49 +1812,93 @@ class SyncEngine(private val deps: EngineDeps) {
         expectedModifiedMs: Long,
         expectedEtag: String?,
         action: String,
-    ) {
+    ): RemoteUnchangedCheck {
         val stat = try {
             client.stat(fullRemotePath)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            return RemoteUnchangedCheck.Unconfirmable(
+                "stat failed: ${e.message ?: e.javaClass.simpleName}",
+            )
         }
         if (stat == null) {
-            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+            return RemoteUnchangedCheck.Unconfirmable("no Depth-0 stat response")
+        }
+        val expectedSizeKnown = expectedSize != null && expectedSize >= 0L
+        val statSize = stat.size?.takeIf { it >= 0L }
+        // Definite metadata mismatches always win, even when the ETag is
+        // malformed/missing or matches, so weak mode can never bypass them.
+        if (expectedSizeKnown && statSize != null && statSize != expectedSize) {
+            return RemoteUnchangedCheck.Changed("size mismatch")
+        }
+        if (expectedModifiedMs > 0L) {
+            val statModified = stat.lastModifiedEpochMs
+            if (statModified != null && statModified > 0L && statModified != expectedModifiedMs) {
+                return RemoteUnchangedCheck.Changed("modification time mismatch")
+            }
         }
         val expectedTag = expectedEtag?.trim()?.takeIf { it.isNotEmpty() }
         if (expectedTag != null) {
             if (!isWellFormedEtag(expectedTag)) {
-                throw IOException(
-                    "cannot confirm remote file unchanged before $action (invalid ETag): $fullRemotePath",
-                )
+                return RemoteUnchangedCheck.Unconfirmable("malformed expected ETag")
             }
             val statTag = stat.etag?.trim()?.takeIf { it.isNotEmpty() }
-                ?: throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
-            if (!etagsCompatible(expectedTag, statTag)) {
-                throw IOException("remote file changed since listing ($action): $fullRemotePath")
+                ?: return RemoteUnchangedCheck.Unconfirmable("stat response has no ETag")
+            if (!isWellFormedEtag(statTag)) {
+                return RemoteUnchangedCheck.Unconfirmable("stat response has malformed ETag")
             }
-            return
+            if (!etagsCompatible(expectedTag, statTag)) {
+                return RemoteUnchangedCheck.Changed("ETag mismatch")
+            }
+            return RemoteUnchangedCheck.Confirmed
         }
-        val expectedSizeKnown = expectedSize != null && expectedSize >= 0L
         if (!expectedSizeKnown) {
-            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+            return RemoteUnchangedCheck.Unconfirmable("listing has no usable size")
         }
-        val statSize = stat.size
-        if (statSize == null || statSize < 0L) {
-            throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
-        }
-        if (statSize != expectedSize) {
-            throw IOException("remote file changed since listing ($action): $fullRemotePath")
+        if (statSize == null) {
+            return RemoteUnchangedCheck.Unconfirmable("stat response has no usable size")
         }
         if (expectedModifiedMs > 0L) {
             val statModified = stat.lastModifiedEpochMs
             if (statModified == null || statModified <= 0L) {
-                throw IOException("cannot confirm remote file unchanged before $action: $fullRemotePath")
+                return RemoteUnchangedCheck.Unconfirmable("stat response has no modification time")
             }
-            if (statModified != expectedModifiedMs) {
-                throw IOException("remote file changed since listing ($action): $fullRemotePath")
+        }
+        return RemoteUnchangedCheck.Confirmed
+    }
+
+    /**
+     * Applies a [RemoteUnchangedCheck] at a mutation call site. A definite
+     * change always aborts. An unconfirmable server fails closed unless the
+     * rule opted into weak-server compatibility, in which case the existing
+     * trash-backed path proceeds and a note is added to [messages].
+     */
+    private fun enforceRemoteUnchangedBeforeMutation(
+        check: RemoteUnchangedCheck,
+        rule: FolderRule,
+        fullRemotePath: String,
+        action: String,
+        messages: MutableList<String>? = null,
+    ) {
+        when (check) {
+            RemoteUnchangedCheck.Confirmed -> Unit
+            is RemoteUnchangedCheck.Changed -> throw IOException(
+                "remote file changed since listing ($action): $fullRemotePath (${check.reason})",
+            )
+            is RemoteUnchangedCheck.Unconfirmable -> {
+                if (!rule.allowWeakServerEtags) {
+                    throw IOException(
+                        "cannot confirm remote file unchanged before $action on $fullRemotePath " +
+                            "(${check.reason}): server has no usable ETag/Depth-0 stat; " +
+                            "enable 'Allow weak/missing ETag servers' for this rule or use a server " +
+                            "with strong ETags (remote untouched)",
+                    )
+                }
+                messages?.add(
+                    "${rule.name}: weak-server compatibility used for $action on $fullRemotePath " +
+                        "(remote unchanged could not be confirmed: ${check.reason})",
+                )
             }
         }
     }
@@ -1814,6 +1932,7 @@ class SyncEngine(private val deps: EngineDeps) {
         expectedLocalSize: Long? = null,
         expectedLocalModified: Long? = null,
         expectedLocalHash: String? = null,
+        messages: MutableList<String>? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -1825,14 +1944,34 @@ class SyncEngine(private val deps: EngineDeps) {
         )
         // Only replace paths require the GET response to match the listed ETag;
         // plain new downloads keep compatibility with servers omitting it.
-        val expectedResponseEtag = if (replaceExisting) {
+        // In weak-server compatibility mode a weak/missing/malformed listing
+        // ETag is not passed as expectedEtag; the local snapshot/hash guard,
+        // verified temp and local trash backup still protect the replace.
+        // Cross-run resume remains limited to strong ETags even in that mode.
+        val listedEtag = if (replaceExisting) {
             listing.files.firstOrNull { it.relativePath == relativePath }
                 ?.etag?.trim()?.takeIf { it.isNotEmpty() }
         } else {
             null
         }
-        if (expectedResponseEtag != null && !isWellFormedEtag(expectedResponseEtag)) {
-            throw IOException("invalid remote ETag for replace download: $relativePath")
+        val expectedResponseEtag: String? = when {
+            !replaceExisting -> null
+            listedEtag != null && !isWellFormedEtag(listedEtag) -> {
+                if (!rule.allowWeakServerEtags) {
+                    throw IOException(
+                        "invalid remote ETag for replace download: $relativePath " +
+                            "(enable 'Allow weak/missing ETag servers' for this rule to ignore unusable listing ETags)",
+                    )
+                }
+                messages?.add("${rule.name}: weak-server compatibility used for replace download on $relativePath")
+                null
+            }
+            isStrongEtag(listedEtag) -> listedEtag
+            rule.allowWeakServerEtags -> {
+                messages?.add("${rule.name}: weak-server compatibility used for replace download on $relativePath")
+                null
+            }
+            else -> listedEtag
         }
         if (expectedRemoteSize != null && expectedRemoteSize > MAX_REMOTE_DOWNLOAD_BYTES) {
             throw IOException(
@@ -1932,7 +2071,7 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         fun newTemp(): FsNode {
             val name = TEMP_PREFIX + randomHex(8)
-            val node = deps.fs.createFile(parent, mime, name)
+            val node = deps.fs.createFile(parent, MimeTypes.of(name), name)
                 ?: throw IOException("Cannot create temp file for $baseName")
             registerTemp(node, name)
             return node
@@ -1940,7 +2079,7 @@ class SyncEngine(private val deps: EngineDeps) {
         fun createStableTemp(): FsNode? {
             val name = resumeTempName ?: return null
             val node = try {
-                deps.fs.createFile(parent, mime, name)
+                deps.fs.createFile(parent, MimeTypes.of(name), name)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -2488,25 +2627,31 @@ class SyncEngine(private val deps: EngineDeps) {
                 }
             }
 
-            while (attempt < MAX_DOWNLOAD_ATTEMPTS) {
-                currentCoroutineContext().ensureActive()
-                attempt++
-                try {
-                    if (attemptOnce()) {
-                        completed = true
-                        break
+            if (knownExpected && offset > 0L && offset == expectedRemoteSize) {
+                // A complete adopted cross-run temp (e.g. cancelled during
+                // promote) needs no GET; verify and promote it directly.
+                completed = true
+            } else {
+                while (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                    currentCoroutineContext().ensureActive()
+                    attempt++
+                    try {
+                        if (attemptOnce()) {
+                            completed = true
+                            break
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: RetryableDownloadException) {
+                        lastError = (e.cause as? IOException) ?: IOException(e.message)
+                        if (attempt >= MAX_DOWNLOAD_ATTEMPTS) {
+                            retryableExhausted = true
+                            throw lastError!!
+                        }
+                        val backoff = retryAfterDelayMs(e.retryAfterSeconds)
+                            ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
+                        delay(backoff)
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: RetryableDownloadException) {
-                    lastError = (e.cause as? IOException) ?: IOException(e.message)
-                    if (attempt >= MAX_DOWNLOAD_ATTEMPTS) {
-                        retryableExhausted = true
-                        throw lastError!!
-                    }
-                    val backoff = retryAfterDelayMs(e.retryAfterSeconds)
-                        ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
-                    delay(backoff)
                 }
             }
             currentCoroutineContext().ensureActive()
@@ -2632,6 +2777,8 @@ class SyncEngine(private val deps: EngineDeps) {
                         parent, existing, baseName, deps.clock.now(),
                         allowCopyFallback = true,
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     throw IOException(
                         "could not back up existing $baseName before replacing; kept previous file: ${e.message}",
@@ -2824,7 +2971,7 @@ class SyncEngine(private val deps: EngineDeps) {
      * is never deleted without a confirmed trash copy. Returns the moved
      * trash node. Failure leaves the original untouched (throws IOException).
      */
-    private fun moveLocalToTrash(
+    private suspend fun moveLocalToTrash(
         parent: FsNode,
         node: FsNode,
         baseName: String,
@@ -2870,11 +3017,29 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         try {
             var copied = 0L
+            val sourceDigest = MessageDigest.getInstance("SHA-256")
             val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
             input.use { inp ->
                 val output = deps.fs.openOutput(copy, "wt")
                     ?: throw IOException("Cannot write trash copy of $baseName")
-                output.use { out -> copied = inp.copyTo(out) }
+                output.use { out ->
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = inp.read(buffer)
+                        if (n < 0) break
+                        if (n > 0) {
+                            out.write(buffer, 0, n)
+                            copied += n
+                            sourceDigest.update(buffer, 0, n)
+                            if (copied > expected) {
+                                throw IOException(
+                                    "trash copy of $baseName is larger than source ($copied > $expected bytes)",
+                                )
+                            }
+                        }
+                    }
+                }
             }
             if (copied != expected) {
                 throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
@@ -2885,12 +3050,24 @@ class SyncEngine(private val deps: EngineDeps) {
             if (copy.size != expected) {
                 throw IOException("trash copy of $baseName has the wrong size")
             }
+            val copyHash = deps.fs.openInput(copy)?.use { ContentHash.sha256(it) }
+                ?: throw IOException("Cannot verify trash copy of $baseName")
+            val copiedSourceHash = ContentHash.hex(sourceDigest.digest())
+            val sourceHashAfterCopy = deps.fs.openInput(node)?.use { ContentHash.sha256(it) }
+                ?: throw IOException("Cannot verify original $baseName after trash copy")
+            if (copyHash != copiedSourceHash || sourceHashAfterCopy != copyHash) {
+                throw IOException("trash copy of $baseName content does not match original")
+            }
+            currentCoroutineContext().ensureActive()
             if (!deps.fs.delete(node)) {
                 throw IOException("could not remove original $baseName after trash copy")
             }
             return copy
+        } catch (e: CancellationException) {
+            runCatching { if (copy.exists()) deps.fs.delete(copy) }
+            throw e
         } catch (e: Exception) {
-            runCatching { deps.fs.delete(copy) }
+            runCatching { if (copy.exists()) deps.fs.delete(copy) }
             throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
         }
     }
@@ -3334,11 +3511,11 @@ class SyncEngine(private val deps: EngineDeps) {
         internal fun retryAfterDelayMs(seconds: Long?): Long? =
             seconds?.let { minOf(maxOf(it, 0L), 2L) * 1_000L }
 
-        /** Stable resume identity: first 16 hex chars of SHA-256(ruleId, relativePath, remotePath). */
+        /** Stable resume identity: first 32 hex chars (128-bit) of SHA-256(ruleId, relativePath, remotePath). */
         internal fun resumeKeyFor(ruleId: String, relativePath: String, remotePath: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest("$ruleId\n$relativePath\n$remotePath".toByteArray(Charsets.UTF_8))
-            return ContentHash.hex(digest).take(16)
+            return ContentHash.hex(digest).take(32)
         }
 
         private val runMutex = Mutex()
@@ -3347,6 +3524,7 @@ class SyncEngine(private val deps: EngineDeps) {
         private const val TEMP_PREFIX = ".wds-part-"
         private const val RESUME_PREFIX = ".wds-resume-"
         private const val MAX_RESUME_SIDECAR_BYTES = 1024
+        private val RESUME_SIDECAR_KEYS = setOf("v", "size", "etag", "enc")
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
         private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)

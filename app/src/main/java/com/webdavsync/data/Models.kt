@@ -72,6 +72,18 @@ data class FolderRule(
     val verifyContents: Boolean = false,
     /** Opt-in: propagate deletions/renames of unchanged files. */
     val propagateDeletions: Boolean = false,
+    /**
+     * Compatibility opt-in for weak/no-ETag servers (detection/compat only;
+     * not part of [com.webdavsync.sync.RuleIdentity], so toggling it keeps
+     * synced records). Default false fails closed when a remote mutation
+     * cannot be confirmed before a trash-backed MOVE/PUT or replace download.
+     * When true, unconfirmable pre-mutation checks proceed through the
+     * existing trash-backed path with a log note, and replace downloads skip
+     * the strict GET response ETag requirement when the listing ETag is
+     * weak/missing/unusable. Strong ETags still use If-Match/If-Range and
+     * cross-run resume still requires a strong ETag even in this mode.
+     */
+    val allowWeakServerEtags: Boolean = false,
     /** Opt-in: on a two-sided conflict keep both versions as conflict copies. */
     val keepBothConflictCopies: Boolean = false,
     /** Sync dot-prefixed files/folders instead of skipping them. */

@@ -3,10 +3,15 @@ package com.webdavsync
 import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.ContentHash
 import com.webdavsync.sync.SyncEngine
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -21,6 +26,12 @@ class ReplaceFallbackTest {
 
     private fun sha(bytes: ByteArray): String =
         ContentHash.sha256(ByteArrayInputStream(bytes))
+
+    private fun tempName(ruleId: String, relativePath: String, remotePath: String): String =
+        ".wds-part-" + SyncEngine.resumeKeyFor(ruleId, relativePath, remotePath)
+
+    private fun sidecarName(ruleId: String, relativePath: String, remotePath: String): String =
+        ".wds-resume-" + SyncEngine.resumeKeyFor(ruleId, relativePath, remotePath)
 
     private fun assertNoDownloadResidue(f: EngineFixture) {
         assertTrue(
@@ -206,5 +217,144 @@ class ReplaceFallbackTest {
         val msg = f.store.state.logs.single().message
         assertTrue(msg.contains("could not back up existing a.txt"))
         assertTrue(msg.contains("unknown"))
+    }
+
+    // ---- consolidated review fixes (A4/A7/A9) -------------------------------
+
+    private fun replaceFixture(renameSupported: Boolean = false): Triple<EngineFixture, FakeLocalFs.Node, String> {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.fs.renameSupported = renameSupported
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val old = "old-data".toByteArray()
+        val node = f.fs.addFile(root, "a.txt", old, modified = 500L)
+        val new = "new-remote-content".toByteArray()
+        f.remote.addFile("sync/a.txt", new)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        f.setState(
+            listOf(rule),
+            listOf(
+                f.record(
+                    rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+                    remoteSize = old.size.toLong(), localSize = old.size.toLong(),
+                    localModified = 500L, remoteModified = 500L, remoteEtag = "\"e1\"",
+                    localHash = sha(old),
+                ),
+            ),
+        )
+        return Triple(f, node, "new-remote-content")
+    }
+
+    @Test
+    fun backupCopyFallbackCorruptedContentKeepsOriginal() {
+        val (f, node, _) = replaceFixture()
+        val root = f.fs.roots.values.single()
+        f.fs.afterOutputClosed = { n ->
+            if ((n.name ?: "").startsWith(".wds-trash-")) {
+                val corrupted = n.content.copyOf()
+                if (corrupted.isNotEmpty()) {
+                    corrupted[0] = (corrupted[0].toInt() xor 0x01).toByte()
+                }
+                n.content = corrupted
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.downloaded)
+        assertTrue("original must survive mismatched trash copy", node.exists())
+        assertArrayEquals("old-data".toByteArray(), node.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertNoDownloadResidue(f)
+        val msg = f.store.state.logs.single().message
+        assertTrue(msg.contains("could not back up existing a.txt"))
+        assertTrue(msg.contains("content does not match original"))
+    }
+
+    @Test
+    fun backupCopyFallbackWriteFailureKeepsOriginal() {
+        val (f, node, _) = replaceFixture()
+        val root = f.fs.roots.values.single()
+        f.fs.openOutputPredicate = { target, _ ->
+            (target.name ?: "").startsWith(".wds-trash-")
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.downloaded)
+        assertTrue("original must survive failed trash copy", node.exists())
+        assertArrayEquals("old-data".toByteArray(), node.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertNoDownloadResidue(f)
+        val msg = f.store.state.logs.single().message
+        assertTrue(msg.contains("could not back up existing a.txt"))
+    }
+
+    @Test
+    fun cancellationDuringReplacePromoteRestoresBackupAndResumesCompletePairWithoutGet() = runBlocking {
+        val (f, node, newText) = replaceFixture()
+        val root = f.fs.roots.values.single()
+        val new = newText.toByteArray()
+        val rule = f.store.state.rules.single()
+        val stableName = tempName(rule.id, "a.txt", "sync/a.txt")
+        lateinit var job: Job
+        var completeOpens = 0
+        f.fs.onOpenInput = { n ->
+            if (n.name == stableName && n.content.size == new.size) {
+                completeOpens++
+                if (completeOpens == 2) job.cancel()
+            }
+        }
+        job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        job.join()
+        assertTrue(job.isCancelled)
+
+        // NonCancellable restore put the old file back, and the complete pair
+        // is kept for the next run's promotion.
+        val restored = f.fs.children(root).single { it.isFile && it.name == "a.txt" } as FakeLocalFs.Node
+        assertArrayEquals("old-data".toByteArray(), restored.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        val temp = f.fs.children(root).single { it.name == stableName } as FakeLocalFs.Node
+        assertArrayEquals(new, temp.content)
+        assertNotNull(f.fs.children(root).firstOrNull { it.name == sidecarName(rule.id, "a.txt", "sync/a.txt") })
+        assertEquals(sha("old-data".toByteArray()), f.store.state.syncedFiles.single().localHash)
+        // The provider copy-back restore rewrote the old file: put its mtime
+        // back to the recorded snapshot so the next run sees it unchanged.
+        restored.modified = 500L
+
+        f.fs.onOpenInput = null
+        f.fs.afterOutputClosed = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.downloaded)
+        assertTrue("complete adopted temp promotes without GET", f.remote.rangeGetCalls.isEmpty())
+        val final = f.fs.children(root).single { it.isFile && it.name == "a.txt" } as FakeLocalFs.Node
+        assertArrayEquals(new, final.content)
+        val trash = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old-data".toByteArray(), (trash as FakeLocalFs.Node).content)
+        assertNoDownloadResidue(f)
+    }
+
+    @Test
+    fun backupCopySourceChangedDuringCopyKeepsCurrentOriginal() {
+        val (f, node, _) = replaceFixture()
+        val root = f.fs.roots.values.single()
+        f.fs.afterOutputClosed = { n ->
+            if ((n.name ?: "").startsWith(".wds-trash-")) {
+                node.content = "XXXX-data".toByteArray()
+            }
+        }
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.downloaded)
+        assertTrue("original must not be deleted after concurrent change", node.exists())
+        assertArrayEquals("XXXX-data".toByteArray(), node.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertNoDownloadResidue(f)
+        val msg = f.store.state.logs.single().message
+        assertTrue(msg.contains("content does not match original"))
     }
 }

@@ -238,6 +238,23 @@ class WebDavUrlAndCodecTest {
     }
 
     @Test
+    fun allowWeakServerEtagsDefaultsFalseRoundTripsTrueAndKeepsIdentity() {
+        val legacy = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.single().allowWeakServerEtags)
+
+        val enabled = legacy.value.single().copy(allowWeakServerEtags = true)
+        val roundTripped = StateCodec.decodeRules(StateCodec.encodeRules(listOf(enabled)))
+        assertTrue(roundTripped.ok)
+        assertTrue(roundTripped.value.single().allowWeakServerEtags)
+        assertEquals(enabled, roundTripped.value.single())
+        // Compatibility-only flag: toggling must not invalidate synced records.
+        assertTrue(RuleIdentity.sameIdentity(legacy.value.single(), enabled))
+    }
+
+    @Test
     fun tlsFingerprintHashAndProfileAuthFieldsRoundTrip() {
         assertEquals(
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",

@@ -97,6 +97,14 @@ class FakeLocalFs : LocalFs {
     var failOpenOutputForNames = mutableSetOf<String>()
     var renameOverride: ((FsNode, String) -> Boolean?)? = null
     var treeAvailable = true
+    /** Optional hook to simulate a local provider children() listing failure. */
+    var childrenError: ((Node) -> Exception?)? = null
+    /** Simulates a SAF provider appending an extension for non-octet MIME creates. */
+    var appendExtensionForNonOctetMime = false
+    /** Requested (name, mime) pairs passed to createFile in call order. */
+    val createdFileMimes = mutableListOf<Pair<String, String>>()
+    /** Runs after an output stream closes and writes content to [Node]. */
+    var afterOutputClosed: ((Node) -> Unit)? = null
     /** Simulates a SAF provider that ignores "wa" and always truncates on write. */
     var ignoreAppendMode = false
     /** Simulates a local disk/write failure when opening any `.wds-part-*` temp. */
@@ -188,7 +196,10 @@ class FakeLocalFs : LocalFs {
     }
 
     override fun canRead(node: FsNode): Boolean = canReadTrees
-    override fun children(dir: FsNode): List<FsNode> = allNodes.filter { it.parent === dir && it.existsFlag }
+    override fun children(dir: FsNode): List<FsNode> {
+        (dir as? Node)?.let { childrenError?.invoke(it) }?.let { throw it }
+        return allNodes.filter { it.parent === dir && it.existsFlag }
+    }
 
     override fun openInput(node: FsNode): InputStream? {
         val n = node as? Node ?: return null
@@ -219,20 +230,35 @@ class FakeLocalFs : LocalFs {
             override fun close() {
                 super.close()
                 n.content = toByteArray()
+                afterOutputClosed?.invoke(n)
             }
         }
     }
 
+    private fun extensionForMime(mime: String): String = when (mime) {
+        "text/plain" -> ".txt"
+        "image/jpeg" -> ".jpg"
+        "application/pdf" -> ".pdf"
+        "application/json" -> ".json"
+        else -> ".bin"
+    }
+
     override fun createFile(parent: FsNode, mime: String, name: String): FsNode? {
         val p = parent as? Node ?: return null
+        createdFileMimes += name to mime
         if (name in createFileFailsForNames) return null
         val clash = allNodes.any { it.parent === p && it.existsFlag && it.name == name }
         if (clash && !autoRenameOnClash && alwaysRenameCreatedFilesPrefix == null) return null
         val renamePrefix = alwaysRenameCreatedFilesPrefix
-        val actual = when {
+        val baseActual = when {
             renamePrefix != null -> uniqueName(p, "$renamePrefix-${allNodes.size + 1}")
             clash -> uniqueName(p, name)
             else -> name
+        }
+        val actual = if (appendExtensionForNonOctetMime && mime != "application/octet-stream") {
+            "$baseActual${extensionForMime(mime)}"
+        } else {
+            baseActual
         }
         val node = addFile(p, actual).also {
             it.content = ByteArray(0)
@@ -365,6 +391,8 @@ class FakeRemote : RemoteApi {
     var openGetRangeHandler: ((RangeGetCall, ByteArray?) -> RangeGetResult?)? = null
     /** Recorded [stat] paths in call order. */
     val statCalls = mutableListOf<String>()
+    /** Exceptions thrown by [stat] by normalized path (simulates stat failures). */
+    val statErrors = mutableMapOf<String, Exception>()
     /**
      * Explicit [stat] outcomes by normalized path. `containsKey` means even a
      * null override is returned (simulating a missing/unsupported stat).
@@ -439,6 +467,7 @@ class FakeRemote : RemoteApi {
     override fun stat(remoteRelativePath: String): RemoteStat? {
         val path = norm(remoteRelativePath)
         statCalls += path
+        statErrors[path]?.let { throw it }
         if (statOverrides.containsKey(path)) return statOverrides[path]
         val bytes = files[path] ?: return null
         return RemoteStat(
@@ -675,6 +704,7 @@ class EngineFixture(
         propagateEdits: Boolean = false,
         verifyContents: Boolean = false,
         propagateDeletions: Boolean = false,
+        allowWeakServerEtags: Boolean = false,
         keepBothConflictCopies: Boolean = false,
         includeHidden: Boolean = false,
         passphrase: String = "",
@@ -694,6 +724,7 @@ class EngineFixture(
         includeHidden = includeHidden,
         propagateEdits = propagateEdits, verifyContents = verifyContents,
         propagateDeletions = propagateDeletions,
+        allowWeakServerEtags = allowWeakServerEtags,
         keepBothConflictCopies = keepBothConflictCopies,
         encryptedPassphrase = passphrase, enabled = enabled,
     )

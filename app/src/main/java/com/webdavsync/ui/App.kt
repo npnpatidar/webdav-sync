@@ -1530,6 +1530,13 @@ private fun FolderCard(
                         contentColor = colors.onSecondaryContainer,
                     )
                 }
+                if (rule.allowWeakServerEtags) {
+                    StatusChip(
+                        text = "Weak ETag compatibility",
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 if (rule.keepBothConflictCopies && rule.mode == SyncMode.TWO_WAY) {
                     StatusChip(
                         text = "Conflict copies",
@@ -2696,6 +2703,9 @@ private fun InspectorRules(rule: FolderRule, profileName: String) {
         if (rule.propagateEdits && rule.verifyContents) {
             add("Content verification" to "On (hashes visible local files each sync)")
         }
+        if (rule.allowWeakServerEtags) {
+            add("Weak ETag compatibility" to "On (accepts weak/missing server ETags; trash fallback)")
+        }
         add("Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never")
         add("Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever")
         add("Encryption" to if (rule.encryptionEnabled) buildString {
@@ -2770,6 +2780,7 @@ private fun FolderForm(
         mutableStateOf(existing?.let { it.propagateEdits && it.verifyContents } ?: false)
     }
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
+    var allowWeakServerEtags by rememberSaveable { mutableStateOf(existing?.allowWeakServerEtags ?: false) }
     var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var trashDaysText by rememberSaveable { mutableStateOf((existing?.trashRetentionDays ?: 30).toString()) }
@@ -2971,6 +2982,7 @@ private fun FolderForm(
         val propagateEditsV = propagateEdits
         val verifyContentsV = verifyContents && propagateEditsV
         val propagateDeletionsV = propagateDeletions
+        val allowWeakV = allowWeakServerEtags
         val keepBothV = keepBothConflictCopies && modeV == SyncMode.TWO_WAY
         val daysV = deleteDays
         val trashDaysV = trashDays
@@ -3038,6 +3050,7 @@ private fun FolderForm(
             propagateEdits = propagateEditsV,
             verifyContents = verifyContentsV,
             propagateDeletions = propagateDeletionsV,
+            allowWeakServerEtags = allowWeakV,
             keepBothConflictCopies = keepBothV,
             deleteAfterDays = daysV,
             trashRetentionDays = trashDaysV,
@@ -3167,6 +3180,7 @@ private fun FolderForm(
         if (propagateEdits) append(" · edit propagation on")
         if (propagateEdits && verifyContents) append(" · content verification on")
         if (propagateDeletions) append(" · deletion propagation on")
+        if (allowWeakServerEtags) append(" · weak ETag compatibility on")
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
@@ -3492,6 +3506,15 @@ private fun FolderForm(
                 checked = propagateDeletions,
                 enabled = !busy && !saving,
                 onCheckedChange = { propagateDeletions = it },
+            )
+            SwitchRow(
+                title = "Allow weak/missing ETag servers",
+                subtitle = "Compatibility for servers with weak/missing ETags or no Depth-0 PROPFIND stat. " +
+                    "Concurrent remote changes may go undetected; replaced/deleted copies still go to trash. " +
+                    "Default off (fail closed).",
+                checked = allowWeakServerEtags,
+                enabled = !busy && !saving,
+                onCheckedChange = { allowWeakServerEtags = it },
             )
             if (mode == SyncMode.TWO_WAY) {
                 SwitchRow(
