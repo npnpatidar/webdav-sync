@@ -271,4 +271,74 @@ class PropfindParserTest {
         assertFalse("names=$names", names.contains("a<b.txt"))
         assertFalse("names=$names", names.contains("a/b.txt"))
     }
+    @Test
+    fun parsesRfc9110HttpDateFormatsAllAsGmt() {
+        val expected = 784111777000L // Sun, 06 Nov 1994 08:49:37 GMT
+        assertEquals(expected, PropfindParser.parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT"))
+        assertEquals(expected, PropfindParser.parseHttpDate("Sunday, 06-Nov-94 08:49:37 GMT"))
+        assertEquals(expected, PropfindParser.parseHttpDate("Sun Nov  6 08:49:37 1994"))
+        assertNull(PropfindParser.parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT trailing"))
+    }
+
+    @Test
+    fun multiStatusOutcomeParsesResponseAndPropstatFailures() {
+        val xml = """
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/ok%20file.txt</d:href><d:status>HTTP/1.1 204 No Content</d:status></d:response>
+              <d:response><d:href>/dav/locked.txt</d:href><d:status>HTTP/1.1 423 Locked</d:status></d:response>
+              <d:response><d:href>/dav/denied.txt</d:href>
+                <d:propstat><d:prop/><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>
+              </d:response>
+              <d:response><d:href>/dav/mixed.txt</d:href>
+                <d:propstat><d:prop/><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+                <d:propstat><d:prop/><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+              </d:response>
+            </d:multistatus>
+        """.trimIndent()
+        val outcome = PropfindParser.parseMultiStatusOutcome(xml)!!
+        assertEquals(4, outcome.responseCount)
+        assertEquals(2, outcome.successCount) // 204 + mixed 200/404
+        assertEquals(2, outcome.failures.size)
+        assertEquals("/dav/locked.txt", outcome.failures[0].href)
+        assertEquals(423, outcome.failures[0].status)
+        assertEquals("Locked", outcome.failures[0].reason)
+        assertEquals("/dav/denied.txt", outcome.failures[1].href)
+        assertEquals(403, outcome.failures[1].status)
+        assertNull(PropfindParser.parseMultiStatusOutcome("<html>nope</html>"))
+        assertNull(PropfindParser.parseMultiStatusOutcome("<d:multistatus"))
+        assertEquals(0, PropfindParser.parseMultiStatusOutcome("<d:multistatus xmlns:d=\"DAV:\"/>")!!.responseCount)
+    }
+
+    @Test
+    fun rootCapabilityPropsExtractSelfEntryReportsAndQuota() {
+        val xml = """
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/child/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/root/</d:href>
+                <d:propstat><d:prop>
+                  <d:resourcetype><d:collection/></d:resourcetype>
+                  <d:getetag>W/"root"</d:getetag>
+                  <d:supported-report-set>
+                    <d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>
+                    <d:supported-report><d:report><d:expand-property/></d:report></d:supported-report>
+                  </d:supported-report-set>
+                  <d:quota-available-bytes>1234</d:quota-available-bytes>
+                  <d:quota-used-bytes>5678</d:quota-used-bytes>
+                </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+                <d:propstat><d:prop><d:getcontentlength/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+              </d:response>
+            </d:multistatus>
+        """.trimIndent()
+        val props = PropfindParser.parseRootCapabilityProps(xml, "/dav/root")!!
+        assertEquals("/dav/root/", props.href)
+        assertTrue(props.isCollection)
+        assertEquals("W/\"root\"", props.etag)
+        assertEquals(setOf("sync-collection", "expand-property"), props.supportedReports)
+        assertTrue(props.hasQuotaProps)
+        assertEquals(1234L, props.quotaAvailableBytes)
+        assertEquals(5678L, props.quotaUsedBytes)
+        assertNull(PropfindParser.parseRootCapabilityProps(xml, "/dav/missing"))
+        assertNull(PropfindParser.parseRootCapabilityProps("<html/>", null))
+    }
 }
+

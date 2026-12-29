@@ -271,4 +271,52 @@ class WebDavUrlAndCodecTest {
         assertTrue(decoded.ok)
         assertEquals(profiles, decoded.value)
     }
+    @Test
+    fun profileTransportControlsRoundTripAndLegacyDefaults() {
+        val legacy = StateCodec.decodeProfiles(
+            """[{"id":"p1","name":"Old","baseUrl":"https://h/dav","username":"me","encryptedPassword":"enc"}]""",
+        )
+        assertTrue(legacy.ok)
+        val decodedLegacy = legacy.value.single()
+        assertEquals(15, decodedLegacy.connectTimeoutSeconds)
+        assertEquals(120, decodedLegacy.readTimeoutSeconds)
+        assertEquals(120, decodedLegacy.writeTimeoutSeconds)
+        assertEquals(2, decodedLegacy.retryCount)
+        assertFalse(decodedLegacy.expectContinue)
+        assertTrue(decodedLegacy.http2Enabled)
+        assertFalse(decodedLegacy.requireHttps)
+
+        val tuned = ServerProfile(
+            "p1", "NAS", "https://nas.local/dav", "me", "enc",
+            connectTimeoutSeconds = 30,
+            readTimeoutSeconds = 300,
+            writeTimeoutSeconds = 240,
+            retryCount = 5,
+            expectContinue = true,
+            http2Enabled = false,
+            requireHttps = true,
+        )
+        val roundTripped = StateCodec.decodeProfiles(StateCodec.encodeProfiles(listOf(tuned)))
+        assertTrue(roundTripped.ok)
+        assertEquals(tuned, roundTripped.value.single())
+        assertEquals(30, roundTripped.value.single().connectTimeoutSeconds)
+        assertEquals(300, roundTripped.value.single().readTimeoutSeconds)
+        assertEquals(240, roundTripped.value.single().writeTimeoutSeconds)
+        assertEquals(5, roundTripped.value.single().retryCount)
+        assertTrue(roundTripped.value.single().expectContinue)
+        assertFalse(roundTripped.value.single().http2Enabled)
+        assertTrue(roundTripped.value.single().requireHttps)
+    }
+
+    @Test
+    fun baseUrlUnicodeAndEdgeEncodingNormalisesOnce() {
+        val unicode = WebDavUrl.validateAndNormalize("https://host/dav/José/")
+        assertEquals("https://host/dav/Jos%C3%A9", unicode.normalized)
+        val emoji = WebDavUrl.validateAndNormalize("https://host/dav/😀 folder")
+        assertEquals("https://host/dav/%F0%9F%98%80%20folder", emoji.normalized)
+        // Encoded input is not double-encoded.
+        val encoded = WebDavUrl.validateAndNormalize("https://host/dav/Jos%C3%A9")
+        assertEquals("https://host/dav/Jos%C3%A9", encoded.normalized)
+    }
 }
+

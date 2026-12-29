@@ -8,6 +8,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -18,6 +19,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 
 /** Result of a HEAD size probe. */
@@ -95,11 +97,34 @@ class WebDavClient(
     password: String,
     private val http: OkHttpClient = sharedHttp,
     private val auth: WebDavAuth = WebDavAuth.BASIC,
-    /** Retries for idempotent requests on transient errors (0 = disabled). */
-    private val retries: Int = 0,
+    /**
+     * Maximum attempts for idempotent requests on transient errors (0 = no
+     * retries). Values outside 0..10 are clamped.
+     */
+    retries: Int = 0,
     /** Optional pinned leaf certificate SHA-256 hex (self-signed servers). */
     pinnedCertSha256: String = "",
+    /** Connect timeout in seconds (clamped to 1..600). */
+    connectTimeoutSeconds: Int = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    /** Read timeout in seconds (clamped to 1..600). */
+    readTimeoutSeconds: Int = DEFAULT_READ_TIMEOUT_SECONDS,
+    /** Write timeout in seconds (clamped to 1..600). */
+    writeTimeoutSeconds: Int = DEFAULT_WRITE_TIMEOUT_SECONDS,
+    /** Send `Expect: 100-continue` on PUT requests. */
+    private val expectContinue: Boolean = false,
+    /** False forces HTTP/1.1 (no HTTP/2 negotiation). */
+    http2Enabled: Boolean = true,
+    /** True rejects non-https Base URLs (clear IllegalArgumentException). */
+    requireHttps: Boolean = false,
 ) : RemoteApi {
+
+    private val effectiveRetries: Int = retries.coerceIn(MIN_RETRIES, MAX_RETRIES)
+    private val effectiveConnectTimeout: Int =
+        connectTimeoutSeconds.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
+    private val effectiveReadTimeout: Int =
+        readTimeoutSeconds.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
+    private val effectiveWriteTimeout: Int =
+        writeTimeoutSeconds.coerceIn(MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
 
     // UTF-8 credentials: Nextcloud/SabreDAV advertise charset="UTF-8" for
     // Basic; OkHttp's 2-arg Credentials.basic() defaults to ISO-8859-1 and
@@ -110,20 +135,21 @@ class WebDavClient(
         it.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
     } ?: baseUrl.trim().trimEnd('/')
 
-    // Digest auth, retries and pinned TLS live on a derived client sharing the pool.
-    private val client: OkHttpClient = if (auth == WebDavAuth.DIGEST || retries > 0 || pinnedCertSha256.isNotBlank()) {
-        http.newBuilder().apply {
-            if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
-            if (retries > 0) addInterceptor(RetryInterceptor(retries))
-            if (pinnedCertSha256.isNotBlank()) {
-                val (factory, trustManager) = TlsCertificates.pinnedSsl(pinnedCertSha256)
-                sslSocketFactory(factory, trustManager)
-                hostnameVerifier(TlsCertificates.hostnameVerifier())
-            }
-        }.build()
-    } else {
-        http
-    }
+    // Transport controls, digest auth, retries and pinned TLS live on a
+    // derived client sharing the connection pool/dispatcher.
+    private val client: OkHttpClient = http.newBuilder().apply {
+        connectTimeout(effectiveConnectTimeout.toLong(), TimeUnit.SECONDS)
+        readTimeout(effectiveReadTimeout.toLong(), TimeUnit.SECONDS)
+        writeTimeout(effectiveWriteTimeout.toLong(), TimeUnit.SECONDS)
+        if (!http2Enabled) protocols(listOf(Protocol.HTTP_1_1))
+        if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
+        if (effectiveRetries > 0) addInterceptor(RetryInterceptor(effectiveRetries))
+        if (pinnedCertSha256.isNotBlank()) {
+            val (factory, trustManager) = TlsCertificates.pinnedSsl(pinnedCertSha256)
+            sslSocketFactory(factory, trustManager)
+            hostnameVerifier(TlsCertificates.hostnameVerifier())
+        }
+    }.build()
 
     init {
         // Reject legacy profiles that still embed credentials in the URL so
@@ -131,6 +157,11 @@ class WebDavClient(
         // migrates such profiles into the proper account fields.
         require(parsedBase?.username?.isNotEmpty() != true && parsedBase?.password?.isNotEmpty() != true) {
             "Base URL must not contain a username or password — remove them from the URL and use the account fields."
+        }
+        if (requireHttps) {
+            require(parsedBase?.isHttps == true) {
+                "HTTPS is required for this profile — Base URL must start with https://"
+            }
         }
     }
 
@@ -143,6 +174,7 @@ class WebDavClient(
             // (rclone does this) would report the *compressed* Content-Length
             // for HEAD — breaking upload size verification.
             .header("Accept-Encoding", "identity")
+            .apply { if (expectContinue && method == "PUT") header("Expect", "100-continue") }
             .method(method, body)
             .build()
 
@@ -150,6 +182,7 @@ class WebDavClient(
 
     /** Human-readable error for an HTTP status (shared by all methods). */
     private fun httpFailure(method: String, path: String, code: Int, retryAfter: String?): HttpStatusException {
+        val retrySeconds = RetryAfter.parseSeconds(retryAfter)
         val msg = when (code) {
             401 -> "$method $path: authentication failed (401) — check username/password. " +
                 "Nextcloud with 2FA needs an app password."
@@ -160,18 +193,46 @@ class WebDavClient(
                 "https://host/remote.php/dav/files/<username> (or https://host/remote.php/webdav/)."
             405 -> "$method $path: method not allowed (405)"
             409 -> "$method $path: conflict (409) — parent folder missing or the path is not a folder"
-            413, 507 -> "$method $path: server storage quota or upload size limit exceeded ($code)"
+            413 -> "$method $path: upload too large (413) — server rejected the file size; check the server upload limit"
             423 -> "$method $path: locked by another client or process (423) — try again later"
+            424 -> "$method $path: failed dependency (424) — a required precondition or parent operation failed"
             429 -> "$method $path: rate limited (429) — too many requests" +
-                (retryAfter?.let { "; retry after ${it}s" } ?: "")
+                (retrySeconds?.let { "; retry after ${it}s" } ?: "")
             503 -> "$method $path: server unavailable or in maintenance mode (503)"
+            507 -> "$method $path: insufficient storage (507) — server storage quota exceeded"
             else -> "$method $path: server answered HTTP $code"
         }
         return HttpStatusException(
             code = code,
             message = msg,
-            retryAfterSeconds = retryAfter?.trim()?.toLongOrNull()?.takeIf { it >= 0L },
+            retryAfterSeconds = retrySeconds,
         )
+    }
+
+    /**
+     * Validates a 207 Multi-Status body for MOVE/DELETE/PUT: all per-resource
+     * statuses 2xx succeeds; any non-2xx or malformed/empty multistatus throws
+     * an IOException listing the failed resources.
+     */
+    private fun requireMultiStatusSuccess(resp: Response, method: String, path: String) {
+        val text = readBodyCapped(resp, "$method $path")
+        val outcome = PropfindParser.parseMultiStatusOutcome(text)
+            ?: throw IOException("$method $path: HTTP 207 response was not a valid multistatus")
+        if (outcome.responseCount == 0) {
+            throw IOException("$method $path: HTTP 207 response contained no resource statuses")
+        }
+        if (outcome.failures.isNotEmpty()) {
+            val details = outcome.failures.joinToString("; ") { failure ->
+                val href = failure.href.ifEmpty { "resource" }
+                if (failure.status > 0) {
+                    "$href: HTTP ${failure.status}" +
+                        (if (failure.reason.isNotEmpty()) " ${failure.reason}" else "")
+                } else {
+                    "$href: ${failure.reason.ifEmpty { "invalid status" }}"
+                }
+            }
+            throw IOException("$method $path: partial failure (207): $details")
+        }
     }
 
     /** Reads at most [MAX_BODY_BYTES]; larger (or endless) bodies are rejected. */
@@ -378,6 +439,10 @@ class WebDavClient(
         val req = request(url, "PUT", body)
             .newBuilder().header("If-None-Match", "*").build()
         client.newCall(req).execute().use { resp ->
+            if (resp.code == 207) {
+                requireMultiStatusSuccess(resp, "PUT", remoteRelativePath)
+                return@use
+            }
             if (!resp.isSuccessful) {
                 throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
             }
@@ -421,6 +486,10 @@ class WebDavClient(
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val req = request(url, "DELETE", null)
         client.newCall(req).execute().use { resp ->
+            if (resp.code == 207) {
+                requireMultiStatusSuccess(resp, "DELETE", remoteRelativePath)
+                return@use
+            }
             if (!resp.isSuccessful && resp.code != 404) {
                 throw httpFailure("DELETE", remoteRelativePath, resp.code, retryAfter(resp))
             }
@@ -624,6 +693,10 @@ class WebDavClient(
         if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         client.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 412) return false
+            if (resp.code == 207) {
+                requireMultiStatusSuccess(resp, "PUT", remoteRelativePath)
+                return true
+            }
             if (!resp.isSuccessful) throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
             return true
         }
@@ -636,6 +709,10 @@ class WebDavClient(
         if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
         client.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 412) return false
+            if (resp.code == 207) {
+                requireMultiStatusSuccess(resp, "DELETE", remoteRelativePath)
+                return true
+            }
             if (!resp.isSuccessful && resp.code != 404) {
                 throw httpFailure("DELETE", remoteRelativePath, resp.code, retryAfter(resp))
             }
@@ -647,9 +724,10 @@ class WebDavClient(
      * WebDAV MOVE with an absolute, URL-encoded Destination and Overwrite: F
      * (never replace an existing trash entry). RFC 4918 §9.9 MOVE is
      * idempotent but not safe; deliberately not retried because an ambiguous
-     * response loss could repeat a side-effecting move. Only 201/204 count as
-     * success; 412 (source changed) and 409 (target exists / parent missing)
-     * -> false; 207 and all other statuses throw mapped errors.
+     * response loss could repeat a side-effecting move. 201/204 succeed; 412
+     * (source changed) and 409 (target exists / parent missing) -> false; 207
+     * is parsed per-resource (all 2xx -> true, any failure -> IOException with
+     * statuses); all other statuses throw mapped errors.
      */
     override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
         val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "MOVE $fromRelative")
@@ -663,8 +741,177 @@ class WebDavClient(
             return when (resp.code) {
                 201, 204 -> true
                 412, 409 -> false
+                207 -> {
+                    requireMultiStatusSuccess(resp, "MOVE", fromRelative)
+                    true
+                }
                 else -> throw httpFailure("MOVE", fromRelative, resp.code, retryAfter(resp))
             }
+        }
+    }
+
+    /**
+     * DAV-01 capability probe: OPTIONS on the base collection plus a root
+     * PROPFIND Depth 0 (Depth 1 fallback if the server rejects Depth 0).
+     * Never throws for HTTP/network/malformed-response failures — they are
+     * reported in [ServerCapabilities.errors]; only cancellation propagates.
+     */
+    override fun probeCapabilities(): ServerCapabilities {
+        val notes = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+        var davClasses = emptySet<Int>()
+        var allowedMethods = emptySet<String>()
+        var serverHeader: String? = null
+        var msAuthorVia: String? = null
+
+        fun mergeHeaders(resp: Response) {
+            val h = parseCapabilityHeaders(resp)
+            davClasses = davClasses + h.davClasses
+            allowedMethods = allowedMethods + h.allowedMethods
+            if (serverHeader == null) serverHeader = h.server
+            if (msAuthorVia == null) msAuthorVia = h.msAuthorVia
+        }
+
+        val rootUrl = normalizedBase + "/"
+        val selfPath = decodedServerPath("").trimEnd('/')
+        var optionsOk = false
+
+        // 1) OPTIONS: DAV classes, Allow methods and server identity headers.
+        try {
+            val req = request(rootUrl, "OPTIONS", null)
+            client.newCall(req).execute().use { resp ->
+                mergeHeaders(resp)
+                val code = resp.code
+                if (code in 200..299) {
+                    optionsOk = true
+                } else if (code in REDIRECT_CODES) {
+                    errors += redirectDiagnosis("OPTIONS", code, resp.header("Location"))
+                    notes += "Redirects are not followed; use the final Base URL."
+                } else {
+                    errors += httpFailure("OPTIONS", "/", code, retryAfter(resp)).message.orEmpty()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            errors += "OPTIONS /: ${e.message ?: e::class.java.simpleName}"
+        }
+
+        // 2) Root PROPFIND (Depth 0, with Depth 1 fallback when rejected).
+        fun probeDepth(depth: String): CapProbe {
+            val req = request(rootUrl, "PROPFIND", CAPABILITY_PROPFIND_BODY)
+                .newBuilder().header("Depth", depth).build()
+            return try {
+                client.newCall(req).execute().use { resp ->
+                    mergeHeaders(resp)
+                    val code = resp.code
+                    when {
+                        code == 207 -> {
+                            val text = readBodyCapped(resp, "PROPFIND capability probe")
+                            if (!PropfindParser.isMultistatus(text)) {
+                                CapProbe(false, code, "PROPFIND $depth /: HTTP 207 response is not a WebDAV multistatus", null)
+                            } else {
+                                val props = PropfindParser.parseRootCapabilityProps(text, selfPath)
+                                val diagnosis = if (props == null) {
+                                    "PROPFIND $depth /: multistatus has no matching root entry"
+                                } else {
+                                    null
+                                }
+                                CapProbe(true, code, diagnosis, props)
+                            }
+                        }
+                        code in REDIRECT_CODES ->
+                            CapProbe(false, code, redirectDiagnosis("PROPFIND", code, resp.header("Location")), null)
+                        else ->
+                            CapProbe(false, code, httpFailure("PROPFIND", "/", code, retryAfter(resp)).message, null)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                CapProbe(false, null, "PROPFIND $depth /: ${e.message ?: e::class.java.simpleName}", null)
+            }
+        }
+
+        var depth0Supported = false
+        var depth1Supported = false
+        var propfindRootOk = false
+        var props: RootCapabilityProps? = null
+
+        val depth0 = probeDepth("0")
+        if (depth0.ok) {
+            depth0Supported = true
+            // Successful Depth 0 implies a standard PROPFIND-capable server;
+            // we avoid a third request just to re-probe Depth 1.
+            depth1Supported = true
+            propfindRootOk = true
+            props = depth0.props
+            depth0.diagnosis?.let { notes += it }
+        } else if (depth0.httpCode == 400 || depth0.httpCode == 405 || depth0.httpCode == 501) {
+            notes += "Depth 0 PROPFIND unsupported (${depth0.diagnosis ?: "HTTP ${depth0.httpCode}"}); probing Depth 1 fallback."
+            val depth1 = probeDepth("1")
+            if (depth1.ok) {
+                depth1Supported = true
+                propfindRootOk = true
+                props = depth1.props
+                notes += "Depth 0 PROPFIND unsupported; Depth 1 works."
+                depth1.diagnosis?.let { notes += it }
+            } else {
+                errors += depth0.diagnosis ?: "PROPFIND Depth 0 / failed"
+                errors += depth1.diagnosis ?: "PROPFIND Depth 1 / failed"
+            }
+        } else {
+            errors += depth0.diagnosis ?: "PROPFIND Depth 0 / failed"
+        }
+
+        if (optionsOk && davClasses.isEmpty()) {
+            notes += "Server did not advertise DAV compliance classes."
+        }
+        if (optionsOk && allowedMethods.isEmpty()) {
+            notes += "Server did not advertise an Allow header."
+        }
+
+        val etag = props?.etag
+        val etagSupported = props?.let { it.etag != null }
+        val etagStrength = etag?.let { if (it.startsWith("W/")) EtagStrength.WEAK else EtagStrength.STRONG }
+        val supportedReports = props?.supportedReports ?: emptySet()
+
+        return ServerCapabilities(
+            davClasses = davClasses,
+            allowedMethods = allowedMethods,
+            serverHeader = serverHeader,
+            msAuthorVia = msAuthorVia,
+            propfindRootOk = propfindRootOk,
+            depth0Supported = depth0Supported,
+            depth1Supported = depth1Supported,
+            etagSupported = etagSupported,
+            etagStrength = etagStrength,
+            syncCollectionSupported = "sync-collection" in supportedReports,
+            lockSupported = 2 in davClasses || "LOCK" in allowedMethods,
+            copySupported = "COPY" in allowedMethods,
+            moveSupported = "MOVE" in allowedMethods,
+            mkcolSupported = "MKCOL" in allowedMethods,
+            deleteSupported = "DELETE" in allowedMethods,
+            putSupported = "PUT" in allowedMethods,
+            quotaSupported = props?.hasQuotaProps == true,
+            quotaAvailableBytes = props?.quotaAvailableBytes,
+            quotaUsedBytes = props?.quotaUsedBytes,
+            checksumSupported = null,
+            supportedReports = supportedReports,
+            notes = notes,
+            errors = errors,
+        )
+    }
+
+    private fun redirectDiagnosis(method: String, code: Int, location: String?): String {
+        val target = location?.trim().orEmpty()
+        return when {
+            target.startsWith("https://", ignoreCase = true) ->
+                "$method /: server redirects (HTTP $code) to HTTPS — use this Base URL: $target (without trailing slash)."
+            target.isNotEmpty() ->
+                "$method /: server redirects (HTTP $code) to $target — use that URL as Base URL."
+            else ->
+                "$method /: server redirects (HTTP $code) without a Location — check the Base URL."
         }
     }
 
@@ -678,6 +925,48 @@ class WebDavClient(
 
     companion object {
         const val MAX_BODY_BYTES = 8 * 1024 * 1024
+        const val DEFAULT_CONNECT_TIMEOUT_SECONDS = 15
+        const val DEFAULT_READ_TIMEOUT_SECONDS = 120
+        const val DEFAULT_WRITE_TIMEOUT_SECONDS = 120
+        const val MIN_TIMEOUT_SECONDS = 1
+        const val MAX_TIMEOUT_SECONDS = 600
+        const val MIN_RETRIES = 0
+        const val MAX_RETRIES = 10
+
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+
+        private data class CapProbe(
+            val ok: Boolean,
+            val httpCode: Int?,
+            val diagnosis: String?,
+            val props: RootCapabilityProps?,
+        )
+
+        private data class CapabilityHeaders(
+            val davClasses: Set<Int>,
+            val allowedMethods: Set<String>,
+            val server: String?,
+            val msAuthorVia: String?,
+        )
+
+        private fun parseCapabilityHeaders(resp: Response): CapabilityHeaders {
+            val dav = resp.headers("DAV")
+                .flatMap { it.split(',', ' ', '\t') }
+                .mapNotNull { it.trim().toIntOrNull() }
+                .filter { it in 1..3 }
+                .toSet()
+            val methods = resp.headers("Allow")
+                .flatMap { it.split(',', ' ', '\t') }
+                .map { it.trim().uppercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            return CapabilityHeaders(
+                davClasses = dav,
+                allowedMethods = methods,
+                server = resp.header("Server")?.trim()?.takeIf { it.isNotEmpty() },
+                msAuthorVia = resp.header("MS-Author-Via")?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
 
         /** Shared client: one connection pool instead of one per rule. */
         internal val sharedHttp: OkHttpClient by lazy {
@@ -694,6 +983,9 @@ class WebDavClient(
 
         private val PROPFIND_BODY =
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>"""
+                .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        private val CAPABILITY_PROPFIND_BODY =
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
 
@@ -935,8 +1227,7 @@ class WebDavClient(
                     val code = response.code
                     val retryable = code == 429 || code == 502 || code == 503 || code == 504
                     if (!retryable || attempt >= maxAttempts) return response
-                    val delay = response.header("Retry-After")?.trim()?.toLongOrNull()
-                        ?.takeIf { it >= 0L }
+                    val delay = RetryAfter.parseSeconds(response.header("Retry-After"))
                         ?.let { minOf(it, 2L) * 1_000L }
                         ?: (300L * attempt)
                     response.close()
@@ -1015,4 +1306,9 @@ interface RemoteApi {
      * errors for all other statuses (including 207/200).
      */
     fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String? = null): Boolean = false
+    /**
+     * Optional capability probe (DAV-01). Default null keeps existing remote
+     * fakes/implementations compiling; [WebDavClient] returns a full report.
+     */
+    fun probeCapabilities(): ServerCapabilities? = null
 }

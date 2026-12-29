@@ -23,6 +23,20 @@ data class ServerProfile(
     val auth: WebDavAuth = WebDavAuth.BASIC,
     /** Optional SHA-256 hex fingerprint of a pinned (e.g. self-signed) server certificate. */
     val pinnedCertSha256: String = "",
+    /** TCP/TLS connect timeout in seconds (1..600; out-of-range values are clamped by the client). */
+    val connectTimeoutSeconds: Int = 15,
+    /** Response read timeout in seconds (1..600; clamped by the client). */
+    val readTimeoutSeconds: Int = 120,
+    /** Request body write timeout in seconds (1..600; clamped by the client). */
+    val writeTimeoutSeconds: Int = 120,
+    /** Maximum attempts for retried idempotent requests (0 = retries disabled, 0..10; clamped). */
+    val retryCount: Int = 2,
+    /** Send `Expect: 100-continue` on PUT requests. */
+    val expectContinue: Boolean = false,
+    /** Allow HTTP/2 negotiation (false forces HTTP/1.1). */
+    val http2Enabled: Boolean = true,
+    /** Reject plain http:// Base URLs; only https:// is allowed. */
+    val requireHttps: Boolean = false,
 )
 
 @Serializable

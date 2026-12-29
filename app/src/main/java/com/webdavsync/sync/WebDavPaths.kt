@@ -24,6 +24,8 @@ object WebDavPaths {
     fun joinRelativePath(vararg parts: String): String =
         normalizeRelativePath(parts.joinToString("/"))
 
+    private val HEX = "0123456789ABCDEF".toCharArray()
+
     /** Percent-encode one path segment (UTF-8); unreserved chars pass through. */
     fun encodeSegment(segment: String): String {
         val out = StringBuilder()
@@ -35,7 +37,7 @@ object WebDavPaths {
             ) {
                 out.append(ch)
             } else {
-                out.append('%').append(String.format("%02X", c))
+                out.append('%').append(HEX[c ushr 4]).append(HEX[c and 0x0F])
             }
         }
         return out.toString()

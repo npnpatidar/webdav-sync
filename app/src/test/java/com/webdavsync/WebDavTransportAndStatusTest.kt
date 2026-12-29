@@ -1,0 +1,525 @@
+package com.webdavsync
+
+import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.RetryAfter
+import com.webdavsync.sync.WebDavClient
+import com.webdavsync.sync.WebDavPaths
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+
+class WebDavTransportAndStatusTest {
+
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    private fun takeRequest(): RecordedRequest =
+        server.takeRequest(2, TimeUnit.SECONDS) ?: error("timed out waiting for request")
+
+    private fun xml(body: String) = MockResponse()
+        .setResponseCode(207)
+        .setHeader("Content-Type", "application/xml; charset=utf-8")
+        .setBody(body)
+
+    private fun multistatus(vararg responses: String) = xml(
+        """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${responses.joinToString("")}</d:multistatus>""",
+    )
+
+    private fun statusResponse(href: String, status: String) =
+        "<d:response><d:href>$href</d:href><d:status>HTTP/1.1 $status</d:status></d:response>"
+
+    private fun httpDate(epochMs: Long): String {
+        val fmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("GMT")
+        return fmt.format(Date(epochMs))
+    }
+
+    private fun okHttpOf(client: WebDavClient): OkHttpClient {
+        val field = WebDavClient::class.java.getDeclaredField("client")
+        field.isAccessible = true
+        return field.get(client) as OkHttpClient
+    }
+
+    // ---- DAV-06 transport controls -------------------------------------------
+
+    @Test
+    fun transportTimeoutsAndProtocolsAreAppliedAndClamped() {
+        val url = server.url("/dav/").toString()
+        val defaults = WebDavClient(url, "u", "p")
+        val defaultHttp = okHttpOf(defaults)
+        assertEquals(15_000, defaultHttp.connectTimeoutMillis)
+        assertEquals(120_000, defaultHttp.readTimeoutMillis)
+        assertEquals(120_000, defaultHttp.writeTimeoutMillis)
+        assertTrue(defaultHttp.protocols.contains(Protocol.HTTP_2))
+        assertTrue(defaultHttp.protocols.contains(Protocol.HTTP_1_1))
+
+        val tuned = WebDavClient(
+            url, "u", "p",
+            connectTimeoutSeconds = 5,
+            readTimeoutSeconds = 30,
+            writeTimeoutSeconds = 45,
+            http2Enabled = false,
+        )
+        val tunedHttp = okHttpOf(tuned)
+        assertEquals(5_000, tunedHttp.connectTimeoutMillis)
+        assertEquals(30_000, tunedHttp.readTimeoutMillis)
+        assertEquals(45_000, tunedHttp.writeTimeoutMillis)
+        assertEquals(listOf(Protocol.HTTP_1_1), tunedHttp.protocols)
+
+        val clamped = WebDavClient(
+            url, "u", "p",
+            connectTimeoutSeconds = 0,
+            readTimeoutSeconds = 9999,
+            writeTimeoutSeconds = -5,
+            retries = 99,
+        )
+        val clampedHttp = okHttpOf(clamped)
+        assertEquals(1_000, clampedHttp.connectTimeoutMillis)
+        assertEquals(600_000, clampedHttp.readTimeoutMillis)
+        assertEquals(1_000, clampedHttp.writeTimeoutMillis)
+    }
+
+    @Test
+    fun requireHttpsRejectsPlainHttpAndAcceptsHttps() {
+        val e = assertThrows(IllegalArgumentException::class.java) {
+            WebDavClient("http://dav.example.com/dav", "u", "p", requireHttps = true)
+        }
+        assertTrue(e.message!!.contains("HTTPS", ignoreCase = true))
+        assertNotNull(WebDavClient("https://dav.example.com/dav", "u", "p", requireHttps = true))
+        assertNotNull(WebDavClient("http://dav.example.com/dav", "u", "p"))
+    }
+
+    @Test
+    fun expectContinueIsSentOnlyOnPutWhenEnabled() {
+        val url = server.url("/dav/").toString()
+        val plain = WebDavClient(url, "u", "p")
+        server.enqueue(MockResponse().setResponseCode(201))
+        plain.put("a.txt", "hello".toRequestBody("text/plain".toMediaType()))
+        val plainReq = takeRequest()
+        assertEquals("PUT", plainReq.method)
+        assertNull(plainReq.getHeader("Expect"))
+        assertEquals("hello", plainReq.body.readUtf8())
+
+        // OkHttp 4.12 waits for "100 Continue" before sending the body when
+        // Expect is present, so use a raw listener that performs the interim
+        // handshake and captures the transmitted request.
+        for (bodyText in listOf("hello", "new")) {
+            val captured = captureExpectContinuePut(bodyText)
+            val continueClient = WebDavClient(
+                captured.baseUrl, "u", "p", expectContinue = true, readTimeoutSeconds = 5,
+            )
+            if (bodyText == "hello") {
+                continueClient.put("a.txt", bodyText.toRequestBody("text/plain".toMediaType()))
+            } else {
+                continueClient.putReplace("a.txt", bodyText.toRequestBody("text/plain".toMediaType()), null)
+            }
+            val request = captured.await()
+            assertEquals("PUT", request.method)
+            assertEquals("100-continue", request.expectHeader)
+            assertEquals("text/plain", request.contentType)
+            assertEquals(bodyText, request.body)
+            assertEquals("/dav/a.txt", request.path)
+        }
+    }
+
+    private data class CapturedPut(
+        val method: String,
+        val path: String,
+        val expectHeader: String?,
+        val contentType: String?,
+        val body: String,
+    )
+
+    private class ExpectContinueCapture {
+        val serverSocket = java.net.ServerSocket(0)
+        val baseUrl = "http://127.0.0.1:${serverSocket.localPort}/dav/"
+        private val result = java.util.concurrent.CompletableFuture<CapturedPut>()
+        private val thread = Thread {
+            try {
+                serverSocket.accept().use { socket ->
+                    socket.soTimeout = 5_000
+                    val input = socket.getInputStream().buffered()
+                    val headerBytes = java.io.ByteArrayOutputStream()
+                    var state = 0
+                    while (state < 4) {
+                        val b = input.read()
+                        if (b < 0) error("EOF before headers")
+                        headerBytes.write(b)
+                        state = when {
+                            b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                            b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                            else -> 0
+                        }
+                    }
+                    val headerText = headerBytes.toString("ISO-8859-1")
+                    val lines = headerText.split("\r\n").filter { it.isNotEmpty() }
+                    val requestLine = lines.first().split(" ")
+                    val headers = lines.drop(1).mapNotNull { line ->
+                        val colon = line.indexOf(':')
+                        if (colon < 0) null else line.substring(0, colon).trim().lowercase(Locale.US) to line.substring(colon + 1).trim()
+                    }.toMap()
+                    val length = headers["content-length"]?.toIntOrNull() ?: 0
+                    socket.getOutputStream().apply {
+                        write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                        flush()
+                    }
+                    val body = input.readNBytes(length)
+                    socket.getOutputStream().apply {
+                        write(
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                        flush()
+                    }
+                    result.complete(
+                        CapturedPut(
+                            method = requestLine[0],
+                            path = requestLine[1],
+                            expectHeader = headers["expect"],
+                            contentType = headers["content-type"]?.substringBefore(';')?.trim(),
+                            body = body.toString(Charsets.UTF_8),
+                        ),
+                    )
+                }
+            } catch (e: Throwable) {
+                result.completeExceptionally(e)
+            } finally {
+                runCatching { serverSocket.close() }
+            }
+        }.also { it.isDaemon = true; it.start() }
+        fun await(): CapturedPut = result.get(10, TimeUnit.SECONDS)
+    }
+
+    private fun captureExpectContinuePut(body: String): ExpectContinueCapture = ExpectContinueCapture()
+
+    @Test
+    fun retriesDisabledDoesNotRetryAndRetriesClampAtTenAttempts() {
+        var seen = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seen++
+                return MockResponse().setResponseCode(429).setHeader("Retry-After", "0")
+            }
+        }
+        val url = server.url("/dav/").toString()
+        val noRetry = WebDavClient(url, "u", "p")
+        val failed = noRetry.head("a.bin") as HeadResult.Failed
+        assertEquals(429, failed.code)
+        assertEquals(1, seen)
+
+        val capped = WebDavClient(url, "u", "p", retries = 99)
+        val retriesField = WebDavClient::class.java.getDeclaredField("effectiveRetries")
+        retriesField.isAccessible = true
+        assertEquals(10, retriesField.get(capped))
+        val stillFailed = capped.head("a.bin") as HeadResult.Failed
+        assertEquals(429, stillFailed.code)
+        assertEquals(11, seen)
+        assertEquals(11, server.requestCount)
+    }
+
+    @Test
+    fun retryInterceptorHonorsDeltaAndHttpDateRetryAfterWithoutLongSleep() {
+        val url = server.url("/dav/").toString()
+        val client = WebDavClient(url, "u", "p", retries = 2)
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "3"))
+        assertEquals(HeadResult.Size(3), client.head("a.bin"))
+        repeat(2) { assertEquals("HEAD", takeRequest().method) }
+
+        // Past HTTP-date means retry immediately (no 2s sleep).
+        val started = System.currentTimeMillis()
+        server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", httpDate(0L)))
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "4"))
+        assertEquals(HeadResult.Size(4), client.head("b.bin"))
+        val elapsed = System.currentTimeMillis() - started
+        assertTrue("past HTTP-date Retry-After slept ${elapsed}ms", elapsed < 1_000L)
+        assertEquals(4, server.requestCount)
+    }
+
+    // ---- DAV-10 Retry-After, status mapping and 207 handling -----------------
+
+    @Test
+    fun retryAfterParserHandlesSecondsHttpDatesInvalidAndCap() {
+        val now = 1_700_000_000_000L
+        assertEquals(120L, RetryAfter.parseSeconds("120", now))
+        assertEquals(0L, RetryAfter.parseSeconds("0", now))
+        assertEquals(0L, RetryAfter.parseSeconds(" 0 ", now))
+        assertEquals(RetryAfter.MAX_SECONDS, RetryAfter.parseSeconds("999999999999999999999", now))
+        assertEquals(90L, RetryAfter.parseSeconds(httpDate(now + 90_000L), now))
+        assertEquals(0L, RetryAfter.parseSeconds(httpDate(now - 10_000L), now))
+        assertEquals(RetryAfter.MAX_SECONDS, RetryAfter.parseSeconds(httpDate(now + 10_000_000L), now))
+        assertNull(RetryAfter.parseSeconds("-5", now))
+        assertNull(RetryAfter.parseSeconds("not-a-date", now))
+        assertNull(RetryAfter.parseSeconds("12x", now))
+        assertNull(RetryAfter.parseSeconds("", now))
+        assertNull(RetryAfter.parseSeconds(null, now))
+    }
+
+    @Test
+    fun statusMappingExplains413423424507And429WithHttpDateRetryAfter() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        val body = "x".toRequestBody(null)
+        val future = httpDate(System.currentTimeMillis() + 60_000L)
+
+        server.enqueue(MockResponse().setResponseCode(413))
+        var e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        var mapped = e as HttpStatusException
+        assertEquals(413, mapped.code)
+        assertTrue(mapped.message!!.contains("upload too large (413)"))
+        assertNull(mapped.retryAfterSeconds)
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(423))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertEquals(423, mapped.code)
+        assertTrue(mapped.message!!.contains("locked"))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(424))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertEquals(424, mapped.code)
+        assertTrue(mapped.message!!.contains("failed dependency (424)"))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(507))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertEquals(507, mapped.code)
+        assertTrue(mapped.message!!.contains("insufficient storage (507)"))
+        assertTrue(mapped.message!!.contains("quota"))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", future))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertEquals(429, mapped.code)
+        assertNotNull(mapped.retryAfterSeconds)
+        assertTrue(mapped.retryAfterSeconds!! in 50L..60L)
+        assertTrue(mapped.message!!.contains("rate limited (429)"))
+        assertTrue(mapped.message!!.contains("retry after"))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", httpDate(0L)))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertEquals(0L, mapped.retryAfterSeconds)
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "garbage"))
+        e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+        mapped = e as HttpStatusException
+        assertNull(mapped.retryAfterSeconds)
+        takeRequest()
+        assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun moveRemoteParses207AllSuccessAndReportsPerResourceFailures() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "204 No Content"),
+                statusResponse("/dav/dest/a.txt", "201 Created"),
+            ),
+        )
+        assertTrue(client.moveRemote("a.txt", "dest/a.txt"))
+        assertEquals("MOVE", takeRequest().method)
+
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "204 No Content"),
+                statusResponse("/dav/dest/a.txt", "423 Locked"),
+                statusResponse("/dav/dest/other.txt", "424 Failed Dependency"),
+            ),
+        )
+        val e = assertThrows(IOException::class.java) { client.moveRemote("a.txt", "dest/a.txt") }
+        val msg = e.message!!
+        assertTrue(msg.contains("MOVE a.txt"))
+        assertTrue(msg.contains("partial failure (207)"))
+        assertTrue(msg.contains("/dav/dest/a.txt: HTTP 423 Locked"))
+        assertTrue(msg.contains("/dav/dest/other.txt: HTTP 424 Failed Dependency"))
+        takeRequest()
+
+        // Propstat-only failure is also surfaced.
+        server.enqueue(
+            multistatus(
+                "<d:response><d:href>/dav/c.txt</d:href>" +
+                    "<d:propstat><d:prop/><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>",
+            ),
+        )
+        val propstat = assertThrows(IOException::class.java) { client.moveRemote("c.txt", "d.txt") }
+        assertTrue(propstat.message!!.contains("/dav/c.txt: HTTP 403 Forbidden"))
+        takeRequest()
+
+        server.enqueue(xml("<html>broken</html>"))
+        val malformed = assertThrows(IOException::class.java) { client.moveRemote("c.txt", "d.txt") }
+        assertTrue(malformed.message!!.contains("MOVE c.txt"))
+        assertTrue(malformed.message!!.contains("HTTP 207"))
+        takeRequest()
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun deleteAndPutParse207AndSurfaceFailures() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+
+        server.enqueue(multistatus(statusResponse("/dav/a.txt", "204 No Content")))
+        client.delete("a.txt")
+        takeRequest()
+
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "204 No Content"),
+                statusResponse("/dav/b.txt", "423 Locked"),
+            ),
+        )
+        val deleteError = assertThrows(IOException::class.java) { client.delete("a.txt") }
+        assertTrue(deleteError.message!!.contains("DELETE a.txt"))
+        assertTrue(deleteError.message!!.contains("/dav/b.txt: HTTP 423 Locked"))
+        takeRequest()
+
+        server.enqueue(multistatus(statusResponse("/dav/a.txt", "201 Created")))
+        client.put("a.txt", "ok".toRequestBody(null))
+        takeRequest()
+
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "507 Insufficient Storage"),
+            ),
+        )
+        val putError = assertThrows(IOException::class.java) {
+            client.put("a.txt", "too big".toRequestBody(null))
+        }
+        assertTrue(putError.message!!.contains("PUT a.txt"))
+        assertTrue(putError.message!!.contains("/dav/a.txt: HTTP 507 Insufficient Storage"))
+        takeRequest()
+
+        server.enqueue(multistatus(statusResponse("/dav/a.txt", "204 No Content")))
+        assertTrue(client.putReplace("a.txt", "new".toRequestBody(null), null))
+        takeRequest()
+
+        server.enqueue(
+            multistatus(statusResponse("/dav/a.txt", "423 Locked")),
+        )
+        val replaceError = assertThrows(IOException::class.java) {
+            client.putReplace("a.txt", "new".toRequestBody(null), null)
+        }
+        assertTrue(replaceError.message!!.contains("PUT a.txt"))
+        assertTrue(replaceError.message!!.contains("HTTP 423"))
+        takeRequest()
+        assertEquals(6, server.requestCount)
+    }
+
+    // ---- DAV-12 URL/Unicode round trips through client -----------------------
+
+    @Test
+    fun riskyUnicodeNamesEncodeExactlyOnceAcrossClientMethods() {
+        val encodedBase = WebDavPaths.joinUrl(server.url("/").toString(), "dav/José")
+        val client = WebDavClient("$encodedBase/", "u", "p")
+        val origin = server.url("/").toString().trimEnd('/')
+
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(201)) }
+        client.ensureCollection("rïses/😀 + #%?&/trail ")
+        assertEquals("/dav/Jos%C3%A9/r%C3%AFses/", takeRequest().path)
+        assertEquals("/dav/Jos%C3%A9/r%C3%AFses/%F0%9F%98%80%20%2B%20%23%25%3F%26/", takeRequest().path)
+        assertEquals("/dav/Jos%C3%A9/r%C3%AFses/%F0%9F%98%80%20%2B%20%23%25%3F%26/trail%20/", takeRequest().path)
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        client.put("rïses/a b+%20#?.txt", "data".toRequestBody(null))
+        val putReq = takeRequest()
+        assertEquals(
+            "/dav/Jos%C3%A9/r%C3%AFses/a%20b%2B%2520%23%3F.txt",
+            putReq.path,
+        )
+        assertEquals("PUT", putReq.method)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("content"))
+        client.openGet("rïses/a b+%20#?.txt").use { assertEquals("content", it.string()) }
+        val getReq = takeRequest()
+        assertEquals(
+            "/dav/Jos%C3%A9/r%C3%AFses/a%20b%2B%2520%23%3F.txt",
+            getReq.path,
+        )
+        assertEquals("GET", getReq.method)
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.moveRemote("/src//a+b.txt", "dst/trail .txt", "\"e1\""))
+        val moveReq = takeRequest()
+        assertEquals("MOVE", moveReq.method)
+        assertEquals("/dav/Jos%C3%A9/src/a%2Bb.txt", moveReq.path)
+        assertEquals(
+            "$origin/dav/Jos%C3%A9/dst/trail%20.txt",
+            moveReq.getHeader("Destination"),
+        )
+
+        server.enqueue(
+            multistatus(
+                "<d:response><d:href>/dav/Jos%C3%A9/caf%C3%A9.txt</d:href><d:propstat><d:prop>" +
+                    "<d:resourcetype/><d:getcontentlength>1</d:getcontentlength>" +
+                    "<d:getetag>\"nfc\"</d:getetag></d:prop>" +
+                    "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            ),
+        )
+        assertEquals("\"nfc\"", client.stat("café.txt")?.etag)
+        assertEquals("/dav/Jos%C3%A9/caf%C3%A9.txt", takeRequest().path)
+
+        server.enqueue(
+            multistatus(
+                "<d:response><d:href>/dav/Jos%C3%A9/cafe%CC%81.txt</d:href><d:propstat><d:prop>" +
+                    "<d:resourcetype/><d:getcontentlength>1</d:getcontentlength>" +
+                    "<d:getetag>\"nfd\"</d:getetag></d:prop>" +
+                    "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            ),
+        )
+        assertEquals("\"nfd\"", client.stat("cafe\u0301.txt")?.etag)
+        assertEquals("/dav/Jos%C3%A9/cafe%CC%81.txt", takeRequest().path)
+
+        assertEquals("/dav/José/Photos/😀.jpg", client.decodedServerPath("Photos/😀.jpg"))
+        assertEquals(8, server.requestCount)
+    }
+
+    @Test
+    fun rootPrefixMultipleSlashesAndLongNamesEncodeOnce() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        server.enqueue(MockResponse().setResponseCode(201))
+        val longName = "x".repeat(250) + " 😀.txt"
+        client.put("//dir///$longName", "data".toRequestBody(null))
+        val req = takeRequest()
+        assertEquals("/dav/dir/" + "x".repeat(250) + "%20%F0%9F%98%80.txt", req.path)
+        assertFalse(req.path!!.contains("%25"))
+        assertFalse(req.path!!.contains("//"))
+    }
+}
