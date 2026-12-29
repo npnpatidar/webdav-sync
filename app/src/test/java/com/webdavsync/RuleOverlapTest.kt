@@ -72,4 +72,19 @@ class RuleOverlapTest {
         val clash = rule(id = "c", remote = "other", include = listOf("jpg"))
         assertEquals(listOf("Rule a"), RuleOverlap.conflictsWith(clash, existing))
     }
+
+    @Test
+    fun advancedFiltersKeepOverlapChecksConservative() {
+        val a = rule(id = "a", include = listOf("jpg"))
+            .copy(includePatterns = listOf("docs/**"))
+        val b = rule(id = "b", remote = "backup", include = listOf("jpg"))
+            .copy(includePatterns = listOf("photos/**"))
+        // Disjoint advanced patterns are not proven disjoint: overlapping
+        // extensions still conflict conservatively.
+        assertTrue(RuleOverlap.rulesConflict(a, b))
+        // Disjoint extension filters remain allowed with advanced filters.
+        val c = rule(id = "c", include = listOf("pdf"))
+            .copy(includePatterns = listOf("docs/**"))
+        assertFalse(RuleOverlap.rulesConflict(a, c))
+    }
 }

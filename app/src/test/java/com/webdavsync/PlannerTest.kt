@@ -3,11 +3,14 @@ package com.webdavsync
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.LocalEntry
 import com.webdavsync.sync.Planner
 import com.webdavsync.sync.RemoteEntry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlannerTest {
@@ -549,5 +552,213 @@ class PlannerTest {
             includeExtensions = emptyList(), excludeExtensions = emptyList(),
         )
         assertEquals(listOf("2026/01/a.jpg"), plan.uploads)
+    }
+
+    @Test
+    fun advancedPathFiltersAreAppliedSymmetricallyAcrossPlanCategories() {
+        val filter = FileFilter(
+            includePatterns = listOf("docs/**", "top.txt"),
+            excludePatterns = listOf("**/*.tmp"),
+            includeRegex = ".*",
+            excludeRegex = "docs/secret/.*",
+        )
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = local(
+                "docs/a.txt" to 10,
+                "docs/secret/b.txt" to 10,
+                "docs/c.tmp" to 10,
+                "top.txt" to 10,
+                "other.txt" to 10,
+            ),
+            remotes = remote(
+                "docs/r.txt" to 10,
+                "docs/secret/r.txt" to 10,
+                "other.txt" to 10,
+            ),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            fileFilter = filter,
+        )
+        // Explicit assertions so each category is checked independently.
+        assertEquals(listOf("docs/a.txt", "top.txt"), plan.uploads)
+        assertEquals(listOf("docs/r.txt"), plan.downloads)
+        assertEquals(emptyList<String>(), plan.conflicts)
+        assertEquals(emptyList<String>(), plan.deleteLocals)
+        assertEquals(emptyList<String>(), plan.deleteRemotes)
+        val all = plan.uploads + plan.downloads + plan.conflicts + plan.replaceUploads +
+            plan.replaceDownloads + plan.deleteLocals + plan.deleteRemotes
+        for (hidden in listOf("docs/secret/b.txt", "docs/secret/r.txt", "docs/c.tmp", "other.txt")) {
+            assertFalse("$hidden must be invisible", hidden in all)
+        }
+    }
+
+    @Test
+    fun metadataFiltersRequireEveryPresentSideToPassBeforeAnyPlanAction() {
+        val filter = FileFilter(minFileSizeBytes = 5, maxFileSizeBytes = 10)
+        val rec = record(
+            path = "delete-local.txt",
+            localSize = 20,
+            localModified = 100,
+            remoteSize = 20,
+            remoteModified = 100,
+        )
+        val recRemote = record(
+            path = "delete-remote.txt",
+            localSize = 20,
+            localModified = 100,
+            remoteSize = 20,
+            remoteModified = 100,
+        )
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(
+                LocalEntry("local-only-ok.txt", 7, 100),
+                LocalEntry("local-only-big.txt", 20, 100),
+                LocalEntry("both-ok.txt", 5, 100),
+                LocalEntry("both-conflict.txt", 10, 100),
+                LocalEntry("both-local-fail.txt", 20, 100),
+                LocalEntry("both-remote-fail.txt", 7, 100),
+                LocalEntry("delete-local.txt", 20, 100),
+            ),
+            remotes = listOf(
+                RemoteEntry("remote-only-ok.txt", 8, 100),
+                RemoteEntry("remote-only-small.txt", 2, 100),
+                RemoteEntry("both-ok.txt", 5, 100),
+                RemoteEntry("both-conflict.txt", 9, 100),
+                RemoteEntry("both-local-fail.txt", 7, 100),
+                RemoteEntry("both-remote-fail.txt", 20, 100),
+                RemoteEntry("delete-remote.txt", 20, 100),
+            ),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf(
+                "delete-local.txt" to rec,
+                "delete-remote.txt" to recRemote,
+            ),
+            propagateEdits = true,
+            propagateDeletions = true,
+            fileFilter = filter,
+        )
+        // local-only-ok uploads; big is filtered out by its own side.
+        assertEquals(listOf("local-only-ok.txt"), plan.uploads)
+        // remote-only-ok downloads; small is filtered out by its own side.
+        assertEquals(listOf("remote-only-ok.txt"), plan.downloads)
+        // Both present: only both-conflict has both sides passing bounds and differing sizes.
+        assertEquals(listOf("both-conflict.txt"), plan.conflicts)
+        assertEquals(emptyList<String>(), plan.replaceUploads)
+        assertEquals(emptyList<String>(), plan.replaceDownloads)
+        // Excluded paths are invisible to deletion propagation too.
+        assertEquals(emptyList<String>(), plan.deleteLocals)
+        assertEquals(emptyList<String>(), plan.deleteRemotes)
+    }
+
+    @Test
+    fun unknownSizeOrMtimeFailsActiveBoundsOnThatSide() {
+        val sizeFilter = FileFilter(minFileSizeBytes = 0)
+        val sizePlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("local-unknown.txt", -1, 100)),
+            remotes = listOf(RemoteEntry("remote-unknown.txt", -1, 100)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            fileFilter = sizeFilter,
+        )
+        assertEquals(emptyList<String>(), sizePlan.uploads)
+        assertEquals(emptyList<String>(), sizePlan.downloads)
+        assertFalse(sizeFilter.matchesMetadata(-1, 100))
+        assertTrue(sizeFilter.matchesMetadata(0, 100))
+
+        val dateFilter = FileFilter(modifiedAfterEpochMs = 1_000)
+        val datePlan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(
+                LocalEntry("local-unknown-mtime.txt", 10, 0),
+                LocalEntry("local-old.txt", 10, 999),
+                LocalEntry("local-ok.txt", 10, 1_000),
+            ),
+            remotes = listOf(
+                RemoteEntry("remote-unknown-mtime.txt", 10, 0),
+                RemoteEntry("remote-ok.txt", 10, 1_500),
+            ),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            fileFilter = dateFilter,
+        )
+        assertEquals(listOf("local-ok.txt"), datePlan.uploads)
+        assertEquals(listOf("remote-ok.txt"), datePlan.downloads)
+    }
+
+    @Test
+    fun metadataExcludedRecordsDoNotTriggerDeletePropagation() {
+        val recLocalGone = record(
+            path = "remote-side.txt",
+            localSize = 10,
+            localModified = 100,
+            remoteSize = 10,
+            remoteModified = 100,
+        )
+        val recRemoteGone = record(
+            path = "local-side.txt",
+            localSize = 10,
+            localModified = 100,
+            remoteSize = 10,
+            remoteModified = 100,
+        )
+        // Both sides pass propagation comparison but exceed max size 5.
+        val plan = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("local-side.txt", 10, 100)),
+            remotes = listOf(RemoteEntry("remote-side.txt", 10, 100)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf(
+                "local-side.txt" to recRemoteGone,
+                "remote-side.txt" to recLocalGone,
+            ),
+            propagateDeletions = true,
+            fileFilter = FileFilter(maxFileSizeBytes = 5),
+        )
+        assertEquals(emptyList<String>(), plan.deleteLocals)
+        assertEquals(emptyList<String>(), plan.deleteRemotes)
+        assertEquals(emptyList<String>(), plan.uploads)
+        assertEquals(emptyList<String>(), plan.downloads)
+    }
+
+    @Test
+    fun encryptedRulesEvaluateMetadataPerSideUsingRemoteOnWireSize() {
+        val localSize = 1000L
+        val remoteCipherSize = 1024L
+        val expected = mapOf("a.txt" to listOf(localSize, remoteCipherSize))
+        // Local plaintext 1000 passes max 1010, remote ciphertext 1024 does not:
+        // the path is excluded (no conflict/transfer) because remote metadata is on-wire.
+        val excluded = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", localSize, 100)),
+            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 100)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = expected,
+            fileFilter = FileFilter(maxFileSizeBytes = 1010),
+        )
+        assertEquals(emptyList<String>(), excluded.conflicts)
+        assertEquals(emptyList<String>(), excluded.uploads)
+        assertEquals(emptyList<String>(), excluded.downloads)
+
+        // Wider bound passes both sides; expected encrypted sizes keep it in sync.
+        val allowed = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", localSize, 100)),
+            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 100)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = expected,
+            fileFilter = FileFilter(minFileSizeBytes = 900, maxFileSizeBytes = 1100),
+        )
+        assertEquals(emptyList<String>(), allowed.conflicts)
+        assertEquals(emptyList<String>(), allowed.uploads)
+        assertEquals(emptyList<String>(), allowed.downloads)
     }
 }

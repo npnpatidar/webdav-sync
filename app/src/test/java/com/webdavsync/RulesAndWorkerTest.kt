@@ -230,4 +230,79 @@ class RulesAndWorkerTest {
         assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(1))
         assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decideDeferred(2))
     }
+
+    @Test
+    fun ruleIdentityIncludesAllAdvancedFilterFieldsAndNormalizesGlobSets() {
+        val base = rule()
+        // Glob lists compare as normalized order-insensitive sets (trim, leading '/', dedupe).
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base.copy(includePatterns = listOf("docs/**", "*.txt")),
+                base.copy(includePatterns = listOf(" *.txt ", "/docs/**", "docs/**")),
+            ),
+        )
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base.copy(excludePatterns = listOf("**/*.tmp", "docs/private/**")),
+                base.copy(excludePatterns = listOf("docs/private/**", "**/*.tmp", "/**/*.tmp")),
+            ),
+        )
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(includePatterns = listOf("*.tmp"))))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(excludePatterns = listOf("*.tmp"))))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(includeRegex = ".*\\.txt")))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(excludeRegex = ".*\\.bak")))
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                base.copy(includeRegex = "a.b"),
+                base.copy(includeRegex = "a.bc"),
+            ),
+        )
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(minFileSizeBytes = 0)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(maxFileSizeBytes = 100)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(modifiedAfterEpochMs = 1_000)))
+        assertFalse(RuleIdentity.sameIdentity(base, base.copy(modifiedBeforeEpochMs = 2_000)))
+        // Changing any single value while another is set still changes identity.
+        val filtered = base.copy(
+            includePatterns = listOf("docs/**"),
+            includeRegex = ".*\\.txt",
+            minFileSizeBytes = 10,
+            maxFileSizeBytes = 100,
+            modifiedAfterEpochMs = 1_000,
+            modifiedBeforeEpochMs = 2_000,
+        )
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(includePatterns = listOf("docs/*.txt"))))
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(includeRegex = ".*\\.md")))
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(minFileSizeBytes = 11)))
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(maxFileSizeBytes = 101)))
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(modifiedAfterEpochMs = 1_001)))
+        assertFalse(RuleIdentity.sameIdentity(filtered, filtered.copy(modifiedBeforeEpochMs = 2_001)))
+        assertTrue(RuleIdentity.sameIdentity(filtered, filtered.copy()))
+    }
+
+    @Test
+    fun recordBelongsToRuleChecksAdvancedPathFiltersButNotMetadata() {
+        val base = rule()
+        val uriBase = "content://com.android.externalstorage.documents/tree/primary%3ATest/document/primary%3ATest%2F"
+        val docsRecord = record("r1", uriBase + "docs%2Fa.txt", "docs/a.txt")
+        val otherRecord = record("r1", uriBase + "other%2Fa.txt", "other/a.txt")
+        val tmpRecord = record("r1", uriBase + "docs%2Fa.tmp", "docs/a.tmp")
+
+        val globRule = base.copy(includePatterns = listOf("docs/**"))
+        assertTrue(EngineRules.recordBelongsToRule(docsRecord, globRule))
+        assertFalse(EngineRules.recordBelongsToRule(otherRecord, globRule))
+
+        val excludeRule = base.copy(excludePatterns = listOf("**/*.tmp"))
+        assertTrue(EngineRules.recordBelongsToRule(docsRecord, excludeRule))
+        assertFalse(EngineRules.recordBelongsToRule(tmpRecord, excludeRule))
+
+        val regexRule = base.copy(includeRegex = """docs/.*""", excludeRegex = """.*\.tmp""")
+        assertTrue(EngineRules.recordBelongsToRule(docsRecord, regexRule))
+        assertFalse(EngineRules.recordBelongsToRule(otherRecord, regexRule))
+        assertFalse(EngineRules.recordBelongsToRule(tmpRecord, regexRule))
+
+        // Metadata filters are intentionally not evaluated against the
+        // historical record snapshot (planner/expiry handle them per run).
+        val metadataRule = base.copy(minFileSizeBytes = 1_000_000, modifiedAfterEpochMs = Long.MAX_VALUE)
+        assertTrue(EngineRules.recordBelongsToRule(docsRecord, metadataRule))
+    }
 }

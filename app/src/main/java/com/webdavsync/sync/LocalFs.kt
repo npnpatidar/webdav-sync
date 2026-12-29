@@ -176,12 +176,24 @@ object EngineRules {
     }
 
     /**
-     * Does [record] still belong to [rule] (folder, filters, recursion)?
-     * Used to prune stale records; only drops when a mismatch is certain
-     * (opaque SAF ids that cannot be compared are kept).
+     * Does [record] still belong to [rule] (folder, extension/glob/regex path
+     * filters, recursion)? Used to prune stale records; only drops when a
+     * path-based mismatch is certain (opaque SAF ids that cannot be compared
+     * are kept). Size/modified-time filters are not evaluated against the
+     * historical record snapshot: the planner applies those per run and
+     * filtered-out records stay untouched/inert (filter edits change
+     * [RuleIdentity] and clear records at save time).
      */
-    fun recordBelongsToRule(record: com.webdavsync.data.SyncedFileRecord, rule: com.webdavsync.data.FolderRule): Boolean {
-        if (!ExtensionFilter.matches(record.relativePath, rule.includeExtensions, rule.excludeExtensions)) {
+    fun recordBelongsToRule(record: com.webdavsync.data.SyncedFileRecord, rule: com.webdavsync.data.FolderRule): Boolean =
+        recordBelongsToRule(record, rule, FileFilter.fromRule(rule))
+
+    /** Same as above with a prebuilt filter (avoids recompiling patterns per record). */
+    fun recordBelongsToRule(
+        record: com.webdavsync.data.SyncedFileRecord,
+        rule: com.webdavsync.data.FolderRule,
+        filter: FileFilter,
+    ): Boolean {
+        if (!filter.matchesPath(record.relativePath)) {
             return false
         }
         if (!rule.recursive && record.relativePath.contains('/')) return false

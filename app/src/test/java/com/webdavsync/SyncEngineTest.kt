@@ -4,6 +4,7 @@ import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.AppState
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineDeps
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.SyncEngine
@@ -1218,5 +1219,162 @@ class SyncEngineTest {
         val conflictRemote = f.remote.files.keys.single { it.startsWith("sync/c.conflict-phone-") && it.endsWith(".txt") }
         assertArrayEquals("phone".toByteArray(), f.remote.files[conflictRemote])
         assertTrue(f.fs.allNodes.any { it.name?.startsWith("c.conflict-phone-") == true && it.exists() })
+    }
+
+    // ---- advanced filters (RULE-01 / RULE-04) --------------------------------
+
+    @Test
+    fun filteredRuleSyncsOnlyMatchingFilesAndNeverTouchesFilteredOutPaths() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync").copy(
+            includePatterns = listOf("docs/**", "keep*.txt"),
+            excludePatterns = listOf("**/*.tmp"),
+            excludeRegex = """.*\.bak""",
+            minFileSizeBytes = 10,
+            maxFileSizeBytes = 50,
+            modifiedAfterEpochMs = 1_000,
+            modifiedBeforeEpochMs = 5_000,
+        )
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "docs/a.txt", "0123456789".toByteArray(), modified = 2_000L)
+        f.fs.addFile(root, "keep-me.txt", "0123456789".toByteArray(), modified = 2_000L)
+        val skippedTmp = f.fs.addFile(root, "docs/b.tmp", "0123456789".toByteArray(), modified = 2_000L)
+        val skippedSmall = f.fs.addFile(root, "docs/small.txt", "12345".toByteArray(), modified = 2_000L)
+        val skippedLarge = f.fs.addFile(root, "docs/large.txt", "x".repeat(60).toByteArray(), modified = 2_000L)
+        val skippedOld = f.fs.addFile(root, "docs/old.txt", "0123456789".toByteArray(), modified = 500L)
+        val skippedBak = f.fs.addFile(root, "docs/local.bak", "0123456789".toByteArray(), modified = 2_000L)
+        val skippedOther = f.fs.addFile(root, "other.txt", "0123456789".toByteArray(), modified = 2_000L)
+        f.remote.addFile("sync/docs/r.txt", "abcdefghij".toByteArray(), modified = 2_000L)
+        f.remote.addFile("sync/docs/remote.tmp", "abcdefghij".toByteArray(), modified = 2_000L)
+        f.remote.addFile("sync/docs/remote.bak", "abcdefghij".toByteArray(), modified = 2_000L)
+        f.remote.addFile("sync/docs/remote-small.txt", "12345".toByteArray(), modified = 2_000L)
+        f.remote.addFile("sync/other-remote.txt", "abcdefghij".toByteArray(), modified = 2_000L)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(2, s.uploaded)
+        assertEquals(1, s.downloaded)
+        assertEquals(0, s.conflicts)
+        assertEquals(0, s.deletedExpired)
+        assertArrayEquals("0123456789".toByteArray(), f.remote.files["sync/docs/a.txt"])
+        assertArrayEquals("0123456789".toByteArray(), f.remote.files["sync/keep-me.txt"])
+        assertArrayEquals(
+            "abcdefghij".toByteArray(),
+            f.fs.allNodes.single { it.name == "r.txt" && it.exists() }.content,
+        )
+        // Filtered-out local files are never uploaded or deleted.
+        assertEquals(listOf("docs/a.txt", "docs/r.txt", "keep-me.txt"), f.store.state.syncedFiles.map { it.relativePath }.sorted())
+        for (node in listOf(skippedTmp, skippedSmall, skippedLarge, skippedOld, skippedBak, skippedOther)) {
+            assertTrue("filtered local ${node.name} must be untouched", node.exists())
+        }
+        assertFalse(f.remote.files.containsKey("sync/docs/b.tmp"))
+        assertFalse(f.remote.files.containsKey("sync/docs/small.txt"))
+        assertFalse(f.remote.files.containsKey("sync/docs/large.txt"))
+        assertFalse(f.remote.files.containsKey("sync/docs/old.txt"))
+        assertFalse(f.remote.files.containsKey("sync/docs/local.bak"))
+        assertFalse(f.remote.files.containsKey("sync/other.txt"))
+        // Filtered-out remote files are never downloaded or deleted.
+        for (path in listOf(
+            "sync/docs/remote.tmp",
+            "sync/docs/remote.bak",
+            "sync/docs/remote-small.txt",
+            "sync/other-remote.txt",
+        )) {
+            assertTrue("filtered remote $path must stay untouched", f.remote.files.containsKey(path))
+        }
+        assertTrue(f.fs.allNodes.none { it.name in setOf("remote.tmp", "remote.bak", "remote-small.txt", "other-remote.txt") })
+    }
+
+    @Test
+    fun filterExclusionsDoNotTriggerDeletePropagation() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            propagateDeletions = true,
+        ).copy(excludePatterns = listOf("excluded-*"))
+        val localExcluded = f.fs.addFile(root, "excluded-local.txt", ByteArray(10), modified = 2_000L)
+        f.remote.addFile("sync/excluded-remote.txt", ByteArray(10), modified = 2_000L)
+        f.fs.addFile(root, "ok.txt", "ok".toByteArray(), modified = 2_000L)
+        val localExcludedRec = f.record(
+            rule, localExcluded, relativePath = "excluded-local.txt",
+            remoteSize = 10, remoteModified = 2_000,
+        )
+        val remoteExcludedRec = SyncedFileRecord(
+            localUri = "content://doc/excluded-remote.txt",
+            ruleId = rule.id,
+            relativePath = "excluded-remote.txt",
+            syncedAtEpochMs = 1_000L,
+            direction = "DOWNLOAD",
+            localSize = 10,
+            localModified = 2_000L,
+            remoteSize = 10,
+            remoteModified = 2_000L,
+        )
+        f.setState(listOf(rule), listOf(localExcludedRec, remoteExcludedRec))
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertArrayEquals("ok".toByteArray(), f.remote.files["sync/ok.txt"])
+        // Excluded paths must not be deleted on either side (no propagation).
+        assertTrue(localExcluded.exists())
+        assertTrue(f.remote.files.containsKey("sync/excluded-remote.txt"))
+    }
+
+    @Test
+    fun metadataFilteredPathRecordStaysInertForExpiry() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            deleteAfterDays = 7,
+        ).copy(maxFileSizeBytes = 10)
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 2_000L)
+        assertEquals(1, sync(f.engine).downloaded)
+        val node = f.fs.allNodes.single { it.name == "a.txt" && it.exists() }
+
+        // 8 days later the rule's max size is reduced below the 5-byte file.
+        // Even if a stale record still exists, expiry must not delete a
+        // filtered-out file (it is invisible/inert).
+        f.now += 8 * day
+        f.store.state = f.store.state.copy(rules = listOf(rule.copy(maxFileSizeBytes = 3)))
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(0, s2.deletedExpired)
+        assertTrue("filtered-out file must not be expiry-deleted", node.exists())
+        assertTrue(f.remote.files.containsKey("sync/a.txt"))
+        val record = f.store.state.syncedFiles.single()
+        assertFalse("record stays untouched/inert, not tombstoned", record.tombstone)
+    }
+
+    @Test
+    fun invalidFilterRuleFailsSafelyBeforeNetworkOrRecordMutation() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+            .copy(includeRegex = "[")
+        val local = f.fs.addFile(root, "a.txt", "hi".toByteArray(), modified = 2_000L)
+        val rec = f.record(rule, local)
+        f.setState(listOf(rule), listOf(rec))
+
+        val s = sync(f.engine)
+        assertEquals(1, s.errors)
+        assertEquals(0, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertTrue("no remote listing for invalid filter", f.remote.listCalls.isEmpty())
+        assertTrue("no remote directory ensure for invalid filter", f.remote.ensuredCalls.isEmpty())
+        assertTrue(f.remote.files.isEmpty())
+        assertTrue(local.exists())
+        assertEquals("records must be untouched on validation failure", listOf(rec), f.store.state.syncedFiles)
+        val log = f.store.state.logs.last()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("invalid filters"))
+        assertTrue(log.message.contains("Include regex"))
     }
 }

@@ -412,6 +412,13 @@ class SyncEngine(private val deps: EngineDeps) {
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
+        val filterErrors = FileFilter.fromRule(rule).validate()
+        if (filterErrors.isNotEmpty()) {
+            val msg = "${rule.name}: invalid filters — ${filterErrors.joinToString("; ")}"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
+        val filter = FileFilter.fromRule(rule)
         val password = try {
             deps.secrets.decrypt(profile.encryptedPassword, "profile:${profile.id}:password")
         } catch (e: Exception) {
@@ -450,7 +457,7 @@ class SyncEngine(private val deps: EngineDeps) {
 
         // Drop records that no longer belong to this rule (filters/recursion/tree).
         deps.store.updateSynced { current ->
-            current.filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
+            current.filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule, filter) }
         }
 
         val root = deps.fs.tree(rule.localTreeUri)
@@ -480,6 +487,22 @@ class SyncEngine(private val deps: EngineDeps) {
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
         val remoteDirCache = mutableMapOf<String, String>()
+        // Paths hidden by this rule's filters (path or metadata, symmetric on
+        // any side where they exist). Used to keep their existing records
+        // inert during expiry: filtering a path out never deletes local/remote
+        // files, it only makes the path invisible to sync.
+        val filteredOutPaths: Set<String> = buildSet {
+            val localByPath = locals.associateBy { it.relativePath }
+            val remoteByPath = remotes.associateBy { it.relativePath }
+            for (path in localByPath.keys + remoteByPath.keys) {
+                val local = localByPath[path]
+                val remote = remoteByPath[path]
+                val visible = filter.matchesPath(path) &&
+                    (local == null || filter.matchesMetadata(local.size, local.lastModified)) &&
+                    (remote == null || filter.matchesMetadata(remote.size, remote.lastModifiedMs))
+                if (!visible) add(path)
+            }
+        }
 
         val recordSynced = deps.store.load().syncedFiles.filter { it.ruleId == rule.id }
         val recordByPath = recordSynced.filter { !it.tombstone }.associateBy { it.relativePath }
@@ -500,11 +523,8 @@ class SyncEngine(private val deps: EngineDeps) {
             if (rule.verifyContents && rule.propagateEdits) {
                 val hashes = mutableMapOf<String, String?>()
                 for (local in locals) {
-                    if (!ExtensionFilter.matches(
-                            local.relativePath,
-                            rule.includeExtensions,
-                            rule.excludeExtensions,
-                        )
+                    if (!filter.matchesPath(local.relativePath) ||
+                        !filter.matchesMetadata(local.size, local.lastModified)
                     ) {
                         continue
                     }
@@ -540,6 +560,7 @@ class SyncEngine(private val deps: EngineDeps) {
             propagateEdits = rule.propagateEdits,
             propagateDeletions = rule.propagateDeletions,
             verifyContents = rule.verifyContents,
+            fileFilter = filter,
         )
 
         val localByPath = locals.associateBy { it.relativePath }
@@ -604,8 +625,14 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         for (local in locals) {
             val path = local.relativePath
-            if (!ExtensionFilter.matches(path, rule.includeExtensions, rule.excludeExtensions)) continue
+            if (!filter.matchesPath(path)) continue
             val remote = remoteByPathEntry[path] ?: continue
+            if (filter.hasMetadataFilter &&
+                (!filter.matchesMetadata(local.size, local.lastModified) ||
+                    !filter.matchesMetadata(remote.size, remote.lastModifiedMs))
+            ) {
+                continue
+            }
             if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
             val localHash = if (localContentHashes.containsKey(path)) {
                 localContentHashes[path]
@@ -990,6 +1017,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val expiry = applyExpiry(
             rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
             removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
+            filteredOutPaths,
         )
 
         // Persist BEFORE sweep: completed records must survive cancellation
@@ -3324,55 +3352,58 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteEtags: Map<String, String?> = emptyMap(),
         protectedPaths: Set<String> = emptySet(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
-    ): Boolean = deps.store.updateSyncedIfRule(
-        ruleId = rule.id,
-        ruleMatches = { fresh, profiles ->
-            fresh != null &&
-                RuleIdentity.sameIdentity(fresh, rule) &&
-                fresh.profileId == profile.id &&
-                profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
-        },
-    ) { current ->
-        val merged = current
-            .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule) }
-            .filter { recordKey(it) !in pruneKeys && recordKey(it) !in removedKeys }
-            .filterNot { it.ruleId == rule.id && it.relativePath in removedRelativePaths }
-            .map { rec ->
-                var copy = rec
-                if (recordKey(copy) in tombstoneKeys) copy = copy.copy(tombstone = true)
-                if (copy.ruleId == rule.id && !copy.tombstone && copy.localHash == null) {
-                    migratedLocalHashes[copy.relativePath]?.let { hash ->
-                        copy = copy.copy(localHash = hash)
+    ): Boolean {
+        val filter = FileFilter.fromRule(rule)
+        return deps.store.updateSyncedIfRule(
+            ruleId = rule.id,
+            ruleMatches = { fresh, profiles ->
+                fresh != null &&
+                    RuleIdentity.sameIdentity(fresh, rule) &&
+                    fresh.profileId == profile.id &&
+                    profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+            },
+        ) { current ->
+            val merged = current
+                .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule, filter) }
+                .filter { recordKey(it) !in pruneKeys && recordKey(it) !in removedKeys }
+                .filterNot { it.ruleId == rule.id && it.relativePath in removedRelativePaths }
+                .map { rec ->
+                    var copy = rec
+                    if (recordKey(copy) in tombstoneKeys) copy = copy.copy(tombstone = true)
+                    if (copy.ruleId == rule.id && !copy.tombstone && copy.localHash == null) {
+                        migratedLocalHashes[copy.relativePath]?.let { hash ->
+                            copy = copy.copy(localHash = hash)
+                        }
                     }
+                    // Failed/conflicted paths must keep their previous remote
+                    // baseline so the next run still detects the unresolved remote
+                    // change (retry replace, keep conflict, or download instead of
+                    // deleting a changed remote). Fresh successful records are
+                    // appended below and carry their own baselines.
+                    val refreshBaseline = copy.ruleId == rule.id &&
+                        !copy.tombstone &&
+                        copy.relativePath !in protectedPaths
+                    if (refreshBaseline) {
+                        val baseline = remoteBaselines[copy.relativePath]
+                        if (baseline != null && baseline > 0L) {
+                            copy = copy.copy(remoteModified = baseline)
+                        }
+                        if (remoteEtags.containsKey(copy.relativePath)) {
+                            copy = copy.copy(remoteEtag = remoteEtags[copy.relativePath])
+                        }
+                    }
+                    copy
                 }
-                // Failed/conflicted paths must keep their previous remote
-                // baseline so the next run still detects the unresolved remote
-                // change (retry replace, keep conflict, or download instead of
-                // deleting a changed remote). Fresh successful records are
-                // appended below and carry their own baselines.
-                val refreshBaseline = copy.ruleId == rule.id &&
-                    !copy.tombstone &&
-                    copy.relativePath !in protectedPaths
-                if (refreshBaseline) {
-                    val baseline = remoteBaselines[copy.relativePath]
-                    if (baseline != null && baseline > 0L) {
-                        copy = copy.copy(remoteModified = baseline)
-                    }
-                    if (remoteEtags.containsKey(copy.relativePath)) {
-                        copy = copy.copy(remoteEtag = remoteEtags[copy.relativePath])
-                    }
+                .toMutableList()
+            for (rec in newRecords) {
+                merged.removeAll {
+                    it.ruleId == rec.ruleId &&
+                        (it.localUri == rec.localUri || it.relativePath == rec.relativePath)
                 }
-                copy
+                merged += rec
             }
-            .toMutableList()
-        for (rec in newRecords) {
-            merged.removeAll {
-                it.ruleId == rec.ruleId &&
-                    (it.localUri == rec.localUri || it.relativePath == rec.relativePath)
-            }
-            merged += rec
+            merged
         }
-        merged
     }
 
     /**
@@ -3393,6 +3424,7 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteBaselines: Map<String, Long> = emptyMap(),
         remoteEtags: Map<String, String?> = emptyMap(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
+        filteredOutPaths: Set<String> = emptySet(),
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
@@ -3417,6 +3449,9 @@ class SyncEngine(private val deps: EngineDeps) {
 
         try {
         for (record in records) {
+            // Excluded by the rule's filters: leave the record untouched/inert
+            // and never delete a file hidden by a filter.
+            if (record.relativePath in filteredOutPaths) continue
             if (!SyncConstraints.isExpired(record.syncedAtEpochMs, rule.deleteAfterDays, now)) continue
             // Re-check the freshest persisted rule before every deletion:
             // disabling, deleting or editing the rule mid-run stops expiry.

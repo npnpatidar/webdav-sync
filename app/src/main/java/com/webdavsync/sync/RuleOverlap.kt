@@ -19,6 +19,14 @@ import java.net.URLDecoder
  * The same folder in several rules stays allowed with disjoint filters
  * (e.g. jpg -> /photos, pdf -> /docs). Opaque SAF providers whose tree IDs
  * are not path-like can only be compared for equality.
+ *
+ * Advanced filters (glob/regex path patterns, size/date bounds) are not
+ * analysed for disjointness here: overlap checks stay conservative and only
+ * report conflict when extension filters can match the same file. Because
+ * extension filtering is ANDed with every advanced filter, two rules with
+ * disjoint extensions still cannot move the same file, and rules with
+ * overlapping extensions remain flagged even if advanced filters might be
+ * disjoint (false positives are safe; no new false negatives are introduced).
  */
 object RuleOverlap {
 
@@ -139,11 +147,18 @@ object RuleOverlap {
 /**
  * Identity-defining fields of a rule: changing any of them invalidates the
  * rule's synced-file records/tombstones (folder, account, remote directory,
- * filters, recursion, encryption mode). Name, passphrase (handled separately:
- * a new passphrase also clears records), enabled flag and expiry days do not
- * change which files are tracked.
+ * extension/glob/regex/size/date filters, recursion, encryption mode). Glob
+ * pattern lists compare as normalized order-insensitive sets (reordering or
+ * de-duplicating patterns keeps identity); regex strings compare verbatim.
+ * Name, passphrase (handled separately: a new passphrase also clears
+ * records), enabled flag and expiry days do not change which files are
+ * tracked.
  */
 object RuleIdentity {
+    /** Normalized order-insensitive pattern sets (duplicates/order/redundant slashes ignored). */
+    private fun patternSet(patterns: List<String>): Set<String> =
+        patterns.mapNotNull { FileFilter.normalizePattern(it) }.toSet()
+
     fun sameIdentity(a: FolderRule, b: FolderRule): Boolean =
         a.profileId == b.profileId &&
             a.localTreeUri == b.localTreeUri &&
@@ -152,6 +167,14 @@ object RuleIdentity {
             b.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&
             a.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() ==
             b.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&
+            patternSet(a.includePatterns) == patternSet(b.includePatterns) &&
+            patternSet(a.excludePatterns) == patternSet(b.excludePatterns) &&
+            a.includeRegex == b.includeRegex &&
+            a.excludeRegex == b.excludeRegex &&
+            a.minFileSizeBytes == b.minFileSizeBytes &&
+            a.maxFileSizeBytes == b.maxFileSizeBytes &&
+            a.modifiedAfterEpochMs == b.modifiedAfterEpochMs &&
+            a.modifiedBeforeEpochMs == b.modifiedBeforeEpochMs &&
             a.recursive == b.recursive &&
             a.includeHidden == b.includeHidden &&
             a.encryptionEnabled == b.encryptionEnabled &&

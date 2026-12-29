@@ -164,6 +164,40 @@ data class FolderRule(
     /** Android-Keystore AES-GCM ciphertext of the rule passphrase; empty if disabled. */
     val encryptedPassphrase: String = "",
     val enabled: Boolean = true,
+    /**
+     * Advanced filter (RULE-01/RULE-04): glob patterns matched against the
+     * logical path relative to the rule root (`/` separators, no leading
+     * slash). Empty include list = all paths. Patterns without `/` match the
+     * basename at any depth (`*.tmp` matches `a/b.tmp`); patterns with `/`
+     * match the full relative path (`docs/` + `**`). `*` and `?` do not cross `/`,
+     * `**` does (and `**` followed by `/` also matches zero directories). Include list is OR;
+     * excludes always win. Combined with [includeExtensions]/[excludeExtensions]
+     * as AND across categories.
+     */
+    val includePatterns: List<String> = emptyList(),
+    /** Glob patterns excluded from sync (any match excludes; wins over includes). */
+    val excludePatterns: List<String> = emptyList(),
+    /**
+     * Optional Java regular expression matched against the full logical
+     * relative path (whole-path `matches()` semantics, case-sensitive).
+     * Null/absent = no regex include. Invalid/blank or > 256 characters is
+     * rejected by validation (engine fails the rule safely before syncing).
+     */
+    val includeRegex: String? = null,
+    /** Optional Java regex whose full-path match excludes a path (wins over includes). */
+    val excludeRegex: String? = null,
+    /** Inclusive minimum file size in bytes; null = no minimum. Unknown sizes fail active bounds. */
+    val minFileSizeBytes: Long? = null,
+    /** Inclusive maximum file size in bytes; null = no maximum. Unknown sizes fail active bounds. */
+    val maxFileSizeBytes: Long? = null,
+    /**
+     * Inclusive lower bound for last-modified time (epoch ms). Unknown (<= 0)
+     * mtimes fail active date bounds. For encrypted rules metadata is checked
+     * per side on each side's own metadata (remote size is on-wire ciphertext).
+     */
+    val modifiedAfterEpochMs: Long? = null,
+    /** Inclusive upper bound for last-modified time (epoch ms); unknown mtimes fail active bounds. */
+    val modifiedBeforeEpochMs: Long? = null,
 )
 
 @Serializable

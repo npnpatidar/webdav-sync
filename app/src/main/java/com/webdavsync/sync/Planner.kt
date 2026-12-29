@@ -34,10 +34,18 @@ data class SyncPlan(
  * Pure diff between local and remote listings (unit-testable on the JVM).
  *
  * Relative paths use '/' separators and logical (decrypted) names.
- * Filtered-out files never appear in the plan in any mode. A file present
- * on both sides with a different known size is a conflict and is never
- * moved: with several devices on one account, silently overwriting would
- * lose someone's edit. Unknown sizes (negative) never create a conflict.
+ * Filtered-out files never appear in the plan in any mode. Extensions and
+ * advanced path filters ([fileFilter]: globs/regex) are evaluated on the
+ * logical relative path; size/modified-time bounds are then evaluated
+ * symmetrically on each side that has the path (local metadata for local,
+ * remote metadata for remote — for encrypted rules that is on-wire ciphertext
+ * size). If either present side fails a metadata filter, the path is removed
+ * from BOTH sides before any conflict/transfer/delete planning, so excluded
+ * paths are invisible and never cause uploads, downloads, conflicts or
+ * deletion propagation. A file present on both sides with a different known
+ * size is a conflict and is never moved: with several devices on one account,
+ * silently overwriting would lose someone's edit. Unknown sizes (negative)
+ * never create a conflict.
  *
  * Encrypted rules compare the remote size against the set of acceptable
  * on-wire sizes (built with [expectedEncryptedSizes] — current WDS3, legacy
@@ -107,9 +115,19 @@ object Planner {
          * as well. Only applies when [propagateEdits] is also true.
          */
         verifyContents: Boolean = false,
+        /**
+         * Advanced rule filter (patterns/regex/size/date), usually
+         * [FileFilter.fromRule]. Applied in addition to [includeExtensions]/
+         * [excludeExtensions] (AND across categories). Null = no advanced
+         * filter, preserving legacy behavior.
+         */
+        fileFilter: FileFilter? = null,
     ): SyncPlan {
-        fun visible(path: String): Boolean =
-            ExtensionFilter.matches(path, includeExtensions, excludeExtensions)
+        val advanced = fileFilter ?: FileFilter()
+
+        fun pathVisible(path: String): Boolean =
+            ExtensionFilter.matches(path, includeExtensions, excludeExtensions) &&
+                advanced.matchesPath(path)
 
         // ETag baseline mismatch (only when both sides know an ETag) means the
         // remote copy changed even if size/mtime look unchanged. Propagation
@@ -121,10 +139,28 @@ object Planner {
             return recorded.isNotEmpty() && current.isNotEmpty() && recorded != current
         }
 
-        val localMap = locals.filter { visible(it.relativePath) }
+        val localByPath = locals.filter { pathVisible(it.relativePath) }
             .associateBy { it.relativePath }
-        val remoteMap = remotes.filter { visible(it.relativePath) }
+        val remoteByPath = remotes.filter { pathVisible(it.relativePath) }
             .associateBy { it.relativePath }
+        val localMap: Map<String, LocalEntry>
+        val remoteMap: Map<String, RemoteEntry>
+        if (advanced.hasMetadataFilter) {
+            // Symmetric metadata filtering: a path must satisfy active size /
+            // date bounds on every side where it exists; otherwise it is
+            // excluded from both sides (no conflict, transfer or deletion).
+            val visiblePaths = (localByPath.keys + remoteByPath.keys).filterTo(mutableSetOf()) { path ->
+                val local = localByPath[path]
+                val remote = remoteByPath[path]
+                (local == null || advanced.matchesMetadata(local.size, local.lastModifiedMs)) &&
+                    (remote == null || advanced.matchesMetadata(remote.size, remote.lastModifiedMs))
+            }
+            localMap = localByPath.filterKeys { it in visiblePaths }
+            remoteMap = remoteByPath.filterKeys { it in visiblePaths }
+        } else {
+            localMap = localByPath
+            remoteMap = remoteByPath
+        }
 
         val conflicts = mutableListOf<String>()
         val replaceUploads = mutableListOf<String>()

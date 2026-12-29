@@ -420,5 +420,53 @@ class WebDavUrlAndCodecTest {
         val encoded = WebDavUrl.validateAndNormalize("https://host/dav/Jos%C3%A9")
         assertEquals("https://host/dav/Jos%C3%A9", encoded.normalized)
     }
-}
 
+    @Test
+    fun advancedFilterFieldsRoundTripAndLegacyRulesKeepDefaults() {
+        val rule = FolderRule(
+            id = "r1", profileId = "p1", name = "Filtered",
+            localTreeUri = "content://tree/x", localLabel = "X", remotePath = "sync",
+            includePatterns = listOf("docs/**", "keep*.txt"),
+            excludePatterns = listOf("**/*.tmp", "docs/private/**"),
+            includeRegex = ".*\\.txt",
+            excludeRegex = ".*\\.bak",
+            minFileSizeBytes = 10,
+            maxFileSizeBytes = 1_000,
+            modifiedAfterEpochMs = 1_000_000,
+            modifiedBeforeEpochMs = 2_000_000,
+        )
+        val decoded = StateCodec.decodeRules(StateCodec.encodeRules(listOf(rule)))
+        assertTrue(decoded.ok)
+        assertEquals(listOf(rule), decoded.value)
+        assertEquals(rule.includePatterns, decoded.value.single().includePatterns)
+        assertEquals(rule.excludePatterns, decoded.value.single().excludePatterns)
+        assertEquals(rule.includeRegex, decoded.value.single().includeRegex)
+        assertEquals(rule.excludeRegex, decoded.value.single().excludeRegex)
+        assertEquals(rule.minFileSizeBytes, decoded.value.single().minFileSizeBytes)
+        assertEquals(rule.maxFileSizeBytes, decoded.value.single().maxFileSizeBytes)
+        assertEquals(rule.modifiedAfterEpochMs, decoded.value.single().modifiedAfterEpochMs)
+        assertEquals(rule.modifiedBeforeEpochMs, decoded.value.single().modifiedBeforeEpochMs)
+
+        // Legacy rule JSON without the new fields decodes to safe defaults.
+        val legacy = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacy.ok)
+        val old = legacy.value.single()
+        assertEquals(emptyList<String>(), old.includePatterns)
+        assertEquals(emptyList<String>(), old.excludePatterns)
+        assertNull(old.includeRegex)
+        assertNull(old.excludeRegex)
+        assertNull(old.minFileSizeBytes)
+        assertNull(old.maxFileSizeBytes)
+        assertNull(old.modifiedAfterEpochMs)
+        assertNull(old.modifiedBeforeEpochMs)
+        assertEquals(rule.copy(
+            includePatterns = emptyList(), excludePatterns = emptyList(),
+            includeRegex = null, excludeRegex = null,
+            minFileSizeBytes = null, maxFileSizeBytes = null,
+            modifiedAfterEpochMs = null, modifiedBeforeEpochMs = null,
+            enabled = old.enabled,
+        ).copy(id = old.id, name = old.name), old)
+    }
+}
