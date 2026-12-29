@@ -30,13 +30,14 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Extension filter | include list, exclude list (comma separated, case-insensitive, dots optional) | Empty include = all types. Excludes win over includes. The **same local folder may appear in several rules** with different filters/ranges mapping to **different remote directories** (e.g. `*.jpg` → `/photos`, `*.pdf` → `/docs`) |
 | Recursive | on/off | Off = only files directly in the folder |
 | Delete local after sync | 0 = never, N = days | Local file is deleted N days after its **successful, verified** sync, counted from the recorded sync time (upload *or* download). Only if the file's size and modified time are both known and unchanged since sync (edited files are kept; unknown mtime is never deleted); expiry is also hash-guarded using `effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]` — legacy null-hash expired records edited same run after migration are kept (file+record, no tombstone/deletion, content-changed log); unchanged legacy still expires/deletes; edited/unreadable files and records are kept (skip logged, may repeat; legacy null with no migrated hash keeps metadata-only expiry). Deleted downloads become tombstones: they are not re-downloaded while the remote copy is unchanged. Remote copy is never deleted by this; expiry deletes the local file directly (not trashed) after all guards |
-| Trash retention | days (default 30; 0 = keep forever) | Discarded/replaced copies from conflict resolution, deletion propagation and replacements are moved to remote `<ruleRoot>/.wds-trash/` (WebDAV `MOVE`, `Overwrite: F`, optional `If-Match`) or local `.wds-trash-<UTC>-<name>` siblings before deletion; failed move = no delete. Remote trash basenames are hidden for **any encrypted rule**: `<stamp>-<token>` when Hide file names is on (random-hex fallback if oversized), `<stamp>-<randomHex(8)>` (16 hex chars) for content-only or folder-name-only encryption; plaintext rules keep `<stamp>-<basename>`. Collision suffix/retention stamp parsing unchanged; local `.wds-trash-*` siblings remain plaintext on device (local-only). Entries older than N days are swept during sync (bounded, failure-tolerant; remote trash never swept by download-only rules; age by UTC stamp). Delete-after-sync expiry is not trashed |
+| Trash retention | days (default 30; 0 = keep forever) | Discarded/replaced copies from conflict resolution, deletion propagation and replacements are moved to remote `<ruleRoot>/.wds-trash/` (WebDAV `MOVE`, `Overwrite: F`, optional `If-Match`) or local `.wds-trash-<UTC>-<name>` siblings before deletion; failed move = no delete. Local rename/copy fallback requires known source size and hash-verifies source/copy before deleting the original; unknown-size copy fallback fails closed. Remote trash basenames are hidden for **any encrypted rule**: `<stamp>-<token>` when Hide file names is on (random-hex fallback if oversized), `<stamp>-<randomHex(8)>` (16 hex chars) for content-only or folder-name-only encryption; plaintext rules keep `<stamp>-<basename>`. Collision suffix/retention stamp parsing unchanged; local `.wds-trash-*` siblings remain plaintext on device (local-only). Entries older than N days are swept during sync (bounded, failure-tolerant; remote trash never swept by download-only rules; age by UTC stamp). Delete-after-sync expiry is not trashed |
 | Encryption | on/off + passphrase | Optional per-rule client-side AES-256-GCM file encryption (see R8) |
 | Pad encrypted sizes | on/off (needs encryption) | Writes opt-in WDS4 padded format: 4 KiB buckets, exact plaintext length encrypted/authenticated, unknown local size falls back to WDS3; max plaintext 8 GiB − 8 MiB; legacy WDS3/WDS2 accepted |
 | Include hidden | on/off | Off (default) skips dot-prefixed files; on syncs them (engine temp/trash `.wds-*` names always skipped) |
 | Hide file names | on/off (needs encryption) | Encrypts remote base names as `wds1-…` tokens (legacy 120k KDF); legacy `<name>.enc` files remain readable |
 | Hide folder names | on/off (needs encryption) | Encrypts remote subfolder names below the plaintext rule root as domain-separated `wdsd1-…` tokens (600k PBKDF2); legacy plaintext folders remain readable/reused; >240-char tokens fail safely |
-| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; transport 412 stops without overwrite). With edits on, a baseline ETag mismatch (both ETags present) counts as a remote-side change alongside size/mtime: in two-way/download-only rules a remote-only edit auto-downloads when local is provably unchanged (known size ≥ 0, both local mtimes > 0, same size+mtime; old local → trash; baseline updated); both-changed, upload-only remote-only, download-only local-only, and unknown/0 local metadata stay conflicts; upload-only local-only edits still upload. Failed/conflicted paths keep their prior ETag/mtime baseline; each record stores SHA-256 `localHash` (merged at `af0315e`, strict-metadata legacy migration). Replace downloads (including keep-both canonical restore) compare local hash against record/migrated hash (mismatch/unreadable → late conflict preserving both sides/no trash/baseline retained); hash match confirms content even with unknown provider metadata, otherwise known local size ≥ 0/mtime > 0 is required and missing metadata aborts before backup. Weak/no-ETag replace downloads pass listing ETag as expectedEtag and require compatible 200/206 response ETag (strong exact, weak RFC 9110 weak comparison; malformed/missing/mismatch fails closed); weak/no-ETag replace-upload fallback/delete-remote/KEEP_LOCAL MOVE re-probe Depth-0 stat and fail closed. Deletion propagation still blocks on changed ETag and uses localHash to skip changed locals. With **Verify file contents** also on, a local content-hash mismatch (both record/local hashes non-null) counts as localChanged for extension-visible local files (two-way/upload-only replace upload, download-only/both changed conflict; null/unreadable falls back to metadata). Freshly seen both-present matching files get a `BASELINE` record (one-time SHA-256 even when verifyContents is off, skips unreadable; `syncedAt = now` starts/resets delete-after-sync timer; accepted baseline semantics snapshot metadata + local hash without proving remote bytes equal local — same-size create-both/post-recovery differing bytes can be recorded synced and later local deletion with deletion propagation could trash the remote copy). Download temp hash failure aborts fail-closed before backup/promote; ambiguous PUT recovery requires captured uploaded-byte digest (missing digest fails closed; next run baselines) |
+| Propagate edits | on/off (opt-in) | One-sided edits replace the unchanged other side via ETag-conditional `PUT`/`GET` (`If-Match`; transport 412 stops without overwrite). With edits on, a baseline ETag mismatch (both ETags present) counts as a remote-side change alongside size/mtime: in two-way/download-only rules a remote-only edit auto-downloads when local is provably unchanged (known size ≥ 0, both local mtimes > 0, same size+mtime; old local → trash; baseline updated); both-changed, upload-only remote-only, download-only local-only, and unknown/0 local metadata stay conflicts; upload-only local-only edits still upload. Failed/conflicted paths keep their prior ETag/mtime baseline; each record stores SHA-256 `localHash` (merged at `af0315e`, strict-metadata legacy migration). Replace downloads (including keep-both canonical restore) compare local hash against record/migrated hash (mismatch/unreadable → late conflict preserving both sides/no trash/baseline retained); hash match confirms content even with unknown provider metadata, otherwise known local size ≥ 0/mtime > 0 is required and missing metadata aborts before backup. Replace-existing local backup uses move-to-trash with verified copy fallback (source size known; source/copy SHA-256 verified) and promote uses rename or verified copy into baseName (name/size/hash checks); failure deletes only the created target and restores the backup (rename or verified copy-back, NonCancellable on cancellation), else old copy stays safely in local trash with name in message; non-atomic crash window documented (kill mid-copy can leave partial target + backup in trash; manual/next-sync recovery), unknown-size backup copy fallback fails closed. Strong listing ETags always pass/strong-validate with expectedEtag + If-Match/If-Range in both modes; default weak listing ETags pass as expectedEtag and weak-validate per RFC 9110; missing listing ETag already null; malformed listing ETag fails closed before GET in default mode; plain new downloads always expectedEtag null. Default weak/no-ETag replace-upload fallback/delete-remote/KEEP_LOCAL MOVE re-probe Depth-0 stat and fail closed on unconfirmable remote (null stat/stat exception/unknown size/missing mtime/missing or malformed stat/expected ETag); definite size/mtime mismatches always return Changed/abort even in compat mode. Opt-in Allow weak/missing ETag servers (below) lets unconfirmable checks proceed through trash-backed paths with a compatibility note; strong ETag paths stay strict. Deletion propagation still blocks on changed ETag and uses localHash to skip changed locals. With **Verify file contents** also on, a local content-hash mismatch (both record/local hashes non-null) counts as localChanged for extension-visible local files (two-way/upload-only replace upload, download-only/both changed conflict; null/unreadable falls back to metadata). Freshly seen both-present matching files get a `BASELINE` record (one-time SHA-256 even when verifyContents is off, skips unreadable; `syncedAt = now` starts/resets delete-after-sync timer; accepted baseline semantics snapshot metadata + local hash without proving remote bytes equal local — same-size create-both/post-recovery differing bytes can be recorded synced and later local deletion with deletion propagation could trash the remote copy). Download temp hash failure aborts fail-closed before backup/promote; ambiguous PUT recovery requires captured uploaded-byte digest (missing digest fails closed; next run baselines) |
+| Allow weak/missing ETag servers | on/off (opt-in; default off; not identity) | Compatibility for servers with weak/missing/malformed/unusable ETags or no usable Depth-0 PROPFIND stat. Default off fails closed with reason + capability hint. Definite size/mtime mismatches are evaluated FIRST and always abort (weak/matching/malformed/missing ETag never masks a definite change, default or compat mode). When on, unconfirmable pre-mutation checks (null stat/stat exception/unknown size/missing mtime/missing or malformed stat/expected ETag) proceed through existing trash-backed paths (remote MOVE/create-only PUT; old copies go to trash subject to retention default 30/0 forever) and log a compatibility note with reason (`weak-server compatibility used for <action> on <path> (<reason>)`). Replace downloads/keep-both canonical restore with weak/missing/malformed/unusable listing ETag pass `expectedEtag = null` with a note; local snapshot/hash guard, verified temp, and local trash backup remain active. Strong listing ETags always keep strict expectedEtag/If-Match/If-Range validation; cross-run resume remains strong-ETag only even with compat on. Listing emits a once-per-listing diagnostic when files exist, propagation is on, compat is off, and any listing ETag is weak/missing/unusable; `resolveConflicts` surfaces listing/compat notes in failure IOException and logs success compat notes as success log entries. Residual risks: stat exceptions/timeouts or missing metadata proceed only when opted in; trash retention window limits recovery of replaced/deleted copies; stat→MOVE/PUT remains non-atomic; malformed listing ETag treated as no ETag only in compat mode; old copies still preserved in trash |
 | Verify file contents | on/off (opt-in; requires Propagate edits) | Detection-only, **not** a `RuleIdentity` field (toggling does not clear records); legacy rules default false. When on with Propagate edits, engine hashes every extension-visible local file each sync (battery/IO cost; only visible files, hash read failure → null metadata fallback) and planner treats a hash mismatch (only when both record and current hashes are non-null) as a local-side edit: two-way/upload-only replace uploads, download-only/both changed conflict; legacy null-hash falls back to metadata. Does not affect expiry/delete/keep-both guards (always hash-guarded independently). UI switch "Verify file contents" disabled with helper "Requires Propagate edits", resets when propagation is off, saved as `verifyContents && propagateEdits`; chip/summary/inspector only when effective. Limitation: legacy migration still launders a pre-existing same-size+mtime edit on first run; verifyContents+propagateEdits does not fix that; requires Propagate edits |
 | Propagate deletions & renames | on/off (opt-in) | When one side deletes a file, move the other side's unchanged copy to trash (ETag-conditional for remote; delete-local propagation keeps local, removes stale record and logs skip on localHash mismatch/unreadable, next sync uploads local to restore remote in two-way/upload-only or leaves untouched in download-only); edits win over deletions; renames appear as delete + new file |
 | Keep both conflict copies | on/off (opt-in) | On a two-sided conflict save the phone version as a synced conflict copy and restore the server version at the original name (conditional where ETag exists; restore confirms content by matching hash even with unknown provider metadata, otherwise requires known metadata; localHash stored on copy and canonical records) |
@@ -121,20 +122,34 @@ Safety rules (multi-device, R4):
   or mtime (without hash confirmation) stay conflicts (keep-both copies still
   apply); upload-only
   local-only edits still replace the upload. Weak/malformed ETags are never
-  sent as `If-Match`; replace downloads (including keep-both canonical restore)
-  pass the listing ETag as `expectedEtag` and require compatible 200/206
-  response ETag — strong exact comparison, weak RFC 9110 §8.8.3.2 weak
-  comparison; missing/mismatch/malformed expected fails safely; plain new
-  downloads pass null and do not require response ETag; malformed listing ETag
-  on replace fails closed; servers listing weak ETag but omitting/altering it
-  on GET fail replace downloads safely. Without a usable strong ETag,
-  replace-upload fallback (trash old + create-only PUT), delete-remote MOVE,
-  and `resolveConflicts` KEEP_LOCAL MOVE re-probe remote via Depth-0 PROPFIND
-  and fail closed (no MOVE/PUT/trash) on null stat, malformed expected ETag,
-  expected ETag missing/incompatible from stat, unknown/mismatched size, or
-  known expected mtime missing/mismatched from stat; strong-ETag paths keep
-  `If-Match`; residual non-atomic race remains and servers without working
-  stat fail these paths safely. Uploads capture a best-effort post-upload
+  sent as `If-Match` and are never used for cross-run resume (even in compat
+  mode). Strong listing ETags on replace downloads (including keep-both
+  canonical restore) are always passed as `expectedEtag` and strong-validated
+  with `If-Match`/`If-Range` in both modes; default weak listing ETags are
+  passed and weak-validated per RFC 9110 §8.8.3.2; plain new downloads always
+  pass null and do not require response ETag. Default mode fails closed on
+  malformed listing ETag before GET, and on unconfirmable pre-mutation
+  checks (null stat/stat exception/unknown size/missing mtime/missing or
+  malformed stat/expected ETag) for replace-upload fallback (trash old +
+  create-only PUT), delete-remote MOVE, and `resolveConflicts` KEEP_LOCAL MOVE;
+  definite size/mtime mismatches are evaluated FIRST and always abort (weak/
+  matching/malformed/missing ETag never masks a definite change, default or
+  compat mode); strong-ETag paths keep `If-Match`; residual non-atomic
+  stat→mutation race remains. Opt-in `allowWeakServerEtags` (default false;
+  legacy JSON false; NOT identity) lets unconfirmable checks proceed through
+  the existing trash-backed paths (old copies go to trash, subject to retention
+  default 30/0 forever) with a logged compatibility note including reason, and
+  lets replace downloads/keep-both canonical restore with weak/missing/
+  malformed/unusable listing ETag pass `expectedEtag = null` with a note while
+  local snapshot/hash guard, verified temp, and local trash backup remain
+  active. Listing emits a once-per-listing diagnostic when files exist,
+  propagation is on, compat off, and any listing ETag is weak/missing/
+  unusable; `resolveConflicts` surfaces listing/compat notes in failure
+  IOException and logs success compat notes as success log entries. Compat
+  residual risks: stat exceptions/timeouts or missing metadata proceed only
+  when opted in; trash retention window limits recovery of replaced/deleted
+  copies; stat→MOVE/PUT remains non-atomic; malformed listing ETag is treated
+  as no ETag only in compat mode; old copies still preserved in trash. Uploads capture a best-effort post-upload
   ETag/mtime baseline via Depth-0 PROPFIND `stat` (if unavailable the baseline
   stays unknown until the next listing merge). With Verify file contents off,
   local-only same-size/same-mtime edits with remote unchanged are still
@@ -183,16 +198,40 @@ Safety rules (multi-device, R4):
   Downloads resume within a run using Range/If-Range/If-Match with strong
   ETags only, bounded attempts (4) and size caps, strict
   206/conditional-200 response ETag validation, restarting from zero on
-  200/weak ETag; there is no cross-run resume. Providers reporting temp size
-  `-1` work via bounded counted bytes. Ambiguous PUT recovery requires the
-  captured uploaded-byte digest (missing digest fails closed; next run creates
-  a BASELINE record; spooled pre-PUT digest residual caveat documented).
-  Replace-existing downloads require provider rename support (old file to
-  local trash, temp renamed in; copy-promote fallback intentionally not
-  implemented). Manual and scheduled runs are single-flight (mutex) and
-  always reload fresh state; conflict resolution fails fast if busy.
-  Completed records/removals are persisted before cancellation rethrow and
-  before trash sweeps.
+  200/weak ETag. Cross-run resume (Batch A, `454036b`) is eligible only with a
+  strong quoted ETag and known listing size ≥ 0; weak/missing ETags or unknown
+  size get within-run resume only (no sidecar). Pairs use stable hidden
+  `.wds-part-<key>` + `.wds-resume-<key>` in the target folder where key = first
+  32 hex chars (128-bit) of SHA-256(`ruleId\nrelativePath\nremotePath`); strict
+  v1 sidecar (`v=1`, `size=`, `etag=` base64url strong ETag, `enc=0|1`; ≤1024
+  bytes, all four required) contains no plaintext names/content (local metadata
+  is visible locally). Pair survives retryable network/read exhaustion and
+  cancellation when >0 wire bytes were written; deleted on success, 412, final
+  416, malformed/4xx, size/cap mismatch, decrypt/hash failure, target
+  race/promote/snapshot failure, invalid sidecar, or non-resumable paths.
+  Corrupt/invalid/version/enc/size/ETag mismatch/missing temp/size out of
+  bounds/zero mtime/stale >7 days discards the pair and starts fresh. Complete
+  adopted temp (`size == expected`) promotes directly next run without GET (no
+  416 re-download); encrypted downloads resume ciphertext then decrypt;
+  replace-existing downloads participate with snapshot/hash guard; stable
+  temp/sidecar creation uses octet-stream extensionless-safe names and falls
+  back to random non-resumable temp if provider renames/rejects; 7-day pair
+  expiry and 1-hour orphan sweep. Privacy note: unencrypted partial plaintext
+  may persist locally up to 7 days after cancellation/network failure. Providers
+  reporting temp size `-1` work via bounded counted bytes. Ambiguous PUT
+  recovery requires the captured uploaded-byte digest (missing digest fails
+  closed; next run creates a BASELINE record; spooled pre-PUT digest residual
+  caveat documented). Replace-existing downloads support providers without
+  rename: old file moves to local trash via rename or hash-verified copy
+  fallback (source size known; unknown size fails closed), temp is promoted by
+  rename or verified copy into baseName (name/size/hash checks); failure
+  deletes only the created target and restores backup (rename or verified
+  copy-back, NonCancellable on cancellation), else old copy stays safely in
+  local trash with name in message; non-atomic crash window can leave partial
+  target + backup in trash (next sync handles/recover manually). Manual and
+  scheduled runs are single-flight (mutex) and always reload fresh state;
+  conflict resolution fails fast if busy. Completed records/removals are
+  persisted before cancellation rethrow and before trash sweeps.
 - Delete-after-sync is allowed only when the run was clean for that file,
   the remote listing still shows the recorded size (remote confirmed
   intact), the local size+mtime are both known and unchanged, the recorded
@@ -200,11 +239,15 @@ Safety rules (multi-device, R4):
   still enabled and unchanged mid-run, and no other enabled rule needs the
   same physical document. Editing a rule's folder/remote/filters/encryption
   flags clears that rule's records; deleting a rule removes them.
-- All local writes use a unique hidden temp file (`.wds-part-<random>`),
-  verify size before promoting, never replace a target that appeared
-  mid-download, and abort if the SAF provider auto-renames a created
-  directory. Stale temp files older than 1 h are swept; replacement
-  backups use trash naming.
+- All local writes use a unique hidden temp file (`.wds-part-<random>`, or
+  stable `.wds-part-<key>` for cross-run-resumable downloads) plus
+  `.wds-resume-<key>` sidecar for resumable pairs, verify size before
+  promoting, never replace a target that appeared mid-download, and abort if
+  the SAF provider auto-renames a created directory. Stale temp/sidecar files
+  are swept (1 h orphan sweep; 7-day valid pair expiry); replacement backups
+  use trash naming. Reserved local/remote names are `.wds-trash*`,
+  `.wds-part-*`, `.wds-resume-*`, `.wds-old-*` plus exact local `.wds-trash`,
+  ignored even with hidden files on.
 - Remote writes use `If-None-Match: *`; a 412 is an error and never
   overwrites another device's copy. `MKCOL` accepts 403/405 only after a
   PROPFIND confirms the collection exists (or is retried without slash) and
@@ -221,8 +264,10 @@ Safety rules (multi-device, R4):
   answer 403/405 for an existing collection (confirmed via PROPFIND) or
   reject the trailing slash.
 - Missing-on-one-side files are what sync moves by default. Trash and
-  reserved engine names (`.wds-*`) are never synced even with hidden files
-  on.
+  reserved engine names (`.wds-trash*`, `.wds-part-*`, `.wds-resume-*`,
+  `.wds-old-*`, exact local `.wds-trash`) are never synced locally or
+  remotely, even with hidden files on; expired/orphan resume pairs are swept
+  locally (old orphan/expired files deleted).
 
 ## R3. Automatic expiry of synced local files
 - Every successful upload/download records `(file, rule, time)`.
@@ -312,10 +357,11 @@ Refined into two layers:
 - Direct `/sdcard` path typing: Android scoped storage requires the SAF
   folder picker.
 - Nextcloud-specific protocols (OAuth, provider chunked-upload endpoints)
-  and generic WebDAV resumable uploads/chunking; cross-run download resume.
+  and generic WebDAV resumable uploads/chunking (downloads do support
+  cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.5.1 released 2026-12-28 at `727cb39`; `feat/verify-contents` merged locally as `8b8c050`; v0.5.2 pending owner)
+## Status (v0.5.1 released 2026-12-28 at `727cb39`; main local HEAD `c0eba36`; `454036b` + `c0eba36` on `481b425`; origin/main still `481b425`; v0.5.2 pending owner)
 
 Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
 verifyContents content verification (requires Propagate edits), trash/retention
@@ -332,43 +378,70 @@ CI. Final review round complete (all findings fixed, no P0 unfixed; see
 changelog `[0.5.1]`): 468 tests (463 non-live + 5 live); historical
 merged-tree live-rclone verification at `af0315e`: BUILD SUCCESSFUL, 467
 passed + 1 skipped, 0 failures (4/5 live pass with 1 rclone precondition
-skip; without live env 463 passed + 5 skipped, 0 failures). Main HEAD is
-`f3502ad` (PR #1 setup-gradle SHA bump merged, CI green); PR #3 (Gradle
-wrapper + 10 deps) deferred. **`feat/verify-contents` merged locally as
-`8b8c050`** on `f3502ad`/`727cb39`; main local HEAD is `8b8c050`, docs dirty
+skip; without live env 463 passed + 5 skipped, 0 failures). PR #1 (setup-gradle
+SHA bump) merged as `f3502ad` (CI green); PR #3 (Gradle wrapper + 10 deps)
+deferred. **`feat/verify-contents` merged locally as `8b8c050`**, documented at
+`481b425`. On top of `481b425`, **Batch A** is merged locally as **`454036b`**
+(replace copy-promote fallback + cross-run download resume) and **Batch B +
+consolidated fixes** as **`c0eba36`** (opt-in `allowWeakServerEtags`
+weak/missing ETag compatibility + diagnostics + review fixes). **Main local
+HEAD is `c0eba36`**; `origin/main` is still `481b425` until push; docs dirty
 pending commit/push/CI (supervisor); version remains `0.5.1`/8; **v0.5.2
-pending owner**. Has **500 tests = 499 passed + 1 skipped with live rclone**
-(4/5 live pass, 1 rclone precondition skip) / **495 non-live passed + 5 live
-skipped without live env**, 0 failures/errors across 26 suites (+32 vs v0.5.1
-468: new `VerifyContentsTest` 30, `ContentHashTest` 2→3, `WebDavUrlAndCodecTest`
-10→11; +12 since 488 review pass: `VerifyContentsTest` 19→30,
-`WebDavUrlAndCodecTest` 10→11). `lintDebug` + `lintRelease` clean;
-merged-tree live-rclone verification passed at `8b8c050`; delta verification
-complete: **no P0/P1**; remaining P2 notes documented below/§12. Recent
-features in v0.5.1 + `8b8c050`: ETag mismatch = remote-side edit,
-auto-download remote-only edits in two-way/download-only when local unchanged,
-baseline preservation on failed/conflicted paths, mid-sync replace guard/hash
-confirmation, hash-confirmed keep-both restore, `localHash` content
-baselines/migration, replace pre-check late conflicts, delete-local/expiry
-hash guards (including migrated-hash same-run expiry guard), expectedEtag weak
-comparison, fail-closed Depth-0 stat re-probe; `8b8c050` adds opt-in
-`verifyContents` (requires propagateEdits, extension-visible files only, hash
-cost, not identity; does not affect expiry/delete/keep-both guards; legacy
-null/unreadable falls back to metadata; migration laundering not fixed),
-BASELINE records (one-time hash even with verifyContents off, skips unreadable,
-`syncedAt = now` starts/resets delete-after-sync timer; accepted snapshot
-semantics: metadata + local hash without proving remote bytes equal local —
-same-size create-both/post-recovery differing bytes can be recorded synced and
-later local deletion with deletion propagation could trash remote copy),
-fail-closed download temp hash and ambiguous PUT digest recovery (residual
-spooled pre-PUT digest caveat), remote trash basename privacy under any
-encrypted rule (local `.wds-trash-*` remains plaintext on device), pre-hash
-cancellation, and legacy unreadable not reopened during migration.
+pending owner**. **Merged-tree live-rclone verification passed at `c0eba36`**:
+BUILD SUCCESSFUL — **557 total = 556 passed + 1 skipped, 0 failures, 29
+suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip); without live
+env **557 total = 552 non-live passed + 5 `LiveWebDavTest` skipped**, 0
+failures/errors across **29 suites**; `lintDebug` + `lintRelease` clean (6
+pre-existing hints). Deltas: +89 vs v0.5.1 468; +57 vs `481b425` 500 (new
+`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17,
+`WebDavUrlAndCodecTest` 11→12). Batch A 3 reviews + Batch B 3 reviews done,
+consolidated fixes applied, **delta verification complete: no P0/P1** (only P2
+test-coverage notes: no direct cancel inside `moveLocalToTrash` copy-drain
+test, `resolveConflicts` success-log listing diagnostic note not directly
+tested, pre-existing blank-ETag mtime-unknown size-only fallback; code correct
+by inspection). Historical merged-tree live-rclone verification at `8b8c050`:
+500 total = 499 passed + 1 skipped, 26 suites; without live env 495 passed + 5
+skipped; delta verification complete no P0/P1; §12 P2 notes documented. Recent
+features in v0.5.1 + `8b8c050`: ETag mismatch = remote-side edit, auto-download remote-only
+edits in two-way/download-only when local unchanged, baseline preservation on
+failed/conflicted paths, mid-sync replace guard/hash confirmation, hash-confirmed
+keep-both restore, `localHash` content baselines/migration, replace pre-check
+late conflicts, delete-local/expiry hash guards (including migrated-hash
+same-run expiry guard), expectedEtag weak comparison, fail-closed Depth-0 stat
+re-probe; `8b8c050` adds opt-in `verifyContents` (requires propagateEdits,
+extension-visible files only, hash cost, not identity; does not affect
+expiry/delete/keep-both guards; legacy null/unreadable falls back to metadata;
+migration laundering not fixed), BASELINE records (one-time hash even with
+verifyContents off, skips unreadable, `syncedAt = now` starts/resets
+delete-after-sync timer; accepted snapshot semantics: metadata + local hash
+without proving remote bytes equal local — same-size create-both/post-recovery
+differing bytes can be recorded synced and later local deletion with deletion
+propagation could trash remote copy), fail-closed download temp hash and
+ambiguous PUT digest recovery (residual spooled pre-PUT digest caveat), remote
+trash basename privacy under any encrypted rule (local `.wds-trash-*` remains
+plaintext on device), pre-hash cancellation, and legacy unreadable not reopened
+during migration. Batch A adds local replace copy-promote fallback with
+hash-verified local-trash copy fallback and cross-run download resume
+(strong-ETag + known-size only, stable `.wds-part-<key>`/`.wds-resume-<key>`,
+strict v1 sidecar, 7-day expiry, 1-hour orphan sweep, privacy note);
+`allowWeakServerEtags` adds opt-in weak/missing ETag compatibility with
+fail-closed default, definite-change precedence, strong-ETag strictness,
+listing diagnostics, and `resolveConflicts` note surfacing.
 
 Remaining optional/device/P2 work: automatic newer-wins policy, running
 instrumented tests on a device/KVM emulator, on-device verification of
-SAF/Keystore/WorkManager/TLS pinning, replace-existing-provider-rename
-limitation, post-upload `stat` fallback, PR #3 deferred, and P2 limitations
+SAF/Keystore/WorkManager/TLS pinning, post-upload `stat` fallback, PR #3
+deferred, optional P2 test-coverage additions from delta verification (cancel
+inside `moveLocalToTrash` copy-drain test, direct `resolveConflicts`
+success-log listing diagnostic test, blank-ETag mtime-unknown size-only
+fallback test), copy-promote non-atomic crash window (partial target + backup
+in trash, manual/next-sync recovery) and unknown-size backup copy fallback
+fail-closed, unencrypted partial plaintext may persist locally up to 7 days,
+cross-run resume strong-ETag/known-size only (no upload resume/generic
+chunking), weak-compat residual risks (stat exceptions/timeouts/missing
+metadata proceed only opted in; trash retention recovery window;
+stat→MOVE/PUT race; malformed listing ETag treated as no ETag only in compat
+mode), and P2 limitations
 (local-only same-size/same-mtime edits not proactively uploaded when
 verifyContents is off, migration laundering (not fixed by verifyContents),
 BASELINE one-time hash cost + timer start/reset + diff-bytes snapshot semantics,

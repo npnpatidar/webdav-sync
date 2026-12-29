@@ -41,6 +41,83 @@ and versions use [Semantic Versioning](https://semver.org/).
   local bytes — a same-size create-both or post-ambiguous-recovery pair with
   differing bytes can be recorded as synced (a later local deletion with
   deletion propagation could then move the remote copy to trash).
+- **Batch A — replace-existing copy-promote fallback (`454036b`)**: replacing
+  an existing local file (replace-download or keep-both canonical restore) no
+  longer requires provider rename support. The old file is backed up into
+  local trash via rename or a verified copy fallback (source size must be
+  known; SHA-256 of source/copy is verified before deleting the original;
+  unknown size still fails closed). The verified temp is promoted by rename or
+  a verified copy into `baseName` (name/size/hash checks). On failure only the
+  created target is deleted, and the backup is restored by rename or verified
+  copy-back (inside `NonCancellable` when cancellation interrupts); if restore
+  also fails, the old copy stays safely in local trash with its name in the
+  message. Non-atomic crash window documented: killing the process mid-copy
+  can leave a partial target plus backup in trash (next sync handles it or
+  recover manually). Local-trash copy fallback now hash-verifies source/copy
+  before deleting the original.
+- **Batch A — cross-run download resume (`454036b`)**: resumable downloads
+  persist a stable hidden pair `.wds-part-<key>` + `.wds-resume-<key>` in the
+  target folder, keyed by the first 32 hex chars (128-bit) of
+  SHA-256(`ruleId\nrelativePath\nremotePath`). Eligible only with a strong
+  quoted ETag and known listing size ≥ 0; weak/missing ETags or unknown size
+  keep within-run Range resume only (no sidecar). The strict v1 sidecar (≤1024
+  bytes, exactly required keys `v=1`, `size=`, `etag=` base64url strong ETag,
+  `enc=0|1`) contains no plaintext names/content; local metadata is locally
+  visible. Pairs survive retryable network/read exhaustion and
+  `CancellationException` when >0 wire bytes were written; deleted on success,
+  412, final 416, malformed/4xx, size/cap mismatch, decrypt/hash failure,
+  target race/promote/snapshot failure, invalid sidecar, or non-resumable
+  paths. Corrupt/invalid/version/enc/size/ETag mismatch/zero mtime/stale >7
+  days discards the pair and starts fresh. Complete adopted temp
+  (`size == expected`) promotes directly on the next run without GET (no 416
+  re-download); encrypted downloads resume ciphertext then decrypt;
+  replace-existing downloads participate with the snapshot/hash guard. Stable
+  temp/sidecar creation requests octet-stream extensionless-safe names and
+  falls back to a random non-resumable temp if the provider renames/rejects.
+  7-day pair expiry (either temp or sidecar mtime ≤ 0 treated stale) and
+  1-hour orphan sweep; `.wds-part-*`/`.wds-resume-*` are reserved locally and
+  remotely (ignored even with includeHidden; old orphan/expired files swept
+  locally). Privacy note: unencrypted partial plaintext may persist locally up
+  to 7 days after cancellation/network failure. No upload resume or generic
+  chunking (uploads remain plain PUTs).
+- **Batch B — weak/missing ETag compatibility mode (merged locally as
+  `c0eba36` on `454036b`, default off)**: new per-rule
+  `FolderRule.allowWeakServerEtags` (default `false`, NOT a `RuleIdentity`
+  field; legacy JSON defaults false; round-trips true). UI switch **Allow
+  weak/missing ETag servers** with warning subtitle, folder summary, chip
+  **Weak ETag compatibility**, and inspector row. Default fail-closed behavior
+  is unchanged: `verifyRemoteUnchangedBeforeMutation` classifies
+  Confirmed/Changed/Unconfirmable; definite size/mtime mismatches are evaluated
+  first and always return Changed (even with compat on; weak/matching/
+  malformed/missing ETags never mask a definite change); Changed always aborts
+  replace-upload no-strong-ETag fallback, delete-remote MOVE, and
+  `resolveConflicts` KEEP_LOCAL (no MOVE/PUT/trash; remote/record preserved).
+  Unconfirmable (null stat/stat exception/unknown size/missing mtime/missing or
+  malformed stat ETag/malformed expected ETag) fails closed with reason +
+  capability hint ("enable 'Allow weak/missing ETag servers' …"). With the
+  flag on, unconfirmable checks proceed through the existing trash-backed
+  paths (remote MOVE/create; old copies in trash subject to retention default
+  30 / 0 forever) and log a compatibility note with reason. Replace downloads
+  and keep-both canonical restore: strong listing ETag is always passed as
+  expectedEtag/strong-validated with `If-Match`/`If-Range` in both modes;
+  default weak listing ETag is passed and weak-validated per RFC 9110; missing
+  listing ETag stays null; malformed listing ETag fails closed before GET in
+  default mode; with compat on weak/missing/malformed/unusable listing ETags
+  pass `expectedEtag = null` with a compatibility note (local snapshot/hash
+  guard, verified temp, local trash backup still active). Plain new downloads
+  always pass expectedEtag null; cross-run resume remains strong-ETag only even
+  with compat on.
+- **Batch B — diagnostics**: once-per-listing note when files exist,
+  propagation is enabled, compat is off, and any listing ETag is
+  weak/missing/unusable ("server returns weak/missing/unusable ETags;
+  replace/delete propagation … may stop safely until 'Allow weak/missing ETag
+  servers' is enabled"); `resolveConflicts` surfaces listing diagnostic notes
+  and compat notes in failure IOException and logs success compat notes as a
+  success log entry. Residual compat risks: stat exceptions/timeouts or missing
+  metadata proceed only when opted in; trash retention limits recovery of
+  replaced/deleted copies; stat→MOVE/PUT remains non-atomic; malformed listing
+  ETag is treated as no ETag only in compat mode; old copies still go to
+  trash.
 
 ### Changed
 - **Weak-ETag/content-hash robustness and cancellation**: pre-hash loop checks
@@ -48,8 +125,34 @@ and versions use [Semantic Versioning](https://semver.org/).
   per-chunk callback (cancellation propagates mid-file); unreadable legacy
   records are not re-opened during one-time migration (precomputed hashes are
   reused, including null); `ContentHashTest` adds the per-chunk callback test.
+- **Batch B replace-download expected ETag and compat logging**: strong listing
+  ETags stay strong-validated and conditional in both modes; default weak
+  listing ETags are passed/weak-validated; compat mode skips unusable listing
+  ETag expectation with a note; compatibility notes include the action, path,
+  and reason (`weak-server compatibility used for <action> on <path> (<reason>)`
+  with `remote unchanged could not be confirmed: <reason>` for pre-mutation
+  checks); once-per-listing diagnostic when propagation is on and compat off;
+  `resolveConflicts` surfaces notes in failure/success logs.
+- **Batch A remote/local reserved names and copy-fallback verification**:
+  `.wds-resume-*` added to reserved local and remote names alongside
+  `.wds-part-*` (ignored even with includeHidden); local-trash copy fallback
+  hashes source and copy before deleting the original; stable temp/sidecar
+  names use octet-stream extensionless-safe MIME and fall back to random
+  non-resumable temps if providers rename/reject them.
 
 ### Fixed
+- **Batch A/B review fixes**: local children listing errors are no longer
+  swallowed into an empty listing (fail run without deleteRemotes/trash);
+  remote `.wds-resume-*` names are filtered as reserved; stable temp/sidecar
+  MIME is extensionless-safe; local backup copy fallback verifies hashes;
+  sidecar parser is strict (all four keys required, no duplicates/unknowns,
+  bounded ≤1024 bytes, strict size/base64url/enc validation); complete adopted
+  temp promotes without GET; resume key is 128-bit path-isolated; weak-compat
+  definite size/mtime mismatches take precedence over ETags in both modes;
+  unconfirmable checks distinguish stat exception/null/unknown size/missing
+  mtime/missing or malformed tags with capability hint; `resolveConflicts`
+  diagnostic/compat notes surfaced; weak mode does not enable cross-run resume
+  for weak ETags.
 - **Fail-closed download hash and ambiguous PUT recovery**: download temp hash
   failure now aborts before backup/promote (`cannot verify content hash of
   downloaded <name>`), cleans temp, preserves the old local file/baseline and
@@ -74,22 +177,32 @@ and versions use [Semantic Versioning](https://semver.org/).
 - Version remains `0.5.1` (versionCode 8); next release **v0.5.2 pending
   owner**. `v0.5.1` was released 2026-12-28 at `727cb39`; PR #1 (setup-gradle
   SHA bump) merged as `f3502ad` with CI green; PR #3 (Gradle wrapper + 10 deps)
-  deferred. Branch `feat/verify-contents` was merged locally as **`8b8c050`**
-  on top of `f3502ad`/`727cb39`; main local HEAD is `8b8c050`, with docs dirty
-  pending commit/push/CI (supervisor).
-- Tests: **500 total = 499 passed + 1 skipped** with live rclone (4/5
-  `LiveWebDavTest` pass; 1 rclone precondition skip), 0 failures/errors across
-  26 suites; merged-tree `:app:testDebugUnitTest :app:lintDebug
-  :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest
-  --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone was
-  BUILD SUCCESSFUL at `8b8c050`; `lintDebug` + `lintRelease` clean. Without
-  live env: **495 passed + 5 skipped**, 0 failures/errors. +32 vs v0.5.1 468:
-  new `VerifyContentsTest` 30, `ContentHashTest` 2→3, `WebDavUrlAndCodecTest`
-  10→11; +12 since the 488 review pass: `VerifyContentsTest` 19→30,
-  `WebDavUrlAndCodecTest` 10→11. Delta verification is **complete: no P0/P1**;
-  remaining P2 notes documented (BASELINE snapshot/diff-bytes semantics and
-  expiry-timer reset, verifyContents Propagate-edits dependency/visible-only/
-  legacy fallback/laundering, local trash plaintext on device).
+  deferred. `feat/verify-contents` was merged locally as **`8b8c050`** and
+  documented at `481b425`. On top of `481b425`, Batch A is merged locally as
+  **`454036b`** and Batch B + consolidated fixes as **`c0eba36`**; **main
+  local HEAD is `c0eba36`**, docs dirty pending commit/push/CI (supervisor);
+  `origin/main` is still `481b425` until push.
+- Tests: **557 total** across **29 suites** — **live-rclone verification
+  passed at `c0eba36`** (`:app:testDebugUnitTest :app:lintDebug :app:lintRelease
+  :app:assembleDebug :app:assembleDebugAndroidTest --rerun-tasks` + rclone
+  env): **556 passed + 1 skipped, 0 failures** (4/5 `LiveWebDavTest` pass, 1
+  rclone precondition skip); **without live env: 552 non-live passed + 5
+  `LiveWebDavTest` skipped, 0 failures/errors**; `lintDebug` + `lintRelease`
+  clean (6 pre-existing hints). **Delta verification complete: no P0/P1**
+  (only P2 test-coverage notes: no direct cancel inside `moveLocalToTrash`
+  copy-drain test, `resolveConflicts` success-log listing diagnostic note not
+  directly tested, pre-existing blank-ETag mtime-unknown size-only fallback;
+  code correct by inspection). Deltas: **+89 vs v0.5.1 468**; +57 vs `481b425`
+  500: new `CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest`
+  17, `WebDavUrlAndCodecTest` 11→12; `ContentHashTest` 3 and
+  `VerifyContentsTest` 30 unchanged. Batch A 3 reviews + Batch B 3 reviews
+  done; consolidated fixes applied. Historical merged `feat/verify-contents`
+  verification at `8b8c050` was **500 total = 499 passed + 1 skipped** with live
+  rclone (4/5 live pass; 1 rclone precondition skip; 26 suites; without live
+  env 495 passed + 5 skipped), delta verification complete no P0/P1, P2 notes
+  documented (BASELINE snapshot/diff-bytes semantics and expiry-timer reset,
+  verifyContents Propagate-edits dependency/visible-only/legacy fallback/
+  laundering, local trash plaintext on device).
 
 ## [0.5.1] - 2026-12-28
 
@@ -227,7 +340,8 @@ and versions use [Semantic Versioning](https://semver.org/).
   failure-tolerant, ages remote entries by the UTC stamp in their name (not
   file mtime), never sweeps remote trash for download-only rules, and never
   leaks basenames in encrypted-rule trash. Trash and reserved engine names
-  (`.wds-trash*`, `.wds-part-*`, `.wds-old-*`) are never synced, even with
+  (`.wds-trash*`, `.wds-part-*`, `.wds-old-*`; later Batch A adds
+  `.wds-resume-*`) are never synced, even with
   hidden files enabled.
 - **Range-resume downloads within a run**: retries interrupted downloads with
   `Range`, `If-Range` and `If-Match`, accepting only strong (quoted) ETags as
@@ -238,7 +352,9 @@ and versions use [Semantic Versioning](https://semver.org/).
   attempt, honours retryable HTTP statuses and clamped `Retry-After`, and
   decrypts encrypted downloads via a ciphertext temp + plaintext temp,
   cleaning every temp on failure, cancellation and provider auto-rename.
-  Resume is within a single run only (no cross-run partial files).
+  Resume is within a single run only (no cross-run partial files) —
+  historical v0.5.0 behavior; Batch A in `[Unreleased]` adds cross-run download
+  resume for strong ETag + known size.
 - **Opt-in padded encrypted format (WDS4)** via `padEncryptedSizes`:
   encrypted uploads with a known size use WDS4 (PBKDF2 600k, chunked
   AES-256-GCM) with deterministic 4 KiB size buckets and an encrypted,
@@ -345,7 +461,8 @@ and versions use [Semantic Versioning](https://semver.org/).
     app data and restore captured state.
   - Replace-existing downloads still require provider rename support
     (copy-promote fallback intentionally not implemented; clear error leaves
-    the previous file intact).
+    the previous file intact) — historical v0.5.0 behavior, superseded by
+    Batch A copy-promote fallback in `[Unreleased]`.
 - Test determinism fixes (fixed clocks/stamps for trash and conflict-copy
   names, temp-file assertions) to remove flakiness.
 

@@ -61,30 +61,49 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 500 tests (495 non-live + 5 opt-in live)
+## Current suite: 557 tests (552 non-live + 5 opt-in live)
 
 **Released `v0.5.1` (2026-12-28 at `727cb39`):** 468 tests
 (463 non-live + 5 live), live-rclone verified at `af0315e` (below).
 **PR #1** (setup-gradle SHA bump) merged as `f3502ad` (CI green); **PR #3**
 (Gradle wrapper + 10 deps) deferred. **`feat/verify-contents` merged locally
-as `8b8c050`** on top of `f3502ad`/`727cb39`; main local HEAD is `8b8c050`,
-docs dirty pending commit/push/CI (supervisor). Version remains `0.5.1`/8;
-next release v0.5.2 pending owner. **500 tests total** across **26 suites**:
-**495 non-live passed, 5 skipped, 0 failures/errors** without live env — all
-495 non-live tests pass and all 5 `LiveWebDavTest` tests skip when the live env
-vars are unset; merged-tree live-rclone verification at `8b8c050`
-(`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
-:app:assembleDebugAndroidTest --rerun-tasks` with `WEBDAV_TEST_URL`/`USER`/
-`PASSWORD` against rclone): **BUILD SUCCESSFUL — 500 total = 499 passed + 1
-skipped, 0 failures** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip),
-26 suites; `lintDebug` + `lintRelease` clean. **Delta verification complete:
-no P0/P1**; 3 reviewers found no P0 and remaining P2 notes are documented
-below (BASELINE snapshot/diff-bytes semantics + expiry-timer reset,
+as `8b8c050`**, documented at `481b425`. On top of `481b425`, **Batch A** is
+merged locally as **`454036b`** (replace copy-promote fallback + cross-run
+download resume) and **Batch B + consolidated fixes** are merged locally as
+**`c0eba36`** (weak/missing ETag compatibility mode + diagnostics + review
+fixes, on `454036b`). **Main local HEAD is `c0eba36`**; docs dirty on top
+pending commit/push/CI (supervisor); `origin/main` is still `481b425` until
+push. Version remains `0.5.1`/8; next release v0.5.2 pending owner.
+**557 tests total across 29 suites**: **552 non-live passed, 5 skipped, 0
+failures/errors** without live env; all 552 non-live tests pass and all 5
+`LiveWebDavTest` tests skip when the live env vars are unset. **Merged-tree
+live-rclone verification passed at `c0eba36`** (`:app:testDebugUnitTest
+:app:lintDebug :app:lintRelease :app:assembleDebug
+:app:assembleDebugAndroidTest --rerun-tasks` + rclone env): **BUILD SUCCESSFUL
+— 557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
+`LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
+passed + 5 skipped**. `lintDebug` + `lintRelease` clean (6 pre-existing hints).
+**Delta verification complete: no P0/P1** (only P2 test-coverage notes: no
+direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
+success-log listing diagnostic note not directly tested, pre-existing
+blank-ETag mtime-unknown size-only fallback; code correct by inspection).
+Batch A 3 reviews + Batch B 3 reviews done; consolidated fixes applied.
+Deltas: +89 vs released v0.5.1 468 (+57 vs `481b425`/`8b8c050` 500): new
+`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17;
+`WebDavUrlAndCodecTest` 11→12 (weak-compat codec test); `ContentHashTest` 3 and
+`VerifyContentsTest` 30 unchanged from `8b8c050`. Per-suite counts below are
+read from the current `TEST-*.xml` results.
+
+**Historical merged `feat/verify-contents` verification** (merged locally as
+`8b8c050` on `f3502ad`/`727cb39`; docs `481b425`): merged-tree live-rclone
+verification passed (**500 total = 499 passed + 1 skipped**, 4/5
+`LiveWebDavTest` pass, 1 rclone precondition skip, 26 suites; without live env
+495 passed + 5 skipped); delta verification complete: no P0/P1; remaining P2
+notes documented (BASELINE snapshot/diff-bytes semantics + expiry-timer reset,
 verifyContents dependency/visible-only/legacy fallback/laundering, local trash
 plaintext on device). +32 vs v0.5.1 468: new `VerifyContentsTest` 30,
 `ContentHashTest` 2→3, `WebDavUrlAndCodecTest` 10→11; +12 since the 488 review
-pass (`VerifyContentsTest` 19→30, `WebDavUrlAndCodecTest` 10→11). Per-suite
-counts below are read from the merged `TEST-*.xml` results.
+pass.
 
 **Historical v0.5.1 live verification** (hash hardening at `af0315e` on
 `82b255e`, pushed through `880aa32`, CI `Build & Test` green `52070898662`;
@@ -114,6 +133,9 @@ rclone ignores it; Nextcloud enforces it). Without live env that baseline was
 | `FinalReviewFixesTest` | 43 | final review regressions and post-v0.5.0 ETag-policy follow-up: post-upload ETag/mtime baseline detects same-size remote edits and auto-downloads remote-only edits when local is unchanged (old local trashed, baseline updated); upload-only remote-only ETag edit stays conflict; two-way both-sides same-size changed conflict; second-device edit downloads and updates baseline, third sync no-op; weak/missing ETag remote edit downloads via fresh GET without If-Match, but unknown local size/mtime conflicts; baseline integrity: failed replace-download keeps old baseline and retries, both-changed conflict keeps old baseline across runs, failed download after local deletion keeps baseline then retries; mid-sync local edit during replace-download/keep-both canonical restore aborts safely (keeps existing local, no trash, temp cleaned, baseline unchanged); keep-both canonical restore with unknown provider metadata uses hash confirmation to succeed, and aborts when hash changes mid-restore; same-size mtime-only local edit during replace-download aborts safely; malformed ETags fail closed (stat re-probe / replace-download); changed weak ETag same-size remote edit downloads via fresh GET; mtime-only remote change auto-downloads; stat-unavailable null baseline; conflict-copy baseline; direction-aware one-way deletion propagation (upload-only/download-only/two-way); shared trash retention max days and keep-forever; different roots/trees do not share; exact `.wds-trash` skipped with hidden files; stamp-only sweeps leave unknown entries untouched; keep-both ignored for one-way; cancellation during upload/replace-download/sweep persists completed records; temp size `-1` for plaintext and encrypted WDS3/WDS4; conflict resolution without profile/password (KEEP_REMOTE), clear unreadable secret error (KEEP_LOCAL), identity recheck, busy fail-fast; stream leak fixes (conflict copy/local trash/download copy fallback input close + partial delete); padding-skipped note only on fallback |
 | `DownloadCapTest` | 4 | listed size exactly 8 GiB not rejected pre-GET; 8 GiB+1 rejected before any GET; unknown-size 206 total above 512 MiB rejected with no target/temp; unknown-size numeric total within cap downloads small file |
 | `DownloadResumeTest` | 40 | within-run Range resume: mid-stream reset resumes with `Range`/`If-Range` and leaves no temps; `200`/If-Range mismatch/weak or missing ETag restarts from zero without splicing; bounded attempts + retryable HTTP/backoff/Retry-After; malformed/wildcard `Content-Range` rejected; conditional 200/206 ETag strictness; `416` restarts once then fails; per-attempt and overall caps; provider append-ignored restart; encrypted WDS3/WDS4/WDS2 resume with two temps; wrong-passphrase/cancellation/provider-renamed temp cleanup; replace-existing backup/trash; target race; conflict-copy restore; replace-path weak ETag restart; unknown temp size counted bytes; FakeRemote stat baseline check |
+| `CrossRunResumeTest` | 30 | Batch A cross-run resume: strong-ETag + known listing size eligibility; retryable exhaustion/cancellation keeps `.wds-part-<key>` + strict visible v1 sidecar then next run resumes at offset; encrypted WDS4 resumes ciphertext then decrypts/hashes; privacy (sidecar has no names/content, enc flag); 412/final 416/size/cap/malformed/decrypt/hash/target-race/snapshot failure deletes pair; corrupt/invalid sidecar (missing/extra/duplicate keys, bad v/size/etag/enc, >1024 bytes, bad base64url) starts fresh; enc-flag change invalidates; weak/missing ETag/unknown size never creates sidecar; complete adopted temp promotes without GET (no 416); cancellation during promote keeps complete pair and next run skips GET; replace-existing participates with snapshot/hash guard; sidecar failure/unsupported provider falls back to random non-resumable temp; 128-bit key isolated by rule/path/remote; 7-day exact boundary + zero mtime on either temp/sidecar treated stale + orphan sweep; `.wds-part-*`/`.wds-resume-*` reserved remote and local even includeHidden; octet-stream extensionless-safe stable MIME and provider rename fallback; local children failure fails run without deleteRemotes/trash; weak compat on still resumes strong ETags |
+| `ReplaceFallbackTest` | 9 | Batch A replace-existing copy-promote fallback: rename-unsupported replace backup + promote succeeds; keep-both canonical restore succeeds; promote copy failure restores old file and reports error; failed promote + restore leaves backup safely in local trash with name; unknown-size existing backup fails closed without deleting original; corrupted backup copy content keeps original; backup copy write failure keeps original; cancellation during promote restores backup via NonCancellable and next run promotes complete pair without GET; source changed during copy keeps current original |
+| `WeakCompatTest` | 17 | Batch B weak/missing ETag compatibility: default fail-closed replace-upload fallback/delete-remote/KEEP_LOCAL MOVE on unconfirmable stat (null/exception/unknown size/missing mtime/missing/malformed ETag) with reason + capability hint; compat on proceeds trash-backed with compatibility note; definite size/mtime mismatch always Changed/aborts even with weak/matching/malformed/missing ETag and compat on; confirmed weak-ETag match or blank-ETag size+mtime proceeds in both modes without note; strong ETag paths keep If-Match/If-Range in both modes; replace-download/keep-both canonical restore weak/missing listing ETag default validates vs compat null+note, malformed fails closed default, strong always passed; once-per-listing diagnostic note only with files+propagation+compat off and weak/missing/unusable ETags (skips hidden/encrypted/empty/strong/compat/off); compat does not enable cross-run resume for weak ETags; resolveConflicts surfaces listing/compat notes in failure IOException and success compat note as success log; stat exception/timeout reasons; KEEP_LOCAL changed aborts in weak mode |
 | `TrashTest` | 38 | trash naming (`.wds-trash-<UTC>-<name>`, remote `.wds-trash`), local rename + verified copy fallback, collisions, remote `MOVE` `If-Match`/`Overwrite: F` + fail-safe on false/exception, no-ETag replace and replace-download trash/restore, conflict resolution failure handling, reserved/trash entries excluded even with hidden files, local/remote retention sweeps (stamp not mtime, 0 = forever, bounded caps, failures tolerated, download-only remote untouched, encrypted rules), changed-ETag downloads remote edit when local is unchanged (old local trashed, baseline updated), changed-ETag still blocks delete propagation, ETag baseline recorded |
 | `EncryptedFoldersAndPaddingTest` | 29 | WDS4 padded cross-device round-trip, legacy WDS3/WDS2 accepted without conflict, pad-off rejects WDS4 as conflict, edit replaces WDS3 with WDS4, changed-ETag remote-only edit with local unchanged auto-downloads (old local copy trashed, baseline updated), unknown-size falls back WDS3, HEAD mismatch fails, folder-token tree round-trip, legacy plaintext folder readable/reused, planned too-long upload fails before network mutation, unrelated/excluded long local folders do not fail (download-only, extension-excluded two-way), legacy long plaintext remote folder reused for new uploads, wrong/invalid token fails loudly, duplicate logical names fail, encoded delete/replace/conflict paths, raw trash sweep, WDS4 Range resume under token paths |
 | `FileCryptoTest` | 30 | WDS3 round-trips + legacy WDS2 decrypt, header/iteration checks, no plaintext, wrong passphrase/tamper/truncation/trailing, sizes, `PassphrasePolicy`; WDS4 bucket-boundary round-trips, accepted WDS3/WDS2/WDS4 sizes, cleartext header leaks no length/plaintext, tampered length/padding/non-zero padding/forged length rejected, `MAX_PLAIN_SIZE` cap, bounded-memory streaming, auto-detect legacy/tampered WDS2 |
@@ -123,7 +145,7 @@ rclone ignores it; Nextcloud enforces it). Without live env that baseline was
 | `PropfindParserTest` | 15 | linear tokenizer parser: namespaces/prefixes, encoded names, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape |
 | `KeystoreCryptoTest` | 4 | JVM framing: versioned + context AAD, legacy unversioned decrypt, legacy blob whose random IV starts with 0x01, tamper failure |
 | `WebDavPathsTest` | 4 | path normalisation, `..` traversal dropped, URL encoding (spaces, unicode), `.enc` suffix round-trip |
-| `WebDavUrlAndCodecTest` | 11 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents` legacy default false, true round-trip, and not a `RuleIdentity` field |
+| `WebDavUrlAndCodecTest` | 12 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents` legacy default false, true round-trip, and not a `RuleIdentity` field; `allowWeakServerEtags` legacy default false, true round-trip and not identity |
 | `SyncConstraintsTest` | 7 | charging-only, min-battery deferral (charging bypass), strict size+mtime fingerprint (unknown `-1`/missing mtime → keep), expiry boundaries, `expiryDecision` for every keep/delete precondition |
 | `RuleOverlapTest` | 6 | disjoint types allowed, overlaps rejected, catch-all vs specific, same remote, disabled rules, self-edit |
 | `RuleConditionsTest` | 6 | per-folder schedule due/manual-only, network/allowed Wi-Fi/roaming, charging/battery, eligibility filtering, effective global fallback, latest-run map |
@@ -176,7 +198,7 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 | Timestamp before sync (clock change) | Not expired | `EdgeCasesTest` |
 | Wrong passphrase / tampered / truncated encrypted file | Hard failure, no plausible plaintext written, temp cleaned | `FileCryptoTest`, `EdgeCasesTest`, `SyncEngineTest.wrongPassphraseDownloadFailsAndLeavesNoTargetOrTempBehind`, `DownloadResumeTest`, `LiveWebDavTest` |
 | WDS4 padded/tampered length or padding, > `MAX_PLAIN_SIZE` | Failure, no plausible plaintext, no cleartext length in header | `FileCryptoTest` WDS4 tests, `EncryptedFoldersAndPaddingTest` |
-| Interrupted download mid-stream | Resumes with Range/If-Range only on strong ETag; weak/missing ETag or `200` restarts from zero; temp cleaned on failure/cancel; conditional 200/206 requires matching response ETag | `DownloadResumeTest`, `DownloadCapTest`, `WebDavClientTest` |
+| Interrupted download mid-stream | Resumes with Range/If-Range only on strong ETag; weak/missing ETag or `200` restarts from zero; temp cleaned on failure/cancel; conditional 200/206 requires matching response ETag. Cross-run (strong ETag + known size): keeps `.wds-part-<key>` + strict v1 sidecar across retryable exhaustion/cancellation with >0 wire bytes, resumes next run at offset, complete adopted temp promotes without GET; deleted on 412/final 416/4xx/size/cap/decrypt/hash/target/snapshot/race failures or invalid/mismatched/stale >7 days; weak/missing ETag or unknown size gets within-run only; sidecar contains no names/content, local plaintext partial may remain up to 7 days | `DownloadResumeTest`, `CrossRunResumeTest`, `DownloadCapTest`, `WebDavClientTest` |
 | Download at/over caps | Exactly 8 GiB accepted at pre-GET check, 8 GiB+1 rejected before GET, unknown-size 512 MiB enforced via 206 total | `DownloadCapTest`, `SyncEngineTest` |
 | Another device wrote a file after our listing | PUT fails on `If-None-Match: *` instead of overwriting; download target race aborts | `WebDavClientTest.putThrowsOn412`, `SyncEngineTest.uploadRejectedByCreateOnlyGuard…`, `downloadTargetRaceAbortsKeepingTheExistingFile` |
 | Provider auto-renames created folders | Abort safely, no files misplaced | `SyncEngineTest.providerAutoRenamedDirectoryAbortsSafelyInsteadOfMisplacingFiles` |
@@ -186,7 +208,8 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 | Remote ETag changed since baseline, or same-size edit after sync | With Propagate edits on, a remote-only edit auto-downloads in two-way/download-only rules when local is unchanged (conditional GET with strong ETag, strict response validation, verified temp, old local → trash, baseline updated); both-sides-changed, upload-only remote-only, and unknown/0 local metadata stay conflicts; uploads record post-upload stat baseline when available; deletion propagation still blocked by changed ETag; failed/conflicted paths keep old baseline so retries and conflicts persist safely across runs | `FinalReviewFixesTest`, `PlannerTest`, `TrashTest`, `EncryptedFoldersAndPaddingTest`, `DownloadResumeTest` |
 | Remote edit races a local edit during replace download | Mid-sync target re-check confirms by matching local hash even when provider metadata is unknown, or requires known local size ≥ 0 and mtime > 0 without a hash; hash mismatch/unreadable or changed target aborts safely; missing metadata without hash aborts with "cannot confirm local file unchanged during download, kept existing"; keeps existing local file, creates no backup/trash, cleans temp, leaves baseline unchanged | `FinalReviewFixesTest`, `HashHardeningTest` |
 | Remote edit with Propagate edits on | Two-way/download-only remote-only edit (ETag mismatch or size/mtime) auto-downloads when local unchanged; both-changed and upload-only remote-only stay conflicts (keep-both still applies to two-way); download-only local-only stays conflict | `FinalReviewFixesTest`, `PlannerTest`, `TrashTest` |
-| Weak/malformed ETags | Never used as If-Match/If-Range resume validators; remote-only size/mtime edit still auto-downloads via fresh GET without If-Match; replace downloads/keep-both canonical restore pass listing ETag as expectedEtag and require compatible 200/206 response ETag (strong exact, weak RFC 9110 weak comparison; malformed expected/missing/mismatch fails safely); plain new downloads pass null; weak/no-ETag replace-upload/delete/KEEP_LOCAL MOVE stat re-probe fails closed on unconfirmable remote; replace-upload falls back to trash+create after stat match, MOVE without If-Match | `HashHardeningTest`, `FinalReviewFixesTest`, `WebDavClientTest`, `DownloadResumeTest` |
+| Weak/malformed ETags | Never used as If-Match/If-Range resume validators or for cross-run resume (compat mode included); remote-only size/mtime edit still auto-downloads via fresh GET without If-Match; replace downloads/keep-both canonical restore pass strong listing ETag + require compatible 200/206 response ETag (strong exact, weak RFC 9110 weak comparison); default mode passes weak listing ETag as expectedEtag and fails closed on malformed listing ETag/missing/mismatch; plain new downloads pass null; default weak/no-ETag replace-upload/delete/KEEP_LOCAL MOVE stat re-probe fails closed on unconfirmable remote and always aborts on definite size/mtime mismatch; replace-upload falls back to trash+create after confirmed stat match, MOVE without If-Match. Opt-in `allowWeakServerEtags` (default false; not identity) proceeds through trash-backed paths with a compatibility note when unconfirmable, passes expectedEtag=null for weak/missing/malformed/unusable listing ETags on replace downloads (local snapshot/hash, verified temp, local trash backup still active), keeps strong ETag paths strict, and logs once-per-listing diagnostic when compat off; `resolveConflicts` surfaces listing/compat notes in failure IOException and success log | `WeakCompatTest`, `HashHardeningTest`, `FinalReviewFixesTest`, `WebDavClientTest`, `DownloadResumeTest`, `WebDavUrlAndCodecTest` |
+| Replace-existing local backup/promote | Old local moves to local trash via rename or verified copy fallback (source size known; source/copy SHA-256 verified before deleting original; unknown size fails closed); temp promoted by rename or verified copy into target name (name/size/hash checks); failure deletes only created target, restores backup by rename or verified copy-back (NonCancellable during cancellation), else backup stays safely in local trash with name in error; non-atomic crash window may leave partial target + backup in trash (manual/next-sync recovery) | `ReplaceFallbackTest`, `TrashTest`, `CrossRunResumeTest` |
 | Content-hash local baselines | `localHash` stored on upload/replace/conflict-copy/download/replace-download/keep-both canonical; legacy migration hashes only strict size+mtime matches and never overwrites; replace-download pre-check mismatch/unreadable → late conflict preserving both sides/no trash/baseline retained; keep-both restore succeeds with unknown metadata when hash matches; delete-local hash mismatch keeps local, removes stale record, logs skip; next sync uploads local (two-way/upload-only) or leaves untouched (download-only); expiry hash guard uses record or migrated hash, keeps edited/unreadable local and record, deletes unchanged legacy; legacy null hash with no migrated hash keeps metadata fallback | `HashHardeningTest`, `ContentHashTest`, `FinalReviewFixesTest`, `EncryptedFoldersAndPaddingTest`, `WebDavUrlAndCodecTest` |
 | Same-size/same-mtime local edit with **Verify file contents** + **Propagate edits** | Engine hashes extension-visible local files each sync; planner extends `localChanged` only when both record/current hashes are non-null: two-way/upload-only replaces upload, download-only/both-changed conflict; unreadable hash or legacy null hash falls back to metadata; `verifyContents` without `propagateEdits` does not prehash/change behavior; toggling is detection-only and resets nothing; legacy migration laundering remains on first run | `VerifyContentsTest`, `WebDavUrlAndCodecTest` |
 | Newly seen matching file on both sides (unrecorded or after failed PUT recovery) | Creates `direction = "BASELINE"` record with one-time SHA-256 (reuses verify hash) without transfer; skips excluded/conflict/protected/unreadable paths; later hash/ETag/expiry guards apply; `syncedAt = now` starts/resets expiry timer for previously untracked files; snapshots metadata + local hash without proving remote bytes equal local (same-size create-both/post-recovery differing bytes can be recorded as synced) | `VerifyContentsTest` (`ambiguousRecoveryFailureThenBaselineAndDetectsSameSizeEdits`, `createBothSameSizeCreatesBaselineRecordWithoutTransfer`, `baselineSkipsExcludedConflictAndErrorPathsAndSkipsUnreadableBaseline`) |
@@ -225,7 +248,8 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 - Manual "Sync now" job lifecycle across process death on device.
 - New v0.3.0–v0.5.0 UI paths (wizard steps, per-folder conditions form,
   conflict review dialog, theme setting, trash retention, padded-sizes and
-  folder-name switches), Digest auth and certificate pinning against a live
+  folder-name switches), the new weak/missing ETag compatibility switch/chip/
+  inspector (Batch B), Digest auth and certificate pinning against a live
   TLS server, and per-folder condition enforcement in SyncWorker are
   review/JVM-unit-verified only on this host (no device/emulator).
 - UI-only glue paths are review-verified, not unit-tested (no Robolectric/
@@ -233,13 +257,27 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   confirmation and record clearing, settings apply/discard dialogs, SAF
   pending-grant release, `SyncWorker` `ForegroundInfo` type/order, and the
   `SyncViewModel` completion message during rotation.
-- Cross-run download/upload resume: Range resume is within a single run
-  only; no persistent partial files across runs, no resumable uploads and
-  no generic WebDAV chunking.
-- Replace-existing downloads require SAF provider rename support: the
-  copy-promote fallback is intentionally not implemented, so providers that
-  cannot rename fail replace-existing downloads with a clear error leaving
-  the previous file intact (non-replace downloads still use copy fallback).
+- Cross-run download resume is implemented only for strong quoted ETags +
+  known listing size ≥ 0 (Batch A `454036b`); weak/missing ETag or unknown size
+  remains within-run only, and there is still no upload resume and no generic
+  WebDAV chunking (uploads remain plain PUTs). Cross-run pairs live in the
+  target folder as visible hidden local metadata (`.wds-part-<key>` +
+  `.wds-resume-<key>`; strict v1 sidecar with size/base64url ETag/enc flag, no
+  plaintext names/content) and unencrypted partial plaintext may persist
+  locally up to 7 days after cancellation/network failure; expired/orphan
+  files are swept locally. Merged-tree live-rclone verification at `c0eba36`
+  passed (557 total = 556 passed + 1 skipped, 29 suites), but no real-SAF/OEM
+  provider test exercises cross-run resume or sidecar cleanup on this host.
+- Replace-existing downloads support a copy-promote fallback when the SAF
+  provider cannot rename (Batch A `454036b`): backup via move-to-trash with
+  hash-verified copy fallback (source size must be known; unknown size still
+  fails closed), promote by rename or verified copy with name/size/hash
+  checks, restore backup on failure (NonCancellable on cancellation) or leave
+  it in local trash with its name in the message. Residual limitation: killing
+  the process mid-copy is non-atomic and can leave a partial target plus the
+  backup in trash; the next sync handles it or the user recovers manually.
+  No real-SAF/OEM-provider run of copy-promote/restore or crash-recovery is
+  covered on this host.
 - Post-upload `stat` unavailable leaves the remote ETag/mtime baseline
   unknown until the next listing merge; same-size remote edits before then
   may not be detected.
@@ -281,13 +319,29 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 - Weak/missing ETag remote-only auto-download uses a fresh GET without
   `If-Match`/`If-Range`; mid-download remote changes rely on response
   ETag/size validation and local snapshot protection, not `If-Match`.
-  Replace downloads against weak server ETags require a compatible GET response
-  ETag (servers listing weak ETag but omitting/altering it fail safely).
+  Replacement downloads against weak server ETags require a compatible GET
+  response ETag in default mode (servers listing a weak ETag but
+  omitting/altering it fail safely); opt-in `allowWeakServerEtags` passes
+  `expectedEtag = null` for weak/missing/malformed/unusable listing ETags
+  with a compatibility note while keeping the local snapshot/hash guard,
+  verified temp, and local trash backup active. Strong listing ETags always
+  keep `If-Match`/`If-Range` and strict validation; cross-run resume remains
+  strong-ETag only even in compat mode. Compat residual risks: stat
+  exceptions/timeouts or missing metadata proceed only when opted in; trash
+  retention window limits recovery of replaced/deleted copies; malformed
+  listing ETag treated as no ETag only in compat mode; old copies still go to
+  trash.
 - Pre-mutation Depth-0 stat re-probe has a residual non-atomic race between
-  stat and MOVE/PUT (trash preserves old copy); blank-ETag stat fallback is
-  size-only when listing mtime is unknown; empty quoted ETags are rejected
-  strictly; servers without working stat fail weak/no-ETag remote
-  mutation/resolution paths safely.
+  stat and MOVE/PUT (trash preserves old copy); definite size/mtime mismatches
+  are evaluated first and always abort (weak/matching/malformed/missing ETags
+  never mask a definite change, default or compat mode); blank-ETag stat
+  fallback is size-only when listing mtime is unknown; empty quoted ETags are
+  rejected strictly; default mode fails weak/no-ETag remote
+  mutation/resolution paths safely with a reason + capability hint, and
+  compat mode proceeds only on explicit opt-in through the existing
+  trash-backed paths with a logged compatibility note. `resolveConflicts`
+  surfaces listing diagnostic and compat notes in failure IOException and logs
+  success compat notes as a success log entry.
 - Delete-after-sync expiry hash keep-skip may repeat on later runs until
   resolved.
 - A narrow backup→promote TOCTOU window remains possible after the pre-backup
@@ -309,14 +363,31 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- `feat/verify-contents` merged locally as **`8b8c050`** (main local HEAD
-  `8b8c050`, docs dirty pending commit/push/CI; version remains `0.5.1`/8;
-  next release v0.5.2 pending owner) has **500 tests = 499 passed + 1 skipped**
-  with live rclone (4/5 `LiveWebDavTest` pass, 1 precondition skip), 0
-  failures across 26 suites, `lintDebug` + `lintRelease` clean; without live
-  env 495 passed + 5 skipped. Delta verification complete: **no P0/P1**;
-  remaining P2 notes documented (BASELINE snapshot/diff-bytes semantics and
-  expiry-timer reset; verifyContents requires Propagate edits, hashes
-  extension-visible local files only, legacy null/unreadable fallback,
-  migration laundering not fixed; local `.wds-trash-*` siblings stay plaintext
-  on device while remote trash basenames are hidden under any encrypted rule).
+- Main local HEAD **`c0eba36`** (`454036b` Batch A + `c0eba36` Batch B +
+  consolidated fixes merged on `481b425`; docs for `feat/verify-contents`
+  merged locally at `8b8c050` are at `481b425`; docs dirty pending
+  commit/push/CI supervisor; `origin/main` still `481b425` until push; version
+  remains `0.5.1`/8; next release v0.5.2 pending owner). **Merged-tree
+  live-rclone verification passed at `c0eba36`**: **BUILD SUCCESSFUL — 557
+  total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
+  `LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
+  passed + 5 skipped**; `lintDebug` + `lintRelease` clean (6 pre-existing
+  hints). Suites: `CrossRunResumeTest` 30, `ReplaceFallbackTest` 9,
+  `WeakCompatTest` 17, `WebDavUrlAndCodecTest` 12, `ContentHashTest` 3,
+  `VerifyContentsTest` 30, `DownloadResumeTest` 40, `TrashTest` 38,
+  `SyncEngineTest` 56, `WebDavClientTest` 65, `LiveWebDavTest` 5 (all skipped
+  without live env). +89 vs v0.5.1 468; +57 vs `481b425` 500. Batch A 3
+  reviews + Batch B 3 reviews done with consolidated fixes applied; **delta
+  verification complete: no P0/P1** (only P2 test-coverage notes: no direct
+  cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
+  success-log listing diagnostic note not directly tested, pre-existing
+  blank-ETag mtime-unknown size-only fallback; code correct by inspection).
+  Remaining P2/limitations: unencrypted partial plaintext may
+  persist locally up to 7 days; non-atomic crash window during copy-promote
+  (partial target + backup in trash, manual/next-sync recovery); unknown-size
+  backup copy fallback fails closed; weak-compat residual stat/metadata/trash
+  retention/malformed-ETag risks proceed only on explicit opt-in;
+  cross-run resume is strong-ETag + known-size only; local `.wds-trash-*`
+  siblings stay plaintext on device; earlier `8b8c050` P2 notes remain
+  (BASELINE snapshot/diff-bytes semantics, verifyContents gating/visible-only/
+  legacy fallback/laundering).
