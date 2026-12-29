@@ -48,10 +48,24 @@ class FilterFormUiTest {
     }
 
     @Test
-    fun optionalRegexBlankBecomesNull() {
+    fun optionalRegexBlankBecomesNullAndNonblankWhitespaceIsPreserved() {
         assertNull(FilterFormUi.parseOptionalRegex(""))
         assertNull(FilterFormUi.parseOptionalRegex("   "))
-        assertEquals("docs/.*", FilterFormUi.parseOptionalRegex("  docs/.*  "))
+        assertNull(FilterFormUi.parseOptionalRegex("\n\t "))
+        // Regex whitespace is significant to the engine, so do not trim it.
+        assertEquals("  docs/.*  ", FilterFormUi.parseOptionalRegex("  docs/.*  "))
+        assertEquals("docs/.*\n", FilterFormUi.parseOptionalRegex("docs/.*\n"))
+    }
+
+    @Test
+    fun sizeUnitsUseBinaryIecLabels() {
+        assertEquals(
+            listOf("Bytes", "KiB", "MiB", "GiB"),
+            SizeUnit.entries.map { it.label },
+        )
+        assertEquals(1024L, SizeUnit.KB.multiplier)
+        assertEquals(1024L * 1024L, SizeUnit.MB.multiplier)
+        assertEquals(1024L * 1024L * 1024L, SizeUnit.GB.multiplier)
     }
 
     @Test
@@ -109,6 +123,39 @@ class FilterFormUiTest {
         assertTrue(FilterFormUi.parseDateStart("31-12-2026", zone).error!!.contains("yyyy-MM-dd"))
         assertTrue(FilterFormUi.parseDateEnd("not-a-date", zone).error != null)
         assertEquals("", FilterFormUi.formatDate(null, zone))
+
+        // Supported boundary years parse cleanly, including end-of-year+1.
+        assertTrue(FilterFormUi.parseDateStart("1900-01-01", zone).epochMs != null)
+        assertTrue(FilterFormUi.parseDateEnd("9999-12-31", zone).epochMs != null)
+    }
+
+    @Test
+    fun extremeOrOutOfRangeYearsReturnValidationErrorsInsteadOfCrashing() {
+        val hugeYears = listOf(
+            "+999999999-01-01",
+            "-999999999-12-31",
+            "+10000-01-01",
+            "1899-12-31",
+        )
+        for (text in hugeYears) {
+            val start = FilterFormUi.parseDateStart(text, zone)
+            assertNull("start should reject $text", start.epochMs)
+            assertTrue("start error for $text", start.error != null)
+            val end = FilterFormUi.parseDateEnd(text, zone)
+            assertNull("end should reject $text", end.epochMs)
+            assertTrue("end error for $text", end.error != null)
+            val draft = AdvancedFilterDraft(
+                modifiedAfterText = text,
+                modifiedBeforeText = text,
+            ).buildFilter(emptyList(), emptyList(), zone)
+            assertTrue(draft.errors.any { it.startsWith("Modified-after time") })
+            assertTrue(draft.errors.any { it.startsWith("Modified-before time") })
+        }
+        // Day-before/after conversion near upper bound must not overflow.
+        val dayBeforeMax = FilterFormUi.parseDateStart("9999-12-30", zone)
+        assertNull(dayBeforeMax.error)
+        val maxStart = FilterFormUi.parseDateStart("9999-12-31", zone)
+        assertNull(maxStart.error)
     }
 
     private fun FilterFormUi.DateParse.bytesOrThrow(): Long = epochMs!!
@@ -126,7 +173,6 @@ class FilterFormUiTest {
         assertEquals("2026-01-01", draft.modifiedAfterText)
         assertEquals("2026-12-31", draft.modifiedBeforeText)
 
-        // Different timezone day boundaries are still valid filters.
         val build = draft.buildFilter(emptyList(), emptyList(), zone)
         assertTrue(build.errors.toString(), build.errors.isEmpty())
         val filter = build.filter
@@ -136,11 +182,9 @@ class FilterFormUiTest {
         assertEquals(source.excludeRegex, filter.excludeRegex)
         assertEquals(source.minFileSizeBytes, filter.minFileSizeBytes)
         assertEquals(source.maxFileSizeBytes, filter.maxFileSizeBytes)
-        assertEquals(
-            LocalDate.parse("2026-01-01").atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-            FilterFormUi.AdvancedFilterDraft.fromRule(source).buildFilter(emptyList(), emptyList()).filter
-                .modifiedAfterEpochMs,
-        )
+        // Unchanged date text preserves the exact stored epochs.
+        assertEquals(source.modifiedAfterEpochMs, filter.modifiedAfterEpochMs)
+        assertEquals(source.modifiedBeforeEpochMs, filter.modifiedBeforeEpochMs)
         assertEquals(8, draft.configuredCount())
 
         // Every advanced field participates in dirty detection.
@@ -178,6 +222,95 @@ class FilterFormUiTest {
         assertEquals(FileFilter(), build.filter)
         assertNull(FilterFormUi.summary(build.filter))
         assertNull(FilterFormUi.chipSummary(build.filter))
+    }
+
+    @Test
+    fun dateBoundsRoundTripLosslesslyPreserveNonAlignedEpochsAndRegenerateChangedDates() {
+        val nonAlignedAfter = 1_700_000_123_456L
+        val nonAlignedBefore = 1_800_000_654_321L
+        val source = rule().copy(
+            modifiedAfterEpochMs = nonAlignedAfter,
+            modifiedBeforeEpochMs = nonAlignedBefore,
+        )
+        val draft = AdvancedFilterDraft.fromRule(source, zone)
+        // Unrelated edit keeps stored date epochs exactly unchanged.
+        val unrelated = draft.copy(minSizeText = "2", minSizeUnit = SizeUnit.MB)
+        val built = unrelated.buildFilter(emptyList(), emptyList(), zone)
+        assertTrue(built.errors.toString(), built.errors.isEmpty())
+        assertEquals(nonAlignedAfter, built.filter.modifiedAfterEpochMs)
+        assertEquals(nonAlignedBefore, built.filter.modifiedBeforeEpochMs)
+
+        // Changing date text regenerates bounds using the supplied zone.
+        val changed = draft.copy(
+            modifiedAfterText = "2026-02-01",
+            modifiedBeforeText = "2026-02-10",
+        )
+        val utc = ZoneId.of("UTC")
+        val builtChanged = changed.buildFilter(emptyList(), emptyList(), utc)
+        assertTrue(builtChanged.errors.toString(), builtChanged.errors.isEmpty())
+        assertEquals(
+            LocalDate.parse("2026-02-01").atStartOfDay(utc).toInstant().toEpochMilli(),
+            builtChanged.filter.modifiedAfterEpochMs,
+        )
+        assertEquals(
+            LocalDate.parse("2026-02-11").atStartOfDay(utc).toInstant().toEpochMilli() - 1L,
+            builtChanged.filter.modifiedBeforeEpochMs,
+        )
+
+        // Clearing date text yields no bound even though stored metadata exists.
+        val cleared = draft.copy(modifiedAfterText = "", modifiedBeforeText = "")
+        val builtCleared = cleared.buildFilter(emptyList(), emptyList(), zone)
+        assertTrue(builtCleared.errors.isEmpty())
+        assertNull(builtCleared.filter.modifiedAfterEpochMs)
+        assertNull(builtCleared.filter.modifiedBeforeEpochMs)
+    }
+
+    @Test
+    fun dateRoundTripDoesNotDependOnJvmDefaultZone() {
+        val nonAligned = 1_700_000_123_456L
+        val source = rule().copy(
+            modifiedAfterEpochMs = nonAligned,
+            modifiedBeforeEpochMs = nonAligned + 86_400_000L,
+        )
+        val utc = ZoneId.of("UTC")
+        val kolkata = ZoneId.of("Asia/Kolkata")
+        val newYork = ZoneId.of("America/New_York")
+        for (z in listOf(utc, kolkata, newYork)) {
+            val draft = AdvancedFilterDraft.fromRule(source, z)
+            val built = draft.buildFilter(emptyList(), emptyList(), z)
+            assertEquals(nonAligned, built.filter.modifiedAfterEpochMs)
+            assertEquals(nonAligned + 86_400_000L, built.filter.modifiedBeforeEpochMs)
+        }
+        // A draft formatted in one zone preserves the stored epoch even if
+        // built with a different zone while the text is unchanged.
+        val utcDraft = AdvancedFilterDraft.fromRule(source, utc)
+        val builtInKolkata = utcDraft.buildFilter(emptyList(), emptyList(), kolkata)
+        assertEquals(nonAligned, builtInKolkata.filter.modifiedAfterEpochMs)
+        // Same changed date text generates zone-specific local bounds.
+        val changed = utcDraft.copy(
+            modifiedAfterText = "2026-06-15",
+            modifiedBeforeText = "2026-06-15",
+        )
+        val changedUtc = changed.buildFilter(emptyList(), emptyList(), utc)
+        val changedKolkata = changed.buildFilter(emptyList(), emptyList(), kolkata)
+        assertEquals(
+            LocalDate.parse("2026-06-15").atStartOfDay(utc).toInstant().toEpochMilli(),
+            changedUtc.filter.modifiedAfterEpochMs,
+        )
+        assertEquals(
+            LocalDate.parse("2026-06-15").atStartOfDay(kolkata).toInstant().toEpochMilli(),
+            changedKolkata.filter.modifiedAfterEpochMs,
+        )
+        assertNotEquals(changedUtc.filter.modifiedAfterEpochMs, changedKolkata.filter.modifiedAfterEpochMs)
+    }
+
+    @Test
+    fun draftKeepsNonblankRegexWhitespaceVerbatim() {
+        val draft = AdvancedFilterDraft(includeRegex = "  docs/.*  ", excludeRegex = "\n.*\n")
+        val built = draft.buildFilter(emptyList(), emptyList())
+        assertTrue(built.errors.toString(), built.errors.isEmpty())
+        assertEquals("  docs/.*  ", built.filter.includeRegex)
+        assertEquals("\n.*\n", built.filter.excludeRegex)
     }
 
     @Test
@@ -348,6 +481,106 @@ class FilterFormUiTest {
         val invalid = FilterFormUi.evaluateFilter(FileFilter(includeRegex = "["), "a.txt")
         assertFalse(invalid.included)
         assertTrue(invalid.reason.contains("Invalid filter"))
-        assertTrue(FilterFormUi.evaluateFilter(FileFilter(), "   ").reason.contains("sample path"))
+        assertTrue(FilterFormUi.evaluateFilter(FileFilter(), "").reason.contains("sample path"))
+        // Whitespace-only path is a real relative path (spaces are significant),
+        // not trimmed away to blank.
+        assertTrue(FilterFormUi.evaluateFilter(FileFilter(), "   ").included)
+    }
+
+    private fun engineIncludes(
+        filter: FileFilter,
+        relativePath: String,
+        sizeBytes: Long? = null,
+        lastModifiedMs: Long? = null,
+        encrypted: Boolean = false,
+    ): Boolean {
+        val path = FileFilter.normalizeRelativePath(relativePath)
+        if (path.isEmpty()) return false
+        return filter.matchesPath(path) &&
+            filter.matchesMetadataForSides(
+                encrypted = encrypted,
+                hasLocal = true,
+                localSizeBytes = sizeBytes ?: -1L,
+                localModifiedMs = lastModifiedMs ?: 0L,
+                hasRemote = false,
+                remoteSizeBytes = -1L,
+                remoteModifiedMs = 0L,
+            )
+    }
+
+    private fun assertTesterParity(
+        filter: FileFilter,
+        relativePath: String,
+        sizeBytes: Long? = null,
+        lastModifiedMs: Long? = null,
+        encrypted: Boolean = false,
+    ): FilterFormUi.FilterTestResult {
+        val result = FilterFormUi.evaluateFilter(
+            filter = filter,
+            relativePath = relativePath,
+            sizeBytes = sizeBytes,
+            lastModifiedMs = lastModifiedMs,
+            zone = zone,
+            encrypted = encrypted,
+        )
+        assertEquals(
+            "parity for path=<$relativePath> size=$sizeBytes mtime=$lastModifiedMs encrypted=$encrypted",
+            engineIncludes(filter, relativePath, sizeBytes, lastModifiedMs, encrypted),
+            result.included,
+        )
+        return result
+    }
+
+    @Test
+    fun testerMatchesEngineForWhitespaceAndNewlineSignificantPaths() {
+        val spacePattern = FileFilter(includePatterns = listOf(" leading.txt"))
+        assertTrue(assertTesterParity(spacePattern, " leading.txt").included)
+        assertFalse(assertTesterParity(spacePattern, "leading.txt").included)
+        assertFalse(assertTesterParity(spacePattern, " leading.txt ").included)
+
+        val trailingPattern = FileFilter(excludePatterns = listOf("trailing.txt "))
+        assertFalse(assertTesterParity(trailingPattern, "trailing.txt ").included)
+        assertTrue(assertTesterParity(trailingPattern, "trailing.txt").included)
+
+        val newlinePattern = FileFilter(includePatterns = listOf("a\nb.txt"))
+        assertTrue(assertTesterParity(newlinePattern, "a\nb.txt").included)
+        assertFalse(assertTesterParity(newlinePattern, "a\nb.txt\n").included)
+
+        // Leading '/' is the only normalization the engine applies.
+        val plain = FileFilter(includePatterns = listOf("docs/**"))
+        assertTrue(assertTesterParity(plain, "/docs/a.txt").included)
+        assertFalse(assertTesterParity(plain, " /docs/a.txt").included)
+
+        val regexSpace = FileFilter(includeRegex = " docs/.*")
+        assertTrue(assertTesterParity(regexSpace, " docs/a.txt").included)
+        assertFalse(assertTesterParity(regexSpace, "docs/a.txt").included)
+    }
+
+    @Test
+    fun testerMatchesEngineForEncryptedMetadataAndUnknownValues() {
+        val after = LocalDate.parse("2026-06-01").atStartOfDay(zone).toInstant().toEpochMilli()
+        val before = LocalDate.parse("2026-06-30").plusDays(1)
+            .atStartOfDay(zone).toInstant().toEpochMilli() - 1L
+        val filter = FileFilter(
+            minFileSizeBytes = 1024,
+            maxFileSizeBytes = 4096,
+            modifiedAfterEpochMs = after,
+            modifiedBeforeEpochMs = before,
+        )
+        val mid = LocalDate.parse("2026-06-15").atStartOfDay(zone).toInstant().toEpochMilli()
+        for (encrypted in listOf(false, true)) {
+            assertTrue(assertTesterParity(filter, "a.txt", 2048, mid, encrypted).included)
+            assertFalse(assertTesterParity(filter, "a.txt", 0, mid, encrypted).included)
+            assertFalse(assertTesterParity(filter, "a.txt", 2048, before + 1L, encrypted).included)
+            assertFalse(assertTesterParity(filter, "a.txt", null, mid, encrypted).included)
+            assertFalse(assertTesterParity(filter, "a.txt", 2048, null, encrypted).included)
+        }
+        // A real 0-byte local file is known metadata: it fails min size, not unknown.
+        val zeroResult = assertTesterParity(filter, "a.txt", 0, mid, encrypted = true)
+        assertTrue(zeroResult.reason.contains("below minimum"))
+        // Date bounds with an exclusive boundary message still match engine.
+        val before0 = FileFilter(modifiedBeforeEpochMs = before)
+        assertTrue(assertTesterParity(before0, "a.txt", 10, before, true).included)
+        assertFalse(assertTesterParity(before0, "a.txt", 10, before + 1L, true).included)
     }
 }

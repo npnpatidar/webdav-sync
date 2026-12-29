@@ -22,8 +22,16 @@ class SyncPresentationTest {
         localLabel = "X", remotePath = "sync", mode = SyncMode.TWO_WAY, enabled = enabled,
     )
 
-    private fun log(id: String, outcome: String, ruleId: String? = "r1", title: String = "t", message: String = "m") =
-        SyncLogEntry(id, 1L, title, message, outcome == LogOutcome.SUCCESS, outcome, ruleId)
+    private fun log(
+        id: String,
+        outcome: String,
+        ruleId: String? = "r1",
+        title: String = "t",
+        message: String = "m",
+        timestamp: Long = 1L,
+    ) = SyncLogEntry(
+        id, timestamp, title, message, outcome == LogOutcome.SUCCESS, outcome, ruleId,
+    )
 
     @Test
     fun healthPrecedenceIsBusyThenDisabledThenLastRunOutcome() {
@@ -40,16 +48,25 @@ class SyncPresentationTest {
     }
 
     @Test
-    fun latestLogIgnoresEntriesOfOtherRulesAndLegacyUnattributedLogs() {
+    fun latestLogIgnoresEntriesOfOtherRulesAndLegacyUnattributedLogsAndUsesMaxTimestamp() {
         val logs = listOf(
-            log("a", LogOutcome.SUCCESS, ruleId = "r2"),
-            log("b", LogOutcome.ERROR, ruleId = null), // legacy / app-level
-            log("c", LogOutcome.CONFLICTS, ruleId = "r1"),
-            log("d", LogOutcome.SUCCESS, ruleId = "r2"),
+            log("a", LogOutcome.SUCCESS, ruleId = "r2", timestamp = 300L),
+            log("b", LogOutcome.ERROR, ruleId = null, timestamp = 999L), // legacy / app-level
+            log("c", LogOutcome.CONFLICTS, ruleId = "r1", timestamp = 200L),
+            log("d", LogOutcome.SUCCESS, ruleId = "r2", timestamp = 100L),
+            // Appended later but older: scheduler's latestRunByRule uses max
+            // timestamp, so presentation must not rely on list order.
+            log("e", LogOutcome.ERROR, ruleId = "r1", timestamp = 50L),
         )
         assertEquals("c", SyncPresentation.latestLogForRule(logs, "r1")?.id)
-        assertEquals("d", SyncPresentation.latestLogForRule(logs, "r2")?.id)
+        assertEquals("a", SyncPresentation.latestLogForRule(logs, "r2")?.id)
         assertEquals(null, SyncPresentation.latestLogForRule(logs, "r3"))
+        // Ties prefer the later-appended entry.
+        val tied = listOf(
+            log("old-first", LogOutcome.ERROR, ruleId = "r1", timestamp = 100L),
+            log("new-last", LogOutcome.SUCCESS, ruleId = "r1", timestamp = 100L),
+        )
+        assertEquals("new-last", SyncPresentation.latestLogForRule(tied, "r1")?.id)
     }
 
     @Test
@@ -199,6 +216,8 @@ class SyncPresentationTest {
         localSize: Long = 100L,
         remoteSize: Long = 0L,
         tombstone: Boolean = false,
+        localModified: Long = 0L,
+        remoteModified: Long = 0L,
     ) = SyncedFileRecord(
         localUri = "content://tree/$path",
         ruleId = ruleId,
@@ -206,30 +225,95 @@ class SyncPresentationTest {
         syncedAtEpochMs = 1L,
         direction = "UPLOAD",
         localSize = localSize,
+        localModified = localModified,
         remoteSize = remoteSize,
         tombstone = tombstone,
+        remoteModified = remoteModified,
     )
 
     @Test
-    fun trackedTotalsCountsActiveRecordsOnlyAndSumsLocalFallbackRemoteBytes() {
+    fun trackedTotalsCountsActiveRecordsOnlyAndUsesLocalSizeIncludingZero() {
         val records = listOf(
             record(ruleId = "r1", path = "a.jpg", localSize = 1000L),
             record(ruleId = "r1", path = "b.jpg", localSize = 500L),
             record(ruleId = "r1", path = "deleted.jpg", localSize = 9999L, tombstone = true),
             record(ruleId = "r2", path = "c.jpg", localSize = 700L),
-            record(ruleId = "r1", path = "remote-only.jpg", localSize = 0L, remoteSize = 300L),
-            record(ruleId = "r1", path = "negative.jpg", localSize = -5L, remoteSize = 50L),
+            // Real 0-byte local file: known size 0, never fall back to remote.
+            record(ruleId = "r1", path = "empty.jpg", localSize = 0L, remoteSize = 300L),
+            // Unknown local size: unencrypted/no-rule audit falls back to remote bytes.
+            record(ruleId = "r1", path = "unknown.jpg", localSize = -5L, remoteSize = 50L),
         )
         val r1 = SyncPresentation.trackedTotals(records, "r1")
         assertEquals(4, r1.files)
-        assertEquals(1000L + 500L + 300L + 50L, r1.bytes)
+        assertEquals(1000L + 500L + 0L + 50L, r1.bytes)
         val all = SyncPresentation.trackedTotals(records)
         assertEquals(5, all.files)
-        assertEquals(1000L + 500L + 700L + 300L + 50L, all.bytes)
+        assertEquals(1000L + 500L + 700L + 0L + 50L, all.bytes)
         val none = SyncPresentation.trackedTotals(records, "missing")
         assertEquals(0, none.files)
         assertEquals(0L, none.bytes)
         assertEquals(SyncPresentation.TrackedTotals(0, 0L), SyncPresentation.trackedTotals(emptyList()))
+    }
+
+    @Test
+    fun trackedTotalsAvoidsEncryptedCiphertextAndSkipsMetadataFilteredRecords() {
+        val encryptedRule = rule("r1").copy(encryptionEnabled = true)
+        val encryptedRecords = listOf(
+            record(ruleId = "r1", path = "zero.jpg", localSize = 0L, remoteSize = 500L),
+            record(ruleId = "r1", path = "unknown.jpg", localSize = -1L, remoteSize = 500L),
+            record(ruleId = "r1", path = "plain.jpg", localSize = 123L, remoteSize = 999L),
+        )
+        val encrypted = SyncPresentation.trackedTotals(encryptedRecords, "r1", rules = listOf(encryptedRule))
+        assertEquals(3, encrypted.files)
+        // Zero-byte local is 0; unknown local on encrypted does not sum ciphertext.
+        assertEquals(123L, encrypted.bytes)
+
+        val plainRule = rule("r2")
+        val plainRecords = listOf(
+            record(ruleId = "r2", path = "zero.jpg", localSize = 0L, remoteSize = 300L),
+            record(ruleId = "r2", path = "unknown.jpg", localSize = -1L, remoteSize = 300L),
+        )
+        val plain = SyncPresentation.trackedTotals(plainRecords, "r2", rules = listOf(plainRule))
+        assertEquals(2, plain.files)
+        assertEquals(300L, plain.bytes)
+
+        // Records hidden by a rule's metadata bounds are inert and not counted.
+        val filteredRule = rule("r3").copy(
+            minFileSizeBytes = 1000L,
+            modifiedAfterEpochMs = 100L,
+        )
+        val filteredRecords = listOf(
+            record(
+                ruleId = "r3", path = "hidden.jpg", localSize = 500L, remoteSize = 2000L,
+                localModified = 200L, remoteModified = 200L,
+            ),
+            record(
+                ruleId = "r3", path = "visible.jpg", localSize = 2000L, remoteSize = 2000L,
+                localModified = 200L, remoteModified = 200L,
+            ),
+        )
+        val filtered = SyncPresentation.trackedTotals(filteredRecords, "r3", rules = listOf(filteredRule))
+        assertEquals(1, filtered.files)
+        assertEquals(2000L, filtered.bytes)
+
+        // Encrypted metadata bounds use local plaintext only; remote wire
+        // size/time failing bounds must not hide or inflate the record.
+        val encryptedFilteredRule = filteredRule.copy(id = "r4", encryptionEnabled = true)
+        val encryptedFilteredRecords = listOf(
+            record(
+                ruleId = "r4", path = "visible.jpg", localSize = 2000L, remoteSize = 10L,
+                localModified = 200L, remoteModified = 1L,
+            ),
+            record(
+                ruleId = "r4", path = "hidden.jpg", localSize = 500L, remoteSize = 9999L,
+                localModified = 200L, remoteModified = 9999L,
+            ),
+        )
+        val encryptedFiltered = SyncPresentation.trackedTotals(
+            encryptedFilteredRecords, "r4", rules = listOf(encryptedFilteredRule),
+        )
+        assertEquals(1, encryptedFiltered.files)
+        assertEquals(2000L, encryptedFiltered.bytes)
     }
 
     @Test
@@ -243,33 +327,78 @@ class SyncPresentationTest {
     }
 
     @Test
-    fun nextRunExpectationCoversManualDisabledNoLogsDueAndFuture() {
+    fun nextRunExpectationCoversManualDisabledGlobalPerFolderNoLogDueAndFuture() {
         val now = 1_000L * 3_600_000L
-        assertEquals("Manual" to null, SyncPresentation.nextRunExpectation(now, now - 1000, 0, true))
-        assertEquals("Disabled" to null, SyncPresentation.nextRunExpectation(now, now - 1000, 4, false))
-        assertEquals("Disabled" to null, SyncPresentation.nextRunExpectation(now, null, 0, false))
-        assertEquals("After first run" to null, SyncPresentation.nextRunExpectation(now, null, 4, true))
+        assertEquals(
+            "Manual only" to null,
+            SyncPresentation.nextRunExpectation(now, now - 1000, 0, true, perFolderConditions = true),
+        )
+        assertEquals(
+            "Manual only" to null,
+            SyncPresentation.nextRunExpectation(now, now - 1000, 0, true, perFolderConditions = false),
+        )
+        assertEquals(
+            "Disabled" to null,
+            SyncPresentation.nextRunExpectation(now, now - 1000, 4, false, perFolderConditions = true),
+        )
+        assertEquals(
+            "Disabled" to null,
+            SyncPresentation.nextRunExpectation(now, null, 0, false, perFolderConditions = false),
+        )
+
+        // Global/app-wide rules run on WorkManager's periodic timer, never
+        // derived from this rule's last log (manual or scheduled).
+        assertEquals(
+            "Periodic · about every 4 h" to null,
+            SyncPresentation.nextRunExpectation(now, null, 4, true, perFolderConditions = false),
+        )
+        assertEquals(
+            "Periodic · about every 4 h" to null,
+            SyncPresentation.nextRunExpectation(now, now - 1000, 4, true, perFolderConditions = false),
+        )
+
+        // Per-folder scheduled rules with no log are immediately eligible.
+        assertEquals(
+            "Eligible now (next background run)" to null,
+            SyncPresentation.nextRunExpectation(now, null, 4, true, perFolderConditions = true),
+        )
 
         val last = now - 2 * 3_600_000L
-        val future = SyncPresentation.nextRunExpectation(now, last, 4, true)
-        assertEquals("in 2 h", future.first)
+        val future = SyncPresentation.nextRunExpectation(now, last, 4, true, perFolderConditions = true)
+        assertEquals("in about 2 h", future.first)
         assertEquals(last + 4 * 3_600_000L, future.second)
 
-        val soon = SyncPresentation.nextRunExpectation(now, now - 30 * 60_000L, 1, true)
-        assertEquals("in 30 min", soon.first)
+        val soon = SyncPresentation.nextRunExpectation(
+            now, now - 30 * 60_000L, 1, true, perFolderConditions = true,
+        )
+        assertEquals("in about 30 min", soon.first)
 
-        val days = SyncPresentation.nextRunExpectation(now, now - 1 * 3_600_000L, 50, true)
-        assertEquals("in 2 days", days.first)
+        val days = SyncPresentation.nextRunExpectation(
+            now, now - 1 * 3_600_000L, 50, true, perFolderConditions = true,
+        )
+        assertEquals("in about 2 days", days.first)
 
-        val oneDay = SyncPresentation.nextRunExpectation(now, now - 3_600_000L, 25, true)
-        assertEquals("in 1 day", oneDay.first)
+        val oneDay = SyncPresentation.nextRunExpectation(
+            now, now - 3_600_000L, 25, true, perFolderConditions = true,
+        )
+        assertEquals("in about 1 day", oneDay.first)
 
-        val due = SyncPresentation.nextRunExpectation(now, now - 5 * 3_600_000L, 4, true)
-        assertEquals("Due now", due.first)
-        assertEquals(now - 1 * 3_600_000L, due.second)
+        val due = SyncPresentation.nextRunExpectation(
+            now, now - 4 * 3_600_000L, 4, true, perFolderConditions = true,
+        )
+        assertEquals("Due now (next background run)", due.first)
+        assertEquals(now, due.second)
 
-        val far = SyncPresentation.nextRunExpectation(now, now - 1 * 3_600_000L, 24 * 10, true)
-        assertTrue(far.first.startsWith("on "))
+        val overdue = SyncPresentation.nextRunExpectation(
+            now, now - 5 * 3_600_000L, 4, true, perFolderConditions = true,
+        )
+        assertEquals("Overdue — eligible at next background run", overdue.first)
+        assertEquals(now - 3_600_000L, overdue.second)
+
+        val far = SyncPresentation.nextRunExpectation(
+            now, now - 1 * 3_600_000L, 24 * 10, true, perFolderConditions = true,
+        )
+        assertTrue(far.first.startsWith("around "))
         assertEquals(now - 3_600_000L + 24 * 10 * 3_600_000L, far.second)
     }
 
@@ -293,7 +422,7 @@ class SyncPresentationTest {
         assertEquals(LogOutcome.ERROR, error.lastOutcome)
         assertEquals("Error", error.statusLabel)
         assertEquals(0, error.conflictCount)
-        assertEquals("in 2 h", error.nextRunLabel)
+        assertEquals("in about 2 h", error.nextRunLabel)
         assertEquals(2, error.trackedFiles)
         assertEquals(3072L, error.trackedBytes)
 
@@ -302,10 +431,10 @@ class SyncPresentationTest {
             title = "Conflicts", message = "2 conflicts", success = false, outcome = LogOutcome.CONFLICTS,
             ruleId = "r1", conflicts = listOf(ConflictInfo("a.jpg", 1, 2), ConflictInfo("b.jpg", 3, 4)),
         )
-        val conflict = SyncPresentation.ruleHealthSummary(r, listOf(errorLog, conflictLog), records, false, now, 4)
+        val conflict = SyncPresentation.ruleHealthSummary(r, listOf(conflictLog), records, false, now, 4)
         assertEquals("Conflict", conflict.statusLabel)
         assertEquals(2, conflict.conflictCount)
-        assertEquals("Due now", conflict.nextRunLabel)
+        assertEquals("Overdue — eligible at next background run", conflict.nextRunLabel)
         assertEquals(now - 5 * 3_600_000L + 4 * 3_600_000L, conflict.nextRunAtEpochMs)
 
         val deferredLog = SyncLogEntry(
@@ -314,7 +443,7 @@ class SyncPresentationTest {
         )
         val deferred = SyncPresentation.ruleHealthSummary(r, listOf(errorLog, deferredLog), records, false, now, 4)
         assertEquals("Deferred", deferred.statusLabel)
-        assertEquals("in 3 h", deferred.nextRunLabel)
+        assertEquals("in about 3 h", deferred.nextRunLabel)
 
         val successLog = SyncLogEntry(
             id = "s", timestampEpochMs = now - 3_600_000L,
@@ -331,7 +460,7 @@ class SyncPresentationTest {
         val manual = SyncPresentation.ruleHealthSummary(rule("r1"), emptyList(), emptyList(), false, now, 0)
         assertEquals(SyncHealth.NO_RUN, manual.health)
         assertEquals("No runs", manual.statusLabel)
-        assertEquals("Manual", manual.nextRunLabel)
+        assertEquals("Manual only", manual.nextRunLabel)
         assertNull(manual.lastRunAtEpochMs)
         assertEquals(0, manual.trackedFiles)
         assertEquals(0L, manual.trackedBytes)
@@ -342,6 +471,20 @@ class SyncPresentationTest {
         assertEquals("Disabled", disabled.nextRunLabel)
         assertNull(disabled.nextRunAtEpochMs)
         assertEquals(2, disabled.trackedFiles)
+
+        // Global rule next run is the periodic schedule, not derived from its log.
+        val globalRule = rule("r1", enabled = true).copy(perFolderConditions = false, scheduleHours = 0)
+        val global = SyncPresentation.ruleHealthSummary(
+            globalRule, listOf(successLog), records, false, now, 6,
+        )
+        assertEquals("Periodic · about every 6 h", global.nextRunLabel)
+        assertNull(global.nextRunAtEpochMs)
+
+        // Per-folder rule with no log is immediately eligible, not "after first run".
+        val noLogScheduled = rule("r1").copy(perFolderConditions = true, scheduleHours = 4)
+        val noLog = SyncPresentation.ruleHealthSummary(noLogScheduled, emptyList(), emptyList(), false, now, 4)
+        assertEquals("Eligible now (next background run)", noLog.nextRunLabel)
+        assertNull(noLog.nextRunAtEpochMs)
 
         // Logs for other rules never leak into this rule's status.
         val otherOnly = SyncPresentation.ruleHealthSummary(

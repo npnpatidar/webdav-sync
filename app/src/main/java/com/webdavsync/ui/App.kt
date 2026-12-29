@@ -885,7 +885,7 @@ private fun HomeScreen(
     val needsReview = SyncPresentation.rulesNeedingReview(state.rules, state.logs)
     val lastSuccess = state.logs.lastOrNull { it.outcome == LogOutcome.SUCCESS }
     val nowMs = System.currentTimeMillis()
-    val tracked = SyncPresentation.trackedTotals(state.syncedFiles)
+    val tracked = SyncPresentation.trackedTotals(state.syncedFiles, rules = state.rules)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -3566,7 +3566,9 @@ private fun FolderInspectorSheet(
                         onDelete = onDelete,
                     )
                     1 -> InspectorActivity(
-                        logs.filter { it.ruleId == rule.id }.takeLast(10).reversed(),
+                        logs.filter { it.ruleId == rule.id }
+                            .sortedByDescending { it.timestampEpochMs }
+                            .take(10),
                         onOpenLogs,
                     )
                     else -> InspectorRules(rule, profileName)
@@ -3635,7 +3637,10 @@ private fun InspectorOverview(
                 )
             }
             if (healthSummary.lastOutcome == LogOutcome.DEFERRED) {
-                InspectorInfoRow("Deferred", "Last scheduled run was deferred (battery or charging gate)")
+                InspectorInfoRow(
+                    "Deferred",
+                    "Last scheduled run was deferred (network or battery/charging conditions)",
+                )
             }
             InspectorInfoRow("Next run", healthSummary.nextRunLabel)
             InspectorInfoRow(
@@ -4061,6 +4066,10 @@ private fun FolderForm(
         maxSizeUnit = maxSizeUnit,
         modifiedAfterText = modifiedAfterText,
         modifiedBeforeText = modifiedBeforeText,
+        initialModifiedAfterText = baselineFilterDraft.initialModifiedAfterText,
+        initialModifiedBeforeText = baselineFilterDraft.initialModifiedBeforeText,
+        storedModifiedAfterEpochMs = baselineFilterDraft.storedModifiedAfterEpochMs,
+        storedModifiedBeforeEpochMs = baselineFilterDraft.storedModifiedBeforeEpochMs,
     )
     val filterBuild = filterDraft.buildFilter(parsedInclude, parsedExclude)
     val filterErrors = filterBuild.errors
@@ -4159,18 +4168,25 @@ private fun FolderForm(
     val dirty = currentSnapshot != baselineSnapshot || passphrase.isNotEmpty() || passphraseConfirm.isNotEmpty()
     LaunchedEffect(dirty) { onDirtyChange(dirty) }
 
+    fun currentTemplateValues(): RuleTemplatesUi.FormValues = RuleTemplatesUi.FormValues(
+        mode = mode,
+        includeExtensionsText = includeText,
+        excludeExtensionsText = excludeText,
+        recursive = recursive,
+        includeHidden = includeHidden,
+        filterDraft = filterDraft,
+        name = name,
+        remotePath = remotePath,
+        encryptionEnabled = encryption,
+        scheduleHours = ruleScheduleHours,
+    )
+
+    fun clearTemplateSelection() {
+        lastTemplateId = null
+    }
+
     fun applyTemplateFields(template: RuleTemplatesUi.RuleTemplate) {
-        val applied = RuleTemplatesUi.apply(
-            template,
-            RuleTemplatesUi.FormValues(
-                mode = mode,
-                includeExtensionsText = includeText,
-                excludeExtensionsText = excludeText,
-                recursive = recursive,
-                includeHidden = includeHidden,
-                filterDraft = filterDraft,
-            ),
-        )
+        val applied = RuleTemplatesUi.apply(template, currentTemplateValues())
         mode = applied.mode
         if (mode != SyncMode.TWO_WAY) keepBothConflictCopies = false
         includeText = applied.includeExtensionsText
@@ -4213,6 +4229,7 @@ private fun FolderForm(
             return false
         }
         if (!filterValid) {
+            advancedExpanded = true
             setStatus("Fix the advanced filter errors: ${filterErrors.first()}")
             return false
         }
@@ -4291,6 +4308,7 @@ private fun FolderForm(
             return
         }
         if (filterErrorsV.isNotEmpty()) {
+            advancedExpanded = true
             setStatus("Fix the advanced filter errors: ${filterErrorsV.first()}")
             return
         }
@@ -4680,17 +4698,23 @@ private fun FolderForm(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(4.dp))
+            val templateValues = currentTemplateValues()
+            val activeTemplate = RuleTemplatesUi.activeTemplate(lastTemplateId, templateValues)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 RuleTemplatesUi.templates.forEach { template ->
-                    val selected = lastTemplateId == template.id
+                    val selected = activeTemplate?.id == template.id
                     FilterChip(
                         selected = selected,
                         onClick = {
-                            if (existing != null) pendingTemplate = template else applyTemplateFields(template)
+                            if (RuleTemplatesUi.shouldConfirmApply(existing != null, templateValues)) {
+                                pendingTemplate = template
+                            } else {
+                                applyTemplateFields(template)
+                            }
                         },
                         enabled = !busy && !saving,
                         label = { Text(template.title) },
@@ -4702,7 +4726,7 @@ private fun FolderForm(
                     )
                 }
             }
-            RuleTemplatesUi.templateById(lastTemplateId ?: "")?.let { template ->
+            activeTemplate?.let { template ->
                 Text(
                     "${template.title}: ${template.description}",
                     style = MaterialTheme.typography.bodySmall,
@@ -4728,6 +4752,7 @@ private fun FolderForm(
                         enabled = !busy && !saving,
                         onClick = {
                             mode = value
+                            clearTemplateSelection()
                             if (value != SyncMode.TWO_WAY) keepBothConflictCopies = false
                         },
                     )
@@ -4757,7 +4782,7 @@ private fun FolderForm(
                     val selected = includeText.trim() == preset
                     FilterChip(
                         selected = selected,
-                        onClick = { includeText = preset; testResult = null },
+                        onClick = { includeText = preset; clearTemplateSelection(); testResult = null },
                         enabled = !busy && !saving,
                         label = { Text(label) },
                         leadingIcon = if (selected) {
@@ -4775,7 +4800,7 @@ private fun FolderForm(
                     includeText.isBlank() -> "Blank = all file types"
                     else -> "Matched extensions: " + parsedInclude.joinToString(", ") { ".$it" }
                 },
-            ) { includeText = it; testResult = null }
+            ) { includeText = it; clearTemplateSelection(); testResult = null }
             Field(
                 "Exclude types", excludeText,
                 enabled = !busy && !saving,
@@ -4784,7 +4809,7 @@ private fun FolderForm(
                 } else {
                     "Excluded: " + parsedExclude.joinToString(", ") { ".$it" }
                 },
-            ) { excludeText = it; testResult = null }
+            ) { excludeText = it; clearTemplateSelection(); testResult = null }
             Text(
                 "Tip: reuse the same local folder in another rule with different " +
                     "types to send them to a different remote directory.",
@@ -4814,8 +4839,13 @@ private fun FolderForm(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    "Advanced filters",
+                    if (filterErrors.isEmpty()) {
+                        "Advanced filters"
+                    } else {
+                        "Advanced filters (${filterErrors.size} error${if (filterErrors.size == 1) "" else "s"})"
+                    },
                     style = MaterialTheme.typography.labelLarge,
+                    color = if (filterErrors.isEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                     modifier = Modifier
                         .weight(1f)
                         .semantics { heading() },
@@ -4840,6 +4870,13 @@ private fun FolderForm(
                     )
                 }
             }
+            if (!advancedExpanded && filterErrors.isNotEmpty()) {
+                Text(
+                    "${filterErrors.size} filter error${if (filterErrors.size == 1) "" else "s"}: ${filterErrors.first()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             if (!advancedExpanded && filterSummary != null) {
                 Text(
                     "Active: $filterSummary",
@@ -4847,18 +4884,31 @@ private fun FolderForm(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (encryption && filterDraft.hasMetadataInputs()) {
+                Spacer(Modifier.height(4.dp))
+                WarningCard(
+                    "Encrypted rule: size and date limits use local plaintext metadata only once a local copy exists " +
+                        "(remote wire size and server modified time are ignored). Remote-only encrypted files skip " +
+                        "size/date limits until downloaded.",
+                    isError = false,
+                )
+            }
             if (advancedExpanded) {
                 WarningCard(
                     "Patterns (one per line): *.tmp matches temp files anywhere, docs/** matches everything under docs, " +
                         "**/*.log matches logs at any depth. Leading / is ignored and excludes win over includes. " +
                         "Regexes use Java syntax and must match the full relative path (e.g. docs/.*\\.pdf). " +
-                        "Size and date limits apply inclusively to each side's own metadata; unknown size/date fails an active limit.",
+                        "Size and date limits are inclusive. For unencrypted rules they apply to each side's own " +
+                        "metadata (local and remote must pass; unknown size/date fails an active limit). For encrypted " +
+                        "rules only local plaintext size and modified date are used once a local copy exists; remote " +
+                        "wire size/server modified time are ignored, and remote-only encrypted paths skip size/date " +
+                        "limits until downloaded.",
                     isError = false,
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = includePatternsText,
-                    onValueChange = { includePatternsText = it; testResult = null },
+                    onValueChange = { includePatternsText = it; clearTemplateSelection(); testResult = null },
                     label = { Text("Include glob patterns (one per line)") },
                     enabled = !busy && !saving,
                     isError = includePatternsError != null,
@@ -4881,7 +4931,7 @@ private fun FolderForm(
                 )
                 OutlinedTextField(
                     value = excludePatternsText,
-                    onValueChange = { excludePatternsText = it; testResult = null },
+                    onValueChange = { excludePatternsText = it; clearTemplateSelection(); testResult = null },
                     label = { Text("Exclude glob patterns (one per line)") },
                     enabled = !busy && !saving,
                     isError = excludePatternsError != null,
@@ -4907,20 +4957,20 @@ private fun FolderForm(
                     enabled = !busy && !saving,
                     isError = includeRegexError != null,
                     supportingText = includeRegexError ?: "Whole-path match, e.g. docs/.*\\.pdf",
-                ) { includeRegex = it; testResult = null }
+                ) { includeRegex = it; clearTemplateSelection(); testResult = null }
                 Field(
                     "Exclude regex (optional)", excludeRegex,
                     enabled = !busy && !saving,
                     isError = excludeRegexError != null,
                     supportingText = excludeRegexError ?: "Whole-path match, e.g. .*\\.bak",
-                ) { excludeRegex = it; testResult = null }
+                ) { excludeRegex = it; clearTemplateSelection(); testResult = null }
                 SizeFilterField(
                     label = "Minimum file size (optional)",
                     value = minSizeText,
                     unit = minSizeUnit,
-                    onValueChange = { minSizeText = it; testResult = null },
-                    onUnitChange = { minSizeUnit = it; testResult = null },
-                    onClear = { minSizeText = ""; testResult = null },
+                    onValueChange = { minSizeText = it; clearTemplateSelection(); testResult = null },
+                    onUnitChange = { minSizeUnit = it; clearTemplateSelection(); testResult = null },
+                    onClear = { minSizeText = ""; clearTemplateSelection(); testResult = null },
                     enabled = !busy && !saving,
                     isError = minSizeError != null,
                     supportingText = minSizeError ?: "Blank = no minimum size",
@@ -4929,9 +4979,9 @@ private fun FolderForm(
                     label = "Maximum file size (optional)",
                     value = maxSizeText,
                     unit = maxSizeUnit,
-                    onValueChange = { maxSizeText = it; testResult = null },
-                    onUnitChange = { maxSizeUnit = it; testResult = null },
-                    onClear = { maxSizeText = ""; testResult = null },
+                    onValueChange = { maxSizeText = it; clearTemplateSelection(); testResult = null },
+                    onUnitChange = { maxSizeUnit = it; clearTemplateSelection(); testResult = null },
+                    onClear = { maxSizeText = ""; clearTemplateSelection(); testResult = null },
                     enabled = !busy && !saving,
                     isError = maxSizeError != null,
                     supportingText = maxSizeError ?: "Blank = no maximum size",
@@ -4939,8 +4989,8 @@ private fun FolderForm(
                 DateFilterField(
                     label = "Modified after (optional, yyyy-MM-dd)",
                     value = modifiedAfterText,
-                    onValueChange = { modifiedAfterText = it; testResult = null },
-                    onClear = { modifiedAfterText = ""; testResult = null },
+                    onValueChange = { modifiedAfterText = it; clearTemplateSelection(); testResult = null },
+                    onClear = { modifiedAfterText = ""; clearTemplateSelection(); testResult = null },
                     enabled = !busy && !saving,
                     isError = afterError != null,
                     supportingText = afterError ?: "Blank = no lower date; includes the whole local day",
@@ -4948,8 +4998,8 @@ private fun FolderForm(
                 DateFilterField(
                     label = "Modified before (optional, yyyy-MM-dd)",
                     value = modifiedBeforeText,
-                    onValueChange = { modifiedBeforeText = it; testResult = null },
-                    onClear = { modifiedBeforeText = ""; testResult = null },
+                    onValueChange = { modifiedBeforeText = it; clearTemplateSelection(); testResult = null },
+                    onClear = { modifiedBeforeText = ""; clearTemplateSelection(); testResult = null },
                     enabled = !busy && !saving,
                     isError = beforeError != null,
                     supportingText = beforeError ?: "Blank = no upper date; includes the whole local day",
@@ -4958,17 +5008,26 @@ private fun FolderForm(
                 Spacer(Modifier.height(8.dp))
                 Text("Filter tester", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    "Try a sample relative path (and optional size/date) against the filter above.",
+                    "Try a sample relative path (and optional size/date) against the filter above. " +
+                        "Sample size and date are plaintext local metadata (not encrypted wire size/server time).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (encryption) {
+                    Text(
+                        "Encrypted rule: the sample is treated as a local plaintext copy; remote-only encrypted " +
+                            "files skip size/date limits until downloaded.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Field(
                     "Sample relative path", testPath,
                     enabled = !busy && !saving,
                     supportingText = "e.g. docs/report.pdf or camera/IMG_0001.jpg",
                 ) { testPath = it; testResult = null }
                 SizeFilterField(
-                    label = "Sample size (optional)",
+                    label = "Sample plaintext size (optional)",
                     value = testSizeText,
                     unit = testSizeUnit,
                     onValueChange = { testSizeText = it; testResult = null },
@@ -4977,7 +5036,7 @@ private fun FolderForm(
                     enabled = !busy && !saving,
                     isError = FilterFormUi.parseSize(testSizeText, testSizeUnit).error != null,
                     supportingText = FilterFormUi.parseSize(testSizeText, testSizeUnit).error
-                        ?: "Blank = unknown size (fails active size limits)",
+                        ?: "Blank = unknown local size (fails active size limits)",
                 )
                 DateFilterField(
                     label = "Sample modified date (optional, yyyy-MM-dd)",
@@ -4987,7 +5046,7 @@ private fun FolderForm(
                     enabled = !busy && !saving,
                     isError = FilterFormUi.parseDateStart(testDateText).error != null,
                     supportingText = FilterFormUi.parseDateStart(testDateText).error
-                        ?: "Blank = unknown date (fails active date limits)",
+                        ?: "Blank = unknown local modified date (fails active date limits)",
                 )
                 OutlinedButton(
                     onClick = {
@@ -4995,7 +5054,7 @@ private fun FolderForm(
                         val sampleDate = FilterFormUi.parseDateStart(testDateText)
                         testResult = when {
                             !filterValid -> "EXCLUDED — Fix the filter errors first: ${filterErrors.first()}"
-                            testPath.isBlank() -> "Enter a sample path relative to the folder."
+                            testPath.isEmpty() -> "Enter a sample path relative to the folder."
                             sampleSize.error != null -> "Sample size: ${sampleSize.error}"
                             sampleDate.error != null -> "Sample date: ${sampleDate.error}"
                             else -> {
@@ -5004,6 +5063,7 @@ private fun FolderForm(
                                     relativePath = testPath,
                                     sizeBytes = sampleSize.bytes,
                                     lastModifiedMs = sampleDate.epochMs,
+                                    encrypted = encryption,
                                 )
                                 "${result.label} — ${result.reason}"
                             }
@@ -5039,14 +5099,14 @@ private fun FolderForm(
                 subtitle = "Off = sync files directly in the folder only",
                 checked = recursive,
                 enabled = !busy && !saving,
-                onCheckedChange = { recursive = it },
+                onCheckedChange = { recursive = it; clearTemplateSelection() },
             )
             SwitchRow(
                 title = "Include hidden files",
                 subtitle = "Also sync dot-prefixed files ('.name'); temp files are always skipped",
                 checked = includeHidden,
                 enabled = !busy && !saving,
-                onCheckedChange = { includeHidden = it },
+                onCheckedChange = { includeHidden = it; clearTemplateSelection() },
             )
             SwitchRow(
                 title = "Propagate edits (opt-in)",
@@ -5084,11 +5144,21 @@ private fun FolderForm(
             if (mode == SyncMode.TWO_WAY) {
                 SwitchRow(
                     title = "Keep both sides on conflicts (opt-in)",
-                    subtitle = "Save the phone version as a synced conflict copy and restore the server version at the original name; two-way rules only",
+                    subtitle = "Save the phone version as a synced conflict copy and restore the server version " +
+                        "at the original name; two-way rules only. Conflict copies are created/uploaded only if " +
+                        "they pass the current filters; otherwise the conflict stays unresolved.",
                     checked = keepBothConflictCopies,
                     enabled = !busy && !saving,
                     onCheckedChange = { keepBothConflictCopies = it },
                 )
+                if (keepBothConflictCopies) {
+                    WarningCard(
+                        "Generated conflict copies are created and uploaded only if they pass the rule's current " +
+                            "filters. If a copy is excluded, the conflict remains unresolved and no original local " +
+                            "or server files are changed.",
+                        isError = false,
+                    )
+                }
             }
             SwitchRow(
                 title = "Rule enabled",

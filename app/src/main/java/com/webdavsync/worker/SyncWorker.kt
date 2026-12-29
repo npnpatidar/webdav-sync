@@ -19,6 +19,8 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.webdavsync.MainActivity
+import com.webdavsync.data.AppSettings
+import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.sync.RuleConditions
@@ -46,6 +48,44 @@ object WorkerDecision {
         if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
 
     const val MAX_DEFERRALS = 2
+}
+
+/**
+ * Pure deferred-log attribution (unit-testable on the JVM). Keeps the
+ * app-level summary log while also emitting one DEFERRED log per blocked
+ * folder rule so per-rule health/inspector shows Deferred.
+ */
+object WorkerDeferrals {
+    data class Notice(val ruleId: String?, val title: String, val message: String)
+
+    fun notices(
+        blocked: List<Pair<FolderRule, RuleConditions.Status>>,
+        settings: AppSettings,
+        runAttemptCount: Int,
+    ): List<Notice> {
+        if (blocked.isEmpty()) return emptyList()
+        val next = when (WorkerDecision.decideDeferred(runAttemptCount)) {
+            WorkerDecision.Outcome.RETRY -> "Will retry with backoff (attempt ${runAttemptCount + 1})."
+            else -> "Skipped for this period; the next scheduled run will try again."
+        }
+        val reasons = blocked.joinToString("; ") { (rule, status) ->
+            "${rule.name}: ${RuleConditions.describeStatus(status, rule, settings) ?: "waiting"}"
+        }
+        val summary = Notice(
+            ruleId = null,
+            title = "Sync deferred",
+            message = "Scheduled sync postponed ($reasons). $next",
+        )
+        val perRule = blocked.map { (rule, status) ->
+            val reason = RuleConditions.describeStatus(status, rule, settings) ?: "waiting"
+            Notice(
+                ruleId = rule.id,
+                title = "Sync deferred: ${rule.name}",
+                message = "Scheduled sync postponed: $reason. $next",
+            )
+        }
+        return listOf(summary) + perRule
+    }
 }
 
 /**
@@ -111,21 +151,17 @@ class SyncWorker(
                 val decision = WorkerDecision.decideDeferred(runAttemptCount)
                 runCatching {
                     withContext(NonCancellable) {
-                        val reasons = blocked.entries.joinToString("; ") { (rule, status) ->
-                            "${rule.name}: ${RuleConditions.describeStatus(status, rule, settings) ?: "waiting"}"
+                        WorkerDeferrals.notices(blocked.toList(), settings, runAttemptCount).forEach { notice ->
+                            store.addLog(
+                                store.newLog(
+                                    title = notice.title,
+                                    message = notice.message,
+                                    success = false,
+                                    outcome = LogOutcome.DEFERRED,
+                                    ruleId = notice.ruleId,
+                                ),
+                            )
                         }
-                        val next = when (decision) {
-                            WorkerDecision.Outcome.RETRY -> "Will retry with backoff (attempt ${runAttemptCount + 1})."
-                            else -> "Skipped for this period; the next scheduled run will try again."
-                        }
-                        store.addLog(
-                            store.newLog(
-                                title = "Sync deferred",
-                                message = "Scheduled sync postponed ($reasons). $next",
-                                success = false,
-                                outcome = LogOutcome.DEFERRED,
-                            ),
-                        )
                     }
                 }
                 return when (decision) {

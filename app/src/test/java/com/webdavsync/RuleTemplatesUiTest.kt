@@ -33,6 +33,10 @@ class RuleTemplatesUiTest {
         recursive = false,
         includeHidden = true,
         filterDraft = customDraft,
+        name = "Camera",
+        remotePath = "photos/2026",
+        encryptionEnabled = true,
+        scheduleHours = 6,
     )
 
     @Test
@@ -82,8 +86,15 @@ class RuleTemplatesUiTest {
         assertEquals("", applied.filterDraft.excludeRegex)
         assertEquals("", applied.filterDraft.minSizeText)
         assertEquals("", applied.filterDraft.maxSizeText)
+        assertEquals(SizeUnit.MB, applied.filterDraft.minSizeUnit)
+        assertEquals(SizeUnit.MB, applied.filterDraft.maxSizeUnit)
         assertEquals("", applied.filterDraft.modifiedAfterText)
         assertEquals("", applied.filterDraft.modifiedBeforeText)
+        // Non-template fields are never touched by a template apply.
+        assertEquals(customValues.name, applied.name)
+        assertEquals(customValues.remotePath, applied.remotePath)
+        assertEquals(customValues.encryptionEnabled, applied.encryptionEnabled)
+        assertEquals(customValues.scheduleHours, applied.scheduleHours)
     }
 
     @Test
@@ -129,5 +140,73 @@ class RuleTemplatesUiTest {
         val filter = large.filterDraft.buildFilter(emptyList(), emptyList())
         assertTrue(filter.errors.toString(), filter.errors.isEmpty())
         assertTrue(filter.filter.excludePatterns.containsAll(listOf("*.tmp", "*.part")))
+    }
+
+    @Test
+    fun templateApplyNeedsConfirmationOnEditedAddDraftAndEditMode() {
+        val fresh = RuleTemplatesUi.FormValues()
+        assertFalse(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = fresh))
+        assertFalse(RuleTemplatesUi.hasTemplateManagedChanges(fresh))
+
+        val editedMode = fresh.copy(mode = SyncMode.UPLOAD_ONLY)
+        assertTrue(RuleTemplatesUi.hasTemplateManagedChanges(editedMode))
+        assertTrue(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = editedMode))
+
+        val editedInclude = fresh.copy(includeExtensionsText = "jpg")
+        assertTrue(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = editedInclude))
+
+        val editedAdvanced = fresh.copy(
+            filterDraft = FilterFormUi.AdvancedFilterDraft(minSizeText = "1"),
+        )
+        assertTrue(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = editedAdvanced))
+
+        // Non-template fields alone do not count as template-managed edits.
+        val onlyContextEdited = fresh.copy(
+            name = "Trip",
+            remotePath = "trip",
+            encryptionEnabled = true,
+            scheduleHours = 12,
+        )
+        assertFalse(RuleTemplatesUi.hasTemplateManagedChanges(onlyContextEdited))
+        assertFalse(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = onlyContextEdited))
+
+        // Edit mode always confirms, even when values are still pristine.
+        assertTrue(RuleTemplatesUi.shouldConfirmApply(existingRule = true, values = fresh))
+    }
+
+    @Test
+    fun activeTemplateClearsWhenManagedFieldsAreManuallyEdited() {
+        val template = RuleTemplatesUi.templateById("photos_backup")!!
+        val applied = RuleTemplatesUi.apply(template, RuleTemplatesUi.FormValues())
+        assertEquals(template.id, RuleTemplatesUi.activeTemplate(template.id, applied)?.id)
+        assertTrue(RuleTemplatesUi.matchesTemplate(template, applied))
+
+        val editedMode = applied.copy(mode = SyncMode.TWO_WAY)
+        assertNull(RuleTemplatesUi.activeTemplate(template.id, editedMode))
+        assertFalse(RuleTemplatesUi.matchesTemplate(template, editedMode))
+
+        val editedExtensions = applied.copy(includeExtensionsText = "png")
+        assertNull(RuleTemplatesUi.activeTemplate(template.id, editedExtensions))
+
+        val editedHidden = applied.copy(includeHidden = true)
+        assertNull(RuleTemplatesUi.activeTemplate(template.id, editedHidden))
+
+        val editedAdvanced = applied.copy(
+            filterDraft = applied.filterDraft.copy(minSizeText = "1"),
+        )
+        assertNull(RuleTemplatesUi.activeTemplate(template.id, editedAdvanced))
+
+        // Templates with no exclusions also keep their selection until changed.
+        val allFiles = RuleTemplatesUi.templateById("all_files")!!
+        val allApplied = RuleTemplatesUi.apply(allFiles, RuleTemplatesUi.FormValues())
+        assertEquals(allFiles.id, RuleTemplatesUi.activeTemplate(allFiles.id, allApplied)?.id)
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                allFiles.id,
+                allApplied.copy(includeExtensionsText = "jpg"),
+            ),
+        )
+        assertNull(RuleTemplatesUi.activeTemplate(null, applied))
+        assertNull(RuleTemplatesUi.activeTemplate("missing", applied))
     }
 }

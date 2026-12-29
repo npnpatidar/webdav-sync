@@ -9,7 +9,6 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
 import java.time.format.ResolverStyle
 
 /**
@@ -20,9 +19,9 @@ object FilterFormUi {
 
     enum class SizeUnit(val label: String, val multiplier: Long) {
         BYTES("Bytes", 1L),
-        KB("KB", 1024L),
-        MB("MB", 1024L * 1024L),
-        GB("GB", 1024L * 1024L * 1024L),
+        KB("KiB", 1024L),
+        MB("MiB", 1024L * 1024L),
+        GB("GiB", 1024L * 1024L * 1024L),
     }
 
     data class SizeParse(val bytes: Long?, val error: String?)
@@ -41,8 +40,11 @@ object FilterFormUi {
 
     fun formatPatternLines(lines: List<String>): String = lines.joinToString("\n")
 
-    /** Blank/whitespace regex means no regex filter. */
-    fun parseOptionalRegex(text: String): String? = text.trim().takeIf { it.isNotEmpty() }
+    /**
+     * Blank/whitespace-only means no regex filter. Nonblank regexes are kept
+     * verbatim: leading/trailing whitespace is significant to the engine.
+     */
+    fun parseOptionalRegex(text: String): String? = if (text.isBlank()) null else text
 
     fun parseSize(text: String, unit: SizeUnit): SizeParse {
         val trimmed = text.trim()
@@ -104,10 +106,19 @@ object FilterFormUi {
         if (trimmed.isEmpty()) return DateParse(null, null)
         val date = try {
             LocalDate.parse(trimmed, DATE_FORMATTER)
-        } catch (_: DateTimeParseException) {
+        } catch (_: java.time.DateTimeException) {
             return DateParse(null, "Use yyyy-MM-dd (for example 2026-12-31)")
         }
-        return DateParse(toEpochMs(date), null)
+        if (date.year !in MIN_SUPPORTED_YEAR..MAX_SUPPORTED_YEAR) {
+            return DateParse(null, "Use yyyy-MM-dd with a year between $MIN_SUPPORTED_YEAR and $MAX_SUPPORTED_YEAR")
+        }
+        return try {
+            DateParse(toEpochMs(date), null)
+        } catch (_: java.time.DateTimeException) {
+            DateParse(null, "Date is out of range (use yyyy-MM-dd between $MIN_SUPPORTED_YEAR and $MAX_SUPPORTED_YEAR)")
+        } catch (_: ArithmeticException) {
+            DateParse(null, "Date is out of range (use yyyy-MM-dd between $MIN_SUPPORTED_YEAR and $MAX_SUPPORTED_YEAR)")
+        }
     }
 
     /**
@@ -125,6 +136,16 @@ object FilterFormUi {
         val maxSizeUnit: SizeUnit = SizeUnit.MB,
         val modifiedAfterText: String = "",
         val modifiedBeforeText: String = "",
+        /**
+         * Date text formatted from the stored rule when this draft was created,
+         * plus the original stored epochs. When the date text is unchanged,
+         * buildFilter preserves the stored epoch losslessly (including
+         * non-midnight/end-of-day values and regardless of timezone changes).
+         */
+        val initialModifiedAfterText: String = "",
+        val initialModifiedBeforeText: String = "",
+        val storedModifiedAfterEpochMs: Long? = null,
+        val storedModifiedBeforeEpochMs: Long? = null,
     ) {
         /** Count of configured advanced-filter inputs (for the collapsed header). */
         fun configuredCount(): Int = listOf(
@@ -137,6 +158,11 @@ object FilterFormUi {
             modifiedAfterText.isNotBlank(),
             modifiedBeforeText.isNotBlank(),
         ).count { it }
+
+        /** True when any size or modified-date bound input has text. */
+        fun hasMetadataInputs(): Boolean =
+            minSizeText.isNotBlank() || maxSizeText.isNotBlank() ||
+                modifiedAfterText.isNotBlank() || modifiedBeforeText.isNotBlank()
 
         /**
          * Maps every field to a [FileFilter] and returns parse/validation
@@ -152,9 +178,19 @@ object FilterFormUi {
             minSize.error?.let { errors += "Minimum file size: $it" }
             val maxSize = parseSize(maxSizeText, maxSizeUnit)
             maxSize.error?.let { errors += "Maximum file size: $it" }
-            val after = parseDateStart(modifiedAfterText, zone)
+            val after = resolveDate(
+                text = modifiedAfterText,
+                initialText = initialModifiedAfterText,
+                storedEpochMs = storedModifiedAfterEpochMs,
+                parse = { parseDateStart(it, zone) },
+            )
             after.error?.let { errors += "Modified-after time: $it" }
-            val before = parseDateEnd(modifiedBeforeText, zone)
+            val before = resolveDate(
+                text = modifiedBeforeText,
+                initialText = initialModifiedBeforeText,
+                storedEpochMs = storedModifiedBeforeEpochMs,
+                parse = { parseDateEnd(it, zone) },
+            )
             before.error?.let { errors += "Modified-before time: $it" }
 
             val filter = FileFilter(
@@ -184,11 +220,28 @@ object FilterFormUi {
             return FilterBuild(filter, errors.distinct())
         }
 
+        private fun resolveDate(
+            text: String,
+            initialText: String,
+            storedEpochMs: Long?,
+            parse: (String) -> DateParse,
+        ): DateParse =
+            if (storedEpochMs != null && text == initialText) {
+                DateParse(storedEpochMs, null)
+            } else {
+                parse(text)
+            }
+
         companion object {
-            fun fromRule(rule: FolderRule?): AdvancedFilterDraft {
+            fun fromRule(
+                rule: FolderRule?,
+                zone: ZoneId = ZoneId.systemDefault(),
+            ): AdvancedFilterDraft {
                 if (rule == null) return AdvancedFilterDraft()
                 val min = formatSizeParts(rule.minFileSizeBytes)
                 val max = formatSizeParts(rule.maxFileSizeBytes)
+                val afterText = formatDate(rule.modifiedAfterEpochMs, zone)
+                val beforeText = formatDate(rule.modifiedBeforeEpochMs, zone)
                 return AdvancedFilterDraft(
                     includePatternsText = formatPatternLines(rule.includePatterns),
                     excludePatternsText = formatPatternLines(rule.excludePatterns),
@@ -198,8 +251,12 @@ object FilterFormUi {
                     minSizeUnit = min.second,
                     maxSizeText = max.first,
                     maxSizeUnit = max.second,
-                    modifiedAfterText = formatDate(rule.modifiedAfterEpochMs),
-                    modifiedBeforeText = formatDate(rule.modifiedBeforeEpochMs),
+                    modifiedAfterText = afterText,
+                    modifiedBeforeText = beforeText,
+                    initialModifiedAfterText = afterText,
+                    initialModifiedBeforeText = beforeText,
+                    storedModifiedAfterEpochMs = rule.modifiedAfterEpochMs,
+                    storedModifiedBeforeEpochMs = rule.modifiedBeforeEpochMs,
                 )
             }
         }
@@ -254,9 +311,13 @@ object FilterFormUi {
     }
 
     /**
-     * Explains whether a sample file would be included. Uses the same checks
-     * as [FileFilter] in the same order so the reason matches engine behavior.
-     * A null size/mtime means unknown metadata.
+     * Explains whether a sample file would be included. Uses the same shared
+     * [FileFilter] path/metadata checks as the sync engine so tester results
+     * cannot drift. The sample path is only normalized by stripping leading
+     * `/` (whitespace/newlines are significant). A null size/mtime means
+     * unknown metadata. For encrypted rules the sample values represent
+     * local plaintext metadata, matching the engine's local-only metadata
+     * semantics ([FileFilter.matchesMetadataForSides]).
      */
     fun evaluateFilter(
         filter: FileFilter,
@@ -264,89 +325,42 @@ object FilterFormUi {
         sizeBytes: Long? = null,
         lastModifiedMs: Long? = null,
         zone: ZoneId = ZoneId.systemDefault(),
+        encrypted: Boolean = false,
     ): FilterTestResult {
         val validation = filter.validate()
         if (validation.isNotEmpty()) {
             return FilterTestResult(false, "Invalid filter: ${validation.first()}")
         }
-        val rawPath = relativePath.trim()
-        if (rawPath.isEmpty()) {
+        val path = FileFilter.normalizeRelativePath(relativePath)
+        if (path.isEmpty()) {
             return FilterTestResult(false, "Enter a sample path relative to the folder")
         }
-        val path = FileFilter.normalizeRelativePath(rawPath)
-
-        if (!ExtensionFilter.matches(path, filter.includeExtensions, filter.excludeExtensions)) {
-            val ext = ExtensionFilter.extensionOf(path)
-            val excludedExt = ext.isNotEmpty() && filter.excludeExtensions.any {
-                ExtensionFilter.normalizeExtension(it) == ext
-            }
-            val reason = when {
-                excludedExt -> "Excluded by extension: .$ext is excluded"
-                ext.isEmpty() -> "Excluded by extension: file has no extension and include types are set"
-                else -> "Excluded by extension: .$ext is not in the include types"
-            }
-            return FilterTestResult(false, reason)
-        }
-        if (filter.includePatterns.isNotEmpty() &&
-            !FileFilter(includePatterns = filter.includePatterns).matchesPath(path)
-        ) {
-            return FilterTestResult(false, "Excluded by glob: no include pattern matches")
-        }
-        if (filter.excludePatterns.isNotEmpty() &&
-            !FileFilter(excludePatterns = filter.excludePatterns).matchesPath(path)
-        ) {
-            return FilterTestResult(false, "Excluded by glob: matches an exclude pattern")
-        }
-        if (filter.includeRegex != null &&
-            !FileFilter(includeRegex = filter.includeRegex).matchesPath(path)
-        ) {
-            return FilterTestResult(false, "Excluded by regex: include regex does not match")
-        }
-        if (filter.excludeRegex != null &&
-            !FileFilter(excludeRegex = filter.excludeRegex).matchesPath(path)
-        ) {
-            return FilterTestResult(false, "Excluded by regex: matches the exclude regex")
+        if (!filter.matchesPath(path)) {
+            return FilterTestResult(false, pathExclusionReason(filter, path))
         }
 
         val size = sizeBytes ?: -1L
-        val minSize = filter.minFileSizeBytes
-        val maxSize = filter.maxFileSizeBytes
-        if (minSize != null && size < 0) {
-            return FilterTestResult(false, "Excluded by size: sample size is unknown")
-        }
-        if (minSize != null && size < minSize) {
-            return FilterTestResult(
-                false,
-                "Excluded by size: ${SyncPresentation.formatBytes(size)} is below minimum ${SyncPresentation.formatBytes(minSize)}",
-            )
-        }
-        if (maxSize != null && size < 0) {
-            return FilterTestResult(false, "Excluded by size: sample size is unknown")
-        }
-        if (maxSize != null && size > maxSize) {
-            return FilterTestResult(
-                false,
-                "Excluded by size: ${SyncPresentation.formatBytes(size)} is above maximum ${SyncPresentation.formatBytes(maxSize)}",
-            )
-        }
-
         val mtime = lastModifiedMs ?: 0L
-        val after = filter.modifiedAfterEpochMs
-        val before = filter.modifiedBeforeEpochMs
-        if ((after != null || before != null) && mtime <= 0) {
-            return FilterTestResult(false, "Excluded by date: sample modified date is unknown")
-        }
-        if (after != null && mtime < after) {
+        val metadataIncluded = filter.matchesMetadataForSides(
+            encrypted = encrypted,
+            hasLocal = true,
+            localSizeBytes = size,
+            localModifiedMs = mtime,
+            hasRemote = false,
+            remoteSizeBytes = -1L,
+            remoteModifiedMs = 0L,
+        )
+        if (!metadataIncluded) {
             return FilterTestResult(
                 false,
-                "Excluded by date: before ${formatDate(after, zone)}",
+                metadataExclusionReason(filter, size, mtime, zone)
+                    ?: "Excluded by metadata: sample metadata fails active limits",
             )
         }
-        if (before != null && mtime > before) {
-            return FilterTestResult(
-                false,
-                "Excluded by date: after ${formatDate(before, zone)}",
-            )
+        // Single-side full match agrees with the engine for a local-only file
+        // (unencrypted) and with local plaintext metadata for encrypted rules.
+        if (!filter.matches(path, size, mtime)) {
+            return FilterTestResult(false, "Excluded by filter")
         }
 
         if (!filter.hasAnyActiveCriteria()) {
@@ -360,10 +374,95 @@ object FilterFormUi {
         return FilterTestResult(true, "Matches all active filters")
     }
 
+    private fun pathExclusionReason(filter: FileFilter, path: String): String {
+        if (!ExtensionFilter.matches(path, filter.includeExtensions, filter.excludeExtensions)) {
+            val ext = ExtensionFilter.extensionOf(path)
+            val excludedExt = ext.isNotEmpty() && filter.excludeExtensions.any {
+                ExtensionFilter.normalizeExtension(it) == ext
+            }
+            return when {
+                excludedExt -> "Excluded by extension: .$ext is excluded"
+                ext.isEmpty() -> "Excluded by extension: file has no extension and include types are set"
+                else -> "Excluded by extension: .$ext is not in the include types"
+            }
+        }
+        if (filter.includePatterns.isNotEmpty() &&
+            !FileFilter(includePatterns = filter.includePatterns).matchesPath(path)
+        ) {
+            return "Excluded by glob: no include pattern matches"
+        }
+        if (filter.excludePatterns.isNotEmpty() &&
+            !FileFilter(excludePatterns = filter.excludePatterns).matchesPath(path)
+        ) {
+            return "Excluded by glob: matches an exclude pattern"
+        }
+        if (filter.includeRegex != null &&
+            !FileFilter(includeRegex = filter.includeRegex).matchesPath(path)
+        ) {
+            return "Excluded by regex: include regex does not match"
+        }
+        if (filter.excludeRegex != null &&
+            !FileFilter(excludeRegex = filter.excludeRegex).matchesPath(path)
+        ) {
+            return "Excluded by regex: matches the exclude regex"
+        }
+        return "Excluded by path filter"
+    }
+
+    private fun metadataExclusionReason(
+        filter: FileFilter,
+        size: Long,
+        mtime: Long,
+        zone: ZoneId,
+    ): String? {
+        val minSize = filter.minFileSizeBytes
+        val maxSize = filter.maxFileSizeBytes
+        if (minSize != null || maxSize != null) {
+            val sizeOk = FileFilter(
+                minFileSizeBytes = minSize,
+                maxFileSizeBytes = maxSize,
+            ).matchesMetadata(size, Long.MAX_VALUE)
+            if (!sizeOk) {
+                if (size < 0) return "Excluded by size: sample size is unknown"
+                if (minSize != null && size < minSize) {
+                    return "Excluded by size: ${SyncPresentation.formatBytes(size)} is below minimum " +
+                        SyncPresentation.formatBytes(minSize)
+                }
+                if (maxSize != null && size > maxSize) {
+                    return "Excluded by size: ${SyncPresentation.formatBytes(size)} is above maximum " +
+                        SyncPresentation.formatBytes(maxSize)
+                }
+                return "Excluded by size: sample size fails active limits"
+            }
+        }
+        val after = filter.modifiedAfterEpochMs
+        val before = filter.modifiedBeforeEpochMs
+        if (after != null || before != null) {
+            val dateOk = FileFilter(
+                modifiedAfterEpochMs = after,
+                modifiedBeforeEpochMs = before,
+            ).matchesMetadata(0L, mtime)
+            if (!dateOk) {
+                if (mtime <= 0L) return "Excluded by date: sample modified date is unknown"
+                if (after != null && mtime < after) {
+                    return "Excluded by date: before ${formatDate(after, zone)}"
+                }
+                if (before != null && mtime > before) {
+                    return "Excluded by date: after ${formatDate(before, zone)}"
+                }
+                return "Excluded by date: sample date fails active limits"
+            }
+        }
+        return null
+    }
+
     private fun FileFilter.hasAnyActiveCriteria(): Boolean =
         includeExtensions.isNotEmpty() || excludeExtensions.isNotEmpty() ||
             includePatterns.isNotEmpty() || excludePatterns.isNotEmpty() ||
             includeRegex != null || excludeRegex != null || hasMetadataFilter
+
+    const val MIN_SUPPORTED_YEAR = 1900
+    const val MAX_SUPPORTED_YEAR = 9999
 
     private val SIZE_NUMBER = Regex("""^[+-]?(\d+(\.\d*)?|\.\d+)$""")
     private val DATE_FORMATTER: DateTimeFormatter =

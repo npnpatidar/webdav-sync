@@ -4,6 +4,7 @@ import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.FileFilter
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -21,9 +22,20 @@ enum class SyncHealth(val label: String) {
 /** Pure presentation helpers for per-rule health and activity (unit-testable). */
 object SyncPresentation {
 
-    /** Latest log entry that belongs to [ruleId] (legacy entries without ruleId are ignored). */
+    /**
+     * Latest log entry that belongs to [ruleId] by timestamp (legacy entries
+     * without ruleId are ignored). Matches [RuleConditions.latestRunByRule],
+     * which takes the maximum timestamp rather than list order; ties prefer
+     * the later-appended entry.
+     */
     fun latestLogForRule(logs: List<SyncLogEntry>, ruleId: String): SyncLogEntry? =
-        logs.lastOrNull { it.ruleId == ruleId }
+        logs.withIndex()
+            .filter { it.value.ruleId == ruleId }
+            .maxWithOrNull(
+                compareBy<IndexedValue<SyncLogEntry>> { it.value.timestampEpochMs }
+                    .thenBy { it.index },
+            )
+            ?.value
 
     fun health(rule: FolderRule, lastRun: SyncLogEntry?, busy: Boolean): SyncHealth = when {
         !rule.enabled -> SyncHealth.DISABLED
@@ -184,15 +196,51 @@ object SyncPresentation {
     fun effectiveScheduleHours(rule: FolderRule, appScheduleHours: Int): Int =
         if (rule.perFolderConditions) rule.scheduleHours else appScheduleHours
 
-    /** Active (non-tombstone) synced files, optionally for one rule, with local-size bytes. */
-    fun trackedTotals(syncedFiles: List<SyncedFileRecord>, ruleId: String? = null): TrackedTotals {
+    /**
+     * Active (non-tombstone) synced files, optionally for one rule, with
+     * local plaintext-size bytes. A known local size (>= 0, including real
+     * 0-byte files) always wins. Unknown local sizes (< 0) fall back to remote
+     * size only when it is meaningful plaintext (unencrypted or no matching
+     * rule supplied); for encrypted rules the remote size is ciphertext so it
+     * is not counted and the file contributes 0 bytes (remaining
+     * approximation). When [rules] are supplied, records hidden by the rule's
+     * path or metadata filters (e.g. inert filtered-out records) are skipped
+     * using the same [FileFilter] side semantics as the engine.
+     */
+    fun trackedTotals(
+        syncedFiles: List<SyncedFileRecord>,
+        ruleId: String? = null,
+        rules: List<FolderRule> = emptyList(),
+    ): TrackedTotals {
+        val rulesById = if (rules.isEmpty()) emptyMap() else rules.associateBy { it.id }
         var files = 0
         var bytes = 0L
         for (record in syncedFiles) {
             if (record.tombstone) continue
             if (ruleId != null && record.ruleId != ruleId) continue
+            val rule = rulesById[record.ruleId]
+            if (rule != null) {
+                val filter = FileFilter.fromRule(rule)
+                if (!filter.matchesPath(record.relativePath)) continue
+                if (filter.hasMetadataFilter) {
+                    val visible = filter.matchesMetadataForSides(
+                        encrypted = rule.encryptionEnabled,
+                        hasLocal = true,
+                        localSizeBytes = record.localSize,
+                        localModifiedMs = record.localModified,
+                        hasRemote = !rule.encryptionEnabled,
+                        remoteSizeBytes = record.remoteSize,
+                        remoteModifiedMs = record.remoteModified,
+                    )
+                    if (!visible) continue
+                }
+            }
             files++
-            val size = if (record.localSize > 0) record.localSize else record.remoteSize.coerceAtLeast(0L)
+            val size = when {
+                record.localSize >= 0L -> record.localSize
+                rule?.encryptionEnabled == true -> 0L
+                else -> record.remoteSize.coerceAtLeast(0L)
+            }
             bytes += size.coerceAtLeast(0L)
         }
         return TrackedTotals(files, bytes)
@@ -209,31 +257,50 @@ object SyncPresentation {
     }
 
     /**
-     * Approximate next-run label from the latest run plus a fixed interval.
-     * "Manual" for interval 0, "Disabled" when the rule is off, and
-     * "After first run" before any log exists. No schedule-engine dependency.
+     * Approximate next-run wording matching scheduler semantics:
+     * - Disabled rules are disabled; schedule <= 0 is manual only.
+     * - Global (app-wide) rules run on WorkManager's periodic timer, not from
+     *   the rule's last log timestamp, so only the nominal interval is shown.
+     * - Per-folder scheduled rules are due from their latest log timestamp (or
+     *   immediately eligible when no log exists); wording remains approximate
+     *   because WorkManager constraints/Doze can delay background runs.
      */
     fun nextRunExpectation(
         nowMs: Long,
         lastRunAtEpochMs: Long?,
         scheduleHours: Int,
         enabled: Boolean,
+        perFolderConditions: Boolean,
     ): Pair<String, Long?> {
         if (!enabled) return "Disabled" to null
-        if (scheduleHours <= 0) return "Manual" to null
-        if (lastRunAtEpochMs == null) return "After first run" to null
+        if (scheduleHours <= 0) return "Manual only" to null
+        if (!perFolderConditions) {
+            return "Periodic · about every $scheduleHours h" to null
+        }
+        if (lastRunAtEpochMs == null) {
+            // RuleConditions.status returns ELIGIBLE when a per-folder
+            // scheduled rule has no prior log.
+            return "Eligible now (next background run)" to null
+        }
         val next = lastRunAtEpochMs + scheduleHours * 3_600_000L
-        if (next <= nowMs) return "Due now" to next
+        if (next <= nowMs) {
+            val label = if (nowMs - next <= 60_000L) {
+                "Due now (next background run)"
+            } else {
+                "Overdue — eligible at next background run"
+            }
+            return label to next
+        }
         val diff = next - nowMs
         val minutes = diff / 60_000L
         val hours = diff / 3_600_000L
         val days = diff / 86_400_000L
         val label = when {
-            minutes < 60L -> "in ${minutes.coerceAtLeast(1)} min"
-            hours < 24L -> "in $hours h"
-            days == 1L -> "in 1 day"
-            days < 7L -> "in $days days"
-            else -> "on " + java.text.SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+            minutes < 60L -> "in about ${minutes.coerceAtLeast(1)} min"
+            hours < 24L -> "in about $hours h"
+            days == 1L -> "in about 1 day"
+            days < 7L -> "in about $days days"
+            else -> "around " + java.text.SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
                 .format(java.util.Date(next))
         }
         return label to next
@@ -254,8 +321,9 @@ object SyncPresentation {
             lastRunAtEpochMs = lastRun?.timestampEpochMs,
             scheduleHours = effectiveScheduleHours,
             enabled = rule.enabled,
+            perFolderConditions = rule.perFolderConditions,
         )
-        val tracked = trackedTotals(syncedFiles, rule.id)
+        val tracked = trackedTotals(syncedFiles, rule.id, rules = listOf(rule))
         return RuleHealthSummary(
             health = health(rule, lastRun, busy),
             lastRunAtEpochMs = lastRun?.timestampEpochMs,

@@ -1,17 +1,22 @@
 package com.webdavsync
 
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineRules
 import com.webdavsync.sync.MimeTypes
+import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.worker.WorkerDecision
+import com.webdavsync.worker.WorkerDeferrals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -315,5 +320,44 @@ class RulesAndWorkerTest {
         // historical record snapshot (planner/expiry handle them per run).
         val metadataRule = base.copy(minFileSizeBytes = 1_000_000, modifiedAfterEpochMs = Long.MAX_VALUE)
         assertTrue(EngineRules.recordBelongsToRule(docsRecord, metadataRule))
+    }
+
+    @Test
+    fun workerDeferralsEmitPerRuleAttributedLogsAndKeepGlobalSummary() {
+        val batteryRule = rule("r-batt").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            chargingOnly = true,
+        )
+        val networkRule = rule("r-net").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.WIFI_ONLY,
+        )
+        val settings = AppSettings(scheduleHours = 0)
+        val blocked = listOf(
+            batteryRule to RuleConditions.Status.BATTERY,
+            networkRule to RuleConditions.Status.NETWORK,
+        )
+        val notices = WorkerDeferrals.notices(blocked, settings, runAttemptCount = 0)
+        assertEquals(3, notices.size)
+        // App-level summary stays first with no ruleId.
+        assertNull(notices[0].ruleId)
+        assertEquals("Sync deferred", notices[0].title)
+        assertTrue(notices[0].message.contains("Rule r-batt"))
+        assertTrue(notices[0].message.contains("Rule r-net"))
+        assertTrue(notices[0].message.contains("Will retry with backoff"))
+        // Per-rule DEFERRED attribution so each inspector shows Deferred.
+        val perRule = notices.drop(1)
+        assertEquals(listOf("r-batt", "r-net"), perRule.map { it.ruleId })
+        assertEquals("Sync deferred: Rule r-batt", perRule[0].title)
+        assertTrue(perRule[0].message.contains("battery/charging"))
+        assertEquals("Sync deferred: Rule r-net", perRule[1].title)
+        assertTrue(perRule[1].message.contains("Wi-Fi"))
+        assertTrue(perRule.all { it.message.contains("Will retry with backoff") })
+
+        val skipped = WorkerDeferrals.notices(blocked, settings, runAttemptCount = 2)
+        assertTrue(skipped.all { it.message.contains("Skipped for this period") })
+        assertTrue(WorkerDeferrals.notices(emptyList(), settings, 0).isEmpty())
     }
 }

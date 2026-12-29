@@ -39,7 +39,11 @@ object RuleTemplatesUi {
         val excludePatterns: List<String> = emptyList(),
     )
 
-    /** Form fields a template can overwrite; all other form state stays unchanged. */
+    /**
+     * Form fields a template can overwrite; all other form state stays
+     * unchanged. The trailing non-template fields are carried through by
+     * [apply] so callers/tests can verify templates never touch them.
+     */
     data class FormValues(
         val mode: SyncMode = SyncMode.TWO_WAY,
         val includeExtensionsText: String = "",
@@ -47,6 +51,10 @@ object RuleTemplatesUi {
         val recursive: Boolean = true,
         val includeHidden: Boolean = false,
         val filterDraft: FilterFormUi.AdvancedFilterDraft = FilterFormUi.AdvancedFilterDraft(),
+        val name: String = "",
+        val remotePath: String = "",
+        val encryptionEnabled: Boolean = false,
+        val scheduleHours: Int = 0,
     )
 
     val templates: List<RuleTemplate> = listOf(
@@ -112,4 +120,35 @@ object RuleTemplatesUi {
             excludePatternsText = FilterFormUi.formatPatternLines(template.excludePatterns),
         ),
     )
+
+    private fun templateManagedOnly(values: FormValues): FormValues = values.copy(
+        name = "",
+        remotePath = "",
+        encryptionEnabled = false,
+        scheduleHours = 0,
+    )
+
+    /** True when any template-managed field differs from a fresh add form. */
+    fun hasTemplateManagedChanges(values: FormValues): Boolean =
+        templateManagedOnly(values) != FormValues()
+
+    /**
+     * Applying a template needs confirmation when editing an existing rule or
+     * when the add form already has template-managed edits to replace.
+     */
+    fun shouldConfirmApply(existingRule: Boolean, values: FormValues): Boolean =
+        existingRule || hasTemplateManagedChanges(values)
+
+    /** True when [values] still exactly match the result of applying [template]. */
+    fun matchesTemplate(template: RuleTemplate, values: FormValues): Boolean =
+        apply(template, values) == values
+
+    /**
+     * The chip/description for [lastAppliedId] stays selected only while the
+     * template-managed fields still match that template; manual edits clear it.
+     */
+    fun activeTemplate(lastAppliedId: String?, values: FormValues): RuleTemplate? {
+        val template = lastAppliedId?.let(::templateById) ?: return null
+        return template.takeIf { matchesTemplate(it, values) }
+    }
 }
