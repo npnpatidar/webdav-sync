@@ -39,12 +39,23 @@ class FilterFormUiTest {
     )
 
     @Test
-    fun patternLinesTrimAndDropBlankLines() {
-        val parsed = FilterFormUi.parsePatternLines("  docs/**  \n\n /secret/** \n   \n*.tmp\n")
-        assertEquals(listOf("docs/**", "/secret/**", "*.tmp"), parsed)
+    fun patternLinesPreserveSignificantWhitespaceAndDropBlankLines() {
+        val parsed = FilterFormUi.parsePatternLines("  docs/**  \r\n\n /secret/** \n   \n*.tmp\n")
+        assertEquals(listOf("  docs/**  ", " /secret/** ", "*.tmp"), parsed)
         assertEquals("docs/**\n*.tmp", FilterFormUi.formatPatternLines(listOf("docs/**", "*.tmp")))
         assertEquals("", FilterFormUi.formatPatternLines(emptyList()))
         assertTrue(FilterFormUi.parsePatternLines(" \n \t ").isEmpty())
+
+        // Whitespace-pattern round trip matches what the engine stores.
+        val significant = listOf(" leading.txt", "trailing.txt ", "docs/**")
+        val text = FilterFormUi.formatPatternLines(significant)
+        assertEquals(significant, FilterFormUi.parsePatternLines(text))
+        val built = AdvancedFilterDraft(includePatternsText = text)
+            .buildFilter(emptyList(), emptyList(), zone)
+        assertTrue(built.errors.toString(), built.errors.isEmpty())
+        assertEquals(significant, built.filter.includePatterns)
+        assertTrue(built.filter.matchesPath(" leading.txt"))
+        assertFalse(built.filter.matchesPath("leading.txt"))
     }
 
     @Test
@@ -125,8 +136,67 @@ class FilterFormUiTest {
         assertEquals("", FilterFormUi.formatDate(null, zone))
 
         // Supported boundary years parse cleanly, including end-of-year+1.
-        assertTrue(FilterFormUi.parseDateStart("1900-01-01", zone).epochMs != null)
+        assertTrue(FilterFormUi.parseDateStart("1970-01-02", zone).epochMs != null)
         assertTrue(FilterFormUi.parseDateEnd("9999-12-31", zone).epochMs != null)
+        // 1970-01-01 local midnight is before epoch 0 in UTC+ zones; the
+        // start bound is rejected consistently with FileFilter.validate().
+        val rejectedStart = FilterFormUi.parseDateStart("1970-01-01", zone)
+        assertNull(rejectedStart.epochMs)
+        assertTrue(rejectedStart.error!!.contains("1970-01-01"))
+        assertTrue(FilterFormUi.parseDateEnd("1970-01-01", zone).epochMs != null)
+    }
+
+    @Test
+    fun datesBeforeEpochAreRejectedConsistentlyWithFilterValidation() {
+        val utc = ZoneId.of("UTC")
+        val kolkata = ZoneId.of("Asia/Kolkata")
+        val newYork = ZoneId.of("America/New_York")
+
+        // 1900 and 1969 are outside supported bounds in every zone.
+        for (text in listOf("1900-01-01", "1969-12-31")) {
+            for (z in listOf(utc, kolkata, newYork)) {
+                for (parsed in listOf(
+                    FilterFormUi.parseDateStart(text, z),
+                    FilterFormUi.parseDateEnd(text, z),
+                )) {
+                    assertNull("$text in $z must be rejected", parsed.epochMs)
+                    assertTrue(parsed.error != null)
+                }
+                for (field in listOf("after", "before")) {
+                    val draft = if (field == "after") {
+                        AdvancedFilterDraft(modifiedAfterText = text)
+                    } else {
+                        AdvancedFilterDraft(modifiedBeforeText = text)
+                    }
+                    val build = draft.buildFilter(emptyList(), emptyList(), z)
+                    assertTrue("$text in $z ($field)", build.errors.isNotEmpty())
+                    assertTrue(build.errors.any { it.contains("1970") || it.contains("year between") })
+                }
+            }
+        }
+
+        // 1970-01-01 local midnight: accepted in UTC and UTC- (epoch >= 0),
+        // rejected in UTC+ zones (would be a negative epoch, which
+        // FileFilter.validate() rejects). The UI error prevents saving that
+        // inconsistent state.
+        assertTrue(FilterFormUi.parseDateStart("1970-01-01", utc).epochMs == 0L)
+        assertTrue(FilterFormUi.parseDateStart("1970-01-01", newYork).epochMs!! > 0L)
+        val kolkataStart = FilterFormUi.parseDateStart("1970-01-01", kolkata)
+        assertNull(kolkataStart.epochMs)
+        assertTrue(kolkataStart.error!!.contains("1970-01-01"))
+        val kolkataAfter = AdvancedFilterDraft(modifiedAfterText = "1970-01-01")
+            .buildFilter(emptyList(), emptyList(), kolkata)
+        assertTrue(kolkataAfter.errors.any { it.startsWith("Modified-after time") && it.contains("1970-01-01") })
+        assertEquals(1, FileFilter(modifiedAfterEpochMs = -1).validate().size)
+        // 1970-01-02 is safely after epoch 0 even in UTC+ zones.
+        assertTrue(FilterFormUi.parseDateStart("1970-01-02", kolkata).epochMs!! > 0L)
+        val utcBuild = AdvancedFilterDraft(
+            modifiedAfterText = "1970-01-01",
+            modifiedBeforeText = "1970-01-01",
+        ).buildFilter(emptyList(), emptyList(), utc)
+        assertTrue(utcBuild.errors.toString(), utcBuild.errors.isEmpty())
+        assertTrue(utcBuild.filter.validate().isEmpty())
+        assertEquals(0L, utcBuild.filter.modifiedAfterEpochMs)
     }
 
     @Test
@@ -135,6 +205,7 @@ class FilterFormUiTest {
             "+999999999-01-01",
             "-999999999-12-31",
             "+10000-01-01",
+            "1969-12-31",
             "1899-12-31",
         )
         for (text in hugeYears) {
@@ -163,7 +234,7 @@ class FilterFormUiTest {
     @Test
     fun draftMapsEveryAdvancedFieldFromAndBackToRule() {
         val source = rule()
-        val draft = AdvancedFilterDraft.fromRule(source)
+        val draft = AdvancedFilterDraft.fromRule(source, zone)
         assertEquals("docs/**\nreports/*.pdf", draft.includePatternsText)
         assertEquals("**/*.tmp", draft.excludePatternsText)
         assertEquals("""docs/.*\.txt""", draft.includeRegex)

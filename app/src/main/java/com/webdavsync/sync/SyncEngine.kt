@@ -338,9 +338,42 @@ class SyncEngine(private val deps: EngineDeps) {
                     val etags = listing.files.associate { it.relativePath to it.etag }
                     val ensuredDirs = mutableSetOf<String>()
                     val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+                    // Metadata bounds must be evaluated against the file that
+                    // currently exists on disk, not only the stale synced
+                    // record (the file may have been edited out of bounds, or
+                    // there may be no record at all).
+                    val localByPath: Map<String, LocalFile> = if (filter.hasMetadataFilter) {
+                        val localRoot = runCatching { deps.fs.tree(rule.localTreeUri) }.getOrNull()
+                        if (localRoot == null) {
+                            emptyMap()
+                        } else {
+                            runCatching {
+                                collectLocalFiles(
+                                    localRoot, rule.recursive, rule.includeHidden, mutableListOf(),
+                                ).associateBy { it.relativePath }
+                            }.getOrDefault(emptyMap())
+                        }
+                    } else {
+                        emptyMap()
+                    }
+                    fun freshLocalFor(path: String): LocalFile? {
+                        localByPath[path]?.let { return it }
+                        val record = currentRecords[path] ?: return null
+                        val node = runCatching { deps.fs.single(record.localUri) }.getOrNull() ?: return null
+                        if (!runCatching { node.exists() }.getOrDefault(false) || !node.isFile) return null
+                        return LocalFile(path, node, node.size, node.lastModified)
+                    }
                     for (path in relativePaths) {
                         val entry = entriesByPath[path]
-                        if (excludedByCurrentFilters(path, null, entry)) {
+                        val local = if (filter.hasMetadataFilter) freshLocalFor(path) else null
+                        if (filter.hasMetadataFilter && local == null) {
+                            // KEEP_LOCAL moves the remote copy to trash; without
+                            // the current local file we cannot confirm it still
+                            // passes active metadata bounds, so leave both sides.
+                            failures += "$path: local file is unavailable for filter check — left untouched"
+                            continue
+                        }
+                        if (excludedByCurrentFilters(path, local, entry)) {
                             failures += "$path: excluded by current rule filters — left untouched"
                             continue
                         }

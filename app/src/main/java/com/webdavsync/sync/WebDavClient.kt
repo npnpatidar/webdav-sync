@@ -315,7 +315,7 @@ class WebDavClient(
                 val read = input.read(buffer)
                 if (read < 0) break
                 if (out.size() + read > limit) {
-                    throw IOException("$what: server response is too large (limit ${limit / (1024 * 1024)} MB)")
+                    throw IOException("$what: server response is too large (limit ${limit / (1024 * 1024)} MiB)")
                 }
                 out.write(buffer, 0, read)
             }

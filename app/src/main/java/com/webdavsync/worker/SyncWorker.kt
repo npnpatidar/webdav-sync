@@ -23,6 +23,7 @@ import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
+import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncConstraints
@@ -48,6 +49,52 @@ object WorkerDecision {
         if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
 
     const val MAX_DEFERRALS = 2
+}
+
+/**
+ * Pure scheduled-run gating (unit-testable on the JVM): maps rule statuses
+ * into either the eligible rule ids to run or the blocked rules to defer.
+ */
+object WorkerGate {
+    data class Decision(
+        val eligibleRuleIds: Set<String>,
+        val blocked: List<Pair<FolderRule, RuleConditions.Status>>,
+    ) {
+        val hasEligible: Boolean get() = eligibleRuleIds.isNotEmpty()
+    }
+
+    fun evaluate(
+        rules: List<FolderRule>,
+        logs: List<SyncLogEntry>,
+        settings: AppSettings,
+        batteryPercent: Int,
+        charging: Boolean,
+        network: RuleConditions.NetworkSnapshot,
+        nowMs: Long,
+    ): Decision {
+        val lastRuns = RuleConditions.latestRunByRule(logs)
+        val statuses = rules.filter { it.enabled }.associateWith { rule ->
+            RuleConditions.status(
+                rule = rule,
+                settings = settings,
+                lastRunAtMs = lastRuns[rule.id],
+                nowMs = nowMs,
+                batteryPercent = batteryPercent,
+                charging = charging,
+                network = network,
+            )
+        }
+        val eligible = statuses.filterValues { it == RuleConditions.Status.ELIGIBLE }
+            .keys.map { it.id }.toSet()
+        val blocked = if (eligible.isEmpty()) {
+            statuses.filterValues {
+                it == RuleConditions.Status.NETWORK || it == RuleConditions.Status.BATTERY
+            }.map { (rule, status) -> rule to status }
+        } else {
+            emptyList()
+        }
+        return Decision(eligible, blocked)
+    }
 }
 
 /**
@@ -127,23 +174,17 @@ class SyncWorker(
             val battery = readBattery()
             val network = readNetworkSnapshot()
             val nowMs = System.currentTimeMillis()
-            val lastRuns = RuleConditions.latestRunByRule(state.logs)
-            val statuses = state.rules.filter { it.enabled }.associateWith { rule ->
-                RuleConditions.status(
-                    rule = rule,
-                    settings = settings,
-                    lastRunAtMs = lastRuns[rule.id],
-                    nowMs = nowMs,
-                    batteryPercent = battery.percent,
-                    charging = battery.isCharging,
-                    network = network,
-                )
-            }
-            val eligible = statuses.filterValues { it == RuleConditions.Status.ELIGIBLE }.keys.map { it.id }.toSet()
-            if (eligible.isEmpty()) {
-                val blocked = statuses.filterValues {
-                    it == RuleConditions.Status.NETWORK || it == RuleConditions.Status.BATTERY
-                }
+            val gate = WorkerGate.evaluate(
+                rules = state.rules,
+                logs = state.logs,
+                settings = settings,
+                batteryPercent = battery.percent,
+                charging = battery.isCharging,
+                network = network,
+                nowMs = nowMs,
+            )
+            if (!gate.hasEligible) {
+                val blocked = gate.blocked
                 if (blocked.isEmpty()) {
                     // Nothing due (per-folder not-yet-due or manual-only rules).
                     return Result.success()
@@ -151,7 +192,7 @@ class SyncWorker(
                 val decision = WorkerDecision.decideDeferred(runAttemptCount)
                 runCatching {
                     withContext(NonCancellable) {
-                        WorkerDeferrals.notices(blocked.toList(), settings, runAttemptCount).forEach { notice ->
+                        WorkerDeferrals.notices(blocked, settings, runAttemptCount).forEach { notice ->
                             store.addLog(
                                 store.newLog(
                                     title = notice.title,
@@ -169,7 +210,7 @@ class SyncWorker(
                     else -> Result.failure()
                 }
             }
-            eligibleIds = eligible
+            eligibleIds = gate.eligibleRuleIds
         }
 
         ensureChannels()

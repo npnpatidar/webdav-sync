@@ -121,12 +121,22 @@ object RuleTemplatesUi {
         ),
     )
 
-    private fun templateManagedOnly(values: FormValues): FormValues = values.copy(
-        name = "",
-        remotePath = "",
-        encryptionEnabled = false,
-        scheduleHours = 0,
+    private fun FormValues.withoutDateProvenance(): FormValues = copy(
+        filterDraft = filterDraft.copy(
+            initialModifiedAfterText = "",
+            initialModifiedBeforeText = "",
+            storedModifiedAfterEpochMs = null,
+            storedModifiedBeforeEpochMs = null,
+        ),
     )
+
+    private fun templateManagedOnly(values: FormValues): FormValues =
+        values.withoutDateProvenance().copy(
+            name = "",
+            remotePath = "",
+            encryptionEnabled = false,
+            scheduleHours = 0,
+        )
 
     /** True when any template-managed field differs from a fresh add form. */
     fun hasTemplateManagedChanges(values: FormValues): Boolean =
@@ -139,9 +149,17 @@ object RuleTemplatesUi {
     fun shouldConfirmApply(existingRule: Boolean, values: FormValues): Boolean =
         existingRule || hasTemplateManagedChanges(values)
 
-    /** True when [values] still exactly match the result of applying [template]. */
-    fun matchesTemplate(template: RuleTemplate, values: FormValues): Boolean =
-        apply(template, values) == values
+    /**
+     * True when [values] still exactly match the result of applying [template]
+     * for template-managed fields. Date provenance fields (initial/stored
+     * bounds kept by the edit form for lossless round-trips) are ignored: a
+     * template clears date bounds, and the form's provenance metadata alone
+     * must not make the template chip lose its selection.
+     */
+    fun matchesTemplate(template: RuleTemplate, values: FormValues): Boolean {
+        val normalized = values.withoutDateProvenance()
+        return apply(template, normalized) == normalized
+    }
 
     /**
      * The chip/description for [lastAppliedId] stays selected only while the

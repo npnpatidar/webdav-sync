@@ -209,4 +209,55 @@ class RuleTemplatesUiTest {
         assertNull(RuleTemplatesUi.activeTemplate(null, applied))
         assertNull(RuleTemplatesUi.activeTemplate("missing", applied))
     }
+
+    @Test
+    fun applyingTemplateToRuleWithStoredDateBoundsKeepsTemplateActive() {
+        val template = RuleTemplatesUi.templateById("photos_backup")!!
+        val storedDates = FilterFormUi.AdvancedFilterDraft(
+            modifiedAfterText = "2026-01-01",
+            modifiedBeforeText = "2026-12-31",
+            initialModifiedAfterText = "2026-01-01",
+            initialModifiedBeforeText = "2026-12-31",
+            storedModifiedAfterEpochMs = 1_767_225_000_000L,
+            storedModifiedBeforeEpochMs = 1_798_691_399_999L,
+        )
+        val existingValues = RuleTemplatesUi.FormValues(
+            mode = SyncMode.DOWNLOAD_ONLY,
+            includeExtensionsText = "pdf",
+            filterDraft = storedDates,
+            name = "Camera",
+            remotePath = "photos/2026",
+            encryptionEnabled = true,
+            scheduleHours = 6,
+        )
+        val applied = RuleTemplatesUi.apply(template, existingValues)
+        // App.applyTemplateFields copies the applied field values but the edit
+        // form keeps the baseline rule's date provenance fields.
+        val uiValues = applied.copy(
+            filterDraft = applied.filterDraft.copy(
+                initialModifiedAfterText = storedDates.initialModifiedAfterText,
+                initialModifiedBeforeText = storedDates.initialModifiedBeforeText,
+                storedModifiedAfterEpochMs = storedDates.storedModifiedAfterEpochMs,
+                storedModifiedBeforeEpochMs = storedDates.storedModifiedBeforeEpochMs,
+            ),
+        )
+        assertTrue(RuleTemplatesUi.matchesTemplate(template, uiValues))
+        assertEquals(template.id, RuleTemplatesUi.activeTemplate(template.id, uiValues)?.id)
+
+        // Editing a template-managed field (including dates) clears selection.
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                template.id,
+                uiValues.copy(
+                    filterDraft = uiValues.filterDraft.copy(modifiedAfterText = "2026-02-01"),
+                ),
+            ),
+        )
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                template.id,
+                uiValues.copy(includeExtensionsText = "png"),
+            ),
+        )
+    }
 }

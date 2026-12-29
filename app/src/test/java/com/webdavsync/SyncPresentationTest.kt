@@ -1,5 +1,6 @@
 package com.webdavsync
 
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
@@ -327,6 +328,79 @@ class SyncPresentationTest {
     }
 
     @Test
+    fun workerIntervalHoursMatchesSchedulerMinimumOfGlobalAndEnabledPerFolderSchedules() {
+        val settings = AppSettings(scheduleHours = 12)
+        val disabledShort = rule("off").copy(
+            enabled = false, perFolderConditions = true, scheduleHours = 1,
+        )
+        val manualPerFolder = rule("manual").copy(
+            perFolderConditions = true, scheduleHours = 0,
+        )
+        assertEquals(
+            12,
+            SyncPresentation.workerIntervalHours(settings, listOf(disabledShort, manualPerFolder)),
+        )
+        val shortEnabled = rule("short").copy(
+            perFolderConditions = true, scheduleHours = 2,
+        )
+        assertEquals(
+            2,
+            SyncPresentation.workerIntervalHours(settings, listOf(disabledShort, shortEnabled)),
+        )
+        // Global schedule 0 but a per-folder schedule still runs the worker.
+        assertEquals(
+            2,
+            SyncPresentation.workerIntervalHours(AppSettings(scheduleHours = 0), listOf(shortEnabled)),
+        )
+        assertEquals(0, SyncPresentation.workerIntervalHours(AppSettings(scheduleHours = 0), emptyList()))
+    }
+
+    @Test
+    fun latestActivityHelpersUseTimestampAndLaterIndexTieBreakConsistently() {
+        val logs = listOf(
+            log("first-older", LogOutcome.SUCCESS, ruleId = "r1", timestamp = 100L),
+            log("second-newer", LogOutcome.ERROR, ruleId = "r2", timestamp = 300L),
+            log("third-tie-older", LogOutcome.SUCCESS, ruleId = "r1", timestamp = 200L),
+            log("fourth-tie-newer", LogOutcome.ERROR, ruleId = "r1", timestamp = 200L),
+            log("fifth-oldest", LogOutcome.SUCCESS, ruleId = "r2", timestamp = 50L),
+        )
+        assertEquals("second-newer", SyncPresentation.latestLog(logs)?.id)
+        assertEquals(
+            "third-tie-older",
+            SyncPresentation.latestLogWhere(logs) { it.outcome == LogOutcome.SUCCESS && it.ruleId == "r1" }?.id,
+        )
+        assertEquals("fourth-tie-newer", SyncPresentation.latestLogForRule(logs, "r1")?.id)
+        assertEquals(
+            listOf("second-newer", "fourth-tie-newer", "third-tie-older", "first-older", "fifth-oldest"),
+            SyncPresentation.newestFirst(logs).map { it.id },
+        )
+        assertEquals(
+            listOf("second-newer", "fourth-tie-newer"),
+            SyncPresentation.latestLogs(logs, 2).map { it.id },
+        )
+        // Attention strip also orders by timestamp, not list order.
+        val outOfOrder = listOf(
+            log("old-error", LogOutcome.ERROR, timestamp = 10L),
+            log("new-error", LogOutcome.ERROR, timestamp = 30L),
+            log("mid-conflict", LogOutcome.CONFLICTS, timestamp = 20L),
+        )
+        assertEquals(
+            listOf("new-error", "mid-conflict", "old-error"),
+            SyncPresentation.attentionLogs(outOfOrder).map { it.id },
+        )
+        // A latest DEFERRED log still drives health/status to Deferred even
+        // though scheduling ignores it.
+        val deferredLatest = listOf(
+            log("ok", LogOutcome.SUCCESS, ruleId = "r1", timestamp = 100L),
+            log("def", LogOutcome.DEFERRED, ruleId = "r1", timestamp = 200L),
+        )
+        val health = SyncPresentation.healthLastRun(rule("r1"), deferredLatest, busy = false)
+        assertEquals(SyncHealth.NEEDS_REVIEW, health.first)
+        assertEquals("def", health.second?.id)
+        assertEquals("Deferred", SyncPresentation.outcomeStatus(health.second?.outcome))
+    }
+
+    @Test
     fun nextRunExpectationCoversManualDisabledGlobalPerFolderNoLogDueAndFuture() {
         val now = 1_000L * 3_600_000L
         assertEquals(
@@ -348,13 +422,28 @@ class SyncPresentationTest {
 
         // Global/app-wide rules run on WorkManager's periodic timer, never
         // derived from this rule's last log (manual or scheduled).
+        val globalLabel = "Background schedule (approx.) · about every 4 h"
         assertEquals(
-            "Periodic · about every 4 h" to null,
+            globalLabel to null,
             SyncPresentation.nextRunExpectation(now, null, 4, true, perFolderConditions = false),
         )
         assertEquals(
-            "Periodic · about every 4 h" to null,
+            globalLabel to null,
             SyncPresentation.nextRunExpectation(now, now - 1000, 4, true, perFolderConditions = false),
+        )
+        // Global rule wording reflects the effective worker interval (min of
+        // global and per-folder schedules), not an overstated app schedule.
+        assertEquals(
+            "Background schedule (approx.) · about every 1 h" to null,
+            SyncPresentation.nextRunExpectation(
+                now, null, 12, true, perFolderConditions = false, backgroundIntervalHours = 1,
+            ),
+        )
+        assertEquals(
+            "Manual only" to null,
+            SyncPresentation.nextRunExpectation(
+                now, null, 0, true, perFolderConditions = false, backgroundIntervalHours = 0,
+            ),
         )
 
         // Per-folder scheduled rules with no log are immediately eligible.
@@ -477,8 +566,16 @@ class SyncPresentationTest {
         val global = SyncPresentation.ruleHealthSummary(
             globalRule, listOf(successLog), records, false, now, 6,
         )
-        assertEquals("Periodic · about every 6 h", global.nextRunLabel)
+        assertEquals("Background schedule (approx.) · about every 6 h", global.nextRunLabel)
         assertNull(global.nextRunAtEpochMs)
+
+        // Global rule on a 12h app schedule with a 1h per-folder sibling uses
+        // the effective worker cadence (1h), not the overstated 12h.
+        val globalMin = SyncPresentation.ruleHealthSummary(
+            globalRule, listOf(successLog), records, false, now, 12, workerIntervalHours = 1,
+        )
+        assertEquals("Background schedule (approx.) · about every 1 h", globalMin.nextRunLabel)
+        assertNull(globalMin.nextRunAtEpochMs)
 
         // Per-folder rule with no log is immediately eligible, not "after first run".
         val noLogScheduled = rule("r1").copy(perFolderConditions = true, scheduleHours = 4)

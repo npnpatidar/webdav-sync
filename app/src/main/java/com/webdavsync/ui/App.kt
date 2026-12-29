@@ -339,7 +339,7 @@ private fun WebDavSyncAppContent() {
         if (formOpen) pendingNav = dest else screen = dest
     }
 
-    val latestLog = state?.logs?.lastOrNull()
+    val latestLog = SyncPresentation.latestLog(state?.logs.orEmpty())
     val latestIssue = latestLog != null && latestLog.outcome != LogOutcome.SUCCESS &&
         latestLog.id != state?.lastSeenLogId
 
@@ -874,16 +874,17 @@ private fun HomeScreen(
     onAcknowledgeReset: () -> Unit,
 ) {
     val enabledRules = state.rules.count { it.enabled }
-    val scheduleText = if (state.settings.scheduleHours <= 0) {
+    val workerHours = SyncPresentation.workerIntervalHours(state.settings, state.rules)
+    val scheduleText = if (workerHours <= 0) {
         "Manual only · tap Sync now"
     } else {
-        "Every ${state.settings.scheduleHours} h · " +
+        "Background schedule about every $workerHours h · " +
             if (state.settings.networkMode == NetworkMode.WIFI_ONLY) "Wi-Fi/unmetered only" else "any network"
     }
     val ready = state.profiles.isNotEmpty() && state.rules.isNotEmpty()
     val headline = SyncPresentation.dashboardHeadline(state.profiles.size, state.rules, state.logs, busy)
     val needsReview = SyncPresentation.rulesNeedingReview(state.rules, state.logs)
-    val lastSuccess = state.logs.lastOrNull { it.outcome == LogOutcome.SUCCESS }
+    val lastSuccess = SyncPresentation.latestLogWhere(state.logs) { it.outcome == LogOutcome.SUCCESS }
     val nowMs = System.currentTimeMillis()
     val tracked = SyncPresentation.trackedTotals(state.syncedFiles, rules = state.rules)
 
@@ -1143,6 +1144,7 @@ private fun HomeScreen(
                     busy = busy,
                     nowMs = nowMs,
                     effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(rule, state.settings.scheduleHours),
+                    workerIntervalHours = SyncPresentation.workerIntervalHours(state.settings, state.rules),
                 )
                 FolderCard(
                     rule = rule,
@@ -1175,7 +1177,7 @@ private fun HomeScreen(
                 )
             }
         } else {
-            items(state.logs.takeLast(3).reversed(), key = { "home-log-${it.id}" }) { log ->
+            items(SyncPresentation.latestLogs(state.logs, 3), key = { "home-log-${it.id}" }) { log ->
                 Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
@@ -3310,6 +3312,9 @@ private fun FoldersScreen(
                             effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(
                                 rule, state.settings.scheduleHours,
                             ),
+                            workerIntervalHours = SyncPresentation.workerIntervalHours(
+                                state.settings, state.rules,
+                            ),
                         )
                         FolderCard(
                             rule = rule,
@@ -3476,6 +3481,9 @@ private fun FoldersScreen(
             effectiveScheduleHours = SyncPresentation.effectiveScheduleHours(
                 inspected, state.settings.scheduleHours,
             ),
+            workerIntervalHours = SyncPresentation.workerIntervalHours(
+                state.settings, state.rules,
+            ),
             busy = busy,
             onClose = { inspectingId = null },
             onEdit = { inspectingId = null; editingId = inspected.id },
@@ -3494,6 +3502,7 @@ private fun FolderInspectorSheet(
     logs: List<com.webdavsync.data.SyncLogEntry>,
     syncedFiles: List<SyncedFileRecord>,
     effectiveScheduleHours: Int,
+    workerIntervalHours: Int,
     busy: Boolean,
     onClose: () -> Unit,
     onEdit: () -> Unit,
@@ -3513,6 +3522,7 @@ private fun FolderInspectorSheet(
             busy = busy,
             nowMs = nowMs,
             effectiveScheduleHours = effectiveScheduleHours,
+            workerIntervalHours = workerIntervalHours,
         )
         Column(
             modifier = Modifier
@@ -3566,8 +3576,7 @@ private fun FolderInspectorSheet(
                         onDelete = onDelete,
                     )
                     1 -> InspectorActivity(
-                        logs.filter { it.ruleId == rule.id }
-                            .sortedByDescending { it.timestampEpochMs }
+                        SyncPresentation.newestFirst(logs.filter { it.ruleId == rule.id })
                             .take(10),
                         onOpenLogs,
                     )
@@ -6594,7 +6603,7 @@ private fun LogsScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
     var confirmClear by remember { mutableStateOf(false) }
-    val latestId = state.logs.lastOrNull()?.id
+    val latestId = SyncPresentation.latestLog(state.logs)?.id
     LaunchedEffect(latestId) {
         if (latestId != null && latestId != state.lastSeenLogId) onSeen(latestId)
     }
@@ -6602,7 +6611,7 @@ private fun LogsScreen(
     val filter = SyncPresentation.LogFilter.entries.firstOrNull { it.name == filterName }
         ?: SyncPresentation.LogFilter.ALL
     val counts = SyncPresentation.outcomeCounts(state.logs)
-    val shown = SyncPresentation.filterLogs(state.logs, filter, query).asReversed()
+    val shown = SyncPresentation.newestFirst(SyncPresentation.filterLogs(state.logs, filter, query))
     val visible = shown.take(pageSize)
     val dayGroups = SyncPresentation.groupLogsByDay(visible, System.currentTimeMillis())
     val attention = if (filter == SyncPresentation.LogFilter.ALL && query.isBlank()) {

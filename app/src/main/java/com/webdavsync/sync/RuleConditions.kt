@@ -3,6 +3,7 @@ package com.webdavsync.sync
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.SyncLogEntry
 
@@ -52,9 +53,15 @@ object RuleConditions {
             )
         }
 
-    /** Latest log timestamp per rule id (any outcome counts as a run attempt). */
+    /**
+     * Latest non-deferred log timestamp per rule id. DEFERRED entries are
+     * recorded for health/inspector visibility but are not actual runs, so a
+     * rule blocked by network/battery conditions stays eligible/blocked on
+     * WorkManager retry instead of becoming NOT_DUE for a full schedule.
+     */
     fun latestRunByRule(logs: List<SyncLogEntry>): Map<String, Long> =
-        logs.mapNotNull { entry -> entry.ruleId?.let { it to entry.timestampEpochMs } }
+        logs.filter { it.outcome != LogOutcome.DEFERRED }
+            .mapNotNull { entry -> entry.ruleId?.let { it to entry.timestampEpochMs } }
             .groupBy({ it.first }, { it.second })
             .mapValues { it.value.max() }
 

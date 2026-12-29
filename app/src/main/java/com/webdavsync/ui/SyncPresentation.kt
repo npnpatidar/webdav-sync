@@ -1,5 +1,6 @@
 package com.webdavsync.ui
 
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncedFileRecord
@@ -23,19 +24,46 @@ enum class SyncHealth(val label: String) {
 object SyncPresentation {
 
     /**
-     * Latest log entry that belongs to [ruleId] by timestamp (legacy entries
-     * without ruleId are ignored). Matches [RuleConditions.latestRunByRule],
-     * which takes the maximum timestamp rather than list order; ties prefer
-     * the later-appended entry.
+     * Latest log entry matching [predicate] by timestamp. Ties prefer the
+     * later-appended entry (stable with legacy logs whose timestamps tie).
      */
-    fun latestLogForRule(logs: List<SyncLogEntry>, ruleId: String): SyncLogEntry? =
+    fun latestLogWhere(
+        logs: List<SyncLogEntry>,
+        predicate: (SyncLogEntry) -> Boolean,
+    ): SyncLogEntry? =
         logs.withIndex()
-            .filter { it.value.ruleId == ruleId }
+            .filter { predicate(it.value) }
             .maxWithOrNull(
                 compareBy<IndexedValue<SyncLogEntry>> { it.value.timestampEpochMs }
                     .thenBy { it.index },
             )
             ?.value
+
+    /** Latest log entry overall by timestamp (later-index tie-break). */
+    fun latestLog(logs: List<SyncLogEntry>): SyncLogEntry? = latestLogWhere(logs) { true }
+
+    /**
+     * Latest log entry that belongs to [ruleId] by timestamp (legacy entries
+     * without ruleId are ignored). Uses the same ordering (max timestamp,
+     * later-index tie-break) as [RuleConditions.latestRunByRule], which
+     * ignores DEFERRED entries for scheduling; presentation still shows the
+     * latest DEFERRED status for health/inspector.
+     */
+    fun latestLogForRule(logs: List<SyncLogEntry>, ruleId: String): SyncLogEntry? =
+        latestLogWhere(logs) { it.ruleId == ruleId }
+
+    /** All logs newest-first by timestamp (later-index tie-break). */
+    fun newestFirst(logs: List<SyncLogEntry>): List<SyncLogEntry> =
+        logs.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<SyncLogEntry>> { it.value.timestampEpochMs }
+                    .thenByDescending { it.index },
+            )
+            .map { it.value }
+
+    /** Newest [max] logs by timestamp, newest first. */
+    fun latestLogs(logs: List<SyncLogEntry>, max: Int): List<SyncLogEntry> =
+        newestFirst(logs).take(max)
 
     fun health(rule: FolderRule, lastRun: SyncLogEntry?, busy: Boolean): SyncHealth = when {
         !rule.enabled -> SyncHealth.DISABLED
@@ -130,7 +158,7 @@ object SyncPresentation {
 
     /** Newest non-clean entries first (for the attention strip), capped at [max]. */
     fun attentionLogs(logs: List<SyncLogEntry>, max: Int = 3): List<SyncLogEntry> =
-        logs.filter { it.outcome != LogOutcome.SUCCESS }.takeLast(max).reversed()
+        newestFirst(logs.filter { it.outcome != LogOutcome.SUCCESS }).take(max)
 
     data class LogDay(val key: String, val label: String, val logs: List<SyncLogEntry>)
 
@@ -147,7 +175,7 @@ object SyncPresentation {
         if (logs.isEmpty()) return emptyList()
         val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
         val formatter = DateTimeFormatter.ofPattern("dd MMM yyyy", locale)
-        return logs.sortedByDescending { it.timestampEpochMs }
+        return newestFirst(logs)
             .groupBy { Instant.ofEpochMilli(it.timestampEpochMs).atZone(zone).toLocalDate() }
             .entries
             .sortedByDescending { it.key }
@@ -197,6 +225,21 @@ object SyncPresentation {
         if (rule.perFolderConditions) rule.scheduleHours else appScheduleHours
 
     /**
+     * Effective periodic WorkManager interval in hours: the minimum positive
+     * interval among the app-wide schedule and enabled per-folder schedules
+     * (mirrors SyncScheduler). 0 when no periodic work is scheduled. Global
+     * rules are evaluated on every worker tick, so this is their real cadence.
+     */
+    fun workerIntervalHours(settings: AppSettings, rules: List<FolderRule>): Int {
+        val intervals = buildList {
+            if (settings.scheduleHours > 0) add(settings.scheduleHours)
+            rules.filter { it.enabled && it.perFolderConditions && it.scheduleHours > 0 }
+                .forEach { add(it.scheduleHours) }
+        }
+        return intervals.minOrNull() ?: 0
+    }
+
+    /**
      * Active (non-tombstone) synced files, optionally for one rule, with
      * local plaintext-size bytes. A known local size (>= 0, including real
      * 0-byte files) always wins. Unknown local sizes (< 0) fall back to remote
@@ -213,6 +256,7 @@ object SyncPresentation {
         rules: List<FolderRule> = emptyList(),
     ): TrackedTotals {
         val rulesById = if (rules.isEmpty()) emptyMap() else rules.associateBy { it.id }
+        val filtersById = rulesById.mapValues { (_, rule) -> FileFilter.fromRule(rule) }
         var files = 0
         var bytes = 0L
         for (record in syncedFiles) {
@@ -220,7 +264,7 @@ object SyncPresentation {
             if (ruleId != null && record.ruleId != ruleId) continue
             val rule = rulesById[record.ruleId]
             if (rule != null) {
-                val filter = FileFilter.fromRule(rule)
+                val filter = filtersById.getValue(record.ruleId)
                 if (!filter.matchesPath(record.relativePath)) continue
                 if (filter.hasMetadataFilter) {
                     val visible = filter.matchesMetadataForSides(
@@ -259,11 +303,13 @@ object SyncPresentation {
     /**
      * Approximate next-run wording matching scheduler semantics:
      * - Disabled rules are disabled; schedule <= 0 is manual only.
-     * - Global (app-wide) rules run on WorkManager's periodic timer, not from
-     *   the rule's last log timestamp, so only the nominal interval is shown.
-     * - Per-folder scheduled rules are due from their latest log timestamp (or
-     *   immediately eligible when no log exists); wording remains approximate
-     *   because WorkManager constraints/Doze can delay background runs.
+     * - Global (app-wide) rules run on every WorkManager tick at the shortest
+     *   scheduled interval (global or per-folder), not from the rule's last
+     *   log timestamp, so [backgroundIntervalHours] is shown approximated.
+     * - Per-folder scheduled rules are due from their latest non-deferred log
+     *   timestamp (or immediately eligible when no log exists); wording
+     *   remains approximate because WorkManager constraints/Doze can delay
+     *   background runs.
      */
     fun nextRunExpectation(
         nowMs: Long,
@@ -271,12 +317,19 @@ object SyncPresentation {
         scheduleHours: Int,
         enabled: Boolean,
         perFolderConditions: Boolean,
+        backgroundIntervalHours: Int = scheduleHours,
     ): Pair<String, Long?> {
         if (!enabled) return "Disabled" to null
-        if (scheduleHours <= 0) return "Manual only" to null
         if (!perFolderConditions) {
-            return "Periodic · about every $scheduleHours h" to null
+            val interval = when {
+                backgroundIntervalHours > 0 -> backgroundIntervalHours
+                scheduleHours > 0 -> scheduleHours
+                else -> 0
+            }
+            if (interval <= 0) return "Manual only" to null
+            return "Background schedule (approx.) · about every $interval h" to null
         }
+        if (scheduleHours <= 0) return "Manual only" to null
         if (lastRunAtEpochMs == null) {
             // RuleConditions.status returns ELIGIBLE when a per-folder
             // scheduled rule has no prior log.
@@ -314,6 +367,7 @@ object SyncPresentation {
         busy: Boolean,
         nowMs: Long,
         effectiveScheduleHours: Int,
+        workerIntervalHours: Int = effectiveScheduleHours,
     ): RuleHealthSummary {
         val lastRun = latestLogForRule(logs, rule.id)
         val next = nextRunExpectation(
@@ -322,6 +376,7 @@ object SyncPresentation {
             scheduleHours = effectiveScheduleHours,
             enabled = rule.enabled,
             perFolderConditions = rule.perFolderConditions,
+            backgroundIntervalHours = workerIntervalHours,
         )
         val tracked = trackedTotals(syncedFiles, rule.id, rules = listOf(rule))
         return RuleHealthSummary(

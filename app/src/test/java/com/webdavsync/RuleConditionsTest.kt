@@ -150,4 +150,31 @@ class RuleConditionsTest {
         assertEquals(50L, latest["r2"])
         assertEquals(2, latest.size)
     }
+
+    @Test
+    fun perRuleDeferredLogsDoNotCountAsActualRunsForScheduling() {
+        val rule = rule(scheduleHours = 4, network = NetworkMode.ANY_NETWORK)
+        val deferredOnly = listOf(
+            SyncLogEntry("d1", now - hour, "Sync deferred: Rule r1", "battery", false, LogOutcome.DEFERRED, "r1"),
+            SyncLogEntry("d2", now - 30 * 60_000L, "Sync deferred: Rule r1", "battery", false, LogOutcome.DEFERRED, "r1"),
+        )
+        // Deferred logs stay visible to health, but are not actual runs, so
+        // the rule is not NOT_DUE on a WorkManager retry.
+        assertNull(RuleConditions.latestRunByRule(deferredOnly)["r1"])
+        assertEquals(
+            RuleConditions.Status.ELIGIBLE,
+            RuleConditions.status(rule, settings, null, now, 80, false, wifiNet),
+        )
+
+        // After a real run, the schedule interval applies normally.
+        val withRealRun = deferredOnly + SyncLogEntry(
+            "ok", now - hour, "Sync: Rule r1", "done", true, LogOutcome.SUCCESS, "r1",
+        )
+        val last = RuleConditions.latestRunByRule(withRealRun)["r1"]
+        assertEquals(now - hour, last)
+        assertEquals(
+            RuleConditions.Status.NOT_DUE,
+            RuleConditions.status(rule, settings, last, now, 80, false, wifiNet),
+        )
+    }
 }

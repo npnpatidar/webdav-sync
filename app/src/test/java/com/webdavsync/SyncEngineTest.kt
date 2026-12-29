@@ -1713,4 +1713,97 @@ class SyncEngineTest {
         assertTrue(f.remote.moveCalls.isNotEmpty())
         assertTrue(f.store.state.syncedFiles.isEmpty())
     }
+
+    @Test
+    fun resolveConflictsKeepLocalChecksFreshLocalMetadataInsteadOfStaleRecord() = runBlocking {
+        val cases: List<Pair<String, (FolderRule) -> FolderRule>> = listOf(
+            "max-size" to { r -> r.copy(maxFileSizeBytes = 10L) },
+            "modified-before" to { r -> r.copy(modifiedBeforeEpochMs = 1_000L) },
+        )
+        for ((label, mutate) in cases) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = mutate(f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync"))
+            val localBytes = if (label == "max-size") ByteArray(20) { 1 } else ByteArray(5) { 1 }
+            val localModified = if (label == "max-size") 500L else 2_000L
+            val node = f.fs.addFile(root, "c.txt", localBytes, modified = localModified)
+            f.remote.addFile("sync/c.txt", "server".toByteArray(), modified = 500L)
+            f.remote.etags["sync/c.txt"] = "\"e1\""
+            // Stale record metadata passes the active bound even though the
+            // current local file no longer does.
+            val staleRec = f.record(
+                rule, node, relativePath = "c.txt",
+                remoteSize = 6, localSize = 5, localModified = 500L,
+                remoteModified = 500L, remoteEtag = "\"e1\"",
+            )
+            f.setState(listOf(rule), listOf(staleRec))
+
+            val r = f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+            assertTrue("$label: must fail", r.isFailure)
+            assertTrue("$label: remote left untouched", f.remote.files.containsKey("sync/c.txt"))
+            assertTrue("$label: no trash move", f.remote.moveCalls.isEmpty())
+            assertTrue("$label: local left untouched", node.exists())
+            assertEquals("$label: record untouched", listOf(staleRec), f.store.state.syncedFiles)
+            val log = f.store.state.logs.last()
+            assertEquals("$label: error log", LogOutcome.ERROR, log.outcome)
+            assertTrue("$label: filter explanation", log.message.contains("excluded by current rule filters"))
+
+            // KEEP_REMOTE must not trash a local file whose fresh metadata is
+            // out of bounds either.
+            val remoteResult = f.engine.resolveConflicts(
+                rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE,
+            )
+            assertTrue("$label: KEEP_REMOTE must fail", remoteResult.isFailure)
+            assertTrue("$label: KEEP_REMOTE remote untouched", f.remote.files.containsKey("sync/c.txt"))
+            assertTrue("$label: KEEP_REMOTE local untouched", node.exists())
+            assertEquals("$label: KEEP_REMOTE record untouched", listOf(staleRec), f.store.state.syncedFiles)
+        }
+    }
+
+    @Test
+    fun resolveConflictsKeepLocalEncryptedWithoutRecordChecksFreshLocalMetadata() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", encryption = true, passphrase = "secret",
+        ).copy(maxFileSizeBytes = 4L)
+        val node = f.fs.addFile(root, "c.txt", "0123456789".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt.enc", "ciphertext".toByteArray(), modified = 500L)
+        f.setState(listOf(rule), emptyList())
+
+        val r = f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+        assertTrue("encrypted local out-of-range must fail", r.isFailure)
+        assertTrue("remote untouched", f.remote.files.containsKey("sync/c.txt.enc"))
+        assertTrue("no trash move", f.remote.moveCalls.isEmpty())
+        assertTrue("local untouched", node.exists())
+        assertTrue("no record created", f.store.state.syncedFiles.isEmpty())
+        val log = f.store.state.logs.last()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("excluded by current rule filters"))
+    }
+
+    @Test
+    fun resolveConflictsKeepLocalInBoundsStillTrashesRemote() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            .copy(maxFileSizeBytes = 10L)
+        val node = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server".toByteArray(), modified = 500L)
+        f.remote.etags["sync/c.txt"] = "\"e1\""
+        val rec = f.record(
+            rule, node, relativePath = "c.txt",
+            remoteSize = 6, localSize = 5, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(rule), listOf(rec))
+
+        val r = f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+        assertTrue(r.isSuccess)
+        assertEquals(1, r.getOrThrow())
+        assertTrue(node.exists())
+        assertFalse(f.remote.files.containsKey("sync/c.txt"))
+        assertTrue(f.remote.moveCalls.isNotEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
 }

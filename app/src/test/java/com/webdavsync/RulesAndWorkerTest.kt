@@ -2,8 +2,10 @@ package com.webdavsync
 
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineRules
@@ -14,6 +16,7 @@ import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerDeferrals
+import com.webdavsync.worker.WorkerGate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -359,5 +362,74 @@ class RulesAndWorkerTest {
         val skipped = WorkerDeferrals.notices(blocked, settings, runAttemptCount = 2)
         assertTrue(skipped.all { it.message.contains("Skipped for this period") })
         assertTrue(WorkerDeferrals.notices(emptyList(), settings, 0).isEmpty())
+    }
+
+    @Test
+    fun workerGateKeepsDeferredRuleBlockedForRetryAndNotDueOnlyAfterActualRun() {
+        val now = 100_000_000_000L
+        val hour = 3_600_000L
+        val settings = AppSettings(scheduleHours = 12, networkMode = NetworkMode.WIFI_ONLY)
+        val blockedRule = rule("r-blocked").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.WIFI_ONLY,
+        )
+        val mobile = RuleConditions.NetworkSnapshot(connected = true, unmetered = false)
+        val deferredLog = SyncLogEntry(
+            id = "d1", timestampEpochMs = now - hour, title = "Sync deferred: Rule r-blocked",
+            message = "waiting for Wi-Fi", success = false, outcome = LogOutcome.DEFERRED,
+            ruleId = "r-blocked",
+        )
+        // Deferred log must not make the rule NOT_DUE; it remains blocked on
+        // network and the worker retries with WorkManager backoff.
+        val gate = WorkerGate.evaluate(
+            rules = listOf(blockedRule),
+            logs = listOf(deferredLog),
+            settings = settings,
+            batteryPercent = 80,
+            charging = false,
+            network = mobile,
+            nowMs = now,
+        )
+        assertFalse(gate.hasEligible)
+        assertEquals(listOf("r-blocked" to RuleConditions.Status.NETWORK), gate.blocked.map { it.first.id to it.second })
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(0))
+        val notices = WorkerDeferrals.notices(gate.blocked, settings, runAttemptCount = 0)
+        assertTrue(notices.first().message.contains("waiting for Wi-Fi"))
+        assertTrue(notices.first().message.contains("Will retry with backoff"))
+        assertTrue(notices.drop(1).single().message.contains("Will retry with backoff"))
+
+        // Retry on Wi-Fi still runs because only DEFERRED logs exist.
+        val wifi = RuleConditions.NetworkSnapshot(connected = true, unmetered = true, wifiName = "Home")
+        val eligibleGate = WorkerGate.evaluate(
+            rules = listOf(blockedRule),
+            logs = listOf(deferredLog),
+            settings = settings,
+            batteryPercent = 80,
+            charging = false,
+            network = wifi,
+            nowMs = now,
+        )
+        assertEquals(setOf("r-blocked"), eligibleGate.eligibleRuleIds)
+        assertTrue(eligibleGate.blocked.isEmpty())
+
+        // After an actual run, the per-folder interval makes it NOT_DUE (and
+        // not blocked, so the worker returns success without retrying).
+        val actualRun = SyncLogEntry(
+            id = "s1", timestampEpochMs = now - hour, title = "Sync: Rule r-blocked",
+            message = "done", success = true, outcome = LogOutcome.SUCCESS,
+            ruleId = "r-blocked",
+        )
+        val notDueGate = WorkerGate.evaluate(
+            rules = listOf(blockedRule),
+            logs = listOf(actualRun, deferredLog.copy(timestampEpochMs = now - 30 * 60_000L)),
+            settings = settings,
+            batteryPercent = 80,
+            charging = false,
+            network = wifi,
+            nowMs = now,
+        )
+        assertFalse(notDueGate.hasEligible)
+        assertTrue(notDueGate.blocked.isEmpty())
     }
 }

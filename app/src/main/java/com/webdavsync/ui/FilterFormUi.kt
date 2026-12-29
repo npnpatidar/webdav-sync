@@ -34,9 +34,15 @@ object FilterFormUi {
         val label: String get() = if (included) "INCLUDED" else "EXCLUDED"
     }
 
-    /** One pattern per line: trim outer whitespace and drop blank lines. */
+    /**
+     * One pattern per line: preserve nonblank line content verbatim (leading
+     * and trailing spaces are significant to the engine), strip only a
+     * trailing '\r' from CRLF input, and drop blank/whitespace-only lines.
+     */
     fun parsePatternLines(text: String): List<String> =
-        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        text.split('\n')
+            .map { it.removeSuffix("\r") }
+            .filter { it.isNotBlank() }
 
     fun formatPatternLines(lines: List<String>): String = lines.joinToString("\n")
 
@@ -113,7 +119,14 @@ object FilterFormUi {
             return DateParse(null, "Use yyyy-MM-dd with a year between $MIN_SUPPORTED_YEAR and $MAX_SUPPORTED_YEAR")
         }
         return try {
-            DateParse(toEpochMs(date), null)
+            val epochMs = toEpochMs(date)
+            if (epochMs < 0L) {
+                // FileFilter rejects negative epochs; enforce the same bound
+                // here (e.g. 1970-01-01 local midnight in UTC+ zones).
+                DateParse(null, "Date must be on or after 1970-01-01 (UTC)")
+            } else {
+                DateParse(epochMs, null)
+            }
         } catch (_: java.time.DateTimeException) {
             DateParse(null, "Date is out of range (use yyyy-MM-dd between $MIN_SUPPORTED_YEAR and $MAX_SUPPORTED_YEAR)")
         } catch (_: ArithmeticException) {
@@ -461,7 +474,7 @@ object FilterFormUi {
             includePatterns.isNotEmpty() || excludePatterns.isNotEmpty() ||
             includeRegex != null || excludeRegex != null || hasMetadataFilter
 
-    const val MIN_SUPPORTED_YEAR = 1900
+    const val MIN_SUPPORTED_YEAR = 1970
     const val MAX_SUPPORTED_YEAR = 9999
 
     private val SIZE_NUMBER = Regex("""^[+-]?(\d+(\.\d*)?|\.\d+)$""")
