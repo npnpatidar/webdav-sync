@@ -86,6 +86,8 @@ class FakeLocalFs : LocalFs {
 
     val allNodes = ArrayList<Node>()
     val roots = LinkedHashMap<String, Node>()
+    /** Optional provider clock for mtime of newly created files. */
+    var nowProvider: (() -> Long)? = null
     var canReadTrees = true
     var renameSupported = true
     var autoRenameOnClash = false
@@ -232,7 +234,10 @@ class FakeLocalFs : LocalFs {
             clash -> uniqueName(p, name)
             else -> name
         }
-        val node = addFile(p, actual).also { it.content = ByteArray(0) }
+        val node = addFile(p, actual).also {
+            it.content = ByteArray(0)
+            nowProvider?.invoke()?.let { now -> it.modified = now }
+        }
         if (name.startsWith(".wds-part-")) {
             createdTempNames += name
             createdTempNodes += node
@@ -641,6 +646,11 @@ class EngineFixture(
         secrets = secrets,
         clock = EngineClock { now },
     )
+    init {
+        // Provider-created files inherit the fixture clock's mtime so
+        // 7-day resume-pair age checks behave realistically in tests.
+        fs.nowProvider = { now }
+    }
     val engine = com.webdavsync.sync.SyncEngine(deps)
 
     val profile = ServerProfile("p1", "Home", "https://dav.example.com/dav", "me", "pw-password")

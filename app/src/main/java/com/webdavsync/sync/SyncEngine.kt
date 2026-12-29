@@ -34,6 +34,7 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import javax.crypto.SecretKey
@@ -1038,7 +1039,10 @@ class SyncEngine(private val deps: EngineDeps) {
         val out = mutableListOf<LocalFile>()
         val now = deps.clock.now()
         fun walk(dir: FsNode, prefix: String) {
-            for (child in deps.fs.children(dir)) {
+            val children = runCatching { deps.fs.children(dir) }.getOrDefault(emptyList())
+            val byName = children.groupBy { it.name }
+            val handledKeys = mutableSetOf<String>()
+            for (child in children) {
                 val name = child.name ?: continue
                 if (name == REMOTE_TRASH_DIR ||
                     name.startsWith(LOCAL_TRASH_PREFIX) ||
@@ -1048,11 +1052,26 @@ class SyncEngine(private val deps: EngineDeps) {
                     // hidden files are included.
                     continue
                 }
-                if (name.startsWith(".wds-part-")) {
-                    // Our own temp download file: never sync it. Sweep residue
-                    // left by a crashed run once it is older than an hour.
-                    if (child.isFile && now - child.lastModified > TEMP_MAX_AGE_MS) {
-                        deps.fs.delete(child)
+                if (name.startsWith(TEMP_PREFIX) || name.startsWith(RESUME_PREFIX)) {
+                    // Our own download temp / cross-run resume sidecar: never
+                    // sync them (even with includeHidden). Sweep stale/orphan
+                    // pairs conservatively.
+                    val isTemp = name.startsWith(TEMP_PREFIX)
+                    val key = name.removePrefix(if (isTemp) TEMP_PREFIX else RESUME_PREFIX)
+                    val tempChild = byName[TEMP_PREFIX + key]?.firstOrNull { it.isFile }
+                    val sidecar = byName[RESUME_PREFIX + key]?.firstOrNull { it.isFile }
+                    if (tempChild != null && sidecar != null) {
+                        if (handledKeys.add(key)) {
+                            val newest = maxOf(tempChild.lastModified, sidecar.lastModified)
+                            val age = now - newest
+                            if (newest <= 0L || age > MAX_RESUME_AGE_MS) {
+                                runCatching { deps.fs.delete(tempChild) }
+                                runCatching { deps.fs.delete(sidecar) }
+                            }
+                        }
+                    } else if (child.isFile && now - child.lastModified > TEMP_MAX_AGE_MS) {
+                        // Orphan temp or orphan sidecar without its pair.
+                        runCatching { deps.fs.delete(child) }
                     }
                     continue
                 }
@@ -1579,6 +1598,101 @@ class SyncEngine(private val deps: EngineDeps) {
     private fun strongEtagOrNull(etag: String?): String? =
         etag?.trim()?.takeIf { isStrongEtag(it) }
 
+    private data class ResumeSidecar(
+        val size: Long,
+        val etag: String,
+        val encrypted: Boolean,
+    )
+
+    /**
+     * Small versioned local resume sidecar. It never contains plaintext names
+     * or file content: only the expected wire size, base64url encoded strong
+     * ETag and encryption flag.
+     */
+    private fun encodeResumeSidecar(size: Long, etag: String, encrypted: Boolean): ByteArray {
+        val encodedEtag = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(etag.toByteArray(Charsets.UTF_8))
+        return buildString {
+            append("v=1\n")
+            append("size=").append(size).append('\n')
+            append("etag=").append(encodedEtag).append('\n')
+            append("enc=").append(if (encrypted) 1 else 0).append('\n')
+        }.toByteArray(Charsets.UTF_8)
+    }
+
+    private fun readResumeSidecar(node: FsNode): ResumeSidecar? {
+        val input = runCatching { deps.fs.openInput(node) }.getOrNull() ?: return null
+        return try {
+            input.use { inp ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(256)
+                while (true) {
+                    val n = inp.read(buffer)
+                    if (n < 0) break
+                    if (n > 0) {
+                        out.write(buffer, 0, n)
+                        if (out.size() > MAX_RESUME_SIDECAR_BYTES) return null
+                    }
+                }
+                val text = String(out.toByteArray(), Charsets.UTF_8)
+                val map = HashMap<String, String>()
+                for (raw in text.split('\n')) {
+                    val line = raw.trimEnd('\r')
+                    if (line.isEmpty()) continue
+                    val idx = line.indexOf('=')
+                    if (idx <= 0) return null
+                    val key = line.substring(0, idx)
+                    if (map.containsKey(key)) return null
+                    map[key] = line.substring(idx + 1)
+                }
+                if (map["v"] != "1") return null
+                val size = map["size"]?.toLongOrNull() ?: return null
+                if (size < 0L) return null
+                val encodedEtag = map["etag"] ?: return null
+                val etag = runCatching {
+                    String(Base64.getUrlDecoder().decode(encodedEtag), Charsets.UTF_8)
+                }.getOrNull() ?: return null
+                if (etag.isEmpty() || etag.contains('\n') || etag.contains('\r')) return null
+                val encrypted = when (map["enc"] ?: "0") {
+                    "0" -> false
+                    "1" -> true
+                    else -> return null
+                }
+                ResumeSidecar(size, etag, encrypted)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isValidResumePair(
+        temp: FsNode,
+        sidecar: FsNode,
+        expectedTempName: String,
+        expectedSidecarName: String,
+        expectedSize: Long,
+        expectedEtag: String,
+        encrypted: Boolean,
+        nowMs: Long,
+    ): Boolean {
+        if (!temp.exists() || !temp.isFile || temp.name != expectedTempName) return false
+        if (!sidecar.exists() || !sidecar.isFile || sidecar.name != expectedSidecarName) return false
+        val parsed = readResumeSidecar(sidecar) ?: return false
+        if (parsed.size != expectedSize || parsed.etag != expectedEtag ||
+            parsed.encrypted != encrypted
+        ) {
+            return false
+        }
+        val tempSize = temp.size
+        if (tempSize <= 0L || tempSize > expectedSize) return false
+        val newest = maxOf(temp.lastModified, sidecar.lastModified)
+        if (newest <= 0L) return false
+        val age = nowMs - newest
+        return age <= MAX_RESUME_AGE_MS
+    }
+
     /** SHA-256 hex of a local node's current stream, or null when unreadable. */
     private suspend fun hashNode(node: FsNode): String? = try {
         val context = currentCoroutineContext()
@@ -1744,16 +1858,99 @@ class SyncEngine(private val deps: EngineDeps) {
         val strongIfMatch = strongEtagOrNull(ifMatchEtag)
         val canRangeResume = strongResumeEtag != null
 
+        // Cross-run resume is limited to strong quoted ETags plus a known
+        // listing size, and uses stable names derived from the rule/path so a
+        // later run can find and validate the partial temp + sidecar.
+        val crossRunEligible = strongResumeEtag != null && knownExpected
+        val resumeKey = if (crossRunEligible) {
+            resumeKeyFor(rule.id, relativePath, remotePath)
+        } else {
+            null
+        }
+        val resumeTempName = resumeKey?.let { TEMP_PREFIX + it }
+        val resumeSidecarName = resumeKey?.let { RESUME_PREFIX + it }
+        val resumeEncrypted = rule.encryptionEnabled
+
         var promotedNode: FsNode? = null
         val temps = mutableListOf<TempRef>()
         val tempNames = mutableSetOf<String>()
+        var crossRunActive = false
+        var resumableWireTemp: FsNode? = null
+        var sidecarNode: FsNode? = null
+        var retryableExhausted = false
+
+        fun deleteNamed(name: String?) {
+            if (name == null) return
+            val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+            for (child in children) {
+                if (child.name == name) {
+                    runCatching { if (child.exists()) deps.fs.delete(child) }
+                }
+            }
+        }
+        fun deleteSidecar() {
+            sidecarNode?.let { node ->
+                runCatching { if (node.exists()) deps.fs.delete(node) }
+            }
+            deleteNamed(resumeSidecarName)
+            sidecarNode = null
+        }
+        fun writeSidecarNode(): FsNode? {
+            val name = resumeSidecarName ?: return null
+            val etag = strongResumeEtag ?: return null
+            val size = expectedRemoteSize ?: return null
+            deleteNamed(name)
+            var created: FsNode? = null
+            return try {
+                val node = deps.fs.createFile(parent, MimeTypes.of(name), name)
+                    ?: return null
+                created = node
+                if (node.name != name) {
+                    runCatching { if (node.exists()) deps.fs.delete(node) }
+                    return null
+                }
+                val bytes = encodeResumeSidecar(size, etag, resumeEncrypted)
+                val output = deps.fs.openOutput(node, "wt")
+                    ?: throw IOException("Cannot write resume sidecar")
+                output.use { it.write(bytes) }
+                val current = deps.fs.children(parent)
+                    .firstOrNull { it.isFile && it.name == name && (it === node || it.uri == node.uri) }
+                    ?: throw IOException("Resume sidecar missing after write")
+                current
+            } catch (e: CancellationException) {
+                created?.let { node -> runCatching { if (node.exists()) deps.fs.delete(node) } }
+                throw e
+            } catch (_: Exception) {
+                created?.let { node -> runCatching { if (node.exists()) deps.fs.delete(node) } }
+                null
+            }
+        }
+        fun registerTemp(node: FsNode, name: String) {
+            val uri = runCatching { node.uri }.getOrDefault(name)
+            temps += TempRef(node, uri)
+            tempNames += name
+        }
         fun newTemp(): FsNode {
             val name = TEMP_PREFIX + randomHex(8)
             val node = deps.fs.createFile(parent, mime, name)
                 ?: throw IOException("Cannot create temp file for $baseName")
-            val uri = runCatching { node.uri }.getOrDefault(name)
-            temps += TempRef(node, uri)
-            tempNames += name
+            registerTemp(node, name)
+            return node
+        }
+        fun createStableTemp(): FsNode? {
+            val name = resumeTempName ?: return null
+            val node = try {
+                deps.fs.createFile(parent, mime, name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: return null
+            if (node.name != name) {
+                runCatching { if (node.exists()) deps.fs.delete(node) }
+                return null
+            }
+            registerTemp(node, name)
             return node
         }
         fun deleteTempNode(node: FsNode?) {
@@ -1764,37 +1961,228 @@ class SyncEngine(private val deps: EngineDeps) {
                 deps.fs.single(node.uri)?.let { if (it.exists() && it !== promotedNode) deps.fs.delete(it) }
             }
         }
-        fun cleanupTemps() {
+        fun canKeepResumablePartial(): Boolean {
+            val wire = resumableWireTemp ?: return false
+            val side = sidecarNode ?: return false
+            if (!crossRunActive) return false
+            return runCatching {
+                wire.exists() && wire.isFile && wire.size > 0L &&
+                    side.exists() && side.isFile
+            }.getOrDefault(false)
+        }
+        fun cleanupTemps(keepResumable: Boolean = false) {
             // Delete every temp node we created regardless of its current
             // name (providers may auto-rename at creation); skip only a node
-            // that was verified as promoted to the real target. Every provider
-            // call is isolated so cleanup cannot mask the original failure.
+            // that was verified as promoted to the real target. When keeping a
+            // valid cross-run partial, preserve only its temp + sidecar. Every
+            // provider call is isolated so cleanup cannot mask the failure.
+            val keepNode = if (keepResumable && canKeepResumablePartial()) resumableWireTemp else null
+            val keepNames = mutableSetOf<String>()
+            keepNode?.name?.let { keepNames += it }
             for (ref in temps) {
                 val node = ref.node
                 if (node === promotedNode) continue
+                if (keepNode != null && (node === keepNode || node.name == keepNode.name)) continue
                 runCatching { if (node.exists()) deps.fs.delete(node) }
                 runCatching {
                     val byUri = deps.fs.single(ref.uri)
-                    if (byUri != null && byUri !== promotedNode && byUri.exists()) {
+                    if (byUri != null && byUri !== promotedNode && byUri !== keepNode && byUri.exists()) {
                         deps.fs.delete(byUri)
                     }
                 }
             }
             for (name in tempNames) {
+                if (name in keepNames) continue
                 val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
                 for (child in children) {
                     runCatching {
-                        if (child !== promotedNode && child.isFile && child.name == name) {
+                        if (child !== promotedNode && child !== keepNode && child.isFile && child.name == name) {
                             deps.fs.delete(child)
                         }
                     }
                 }
             }
+            if (keepNode == null) deleteSidecar()
+        }
+
+        fun adoptExistingOrCreateTemp(): Pair<FsNode, Long> {
+            if (resumeTempName != null && resumeSidecarName != null &&
+                strongResumeEtag != null && expectedRemoteSize != null
+            ) {
+                val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+                val existingTemp = children.firstOrNull {
+                    it.isFile && it.name == resumeTempName && it.exists()
+                }
+                val existingSidecar = children.firstOrNull {
+                    it.isFile && it.name == resumeSidecarName && it.exists()
+                }
+                if (existingTemp != null && existingSidecar != null &&
+                    isValidResumePair(
+                        existingTemp, existingSidecar,
+                        resumeTempName, resumeSidecarName,
+                        expectedRemoteSize, strongResumeEtag, resumeEncrypted,
+                        deps.clock.now(),
+                    )
+                ) {
+                    registerTemp(existingTemp, resumeTempName)
+                    sidecarNode = existingSidecar
+                    crossRunActive = true
+                    resumableWireTemp = existingTemp
+                    return existingTemp to existingTemp.size
+                }
+                // Invalid/orphan stable pair: clear both and start fresh.
+                deleteNamed(resumeTempName)
+                deleteNamed(resumeSidecarName)
+                val stable = createStableTemp()
+                if (stable != null) {
+                    val side = writeSidecarNode()
+                    if (side != null) {
+                        sidecarNode = side
+                        crossRunActive = true
+                        resumableWireTemp = stable
+                        return stable to 0L
+                    }
+                    runCatching { if (stable.exists()) deps.fs.delete(stable) }
+                    temps.removeAll { it.node === stable }
+                    tempNames.remove(resumeTempName)
+                }
+            }
+            return newTemp() to 0L
+        }
+
+        fun deleteCreatedTargetIfStillOurs(target: FsNode, expectedName: String) {
+            val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+            val current = children.firstOrNull {
+                it.isFile && it.name == expectedName && (it === target || it.uri == target.uri)
+            } ?: return
+            runCatching { if (current.exists()) deps.fs.delete(current) }
+        }
+
+        suspend fun copyVerifiedTarget(
+            source: FsNode,
+            targetName: String,
+            expectedSize: Long,
+            expectedHash: String,
+        ): FsNode {
+            val target = deps.fs.createFile(parent, mime, targetName)
+                ?: throw IOException("Cannot create local file $targetName")
+            if (target.name != targetName) {
+                runCatching { if (target.exists()) deps.fs.delete(target) }
+                throw IOException("target appeared during download, kept existing: $targetName")
+            }
+            try {
+                var copied = 0L
+                val input = deps.fs.openInput(source)
+                    ?: throw IOException("Cannot read temp file for $baseName")
+                input.use { inp ->
+                    val out = deps.fs.openOutput(target, "wt")
+                        ?: throw IOException("Cannot write local file $targetName")
+                    out.use { o ->
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = inp.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) {
+                                o.write(buffer, 0, n)
+                                copied += n
+                            }
+                        }
+                    }
+                }
+                if (expectedSize >= 0L && copied != expectedSize) {
+                    throw IOException("local copy of $targetName is incomplete ($copied of $expectedSize bytes)")
+                }
+                val current = deps.fs.children(parent)
+                    .firstOrNull {
+                        it.isFile && it.name == targetName && (it === target || it.uri == target.uri)
+                    }
+                    ?: throw IOException("download of $targetName could not be verified after copy")
+                val actualSize = if (current.size >= 0L) current.size else copied
+                if (expectedSize >= 0L && actualSize != expectedSize) {
+                    throw IOException(
+                        "download of $targetName size mismatch after copy ($actualSize, expected $expectedSize)",
+                    )
+                }
+                val actualHash = hashNode(current)
+                if (actualHash == null || actualHash != expectedHash) {
+                    throw IOException("download of $targetName hash verification failed after copy")
+                }
+                return current
+            } catch (e: Exception) {
+                deleteCreatedTargetIfStillOurs(target, targetName)
+                throw e
+            }
+        }
+
+        suspend fun restoreBackupFromTrash(backup: FsNode): Boolean {
+            val renamed = runCatching { deps.fs.rename(backup, baseName) }.getOrDefault(false) &&
+                deps.fs.children(parent).any { it.isFile && it.name == baseName }
+            if (renamed) return true
+            // Verified copy-back fallback when the provider cannot rename.
+            // Refuse to overwrite anything that appeared under baseName.
+            val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+            if (children.any { it.isFile && it.name == baseName }) return false
+            if (!backup.exists() || !backup.isFile) return false
+            val expectedSize = backup.size
+            if (expectedSize < 0L) return false
+            val sourceHash = hashNode(backup) ?: return false
+            val target = try {
+                deps.fs.createFile(parent, mime, baseName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            if (target.name != baseName) {
+                runCatching { if (target.exists()) deps.fs.delete(target) }
+                return false
+            }
+            return try {
+                var copied = 0L
+                val input = deps.fs.openInput(backup)
+                    ?: throw IOException("Cannot read backup for $baseName")
+                input.use { inp ->
+                    val out = deps.fs.openOutput(target, "wt")
+                        ?: throw IOException("Cannot write restored file $baseName")
+                    out.use { o ->
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = inp.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) {
+                                o.write(buffer, 0, n)
+                                copied += n
+                            }
+                        }
+                    }
+                }
+                if (copied != expectedSize) throw IOException("restored copy of $baseName is incomplete")
+                val current = deps.fs.children(parent)
+                    .firstOrNull {
+                        it.isFile && it.name == baseName && (it === target || it.uri == target.uri)
+                    }
+                    ?: throw IOException("restored target $baseName is missing")
+                val actualSize = if (current.size >= 0L) current.size else copied
+                if (actualSize != expectedSize) throw IOException("restored target $baseName has the wrong size")
+                val actualHash = hashNode(current)
+                if (actualHash == null || actualHash != sourceHash) {
+                    throw IOException("restored target $baseName failed verification")
+                }
+                runCatching { if (backup.exists()) deps.fs.delete(backup) }
+                true
+            } catch (e: Exception) {
+                deleteCreatedTargetIfStillOurs(target, baseName)
+                if (e is CancellationException) throw e
+                false
+            }
         }
 
         try {
-            var temp: FsNode = newTemp()
-            var offset = 0L
+            val initialTemp = adoptExistingOrCreateTemp()
+            var temp: FsNode = initialTemp.first
+            var offset = initialTemp.second
             var observedTotal: Long? = null
             var appendRestarts = 0
             var unsatisfiableRestarts = 0
@@ -1803,8 +2191,36 @@ class SyncEngine(private val deps: EngineDeps) {
             var completed = false
 
             fun resetToZero() {
-                deleteTempNode(temp)
-                temp = newTemp()
+                val oldTemp = temp
+                val wasCrossRun = crossRunActive && resumableWireTemp === oldTemp
+                deleteTempNode(oldTemp)
+                if (wasCrossRun) {
+                    deleteSidecar()
+                    val stable = createStableTemp()
+                    if (stable != null) {
+                        val side = writeSidecarNode()
+                        if (side != null) {
+                            sidecarNode = side
+                            temp = stable
+                            resumableWireTemp = stable
+                        } else {
+                            runCatching { if (stable.exists()) deps.fs.delete(stable) }
+                            temps.removeAll { it.node === stable }
+                            tempNames.remove(resumeTempName)
+                            crossRunActive = false
+                            resumableWireTemp = null
+                            deleteSidecar()
+                            temp = newTemp()
+                        }
+                    } else {
+                        crossRunActive = false
+                        resumableWireTemp = null
+                        deleteSidecar()
+                        temp = newTemp()
+                    }
+                } else {
+                    temp = newTemp()
+                }
                 offset = 0L
                 observedTotal = null
             }
@@ -2084,7 +2500,10 @@ class SyncEngine(private val deps: EngineDeps) {
                     throw e
                 } catch (e: RetryableDownloadException) {
                     lastError = (e.cause as? IOException) ?: IOException(e.message)
-                    if (attempt >= MAX_DOWNLOAD_ATTEMPTS) throw lastError!!
+                    if (attempt >= MAX_DOWNLOAD_ATTEMPTS) {
+                        retryableExhausted = true
+                        throw lastError!!
+                    }
                     val backoff = retryAfterDelayMs(e.retryAfterSeconds)
                         ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
                     delay(backoff)
@@ -2092,6 +2511,7 @@ class SyncEngine(private val deps: EngineDeps) {
             }
             currentCoroutineContext().ensureActive()
             if (!completed) {
+                retryableExhausted = true
                 throw lastError ?: IOException(
                     "download $baseName did not complete within $MAX_DOWNLOAD_ATTEMPTS attempts",
                 )
@@ -2114,6 +2534,9 @@ class SyncEngine(private val deps: EngineDeps) {
                 // cipher input stream stays open for exactly as long as the
                 // decrypt attempt (closing it even if the output cannot open).
                 val cipherTemp = temp
+                // Once decryption starts the wire partial is no longer kept
+                // for cross-run resume; the cipher temp is removed in finally.
+                resumableWireTemp = null
                 currentCoroutineContext().ensureActive()
                 val plainTemp = newTemp()
                 try {
@@ -2207,7 +2630,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 val backup = try {
                     moveLocalToTrash(
                         parent, existing, baseName, deps.clock.now(),
-                        allowCopyFallback = false,
+                        allowCopyFallback = true,
                     )
                 } catch (e: Exception) {
                     throw IOException(
@@ -2215,27 +2638,60 @@ class SyncEngine(private val deps: EngineDeps) {
                         e,
                     )
                 }
-                val promoted = deps.fs.rename(finalTemp, baseName) &&
+                val backupName = backup.name
+                val renamed = deps.fs.rename(finalTemp, baseName) &&
                     deps.fs.children(parent).any { it.isFile && it.name == baseName }
-                if (!promoted) {
-                    val backupName = backup.name
-                    val restored = runCatching { deps.fs.rename(backup, baseName) }.getOrDefault(false) &&
-                        deps.fs.children(parent).any { it.isFile && it.name == baseName }
+                if (renamed) {
+                    val replaced = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
+                        ?: throw IOException("download of $baseName could not be verified after replace")
+                    promotedNode = finalTemp
+                    deleteSidecar()
+                    return DownloadedFile(
+                        uri = replaced.uri,
+                        localSize = localSize,
+                        localModified = replaced.lastModified,
+                        remoteSize = expectedRemoteSize ?: localSize,
+                        localHash = localHash,
+                    )
+                }
+                // Provider cannot rename temp -> target (or reported false):
+                // copy the verified temp into a fresh target. Failure removes
+                // only the target we created and restores the trash backup.
+                val copied: FsNode
+                try {
+                    copied = copyVerifiedTarget(finalTemp, baseName, localSize, localHash)
+                } catch (e: CancellationException) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { restoreBackupFromTrash(backup) }
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    val restored = try {
+                        withContext(kotlinx.coroutines.NonCancellable) { restoreBackupFromTrash(backup) }
+                    } catch (_: CancellationException) {
+                        false
+                    } catch (_: Exception) {
+                        false
+                    }
+                    val detail = e.message?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
                     if (restored) {
-                        throw IOException("could not replace existing $baseName; previous file restored")
+                        throw IOException(
+                            "could not replace existing $baseName; previous file restored$detail",
+                            e,
+                        )
                     }
                     throw IOException(
                         "could not replace existing $baseName; previous file was not restored and remains safely in trash" +
-                            (backupName?.let { " as $it" } ?: ""),
+                            (backupName?.let { " as $it" } ?: "") + detail,
+                        e,
                     )
                 }
-                val replaced = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
-                    ?: throw IOException("download of $baseName could not be verified after replace")
-                promotedNode = finalTemp
+                deleteTempNode(finalTemp)
+                deleteSidecar()
                 return DownloadedFile(
-                    uri = replaced.uri,
+                    uri = copied.uri,
                     localSize = localSize,
-                    localModified = replaced.lastModified,
+                    localModified = copied.lastModified,
                     remoteSize = expectedRemoteSize ?: localSize,
                     localHash = localHash,
                 )
@@ -2245,6 +2701,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 val moved = deps.fs.children(parent).firstOrNull { it.isFile && it.name == baseName }
                 if (moved != null) {
                     promotedNode = finalTemp
+                    deleteSidecar()
                     return DownloadedFile(
                         uri = moved.uri,
                         localSize = localSize,
@@ -2262,6 +2719,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     (localSize < 0 || node.size == localSize)
                 ) {
                     promotedNode = finalTemp
+                    deleteSidecar()
                     return DownloadedFile(
                         uri = node.uri,
                         localSize = localSize,
@@ -2305,6 +2763,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 throw e
             }
             deleteTempNode(finalTemp)
+            deleteSidecar()
             return DownloadedFile(
                 uri = target.uri,
                 localSize = localSize,
@@ -2313,10 +2772,12 @@ class SyncEngine(private val deps: EngineDeps) {
                 localHash = localHash,
             )
         } catch (e: CancellationException) {
-            cleanupTemps()
+            val keep = canKeepResumablePartial()
+            cleanupTemps(keepResumable = keep)
             throw e
         } catch (e: Exception) {
-            cleanupTemps()
+            val keep = retryableExhausted && canKeepResumablePartial()
+            cleanupTemps(keepResumable = keep)
             throw e
         }
     }
@@ -2873,9 +3334,19 @@ class SyncEngine(private val deps: EngineDeps) {
         internal fun retryAfterDelayMs(seconds: Long?): Long? =
             seconds?.let { minOf(maxOf(it, 0L), 2L) * 1_000L }
 
+        /** Stable resume identity: first 16 hex chars of SHA-256(ruleId, relativePath, remotePath). */
+        internal fun resumeKeyFor(ruleId: String, relativePath: String, remotePath: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$ruleId\n$relativePath\n$remotePath".toByteArray(Charsets.UTF_8))
+            return ContentHash.hex(digest).take(16)
+        }
+
         private val runMutex = Mutex()
         private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L
+        internal const val MAX_RESUME_AGE_MS = 7L * 24L * 60L * 60L * 1000L
         private const val TEMP_PREFIX = ".wds-part-"
+        private const val RESUME_PREFIX = ".wds-resume-"
+        private const val MAX_RESUME_SIDECAR_BYTES = 1024
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
         private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)

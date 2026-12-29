@@ -350,8 +350,11 @@ class DownloadResumeTest {
         assertEquals(1, s.errors)
         assertEquals(SyncEngine.MAX_DOWNLOAD_ATTEMPTS, f.remote.rangeGetCalls.size)
         assertEquals(listOf(0L, 4L, 4L, 4L), f.remote.rangeGetCalls.map { it.offset })
-        assertTrue(f.fs.children(root).isEmpty())
-        assertTrue(noExistingTemps(f))
+        // Resumable (strong ETag + known size): retryable exhaustion keeps the
+        // partial temp and sidecar for the next run.
+        val partial = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-part-") }
+        assertEquals(4, (partial as FakeLocalFs.Node).content.size)
+        assertTrue(f.fs.children(root).any { (it.name ?: "").startsWith(".wds-resume-") })
         assertTrue(f.store.state.syncedFiles.isEmpty())
         val log = f.store.state.logs.single()
         assertEquals(LogOutcome.ERROR, log.outcome)

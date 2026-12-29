@@ -339,6 +339,7 @@ class TrashTest {
         f.fs.renameOverride = { renamed, newName ->
             if (newName == "a.txt" && (renamed.name ?: "").startsWith(".wds-part-")) false else null
         }
+        f.fs.createFileFailsForNames += "a.txt"
 
         val s = sync(f.engine)
         assertEquals(1, s.errors)
@@ -801,6 +802,7 @@ class TrashTest {
                 null
             }
         }
+        f.fs.createFileFailsForNames += "a.txt"
 
         val s = sync(f.engine)
         assertEquals(1, s.errors)
