@@ -155,9 +155,14 @@ object RuleOverlap {
  * tracked.
  */
 object RuleIdentity {
-    /** Normalized order-insensitive pattern sets (duplicates/order/redundant slashes ignored). */
+    /**
+     * Normalized order-insensitive pattern sets (leading '/' stripped,
+     * duplicates/order ignored; whitespace is significant, and blank-only
+     * patterns are kept verbatim so adding one changes identity/fails
+     * validation).
+     */
     private fun patternSet(patterns: List<String>): Set<String> =
-        patterns.mapNotNull { FileFilter.normalizePattern(it) }.toSet()
+        patterns.map { FileFilter.normalizePattern(it) ?: it }.toSet()
 
     fun sameIdentity(a: FolderRule, b: FolderRule): Boolean =
         a.profileId == b.profileId &&

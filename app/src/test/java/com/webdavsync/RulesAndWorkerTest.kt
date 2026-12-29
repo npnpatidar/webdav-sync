@@ -234,12 +234,23 @@ class RulesAndWorkerTest {
     @Test
     fun ruleIdentityIncludesAllAdvancedFilterFieldsAndNormalizesGlobSets() {
         val base = rule()
-        // Glob lists compare as normalized order-insensitive sets (trim, leading '/', dedupe).
+        // Glob lists compare as order-insensitive sets after stripping leading '/' only;
+        // whitespace is significant (targets file names beginning/ending with spaces).
         assertTrue(
             RuleIdentity.sameIdentity(
                 base.copy(includePatterns = listOf("docs/**", "*.txt")),
-                base.copy(includePatterns = listOf(" *.txt ", "/docs/**", "docs/**")),
+                base.copy(includePatterns = listOf("/docs/**", "docs/**", "*.txt")),
             ),
+        )
+        assertFalse(
+            RuleIdentity.sameIdentity(
+                base.copy(includePatterns = listOf("*.txt")),
+                base.copy(includePatterns = listOf(" *.txt ")),
+            ),
+        )
+        assertFalse(
+            "adding a blank-only pattern changes identity (and fails validation)",
+            RuleIdentity.sameIdentity(base, base.copy(includePatterns = listOf("   "))),
         )
         assertTrue(
             RuleIdentity.sameIdentity(

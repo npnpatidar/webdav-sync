@@ -610,6 +610,22 @@ class PlannerTest {
             remoteSize = 20,
             remoteModified = 100,
         )
+        // Baselines that would trigger replaceUploads/replaceDownloads if not
+        // excluded by the metadata filter (both current sides are size 20).
+        val recReplaceUpload = record(
+            path = "replace-upload.txt",
+            localSize = 10,
+            localModified = 100,
+            remoteSize = 20,
+            remoteModified = 100,
+        )
+        val recReplaceDownload = record(
+            path = "replace-download.txt",
+            localSize = 20,
+            localModified = 100,
+            remoteSize = 10,
+            remoteModified = 100,
+        )
         val plan = Planner.plan(
             SyncMode.TWO_WAY,
             locals = listOf(
@@ -620,6 +636,8 @@ class PlannerTest {
                 LocalEntry("both-local-fail.txt", 20, 100),
                 LocalEntry("both-remote-fail.txt", 7, 100),
                 LocalEntry("delete-local.txt", 20, 100),
+                LocalEntry("replace-upload.txt", 20, 200),
+                LocalEntry("replace-download.txt", 20, 100),
             ),
             remotes = listOf(
                 RemoteEntry("remote-only-ok.txt", 8, 100),
@@ -629,12 +647,16 @@ class PlannerTest {
                 RemoteEntry("both-local-fail.txt", 7, 100),
                 RemoteEntry("both-remote-fail.txt", 20, 100),
                 RemoteEntry("delete-remote.txt", 20, 100),
+                RemoteEntry("replace-upload.txt", 20, 100),
+                RemoteEntry("replace-download.txt", 20, 200),
             ),
             includeExtensions = emptyList(),
             excludeExtensions = emptyList(),
             syncedRecords = mapOf(
                 "delete-local.txt" to rec,
                 "delete-remote.txt" to recRemote,
+                "replace-upload.txt" to recReplaceUpload,
+                "replace-download.txt" to recReplaceDownload,
             ),
             propagateEdits = true,
             propagateDeletions = true,
@@ -726,39 +748,242 @@ class PlannerTest {
     }
 
     @Test
-    fun encryptedRulesEvaluateMetadataPerSideUsingRemoteOnWireSize() {
-        val localSize = 1000L
-        val remoteCipherSize = 1024L
-        val expected = mapOf("a.txt" to listOf(localSize, remoteCipherSize))
-        // Local plaintext 1000 passes max 1010, remote ciphertext 1024 does not:
-        // the path is excluded (no conflict/transfer) because remote metadata is on-wire.
-        val excluded = Planner.plan(
+    fun metadataExcludedReplaceBranchesAreSuppressed() {
+        val filter = FileFilter(maxFileSizeBytes = 10)
+        val recUpload = record(
+            path = "replace-upload.txt",
+            localSize = 10,
+            localModified = 100,
+            remoteSize = 20,
+            remoteModified = 100,
+            etag = "\"e1\"",
+        )
+        val recDownload = record(
+            path = "replace-download.txt",
+            localSize = 20,
+            localModified = 100,
+            remoteSize = 10,
+            remoteModified = 100,
+            etag = "\"e1\"",
+        )
+        fun planWith(fileFilter: FileFilter?) = Planner.plan(
             SyncMode.TWO_WAY,
-            locals = listOf(LocalEntry("a.txt", localSize, 100)),
-            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 100)),
+            locals = listOf(
+                LocalEntry("replace-upload.txt", 20, 200),
+                LocalEntry("replace-download.txt", 20, 100),
+            ),
+            remotes = listOf(
+                RemoteEntry("replace-upload.txt", 20, 100, etag = "\"e1\""),
+                RemoteEntry("replace-download.txt", 20, 200, etag = "\"e2\""),
+            ),
             includeExtensions = emptyList(),
             excludeExtensions = emptyList(),
-            encrypted = true,
-            expectedRemoteSizes = expected,
-            fileFilter = FileFilter(maxFileSizeBytes = 1010),
+            syncedRecords = mapOf(
+                "replace-upload.txt" to recUpload,
+                "replace-download.txt" to recDownload,
+            ),
+            propagateEdits = true,
+            fileFilter = fileFilter,
         )
+
+        // Control: without the metadata filter both replace branches actually fire.
+        val control = planWith(null)
+        assertEquals(listOf("replace-upload.txt"), control.replaceUploads)
+        assertEquals(listOf("replace-download.txt"), control.replaceDownloads)
+        assertEquals(emptyList<String>(), control.conflicts)
+
+        val excluded = planWith(filter)
+        assertEquals(emptyList<String>(), excluded.replaceUploads)
+        assertEquals(emptyList<String>(), excluded.replaceDownloads)
         assertEquals(emptyList<String>(), excluded.conflicts)
         assertEquals(emptyList<String>(), excluded.uploads)
         assertEquals(emptyList<String>(), excluded.downloads)
+    }
 
-        // Wider bound passes both sides; expected encrypted sizes keep it in sync.
-        val allowed = Planner.plan(
+    @Test
+    fun metadataExcludedTombstonesAndModeSpecificBranchesAreInvisible() {
+        val filter = FileFilter(maxFileSizeBytes = 10)
+        val baseArgs = listOf<Pair<String, Long>>(
+            "expired.txt" to 20L,
+            "too-big.txt" to 20L,
+        )
+        val locals = listOf(
+            LocalEntry("local-big.txt", 20, 100),
+            LocalEntry("both-big.txt", 20, 100),
+        )
+        val remotes = baseArgs.map { (path, size) -> RemoteEntry(path, size, 100) } +
+            listOf(
+                RemoteEntry("both-big.txt", 20, 100),
+                RemoteEntry("remote-big.txt", 20, 100),
+            )
+        val tombstones = mapOf("expired.txt" to 20L)
+
+        val twoWay = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = emptyList(),
+            remotes = baseArgs.map { (path, size) -> RemoteEntry(path, size, 100) },
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            tombstones = tombstones,
+            fileFilter = filter,
+        )
+        assertEquals(emptyList<String>(), twoWay.downloads)
+        assertEquals(emptyList<String>(), twoWay.uploads)
+        assertEquals(emptyList<String>(), twoWay.conflicts)
+
+        // Control: same-size tombstone suppresses download of expired.txt.
+        val tombstoneControl = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = emptyList(),
+            remotes = baseArgs.map { (path, size) -> RemoteEntry(path, size, 100) },
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            tombstones = tombstones,
+        )
+        assertEquals(listOf("too-big.txt"), tombstoneControl.downloads)
+
+        val uploadOnly = Planner.plan(
+            SyncMode.UPLOAD_ONLY,
+            locals = locals,
+            remotes = remotes,
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            fileFilter = filter,
+        )
+        assertEquals(emptyList<String>(), uploadOnly.uploads)
+        assertEquals(emptyList<String>(), uploadOnly.downloads)
+        assertEquals(emptyList<String>(), uploadOnly.conflicts)
+        assertEquals(emptyList<String>(), uploadOnly.replaceUploads)
+        assertEquals(emptyList<String>(), uploadOnly.replaceDownloads)
+
+        val downloadOnly = Planner.plan(
+            SyncMode.DOWNLOAD_ONLY,
+            locals = locals,
+            remotes = remotes,
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            fileFilter = filter,
+        )
+        assertEquals(emptyList<String>(), downloadOnly.downloads)
+        assertEquals(emptyList<String>(), downloadOnly.uploads)
+        assertEquals(emptyList<String>(), downloadOnly.conflicts)
+        assertEquals(emptyList<String>(), downloadOnly.replaceUploads)
+        assertEquals(emptyList<String>(), downloadOnly.replaceDownloads)
+    }
+
+    @Test
+    fun encryptedRulesEvaluateMetadataAgainstLocalPlaintextOnly() {
+        val localSize = 1000L
+        val remoteCipherSize = 1024L
+        val filter = FileFilter(maxFileSizeBytes = 1010)
+        // Local plaintext 1000 passes max 1010 while remote ciphertext 1024 is
+        // ignored for metadata filtering: the path stays included (in sync).
+        val included = Planner.plan(
             SyncMode.TWO_WAY,
             locals = listOf(LocalEntry("a.txt", localSize, 100)),
-            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 100)),
+            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 9_999)),
             includeExtensions = emptyList(),
             excludeExtensions = emptyList(),
             encrypted = true,
-            expectedRemoteSizes = expected,
-            fileFilter = FileFilter(minFileSizeBytes = 900, maxFileSizeBytes = 1100),
+            expectedRemoteSizes = mapOf("a.txt" to listOf(remoteCipherSize)),
+            fileFilter = filter,
         )
-        assertEquals(emptyList<String>(), allowed.conflicts)
-        assertEquals(emptyList<String>(), allowed.uploads)
-        assertEquals(emptyList<String>(), allowed.downloads)
+        assertEquals(emptyList<String>(), included.conflicts)
+        assertEquals(emptyList<String>(), included.uploads)
+        assertEquals(emptyList<String>(), included.downloads)
+
+        // A local edit still propagates despite wire ciphertext exceeding max.
+        val rec = record(
+            path = "a.txt",
+            localSize = localSize,
+            localModified = 100,
+            remoteSize = remoteCipherSize,
+            remoteModified = 9_999,
+            etag = "\"e1\"",
+        )
+        val replace = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", localSize, 200)),
+            remotes = listOf(RemoteEntry("a.txt", remoteCipherSize, 9_999, etag = "\"e1\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = mapOf("a.txt" to listOf(remoteCipherSize)),
+            syncedRecords = mapOf("a.txt" to rec),
+            propagateEdits = true,
+            fileFilter = filter,
+        )
+        assertEquals(listOf("a.txt"), replace.replaceUploads)
+        assertEquals(emptyList<String>(), replace.conflicts)
+
+        // Local copy out of range hides the path from BOTH sides.
+        val hidden = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 2_000, 100)),
+            remotes = listOf(RemoteEntry("a.txt", 2_100, 100)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = mapOf("a.txt" to listOf(2_100)),
+            fileFilter = filter,
+        )
+        assertEquals(emptyList<String>(), hidden.conflicts)
+        assertEquals(emptyList<String>(), hidden.uploads)
+        assertEquals(emptyList<String>(), hidden.downloads)
+        assertEquals(emptyList<String>(), hidden.replaceUploads)
+        assertEquals(emptyList<String>(), hidden.replaceDownloads)
+
+        // Remote-only encrypted path skips wire metadata bounds and downloads.
+        val remoteOnly = Planner.plan(
+            SyncMode.DOWNLOAD_ONLY,
+            locals = emptyList(),
+            remotes = listOf(RemoteEntry("r.txt", 5_000, 1)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            fileFilter = filter,
+        )
+        assertEquals(listOf("r.txt"), remoteOnly.downloads)
+
+        // After download, local plaintext metadata applies on the next run.
+        val localNowOutOfRange = Planner.plan(
+            SyncMode.DOWNLOAD_ONLY,
+            locals = listOf(LocalEntry("r.txt", 2_000, 100)),
+            remotes = listOf(RemoteEntry("r.txt", 5_000, 1)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            fileFilter = filter,
+        )
+        assertEquals(emptyList<String>(), localNowOutOfRange.downloads)
+        assertEquals(emptyList<String>(), localNowOutOfRange.uploads)
+
+        // Date bounds on encrypted rules use local mtime, not remote wire mtime.
+        val dateFilter = FileFilter(modifiedAfterEpochMs = 1_000)
+        val localDatePasses = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 100, 2_000)),
+            remotes = listOf(RemoteEntry("a.txt", 200, 500)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = mapOf("a.txt" to listOf(152)),
+            fileFilter = dateFilter,
+        )
+        assertEquals("remote mtime is ignored when local governs", listOf("a.txt"), localDatePasses.conflicts)
+
+        val localDateFails = Planner.plan(
+            SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("a.txt", 100, 500)),
+            remotes = listOf(RemoteEntry("a.txt", 200, 2_000)),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            encrypted = true,
+            expectedRemoteSizes = mapOf("a.txt" to listOf(152)),
+            fileFilter = dateFilter,
+        )
+        assertEquals(emptyList<String>(), localDateFails.conflicts)
+        assertEquals(emptyList<String>(), localDateFails.uploads)
+        assertEquals(emptyList<String>(), localDateFails.downloads)
     }
 }

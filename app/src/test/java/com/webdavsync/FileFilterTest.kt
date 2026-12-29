@@ -5,6 +5,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.FileFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -305,5 +306,94 @@ class FileFilterTest {
         assertEquals(FileFilter(), defaults)
         assertEquals(emptyList<String>(), defaults.validate())
         assertTrue(defaults.matchesPath("anything"))
+    }
+
+    @Test
+    fun globAndRegexPathMatchingIsCaseSensitive() {
+        assertTrue(glob("*.txt").matchesPath("a.txt"))
+        assertFalse(glob("*.TXT").matchesPath("a.txt"))
+        assertTrue(glob("*.TXT").matchesPath("a.TXT"))
+        assertFalse(glob("Docs/**").matchesPath("docs/a.txt"))
+        assertTrue(glob("Docs/**").matchesPath("Docs/a.txt"))
+        assertFalse(FileFilter(includeRegex = """docs/.*""").matchesPath("Docs/a.txt"))
+        assertTrue("case-sensitive exclude regex does not match Docs/", FileFilter(excludeRegex = """docs/.*""").matchesPath("Docs/a.txt"))
+        assertFalse(FileFilter(excludeRegex = """docs/.*""").matchesPath("docs/a.txt"))
+    }
+
+    @Test
+    fun whitespaceInPatternsIsSignificantAndBlankOnlyPatternsAreInvalid() {
+        assertTrue(glob(" secret.txt").matchesPath(" secret.txt"))
+        assertTrue(glob(" secret.txt").matchesPath("dir/ secret.txt"))
+        assertFalse("leading space in pattern is not trimmed", glob(" secret.txt").matchesPath("secret.txt"))
+        assertTrue(glob("secret.txt ").matchesPath("dir/secret.txt "))
+        assertFalse("trailing space in pattern is not trimmed", glob("secret.txt ").matchesPath("secret.txt"))
+        assertTrue(glob("a b.txt").matchesPath("a b.txt"))
+
+        assertEquals(" secret.txt", FileFilter.normalizePattern(" secret.txt"))
+        assertEquals(" secret.txt ", FileFilter.normalizePattern(" secret.txt "))
+        assertEquals(" secret.txt", FileFilter.normalizePattern("/ secret.txt"))
+        assertNull(FileFilter.normalizePattern("   "))
+        assertNull(FileFilter.normalizePattern("/"))
+        assertNull(FileFilter.normalizePattern("/   "))
+
+        val blank = FileFilter(includePatterns = listOf("/   "))
+        assertTrue(blank.validate().any { it.contains("must not be blank") })
+        assertFalse("blank-only pattern fails closed", blank.matchesPath("a.txt"))
+    }
+
+    @Test
+    fun globAndRegexHandleNewlinesControlsAndUnicode() {
+        val txt = glob("**/*.txt")
+        assertTrue("** crosses newline directory names", txt.matchesPath("line\nbreak/file.txt"))
+        assertTrue("control chars in names", txt.matchesPath("dir/na\u0001me.txt"))
+        assertTrue("unicode names", txt.matchesPath("dir/emoji-😀-हिंदी-文件.txt"))
+        assertTrue(glob("dir?file.txt").matchesPath("dir\nfile.txt"))
+        assertTrue(glob("dir*file.txt").matchesPath("dir\u0001\nfile.txt"))
+
+        val dotall = FileFilter(includeRegex = """docs/.*\.txt""")
+        assertTrue("regex . matches newline with DOTALL", dotall.matchesPath("docs/a\nb.txt"))
+        assertTrue(dotall.matchesPath("docs/a\u0001b.txt"))
+        assertTrue(FileFilter(includeRegex = """.*😀.*""").matchesPath("a😀b"))
+        val excluded = FileFilter(excludeRegex = """.*\n.*""")
+        assertFalse(excluded.matchesPath("a\nb.txt"))
+        assertTrue(excluded.matchesPath("ab.txt"))
+    }
+
+    @Test
+    fun globCollapsesConsecutiveStarsAndDoubleStarUsesDotall() {
+        assertEquals(FileFilter.globToRegex("**"), FileFilter.globToRegex("****"))
+        assertEquals(FileFilter.globToRegex("**"), FileFilter.globToRegex("******"))
+        assertEquals(FileFilter.globToRegex("a**b"), FileFilter.globToRegex("a***b"))
+        assertEquals(FileFilter.globToRegex("**/b"), FileFilter.globToRegex("****/b"))
+
+        val cross = glob("a/**b")
+        assertTrue(cross.matchesPath("a/x/y/b"))
+        assertTrue("** matches newline-crossing content", cross.matchesPath("a/\nline/b"))
+        assertFalse(cross.matchesPath("a/x/y/c"))
+
+        val dirs = glob("a/**/b.txt")
+        assertTrue(dirs.matchesPath("a/b.txt"))
+        assertTrue(dirs.matchesPath("a/x\ny/b.txt"))
+        assertFalse(dirs.matchesPath("a/x/b.md"))
+    }
+
+    @Test
+    fun pathologicalRegexesHitMatchBudgetAndFailClosedQuickly() {
+        val payload = "a".repeat(80) + "!"
+        val start = System.nanoTime()
+        val include = FileFilter(includeRegex = """(a+)+$""")
+        assertFalse("include-regex budget limit must not match", include.matchesPath(payload))
+        // Classic polynomial/exponential backtracking pattern that exhausts
+        // the deterministic character-access budget on this JVM.
+        val catastrophic = """a*a*a*a*a*a*a*a*a*a*b"""
+        val includeCatastrophic = FileFilter(includeRegex = catastrophic)
+        assertFalse("include-regex budget limit fails closed", includeCatastrophic.matchesPath(payload))
+        val excludeCatastrophic = FileFilter(excludeRegex = catastrophic)
+        assertFalse("exclude-regex budget limit excludes the path", excludeCatastrophic.matchesPath(payload))
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        assertTrue("pathological regex took ${elapsedMs}ms (budget must bound it)", elapsedMs < 1_000)
+
+        // Normal matching well under the budget still works.
+        assertTrue(FileFilter(includeRegex = """a+!""").matchesPath("a".repeat(100) + "!"))
     }
 }

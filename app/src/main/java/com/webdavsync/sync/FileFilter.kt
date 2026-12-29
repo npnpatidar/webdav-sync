@@ -15,23 +15,38 @@ import java.util.regex.PatternSyntaxException
  *   and have any leading `/` stripped before matching. Matching is
  *   case-sensitive.
  * - Glob patterns: `*` and `?` match within one path segment (no `/`), `**`
- *   crosses `/`, and a `**` followed by `/` matches zero or more directories
- *   (so `**` + `/` + `*.log` also matches a root-level `a.log`). Regex
- *   metacharacters are escaped. Patterns without `/` match the basename at
- *   any depth (`*.tmp` matches `a/b.tmp`); patterns containing `/` match the
- *   full relative path (`docs/` + `**`). Outer whitespace and leading slashes
- *   are trimmed.
+ *   crosses `/` (including newlines/control characters), and a `**` followed
+ *   by `/` matches zero or more directories (so `**` + `/` + `*.log` also
+ *   matches a root-level `a.log`). Consecutive stars collapse: a run of two
+ *   or more stars has `**` semantics (`a***b` behaves like `a**b`), while a
+ *   single star stays within one segment. Regex metacharacters are escaped.
+ *   Patterns without `/` match the basename at any depth (`*.tmp` matches
+ *   `a/b.tmp`); patterns containing `/` match the full relative path
+ *   (`docs/` + `**`). Only leading slashes are stripped from a pattern;
+ *   leading/trailing whitespace is significant (` secret.txt` matches a file
+ *   whose name starts with a space). Blank/whitespace-only patterns are
+ *   invalid.
  * - Regexes use Java [Pattern] whole-path `matches()` semantics against the
- *   full normalized relative path. Pattern/regex length is capped at
+ *   full normalized relative path with [Pattern.DOTALL] (`.*` also matches
+ *   newlines and control characters). Pattern/regex length is capped at
  *   [MAX_REGEX_LENGTH] (256) chars and glob list count at [MAX_PATTERN_COUNT]
  *   (100) per list; malformed/oversized filters fail validation and fail
  *   closed (match nothing) if ever evaluated without validation.
+ * - Glob and regex matching is step-bounded via a deterministic character
+ *   access budget ([MAX_MATCH_STEPS]) so catastrophic backtracking (ReDoS)
+ *   cannot hang a sync. Limits fail closed: an include matcher that exceeds
+ *   the budget does not match, and an exclude matcher that exceeds the budget
+ *   is treated as excluded.
  * - Size bounds are inclusive bytes; date bounds are inclusive epoch millis.
  *   An unknown size (`< 0`) fails any active size bound, and an unknown mtime
- *   (`<= 0`) fails any active date bound. Metadata is evaluated per side on
- *   that side's own values; for encrypted rules the remote size is the
- *   on-wire ciphertext size (callers evaluating both sides require both to
- *   pass).
+ *   (`<= 0`) fails any active date bound. For unencrypted rules metadata is
+ *   evaluated per present side on that side's own values (local plaintext /
+ *   remote plaintext) and both sides must pass. For encrypted rules the
+ *   remote size is ciphertext and the remote mtime is server upload time, so
+ *   metadata ([matchesMetadataForSides]) is evaluated against LOCAL metadata
+ *   only when a local copy exists; remote-only paths skip metadata bounds
+ *   until downloaded; a local copy failing bounds hides the path on both
+ *   sides without deleting anything.
  */
 data class FileFilter(
     val includeExtensions: List<String> = emptyList(),
@@ -46,9 +61,9 @@ data class FileFilter(
     val modifiedBeforeEpochMs: Long? = null,
 ) {
     private data class CompiledGlob(val pattern: Pattern, val basenameOnly: Boolean) {
-        fun matches(path: String): Boolean {
+        fun matches(path: String, onLimit: Boolean): Boolean {
             val target = if (basenameOnly) path.substringAfterLast('/') else path
-            return pattern.matcher(target).matches()
+            return boundedMatch(pattern, target, onLimit)
         }
     }
 
@@ -90,7 +105,8 @@ data class FileFilter(
 
     /**
      * Path-only part of the filter (extension lists, globs, regexes). Invalid
-     * patterns fail closed. Metadata bounds are checked by [matchesMetadata].
+     * patterns fail closed. Metadata bounds are checked by [matchesMetadata]
+     * and [matchesMetadataForSides].
      */
     fun matchesPath(relativePath: String): Boolean {
         val path = normalizeRelativePath(relativePath)
@@ -98,20 +114,20 @@ data class FileFilter(
         if (includePatterns.isNotEmpty()) {
             val state = includeGlobState
             if (state.error != null) return false
-            if (state.patterns.none { it.matches(path) }) return false
+            if (state.patterns.none { it.matches(path, onLimit = false) }) return false
         }
         if (excludePatterns.isNotEmpty()) {
             val state = excludeGlobState
             if (state.error != null) return false
-            if (state.patterns.any { it.matches(path) }) return false
+            if (state.patterns.any { it.matches(path, onLimit = true) }) return false
         }
         if (includeRegex != null) {
             val pattern = includeRegexState.pattern ?: return false
-            if (!pattern.matcher(path).matches()) return false
+            if (!boundedMatch(pattern, path, onLimit = false)) return false
         }
         if (excludeRegex != null) {
             val pattern = excludeRegexState.pattern ?: return false
-            if (pattern.matcher(path).matches()) return false
+            if (boundedMatch(pattern, path, onLimit = true)) return false
         }
         return true
     }
@@ -145,6 +161,36 @@ data class FileFilter(
         return true
     }
 
+    /**
+     * Evaluates metadata bounds across the sides where a path exists.
+     *
+     * - Unencrypted: symmetric — every present side (local or remote) must
+     *   pass [matchesMetadata] on its own metadata.
+     * - Encrypted: remote wire size is ciphertext and remote mtime is server
+     *   upload time, so only LOCAL metadata is meaningful. When a local copy
+     *   exists it alone governs; a local copy failing bounds returns false
+     *   (hidden on both sides). A remote-only path (no local copy) skips
+     *   metadata bounds and returns true until downloaded, after which local
+     *   metadata governs on subsequent runs.
+     */
+    fun matchesMetadataForSides(
+        encrypted: Boolean,
+        hasLocal: Boolean,
+        localSizeBytes: Long,
+        localModifiedMs: Long,
+        hasRemote: Boolean,
+        remoteSizeBytes: Long,
+        remoteModifiedMs: Long,
+    ): Boolean {
+        if (!hasMetadataFilter) return true
+        if (encrypted) {
+            return !hasLocal || matchesMetadata(localSizeBytes, localModifiedMs)
+        }
+        if (hasLocal && !matchesMetadata(localSizeBytes, localModifiedMs)) return false
+        if (hasRemote && !matchesMetadata(remoteSizeBytes, remoteModifiedMs)) return false
+        return true
+    }
+
     /** Full single-side match (path + metadata). */
     fun matches(relativePath: String, sizeBytes: Long = -1L, lastModifiedMs: Long = 0L): Boolean =
         matchesPath(relativePath) && matchesMetadata(sizeBytes, lastModifiedMs)
@@ -153,6 +199,45 @@ data class FileFilter(
         const val MAX_PATTERN_LENGTH = 256
         const val MAX_PATTERN_COUNT = 100
         const val MAX_REGEX_LENGTH = 256
+
+        /**
+         * Deterministic character-access budget for a single glob/regex match.
+         * Normal matching over long paths uses far fewer accesses; pathological
+         * backtracking exhausts the budget and fails closed.
+         */
+        const val MAX_MATCH_STEPS = 100_000
+
+        private class MatchBudgetExceeded : RuntimeException(null, null, false, false)
+
+        private class MatchBudget(var remaining: Int)
+
+        private class BoundedCharSequence(
+            private val delegate: CharSequence,
+            private val budget: MatchBudget,
+        ) : CharSequence {
+            override val length: Int get() = delegate.length
+            override fun get(index: Int): Char {
+                if (budget.remaining <= 0) throw MatchBudgetExceeded()
+                budget.remaining--
+                return delegate[index]
+            }
+
+            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+                BoundedCharSequence(delegate.subSequence(startIndex, endIndex), budget)
+
+            override fun toString(): String = delegate.toString()
+        }
+
+        private fun boundedMatch(pattern: Pattern, target: String, onLimit: Boolean): Boolean {
+            val budget = MatchBudget(MAX_MATCH_STEPS)
+            return try {
+                pattern.matcher(BoundedCharSequence(target, budget)).matches()
+            } catch (_: MatchBudgetExceeded) {
+                onLimit
+            } catch (_: StackOverflowError) {
+                onLimit
+            }
+        }
 
         fun fromRule(rule: FolderRule): FileFilter = FileFilter(
             includeExtensions = rule.includeExtensions,
@@ -170,9 +255,15 @@ data class FileFilter(
         /** Leading `/` characters are insignificant for logical relative paths. */
         fun normalizeRelativePath(relativePath: String): String = relativePath.trimStart('/')
 
-        /** Trim outer whitespace and leading slashes; blank patterns are invalid (null). */
-        fun normalizePattern(raw: String): String? =
-            raw.trim().trimStart('/').takeIf { it.isNotEmpty() }
+        /**
+         * Strips leading slashes only; all other whitespace is significant.
+         * Blank/whitespace-only patterns are invalid (null).
+         */
+        fun normalizePattern(raw: String): String? {
+            if (raw.isBlank()) return null
+            val stripped = raw.trimStart('/')
+            return stripped.takeIf { it.isNotBlank() }
+        }
 
         /** Compiles a glob pattern to an anchored Java regex source (glob semantics above). */
         fun globToRegex(pattern: String): String {
@@ -181,17 +272,23 @@ data class FileFilter(
             var i = 0
             while (i < normalized.length) {
                 when {
-                    normalized.startsWith("**/", i) -> {
-                        out.append("(?:.*/)?")
-                        i += 3
-                    }
-                    normalized.startsWith("**", i) -> {
-                        out.append(".*")
-                        i += 2
-                    }
                     normalized[i] == '*' -> {
-                        out.append("[^/]*")
-                        i++
+                        var end = i
+                        while (end < normalized.length && normalized[end] == '*') end++
+                        val starCount = end - i
+                        val followedBySlash = end < normalized.length && normalized[end] == '/'
+                        if (starCount >= 2) {
+                            if (followedBySlash) {
+                                out.append("(?s:.*/)?")
+                                i = end + 1
+                            } else {
+                                out.append("(?s:.*)")
+                                i = end
+                            }
+                        } else {
+                            out.append("[^/]*")
+                            i = end
+                        }
                     }
                     normalized[i] == '?' -> {
                         out.append("[^/]")
@@ -244,7 +341,7 @@ data class FileFilter(
                 return RegexState(null, "$label is too long (max $MAX_REGEX_LENGTH characters)")
             }
             return try {
-                RegexState(Pattern.compile(raw), null)
+                RegexState(Pattern.compile(raw, Pattern.DOTALL), null)
             } catch (e: PatternSyntaxException) {
                 RegexState(null, "$label is invalid: ${e.description ?: "syntax error"}")
             }

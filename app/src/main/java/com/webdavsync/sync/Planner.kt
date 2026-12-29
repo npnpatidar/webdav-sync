@@ -36,16 +36,26 @@ data class SyncPlan(
  * Relative paths use '/' separators and logical (decrypted) names.
  * Filtered-out files never appear in the plan in any mode. Extensions and
  * advanced path filters ([fileFilter]: globs/regex) are evaluated on the
- * logical relative path; size/modified-time bounds are then evaluated
- * symmetrically on each side that has the path (local metadata for local,
- * remote metadata for remote — for encrypted rules that is on-wire ciphertext
- * size). If either present side fails a metadata filter, the path is removed
- * from BOTH sides before any conflict/transfer/delete planning, so excluded
- * paths are invisible and never cause uploads, downloads, conflicts or
- * deletion propagation. A file present on both sides with a different known
- * size is a conflict and is never moved: with several devices on one account,
- * silently overwriting would lose someone's edit. Unknown sizes (negative)
- * never create a conflict.
+ * logical relative path. Size/modified-time bounds are then evaluated as
+ * follows:
+ * - Unencrypted rules: symmetrically on each side that has the path (local
+ *   metadata for local, remote metadata for remote). If either present side
+ *   fails a metadata filter, the path is removed from BOTH sides before any
+ *   conflict/transfer/delete planning.
+ * - Encrypted rules: local size is plaintext and local mtime is local file
+ *   time while remote size is ciphertext and remote mtime is the server
+ *   upload time. When a local copy exists, metadata filters are evaluated
+ *   against LOCAL metadata only and remote wire metadata is ignored; if the
+ *   local copy fails bounds the path is removed from BOTH sides (remote left
+ *   untouched). A remote-only path (no local copy) skips metadata bounds
+ *   (included/downloaded) until a local copy exists; on later runs local
+ *   metadata governs and a now-out-of-range path becomes hidden without
+ *   being deleted.
+ * Excluded paths are invisible and never cause uploads, downloads,
+ * conflicts, replacement, or deletion propagation. A file present on both
+ * sides with a different known size is a conflict and is never moved: with
+ * several devices on one account, silently overwriting would lose someone's
+ * edit. Unknown sizes (negative) never create a conflict.
  *
  * Encrypted rules compare the remote size against the set of acceptable
  * on-wire sizes (built with [expectedEncryptedSizes] — current WDS3, legacy
@@ -146,14 +156,24 @@ object Planner {
         val localMap: Map<String, LocalEntry>
         val remoteMap: Map<String, RemoteEntry>
         if (advanced.hasMetadataFilter) {
-            // Symmetric metadata filtering: a path must satisfy active size /
-            // date bounds on every side where it exists; otherwise it is
-            // excluded from both sides (no conflict, transfer or deletion).
+            // Unencrypted: symmetric metadata filtering (a path must satisfy
+            // active size/date bounds on every side where it exists).
+            // Encrypted: local metadata (plaintext size/local mtime) governs
+            // when local exists; remote-only paths skip bounds until local
+            // exists. Excluded paths are removed from BOTH sides (no
+            // conflict, transfer, replacement or deletion).
             val visiblePaths = (localByPath.keys + remoteByPath.keys).filterTo(mutableSetOf()) { path ->
                 val local = localByPath[path]
                 val remote = remoteByPath[path]
-                (local == null || advanced.matchesMetadata(local.size, local.lastModifiedMs)) &&
-                    (remote == null || advanced.matchesMetadata(remote.size, remote.lastModifiedMs))
+                advanced.matchesMetadataForSides(
+                    encrypted = encrypted,
+                    hasLocal = local != null,
+                    localSizeBytes = local?.size ?: -1L,
+                    localModifiedMs = local?.lastModifiedMs ?: 0L,
+                    hasRemote = remote != null,
+                    remoteSizeBytes = remote?.size ?: -1L,
+                    remoteModifiedMs = remote?.lastModifiedMs ?: 0L,
+                )
             }
             localMap = localByPath.filterKeys { it in visiblePaths }
             remoteMap = remoteByPath.filterKeys { it in visiblePaths }

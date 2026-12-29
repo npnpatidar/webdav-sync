@@ -2,10 +2,12 @@ package com.webdavsync
 
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.AppState
+import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineDeps
+import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.SyncEngine
 import kotlinx.coroutines.Dispatchers
@@ -1376,5 +1378,339 @@ class SyncEngineTest {
         assertEquals(LogOutcome.ERROR, log.outcome)
         assertTrue(log.message.contains("invalid filters"))
         assertTrue(log.message.contains("Include regex"))
+    }
+
+    @Test
+    fun metadataHiddenRecordStaysInertAndConflictsWhenVisibleAgain() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            propagateEdits = true,
+            verifyContents = true,
+        ).copy(maxFileSizeBytes = 10)
+        f.setState(listOf(rule))
+        val doc = f.fs.addFile(root, "doc.txt", "0123456789".toByteArray(), modified = 500L)
+        val legacy = f.fs.addFile(root, "legacy.txt", "legacy0000".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/doc.txt", "0123456789".toByteArray(), modified = 500L)
+        f.remote.etags["sync/doc.txt"] = "\"e1\""
+        f.remote.addFile("sync/legacy.txt", "legacy0000".toByteArray(), modified = 500L)
+
+        val s1 = sync(f.engine)
+        assertEquals(0, s1.errors)
+        val recDoc = f.store.state.syncedFiles.single { it.relativePath == "doc.txt" }
+        assertEquals("\"e1\"", recDoc.remoteEtag)
+        assertEquals(500L, recDoc.remoteModified)
+        assertNotNull(recDoc.localHash)
+        // Simulate a legacy record with no hash for the migration skip check.
+        val recLegacy = f.store.state.syncedFiles.single { it.relativePath == "legacy.txt" }
+            .copy(localHash = null)
+        f.store.state = f.store.state.copy(syncedFiles = listOf(recDoc, recLegacy))
+
+        // Hide both files with max size 5; change remote same-size ETag/mtime
+        // and local same-size/same-mtime content on doc.txt.
+        f.store.state = f.store.state.copy(rules = listOf(rule.copy(maxFileSizeBytes = 5)))
+        f.remote.addFile("sync/doc.txt", "abcdefghij".toByteArray(), modified = 700L)
+        f.remote.etags["sync/doc.txt"] = "\"e2\""
+        doc.content = "ABCDEFGHIJ".toByteArray()
+        val docReadsBefore = f.fs.openInputAttemptsByName["doc.txt"] ?: 0
+        val legacyReadsBefore = f.fs.openInputAttemptsByName["legacy.txt"] ?: 0
+        val hiddenRun = sync(f.engine)
+        assertEquals(0, hiddenRun.errors)
+        assertEquals(0, hiddenRun.uploaded)
+        assertEquals(0, hiddenRun.downloaded)
+        assertEquals(0, hiddenRun.conflicts)
+        assertEquals(
+            "hidden files must not be opened/hashed",
+            docReadsBefore,
+            f.fs.openInputAttemptsByName["doc.txt"] ?: 0,
+        )
+        assertEquals(
+            "hidden legacy records must not be opened for hash migration",
+            legacyReadsBefore,
+            f.fs.openInputAttemptsByName["legacy.txt"] ?: 0,
+        )
+        assertEquals(
+            "stored doc record (etag/mtime/hash) must be unchanged while hidden",
+            recDoc,
+            f.store.state.syncedFiles.single { it.relativePath == "doc.txt" },
+        )
+        assertEquals(
+            "stored legacy record must stay untouched (localHash still null) while hidden",
+            recLegacy,
+            f.store.state.syncedFiles.single { it.relativePath == "legacy.txt" },
+        )
+        assertTrue(doc.exists())
+        assertTrue(legacy.exists())
+
+        // Visible again: both local and remote changed (remote change happened
+        // while hidden) => conflict rather than a silent replaceUpload.
+        f.store.state = f.store.state.copy(rules = listOf(rule))
+        val visibleRun = sync(f.engine)
+        assertEquals(0, visibleRun.errors)
+        assertEquals("both-side change must be a conflict", 1, visibleRun.conflicts)
+        assertEquals(0, visibleRun.uploaded)
+        assertEquals(0, visibleRun.downloaded)
+        assertArrayEquals("ABCDEFGHIJ".toByteArray(), doc.content)
+        assertArrayEquals("abcdefghij".toByteArray(), f.remote.files.getValue("sync/doc.txt"))
+        val afterDoc = f.store.state.syncedFiles.single { it.relativePath == "doc.txt" }
+        assertEquals("conflict keeps previous remote ETag baseline", "\"e1\"", afterDoc.remoteEtag)
+        assertEquals("conflict keeps previous remote mtime baseline", 500L, afterDoc.remoteModified)
+        assertEquals("conflict keeps previous local hash baseline", recDoc.localHash, afterDoc.localHash)
+        val afterLegacy = f.store.state.syncedFiles.single { it.relativePath == "legacy.txt" }
+        assertNotNull("visible legacy record is migrated again", afterLegacy.localHash)
+    }
+
+    @Test
+    fun conflictCopyGenerationRespectsCurrentPathAndMetadataFilters() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            keepBothConflictCopies = true,
+        ).copy(excludePatterns = listOf("**/*.conflict-*"))
+        f.setState(listOf(rule))
+        val localFile = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server version".toByteArray(), modified = 500L)
+
+        val s = sync(f.engine)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.conflicts)
+        assertEquals(0, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertArrayEquals("phone".toByteArray(), localFile.content)
+        assertArrayEquals("server version".toByteArray(), f.remote.files.getValue("sync/c.txt"))
+        assertTrue(
+            "no local conflict copy",
+            f.fs.allNodes.none { it.name?.contains(".conflict-") == true },
+        )
+        assertEquals("no remote conflict copy", setOf("sync/c.txt"), f.remote.files.keys)
+        assertTrue(
+            "no record for conflict copy",
+            f.store.state.syncedFiles.none { it.relativePath.contains(".conflict-") },
+        )
+        assertTrue(f.store.state.logs.last().message.contains("skipped by current filters"))
+
+        // Metadata date bounds also exclude the copy (created at `now`).
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val dateRule = g.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            keepBothConflictCopies = true,
+        ).copy(modifiedBeforeEpochMs = g.now - 1_000)
+        g.setState(listOf(dateRule))
+        val localG = g.fs.addFile(rootG, "d.txt", "phone".toByteArray(), modified = 500L)
+        g.remote.addFile("sync/d.txt", "server version".toByteArray(), modified = 500L)
+        val gs = sync(g.engine)
+        assertEquals(0, gs.errors)
+        assertEquals(1, gs.conflicts)
+        assertArrayEquals("phone".toByteArray(), localG.content)
+        assertArrayEquals("server version".toByteArray(), g.remote.files.getValue("sync/d.txt"))
+        assertTrue(g.fs.allNodes.none { it.name?.contains(".conflict-") == true })
+        assertEquals(setOf("sync/d.txt"), g.remote.files.keys)
+        assertTrue(g.store.state.syncedFiles.none { it.relativePath.contains(".conflict-") })
+        assertTrue(g.store.state.logs.last().message.contains("skipped by current filters"))
+    }
+
+    @Test
+    fun encryptedMetadataFiltersUseLocalPlaintextSizeAndMtime() {
+        val pass = "correct horse battery staple"
+        val plain = ByteArray(100) { (it % 251).toByte() }
+        val cipherSize = FileCrypto.encryptedSize(plain.size.toLong())
+        assertTrue(cipherSize > 100)
+
+        // (a) Upload with plaintext in range stays included on the next run
+        // even though ciphertext exceeds maxFileSizeBytes.
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "vault",
+            encryption = true,
+            passphrase = pass,
+            propagateEdits = true,
+            verifyContents = true,
+        ).copy(minFileSizeBytes = 50, maxFileSizeBytes = 100)
+        f.setState(listOf(rule))
+        val node = f.fs.addFile(root, "secret.txt", plain, modified = 500L)
+        val s1 = sync(f.engine)
+        assertEquals(1, s1.uploaded)
+        assertEquals(0, s1.errors)
+        assertEquals(cipherSize, f.store.state.syncedFiles.single().remoteSize)
+        assertEquals(cipherSize, f.remote.files.getValue("vault/secret.txt.enc").size.toLong())
+
+        // Same-size/same-mtime local edit: hidden under the old symmetric
+        // wire-size semantics, detected when local plaintext governs.
+        node.content = ByteArray(100) { ((it + 1) % 251).toByte() }
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals("encrypted local edit must still propagate despite wire size > max", 1, s2.uploaded)
+        assertArrayEquals(node.content, decrypt(f.remote.files.getValue("vault/secret.txt.enc"), pass))
+        assertEquals(cipherSize, f.store.state.syncedFiles.single().remoteSize)
+
+        // (b) Remote-only encrypted path downloads despite wire size/mtime
+        // outside bounds; afterwards local plaintext/mtime governs.
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val gRule = g.rule(
+            mode = SyncMode.DOWNLOAD_ONLY,
+            remotePath = "vault",
+            encryption = true,
+            passphrase = pass,
+            deleteAfterDays = 7,
+        ).copy(maxFileSizeBytes = 100, modifiedAfterEpochMs = g.now - 1_000)
+        g.setState(listOf(gRule))
+        val remotePlain = ByteArray(100) { (it % 251).toByte() }
+        val cipher = encrypt(remotePlain, pass)
+        assertTrue(cipher.size > 100)
+        g.remote.addFile("vault/r.txt.enc", cipher, modified = 1L)
+        val gs1 = sync(g.engine)
+        assertEquals(1, gs1.downloaded)
+        assertEquals(0, gs1.errors)
+        val downloaded = g.fs.allNodes.single { it.name == "r.txt" }
+        assertArrayEquals(remotePlain, downloaded.content)
+        val recG = g.store.state.syncedFiles.single()
+        assertEquals("r.txt", recG.relativePath)
+
+        // Tighten max below local plaintext and advance past expiry: path is
+        // hidden (inert) on both sides, not deleted or tombstoned.
+        g.store.state = g.store.state.copy(rules = listOf(gRule.copy(maxFileSizeBytes = 50)))
+        g.now += 8 * day
+        val gs2 = sync(g.engine)
+        assertEquals(0, gs2.errors)
+        assertEquals(0, gs2.downloaded)
+        assertEquals(0, gs2.deletedExpired)
+        assertTrue("hidden encrypted local file must not be deleted", downloaded.exists())
+        assertTrue(g.remote.files.containsKey("vault/r.txt.enc"))
+        assertEquals("hidden record stays inert", recG, g.store.state.syncedFiles.single())
+
+        // (c) Encrypted local out-of-range hides path from BOTH sides: no
+        // upload/download/conflict even when remote ciphertext exists.
+        val h = EngineFixture()
+        val rootH = h.tree()
+        val hRule = h.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "vault",
+            encryption = true,
+            passphrase = pass,
+        ).copy(maxFileSizeBytes = 50)
+        h.setState(listOf(hRule))
+        val localPlain = ByteArray(100) { 1 }
+        val localNode = h.fs.addFile(rootH, "both.txt", localPlain, modified = 500L)
+        val remoteCipher = encrypt(ByteArray(100) { 2 }, pass)
+        h.remote.addFile("vault/both.txt.enc", remoteCipher, modified = 500L)
+        val hs = sync(h.engine)
+        assertEquals(0, hs.errors)
+        assertEquals(0, hs.uploaded)
+        assertEquals(0, hs.downloaded)
+        assertEquals(0, hs.conflicts)
+        assertArrayEquals(localPlain, localNode.content)
+        assertArrayEquals(remoteCipher, h.remote.files.getValue("vault/both.txt.enc"))
+        assertTrue(h.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun invalidFilterVariantsFailBeforeNetworkOrRecordMutation() {
+        val tooMany = (1..FileFilter.MAX_PATTERN_COUNT + 1).map { "f$it.txt" }
+        val cases: List<Pair<String, (FolderRule) -> FolderRule>> = listOf(
+            "oversized pattern" to { r ->
+                r.copy(includePatterns = listOf("a".repeat(FileFilter.MAX_PATTERN_LENGTH + 1)))
+            },
+            "too many patterns" to { r -> r.copy(includePatterns = tooMany) },
+            "blank pattern" to { r -> r.copy(excludePatterns = listOf("   ")) },
+            "negative min size" to { r -> r.copy(minFileSizeBytes = -1) },
+            "inverted size bounds" to { r -> r.copy(minFileSizeBytes = 20, maxFileSizeBytes = 10) },
+            "negative date" to { r -> r.copy(modifiedAfterEpochMs = -1) },
+            "inverted date bounds" to { r ->
+                r.copy(modifiedAfterEpochMs = 2_000, modifiedBeforeEpochMs = 1_000)
+            },
+        )
+        for ((label, mutate) in cases) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val base = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+            val local = f.fs.addFile(root, "a.txt", "hi".toByteArray(), modified = 2_000L)
+            val rec = f.record(base, local)
+            val rule = mutate(base)
+            f.setState(listOf(rule), listOf(rec))
+
+            val s = sync(f.engine)
+            assertEquals("$label: errors", 1, s.errors)
+            assertEquals("$label: uploaded", 0, s.uploaded)
+            assertEquals("$label: downloaded", 0, s.downloaded)
+            assertTrue("$label: no remote listing", f.remote.listCalls.isEmpty())
+            assertTrue("$label: no remote ensure", f.remote.ensuredCalls.isEmpty())
+            assertTrue("$label: no remote files", f.remote.files.isEmpty())
+            assertTrue("$label: local untouched", local.exists())
+            assertEquals("$label: records untouched", listOf(rec), f.store.state.syncedFiles)
+            val log = f.store.state.logs.last()
+            assertEquals("$label: error log", LogOutcome.ERROR, log.outcome)
+            assertTrue("$label: message", log.message.contains("invalid filters"))
+        }
+    }
+
+    @Test
+    fun resolveConflictsValidatesFiltersAndSkipsFilteredOutPaths() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val base = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val node = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server".toByteArray(), modified = 500L)
+        f.remote.etags["sync/c.txt"] = "\"e1\""
+        val rec = f.record(
+            base, node, relativePath = "c.txt",
+            remoteSize = 6, localSize = 5, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"",
+        )
+        f.setState(listOf(base), listOf(rec))
+
+        // Invalid filter: fail + log without any mutation or network move.
+        f.store.state = f.store.state.copy(rules = listOf(base.copy(includeRegex = "[")))
+        for (choice in listOf(
+            SyncEngine.ConflictChoice.KEEP_LOCAL,
+            SyncEngine.ConflictChoice.KEEP_REMOTE,
+        )) {
+            val r = f.engine.resolveConflicts(base.id, setOf("c.txt"), choice)
+            assertTrue("invalid filter must fail for $choice", r.isFailure)
+        }
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.files.containsKey("sync/c.txt"))
+        assertTrue(node.exists())
+        assertEquals(listOf(rec), f.store.state.syncedFiles)
+        assertEquals(LogOutcome.ERROR, f.store.state.logs.last().outcome)
+        assertTrue(f.store.state.logs.last().message.contains("invalid filters"))
+
+        // Stale conflict log after adding an exclude filter: leave both sides
+        // untouched, report failure with a filter explanation.
+        f.store.state = f.store.state.copy(
+            rules = listOf(base.copy(excludePatterns = listOf("c.txt"))),
+        )
+        for (choice in listOf(
+            SyncEngine.ConflictChoice.KEEP_LOCAL,
+            SyncEngine.ConflictChoice.KEEP_REMOTE,
+        )) {
+            val r = f.engine.resolveConflicts(base.id, setOf("c.txt"), choice)
+            assertTrue("filtered path must fail for $choice", r.isFailure)
+            assertTrue("no trash move for $choice", f.remote.moveCalls.isEmpty())
+            assertTrue(f.remote.files.containsKey("sync/c.txt"))
+            assertTrue("local untouched for $choice", node.exists())
+            assertEquals(listOf(rec), f.store.state.syncedFiles)
+            val log = f.store.state.logs.last()
+            assertEquals(LogOutcome.ERROR, log.outcome)
+            assertTrue(log.message.contains("excluded by current rule filters"))
+        }
+
+        // Non-filtered resolution still works.
+        f.store.state = f.store.state.copy(rules = listOf(base))
+        val ok = f.engine.resolveConflicts(base.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+        assertTrue(ok.isSuccess)
+        assertEquals(1, ok.getOrThrow())
+        assertTrue(node.exists())
+        assertFalse(f.remote.files.containsKey("sync/c.txt"))
+        assertTrue(f.remote.moveCalls.isNotEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
     }
 }

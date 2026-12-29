@@ -197,6 +197,10 @@ class SyncEngine(private val deps: EngineDeps) {
      * the remote copies to remote trash (next sync uploads the local ones).
      * Only the listed paths are touched; the caller asks for confirmation
      * first. Records are removed only for paths whose trash move succeeded.
+     * The rule's current filter is validated first; invalid filters fail
+     * without mutation, and paths excluded by the current path/metadata
+     * filters are left untouched and reported as failures (never trash a
+     * filtered-out file from a stale conflict log).
      */
     suspend fun resolveConflicts(
         ruleId: String,
@@ -214,6 +218,40 @@ class SyncEngine(private val deps: EngineDeps) {
                 val state = deps.store.load()
                 val rule = state.rules.firstOrNull { it.id == ruleId }
                     ?: return@withContext Result.failure(IOException("Folder rule no longer exists"))
+                val filter = FileFilter.fromRule(rule)
+                val filterErrors = filter.validate()
+                if (filterErrors.isNotEmpty()) {
+                    val msg = "${rule.name}: invalid filters — ${filterErrors.joinToString("; ")}"
+                    logError("Conflict resolution failed: ${rule.name}", msg, rule.id)
+                    return@withContext Result.failure(IOException(msg))
+                }
+                val currentRecords = state.syncedFiles
+                    .filter { it.ruleId == rule.id && !it.tombstone }
+                    .associateBy { it.relativePath }
+                fun excludedByCurrentFilters(
+                    path: String,
+                    local: LocalFile?,
+                    remote: RemoteEntry?,
+                ): Boolean {
+                    if (!filter.matchesPath(path)) return true
+                    if (!filter.hasMetadataFilter) return false
+                    val record = currentRecords[path]
+                    val hasLocal = local != null || record != null
+                    val localSize = local?.size ?: record?.localSize ?: -1L
+                    val localModified = local?.lastModified ?: record?.localModified ?: 0L
+                    val hasRemote = remote != null || record != null
+                    val remoteSize = remote?.size ?: record?.remoteSize ?: -1L
+                    val remoteModified = remote?.lastModifiedMs ?: record?.remoteModified ?: 0L
+                    return !filter.matchesMetadataForSides(
+                        encrypted = rule.encryptionEnabled,
+                        hasLocal = hasLocal,
+                        localSizeBytes = localSize,
+                        localModifiedMs = localModified,
+                        hasRemote = hasRemote,
+                        remoteSizeBytes = remoteSize,
+                        remoteModifiedMs = remoteModified,
+                    )
+                }
                 val now = deps.clock.now()
                 var count = 0
                 val resolvedPaths = mutableSetOf<String>()
@@ -228,6 +266,10 @@ class SyncEngine(private val deps: EngineDeps) {
                     val byPath = locals.associateBy { it.relativePath }
                     for (path in relativePaths) {
                         val local = byPath[path]
+                        if (excludedByCurrentFilters(path, local, null)) {
+                            failures += "$path: excluded by current rule filters — left untouched"
+                            continue
+                        }
                         if (local == null) {
                             // Already gone: no file to move, drop the stale record.
                             resolvedPaths += path
@@ -297,6 +339,11 @@ class SyncEngine(private val deps: EngineDeps) {
                     val ensuredDirs = mutableSetOf<String>()
                     val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
                     for (path in relativePaths) {
+                        val entry = entriesByPath[path]
+                        if (excludedByCurrentFilters(path, null, entry)) {
+                            failures += "$path: excluded by current rule filters — left untouched"
+                            continue
+                        }
                         val rel = listing.remotePaths[path]
                         if (rel == null) {
                             // Already gone on the server: drop the stale record.
@@ -308,7 +355,6 @@ class SyncEngine(private val deps: EngineDeps) {
                             val etagCandidate = etags[path] ?: recordEtags[path]
                             val strongEtag = strongEtagOrNull(etagCandidate)
                             if (strongEtag == null) {
-                                val entry = entriesByPath[path]
                                 val check = verifyRemoteUnchangedBeforeMutation(
                                     client, full,
                                     expectedSize = entry?.size,
@@ -487,10 +533,13 @@ class SyncEngine(private val deps: EngineDeps) {
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
         val remoteDirCache = mutableMapOf<String, String>()
-        // Paths hidden by this rule's filters (path or metadata, symmetric on
-        // any side where they exist). Used to keep their existing records
-        // inert during expiry: filtering a path out never deletes local/remote
-        // files, it only makes the path invisible to sync.
+        // Paths hidden by this rule's filters (path or metadata). Unencrypted
+        // rules evaluate size/date symmetrically on every present side;
+        // encrypted rules use local plaintext metadata only when local exists
+        // (remote-only paths skip metadata bounds until downloaded). Used to
+        // keep their existing records inert (no baseline refresh, hash
+        // migration, hashing/reads, or expiry deletion): filtering a path out
+        // never deletes local/remote files, it only makes the path invisible.
         val filteredOutPaths: Set<String> = buildSet {
             val localByPath = locals.associateBy { it.relativePath }
             val remoteByPath = remotes.associateBy { it.relativePath }
@@ -498,8 +547,15 @@ class SyncEngine(private val deps: EngineDeps) {
                 val local = localByPath[path]
                 val remote = remoteByPath[path]
                 val visible = filter.matchesPath(path) &&
-                    (local == null || filter.matchesMetadata(local.size, local.lastModified)) &&
-                    (remote == null || filter.matchesMetadata(remote.size, remote.lastModifiedMs))
+                    filter.matchesMetadataForSides(
+                        encrypted = rule.encryptionEnabled,
+                        hasLocal = local != null,
+                        localSizeBytes = local?.size ?: -1L,
+                        localModifiedMs = local?.lastModified ?: 0L,
+                        hasRemote = remote != null,
+                        remoteSizeBytes = remote?.size ?: -1L,
+                        remoteModifiedMs = remote?.lastModifiedMs ?: 0L,
+                    )
                 if (!visible) add(path)
             }
         }
@@ -523,11 +579,7 @@ class SyncEngine(private val deps: EngineDeps) {
             if (rule.verifyContents && rule.propagateEdits) {
                 val hashes = mutableMapOf<String, String?>()
                 for (local in locals) {
-                    if (!filter.matchesPath(local.relativePath) ||
-                        !filter.matchesMetadata(local.size, local.lastModified)
-                    ) {
-                        continue
-                    }
+                    if (local.relativePath in filteredOutPaths) continue
                     currentCoroutineContext().ensureActive()
                     hashes[local.relativePath] = hashNode(local.node)
                 }
@@ -583,6 +635,8 @@ class SyncEngine(private val deps: EngineDeps) {
         val migratedLocalHashes = mutableMapOf<String, String>()
         for (record in recordSynced) {
             if (record.tombstone || record.localHash != null) continue
+            // Filtered-out records are inert: never read/hash/update them.
+            if (record.relativePath in filteredOutPaths) continue
             val local = localByPath[record.relativePath] ?: continue
             if (!SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModified,
@@ -625,14 +679,8 @@ class SyncEngine(private val deps: EngineDeps) {
         }
         for (local in locals) {
             val path = local.relativePath
-            if (!filter.matchesPath(path)) continue
+            if (path in filteredOutPaths) continue
             val remote = remoteByPathEntry[path] ?: continue
-            if (filter.hasMetadataFilter &&
-                (!filter.matchesMetadata(local.size, local.lastModified) ||
-                    !filter.matchesMetadata(remote.size, remote.lastModifiedMs))
-            ) {
-                continue
-            }
             if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
             val localHash = if (localContentHashes.containsKey(path)) {
                 localContentHashes[path]
@@ -910,6 +958,19 @@ class SyncEngine(private val deps: EngineDeps) {
                     .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
                 var copyRel = WebDavPaths.joinRelativePath(dirPart, "$stem.conflict-phone-$stamp$ext")
                 if (localByPath.containsKey(copyRel)) copyRel = "$copyRel-" + randomHex(3)
+                // Conflict copies are new logical files and must satisfy the
+                // rule's current filters too (encrypted rules evaluate local
+                // metadata; the copy has the local file's size and creation
+                // mtime `now`). If excluded, leave the conflict unresolved
+                // without creating/uploading/recording a copy.
+                val copyPathAllowed = filter.matchesPath(copyRel)
+                val copyMetadataAllowed = !filter.hasMetadataFilter ||
+                    filter.matchesMetadata(local.size, now)
+                if (!copyPathAllowed || !copyMetadataAllowed) {
+                    messages += "${rule.name}: conflict copy for $relativePath skipped by current filters"
+                    unresolvedConflicts += relativePath
+                    continue
+                }
                 val copyName = copyRel.substringAfterLast('/')
                 val parent = ensureLocalDir(root, dirPart, dirCache)
                 val copyNode = deps.fs.createFile(parent, MimeTypes.of(copyName), copyName)
@@ -999,6 +1060,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     removedRelativePaths = removedRelativePaths,
                     protectedPaths = protectedPaths,
                     migratedLocalHashes = migratedLocalHashes,
+                    filteredOutPaths = filteredOutPaths,
                 )
             }
             throw e
@@ -1028,6 +1090,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 expiry.removedKeys, expiry.tombstoneKeys,
                 remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
                 protectedPaths, migratedLocalHashes,
+                filteredOutPaths = filteredOutPaths,
             )
         }
 
@@ -3352,6 +3415,7 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteEtags: Map<String, String?> = emptyMap(),
         protectedPaths: Set<String> = emptySet(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
+        filteredOutPaths: Set<String> = emptySet(),
     ): Boolean {
         val filter = FileFilter.fromRule(rule)
         return deps.store.updateSyncedIfRule(
@@ -3379,10 +3443,14 @@ class SyncEngine(private val deps: EngineDeps) {
                     // baseline so the next run still detects the unresolved remote
                     // change (retry replace, keep conflict, or download instead of
                     // deleting a changed remote). Fresh successful records are
-                    // appended below and carry their own baselines.
+                    // appended below and carry their own baselines. Filtered-out
+                    // paths are also inert: their baseline (etag/mtime) must not
+                    // advance while hidden, otherwise a later visible run would
+                    // miss the remote change that happened while filtered out.
                     val refreshBaseline = copy.ruleId == rule.id &&
                         !copy.tombstone &&
-                        copy.relativePath !in protectedPaths
+                        copy.relativePath !in protectedPaths &&
+                        copy.relativePath !in filteredOutPaths
                     if (refreshBaseline) {
                         val baseline = remoteBaselines[copy.relativePath]
                         if (baseline != null && baseline > 0L) {
@@ -3531,7 +3599,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 mergeRuleRecords(
                     rule, profile, completedRecords, pruneKeys, removedKeys, tombstoneKeys,
                     remoteBaselines, removedRelativePaths, remoteEtags, protectedPaths,
-                    migratedLocalHashes,
+                    migratedLocalHashes, filteredOutPaths,
                 )
             }
             throw e
