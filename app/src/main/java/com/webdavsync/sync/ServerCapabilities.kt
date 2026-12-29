@@ -1,6 +1,9 @@
 package com.webdavsync.sync
 
+import kotlinx.serialization.Serializable
+
 /** ETag flavor observed on the root collection during a capability probe. */
+@Serializable
 enum class EtagStrength { STRONG, WEAK }
 
 /**
@@ -13,6 +16,7 @@ enum class EtagStrength { STRONG, WEAK }
  * are reported in [errors] while informational/fallback observations go into
  * [notes].
  */
+@Serializable
 data class ServerCapabilities(
     /** DAV compliance classes advertised in the `DAV` header (1, 2, 3). */
     val davClasses: Set<Int> = emptySet(),

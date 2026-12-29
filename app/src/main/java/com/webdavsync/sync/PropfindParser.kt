@@ -19,6 +19,19 @@ data class MultiStatusOutcome(
     val failures: List<MultiStatusFailure>,
 )
 
+/**
+ * Structured result of looking up the root `<response>` in a PROPFIND
+ * multistatus. Distinguishes malformed/empty documents, a missing root entry,
+ * a root entry whose properties all failed (e.g. 404 propstat), and a usable
+ * root property set.
+ */
+data class RootCapabilityResult(
+    val multistatusValid: Boolean,
+    val rootEntryFound: Boolean,
+    val props: RootCapabilityProps?,
+    val diagnosis: String? = null,
+)
+
 /** Root collection properties requested by the capability probe. */
 data class RootCapabilityProps(
     val href: String?,
@@ -277,12 +290,17 @@ object PropfindParser {
 
     /**
      * Parses per-resource statuses from a 207 Multi-Status body used by
-     * MOVE/DELETE/PUT (RFC 4918 §9.9 / §11). A resource is failed when its
-     * `<response><status>` is non-2xx, or when it has no response-level status
-     * and none of its `<propstat>` statuses is 2xx (mixed 200 + 404 property
-     * statuses still count as success: a missing optional property is not a
-     * failed resource operation). Returns null when [xml] is malformed or not
-     * a multistatus document.
+     * MOVE/DELETE/PUT (RFC 4918 §9.9 / §11).
+     *
+     * Strictness rules:
+     * - A `<response>` without `<href>` or without any usable status is a
+     *   failure (never counted as success).
+     * - A present but malformed response-level or propstat `<status>` makes
+     *   the whole document invalid (returns null) instead of falling through
+     *   to a propstat.
+     * - When propstat is used, every non-2xx status must be the tolerated 404
+     *   (missing optional property); any 403/423/424/507/5xx fails the
+     *   resource even if another propstat is 200, with combined reasons.
      */
     fun parseMultiStatusOutcome(xml: String): MultiStatusOutcome? {
         val root = parseTree(xml) ?: return null
@@ -294,9 +312,13 @@ object PropfindParser {
             responseCount++
             val href = response.child("href")?.textValue()?.takeIf { it.isNotEmpty() }
                 ?.let { normalizeDecodedHref(it) }
-                ?: ""
-            val responseStatus = parseStatusLine(response.child("status")?.textValue())
-            if (responseStatus != null) {
+            if (href == null) {
+                failures += MultiStatusFailure("", 0, "missing href")
+                continue
+            }
+            val responseStatusNode = response.child("status")
+            if (responseStatusNode != null) {
+                val responseStatus = parseStatusLine(responseStatusNode.textValue()) ?: return null
                 val (code, reason) = responseStatus
                 if (code in 200..299) {
                     successCount++
@@ -305,16 +327,41 @@ object PropfindParser {
                 }
                 continue
             }
-            val propstatStatuses = response.childrenNamed("propstat").mapNotNull {
-                parseStatusLine(it.child("status")?.textValue())
-            }
-            if (propstatStatuses.isEmpty()) {
+            val propstatNodes = response.childrenNamed("propstat")
+            if (propstatNodes.isEmpty()) {
                 failures += MultiStatusFailure(href, 0, "missing status")
-            } else if (propstatStatuses.any { it.first in 200..299 }) {
-                successCount++
-            } else {
-                val (code, reason) = propstatStatuses.first()
-                failures += MultiStatusFailure(href, code, reason)
+                continue
+            }
+            val propstatStatuses = mutableListOf<Pair<Int, String>>()
+            for (propstat in propstatNodes) {
+                val statusNode = propstat.child("status")
+                if (statusNode == null) {
+                    propstatStatuses += 0 to "missing propstat status"
+                    continue
+                }
+                val parsed = parseStatusLine(statusNode.textValue()) ?: return null
+                propstatStatuses += parsed
+            }
+            val disallowed = propstatStatuses.filter { (code, _) ->
+                code !in 200..299 && code != 404
+            }
+            when {
+                disallowed.isNotEmpty() -> {
+                    val code = disallowed.first().first
+                    val combinedReason = if (disallowed.size == 1) {
+                        disallowed.single().second
+                    } else {
+                        disallowed.joinToString("; ") { (c, reason) ->
+                            if (c > 0) listOf(c.toString(), reason).filter { it.isNotBlank() }.joinToString(" ") else reason
+                        }
+                    }
+                    failures += MultiStatusFailure(href, code, combinedReason)
+                }
+                propstatStatuses.any { it.first in 200..299 } -> successCount++
+                else -> {
+                    val (code, reason) = propstatStatuses.first()
+                    failures += MultiStatusFailure(href, code, reason)
+                }
             }
         }
         return MultiStatusOutcome(responseCount, successCount, failures)
@@ -329,40 +376,94 @@ object PropfindParser {
 
     /**
      * Extracts capability-relevant properties from the root `<response>` of a
-     * PROPFIND multistatus. When [selfPath] is non-null the response matching
-     * the decoded collection path (case-sensitive after `trimEnd('/')`) is
-     * used; returns null when no matching response/props exist or XML is
-     * malformed.
+     * PROPFIND multistatus, preserving whether the root entry existed and why
+     * properties were unusable. When [selfPath] is non-null the response
+     * matching the decoded collection path (case-sensitive after `trimEnd('/')`)
+     * is used.
      */
-    fun parseRootCapabilityProps(xml: String, selfPath: String? = null): RootCapabilityProps? {
-        val root = parseTree(xml) ?: return null
-        if (root.localName != "multistatus") return null
+    fun parseRootCapabilityResult(xml: String, selfPath: String? = null): RootCapabilityResult {
+        val root = parseTree(xml)
+            ?: return RootCapabilityResult(
+                false, false, null,
+                "HTTP 207 response is not a WebDAV multistatus",
+            )
+        if (root.localName != "multistatus") {
+            return RootCapabilityResult(
+                false, false, null,
+                "HTTP 207 response is not a WebDAV multistatus",
+            )
+        }
         val responses = root.childrenNamed("response")
-        if (responses.isEmpty()) return null
+        if (responses.isEmpty()) {
+            return RootCapabilityResult(
+                true, false, null,
+                "multistatus has no root entry (no matching root entry)",
+            )
+        }
         val wanted = selfPath?.trimEnd('/')
         val response = if (wanted != null) {
             responses.firstOrNull { r ->
                 val href = r.child("href")?.textValue() ?: return@firstOrNull false
                 normalizeDecodedHref(href).trimEnd('/') == wanted
-            } ?: return null
+            }
         } else {
             responses.first()
-        }
+        } ?: return RootCapabilityResult(
+            true, false, null,
+            "multistatus has no matching root entry (root entry missing)",
+        )
         val href = response.child("href")?.textValue()?.takeIf { it.isNotEmpty() }
             ?.let { normalizeDecodedHref(it) }
-        val okProps = response.childrenNamed("propstat").mapNotNull { propstat ->
-            val statusNode = propstat.child("status")
-            val status = statusNode?.textValue()
-            val code = if (statusNode == null || status == null) 200 else parseStatusLine(status)?.first
-            if (code != null && code in 200..299) propstat.child("prop") else null
-        }.ifEmpty {
-            if (response.childrenNamed("propstat").isEmpty()) {
-                listOfNotNull(response.child("prop"))
-            } else {
-                emptyList()
+
+        val responseStatusNode = response.child("status")
+        if (responseStatusNode != null) {
+            val status = parseStatusLine(responseStatusNode.textValue())
+                ?: return RootCapabilityResult(
+                    true, true, null,
+                    "root entry has a malformed status line",
+                )
+            if (status.first !in 200..299) {
+                val reason = status.second.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+                return RootCapabilityResult(
+                    true, true, null,
+                    "root entry found but all requested properties failed (HTTP ${status.first}$reason)",
+                )
             }
         }
-        if (okProps.isEmpty()) return null
+
+        val propstatNodes = response.childrenNamed("propstat")
+        val okProps = mutableListOf<Node>()
+        var firstFailure: Pair<Int, String>? = null
+        if (propstatNodes.isEmpty()) {
+            response.child("prop")?.let { okProps += it }
+        } else {
+            for (propstat in propstatNodes) {
+                val statusNode = propstat.child("status")
+                val statusText = statusNode?.textValue()
+                val parsed = if (statusNode == null || statusText == null) {
+                    200 to ""
+                } else {
+                    parseStatusLine(statusText) ?: return RootCapabilityResult(
+                        true, true, null,
+                        "root entry has a malformed propstat status line",
+                    )
+                }
+                if (parsed.first in 200..299) {
+                    propstat.child("prop")?.let { okProps += it }
+                } else if (firstFailure == null) {
+                    firstFailure = parsed
+                }
+            }
+        }
+        if (okProps.isEmpty()) {
+            val diagnosis = if (firstFailure != null) {
+                val reason = firstFailure.second.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+                "root entry found but all requested properties failed (HTTP ${firstFailure.first}$reason)"
+            } else {
+                "root entry found but no properties returned"
+            }
+            return RootCapabilityResult(true, true, null, diagnosis)
+        }
         var isCollection = false
         var etag: String? = null
         val reports = LinkedHashSet<String>()
@@ -393,7 +494,7 @@ object PropfindParser {
                 if (quotaUsed == null) quotaUsed = it
             }
         }
-        return RootCapabilityProps(
+        val props = RootCapabilityProps(
             href = href,
             isCollection = isCollection,
             etag = etag,
@@ -402,7 +503,17 @@ object PropfindParser {
             quotaAvailableBytes = quotaAvailable,
             quotaUsedBytes = quotaUsed,
         )
+        return RootCapabilityResult(true, true, props, null)
     }
+
+    /**
+     * Extracts capability-relevant properties from the root `<response>` of a
+     * PROPFIND multistatus. Returns null when no matching root entry/props
+     * exist or XML is malformed (use [parseRootCapabilityResult] to distinguish
+     * missing root entries from failed root props).
+     */
+    fun parseRootCapabilityProps(xml: String, selfPath: String? = null): RootCapabilityProps? =
+        parseRootCapabilityResult(xml, selfPath).props
 
     /**
      * Text nodes are already XML-unescaped by the tree parser, so hrefs from
@@ -425,17 +536,23 @@ object PropfindParser {
         return percentDecode(pathPart)
     }
 
+    /**
+     * Parses an HTTP-date (IMF-fixdate, obsolete RFC 850 or asctime per
+     * RFC 9110 §5.6.7) with a literal `GMT`/`UTC` zone only; arbitrary zone
+     * abbreviations are rejected. Also accepts the ISO-8601 UTC extension
+     * `yyyy-MM-dd'T'HH:mm:ss'Z'` used by some WebDAV servers (documented
+     * compatibility; no numeric offsets or other zones).
+     */
     fun parseHttpDate(raw: String): Long? {
         val value = raw.trim().replace(Regex("\\s+"), " ")
         if (value.isEmpty()) return null
         val formats = listOf(
-            // RFC 9110 §5.6.7 HTTP-date: IMF-fixdate, obsolete RFC 850 and asctime.
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEEE, dd-MMM-yy HH:mm:ss zzz",
-            "EEE MMM d HH:mm:ss yyyy",
             "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "EEE, dd MMM yyyy HH:mm:ss 'UTC'",
+            "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",
+            "EEEE, dd-MMM-yy HH:mm:ss 'UTC'",
+            "EEE MMM d HH:mm:ss yyyy",
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
         )
         for (pattern in formats) {
             try {

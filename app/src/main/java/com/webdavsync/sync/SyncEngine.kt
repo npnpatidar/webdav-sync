@@ -105,32 +105,31 @@ data class EngineDeps(
  * On success the record is kept as a tombstone so download modes do not
  * pull the just-deleted file back while the remote is unchanged.
  */
+private val EXPLICIT_UPLOAD_FAILURE_CODES = setOf(
+    207, 401, 403, 404, 405, 409, 412, 413, 417, 423, 424, 429, 507,
+)
+
+private fun productionDeps(context: Context, store: Store): EngineDeps {
+    val secretCrypto = SecretCrypto { encoded, context ->
+        KeystoreCrypto.decrypt(encoded, context)
+    }
+    return EngineDeps(
+        store = store,
+        fs = SafLocalFs(context.applicationContext),
+        remotes = { profile, password ->
+            val extra = ServerSecretResolver.resolve(profile) { encoded, context ->
+                secretCrypto.decrypt(encoded, context)
+            }
+            WebDavClient.fromProfile(profile, password, extra)
+        },
+        secrets = secretCrypto,
+        clock = { System.currentTimeMillis() },
+    )
+}
+
 class SyncEngine(private val deps: EngineDeps) {
 
-    constructor(context: Context, store: Store) : this(
-        EngineDeps(
-            store = store,
-            fs = SafLocalFs(context.applicationContext),
-            remotes = { profile, password ->
-                WebDavClient(
-                    baseUrl = profile.baseUrl,
-                    username = profile.username,
-                    password = password,
-                    auth = profile.auth,
-                    retries = profile.retryCount,
-                    pinnedCertSha256 = profile.pinnedCertSha256,
-                    connectTimeoutSeconds = profile.connectTimeoutSeconds,
-                    readTimeoutSeconds = profile.readTimeoutSeconds,
-                    writeTimeoutSeconds = profile.writeTimeoutSeconds,
-                    expectContinue = profile.expectContinue,
-                    http2Enabled = profile.http2Enabled,
-                    requireHttps = profile.requireHttps,
-                )
-            },
-            secrets = { encoded, context -> KeystoreCrypto.decrypt(encoded, context) },
-            clock = { System.currentTimeMillis() },
-        ),
-    )
+    constructor(context: Context, store: Store) : this(productionDeps(context, store))
 
     private val random = SecureRandom()
 
@@ -1480,10 +1479,22 @@ class SyncEngine(private val deps: EngineDeps) {
     }
 
     private fun isAmbiguousUploadFailure(e: Exception): Boolean {
+        if (e is HttpStatusException && e.code in EXPLICIT_UPLOAD_FAILURE_CODES) return false
         val message = e.message ?: return true
-        // Explicit client-side/HTTP rejections are not ambiguous.
-        val explicitCodes = listOf(" 401", " 403", " 404", " 405", " 409", " 412", " 413", " 423", " 429", " 507")
-        return explicitCodes.none { message.contains(it) } && !message.contains("(412)")
+        // Explicit client-side/HTTP rejections are not ambiguous. 207 (per-
+        // resource multistatus), 417 (Expectation Failed) and 424 (Failed
+        // Dependency) are explicit non-ambiguous failures too. Match both
+        // "HTTP 417"/" 417" and parenthesized "(417)" error formats.
+        val explicitCodes = listOf(
+            " 207", " 401", " 403", " 404", " 405", " 409", " 412", " 413",
+            " 417", " 423", " 424", " 429", " 507",
+        )
+        val parenthesized = listOf(
+            "(207)", "(401)", "(403)", "(404)", "(405)", "(409)", "(412)",
+            "(413)", "(417)", "(423)", "(424)", "(429)", "(507)",
+        )
+        return explicitCodes.none { message.contains(it) } &&
+            parenthesized.none { message.contains(it) }
     }
 
     private fun uploadFile(

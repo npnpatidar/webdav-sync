@@ -29,14 +29,55 @@ data class ServerProfile(
     val readTimeoutSeconds: Int = 120,
     /** Request body write timeout in seconds (1..600; clamped by the client). */
     val writeTimeoutSeconds: Int = 120,
-    /** Maximum attempts for retried idempotent requests (0 = retries disabled, 0..10; clamped). */
-    val retryCount: Int = 2,
-    /** Send `Expect: 100-continue` on PUT requests. */
+    /**
+     * Maximum total attempts for retried idempotent requests, including the
+     * first attempt (1 = single attempt/no retry; 2..10; out-of-range values
+     * are clamped by the client). Default 2 matches the old two-attempt
+     * behavior.
+     */
+    val maxRequestAttempts: Int = 2,
+    /**
+     * Send `Expect: 100-continue` on PUT requests. A 417 Expectation Failed
+     * is retried once without `Expect`; if a server silently ignores
+     * `Expect`, OkHttp may wait up to the read timeout for `100 Continue`
+     * (documented limitation; default is off).
+     */
     val expectContinue: Boolean = false,
     /** Allow HTTP/2 negotiation (false forces HTTP/1.1). */
     val http2Enabled: Boolean = true,
     /** Reject plain http:// Base URLs; only https:// is allowed. */
     val requireHttps: Boolean = false,
+    /**
+     * Optional user-imported CA certificate chain in PEM format (public
+     * material). Adds the custom CA(s) to the trust store for this profile.
+     * When a leaf pin is also set, the pin takes precedence for trust.
+     */
+    val customCaPem: String? = null,
+    /**
+     * Android-Keystore AES-GCM ciphertext (Base64) of a PKCS#12/.pfx client
+     * certificate file (the file bytes Base64-encoded). Context
+     * `profile:<id>:client-p12`. Never plain text.
+     */
+    val encryptedClientP12: String? = null,
+    /**
+     * Android-Keystore AES-GCM ciphertext (Base64) of the PKCS#12 password.
+     * Context `profile:<id>:client-cert-password`. Never plain text.
+     */
+    val encryptedClientCertPassword: String? = null,
+    /** Proxy protocol: "HTTP" or "SOCKS"; null/blank = direct connection. */
+    val proxyType: String? = null,
+    /** Proxy host name or IP address (required when [proxyType] is set). */
+    val proxyHost: String? = null,
+    /** Proxy port (1..65535, required when [proxyType] is set). */
+    val proxyPort: Int? = null,
+    /** Optional HTTP proxy username (Basic proxy auth on 407). */
+    val proxyUsername: String? = null,
+    /** Android-Keystore AES-GCM ciphertext of the proxy password. Context `profile:<id>:proxy-password`. */
+    val encryptedProxyPassword: String? = null,
+    /** Last successful capability/health probe report for this profile. */
+    val lastCapabilities: com.webdavsync.sync.ServerCapabilities? = null,
+    /** Epoch millis when [lastCapabilities] was captured. */
+    val lastCapabilitiesAtEpochMs: Long? = null,
 )
 
 @Serializable

@@ -11,7 +11,10 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.WebDavAuth
+import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.RuleIdentity
+import com.webdavsync.sync.RuleOverlap
+import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
@@ -281,7 +284,7 @@ class WebDavUrlAndCodecTest {
         assertEquals(15, decodedLegacy.connectTimeoutSeconds)
         assertEquals(120, decodedLegacy.readTimeoutSeconds)
         assertEquals(120, decodedLegacy.writeTimeoutSeconds)
-        assertEquals(2, decodedLegacy.retryCount)
+        assertEquals(2, decodedLegacy.maxRequestAttempts)
         assertFalse(decodedLegacy.expectContinue)
         assertTrue(decodedLegacy.http2Enabled)
         assertFalse(decodedLegacy.requireHttps)
@@ -291,7 +294,7 @@ class WebDavUrlAndCodecTest {
             connectTimeoutSeconds = 30,
             readTimeoutSeconds = 300,
             writeTimeoutSeconds = 240,
-            retryCount = 5,
+            maxRequestAttempts = 5,
             expectContinue = true,
             http2Enabled = false,
             requireHttps = true,
@@ -302,10 +305,85 @@ class WebDavUrlAndCodecTest {
         assertEquals(30, roundTripped.value.single().connectTimeoutSeconds)
         assertEquals(300, roundTripped.value.single().readTimeoutSeconds)
         assertEquals(240, roundTripped.value.single().writeTimeoutSeconds)
-        assertEquals(5, roundTripped.value.single().retryCount)
+        assertEquals(5, roundTripped.value.single().maxRequestAttempts)
         assertTrue(roundTripped.value.single().expectContinue)
         assertFalse(roundTripped.value.single().http2Enabled)
         assertTrue(roundTripped.value.single().requireHttps)
+    }
+
+    @Test
+    fun profileTlsProxyAndCapabilityFieldsRoundTripAndLegacyDefaults() {
+        val legacy = StateCodec.decodeProfiles(
+            """[{"id":"p1","name":"Old","baseUrl":"https://h/dav","username":"me","encryptedPassword":"enc"}]""",
+        )
+        assertTrue(legacy.ok)
+        val decodedLegacy = legacy.value.single()
+        assertNull(decodedLegacy.customCaPem)
+        assertNull(decodedLegacy.encryptedClientP12)
+        assertNull(decodedLegacy.encryptedClientCertPassword)
+        assertNull(decodedLegacy.proxyType)
+        assertNull(decodedLegacy.proxyHost)
+        assertNull(decodedLegacy.proxyPort)
+        assertNull(decodedLegacy.proxyUsername)
+        assertNull(decodedLegacy.encryptedProxyPassword)
+        assertNull(decodedLegacy.lastCapabilities)
+        assertNull(decodedLegacy.lastCapabilitiesAtEpochMs)
+
+        val report = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("OPTIONS", "PROPFIND", "PUT"),
+            serverHeader = "TestServer",
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            etagSupported = true,
+            etagStrength = EtagStrength.WEAK,
+            syncCollectionSupported = true,
+            lockSupported = true,
+            copySupported = true,
+            moveSupported = true,
+            mkcolSupported = true,
+            deleteSupported = true,
+            putSupported = true,
+            quotaSupported = true,
+            quotaAvailableBytes = 1234L,
+            quotaUsedBytes = 5678L,
+            supportedReports = setOf("sync-collection"),
+            notes = listOf("note"),
+            errors = listOf("error"),
+        )
+        val tuned = ServerProfile(
+            "p1", "NAS", "https://nas.local/dav", "me", "enc",
+            customCaPem = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----",
+            encryptedClientP12 = "enc-p12",
+            encryptedClientCertPassword = "enc-cert-password",
+            proxyType = "HTTP",
+            proxyHost = "proxy.local",
+            proxyPort = 8080,
+            proxyUsername = "puser",
+            encryptedProxyPassword = "enc-proxy-password",
+            lastCapabilities = report,
+            lastCapabilitiesAtEpochMs = 1_700_000_000_000L,
+        )
+        val roundTripped = StateCodec.decodeProfiles(StateCodec.encodeProfiles(listOf(tuned)))
+        assertTrue(roundTripped.ok)
+        assertEquals(tuned, roundTripped.value.single())
+        assertEquals(report, roundTripped.value.single().lastCapabilities)
+        assertEquals(EtagStrength.WEAK, roundTripped.value.single().lastCapabilities!!.etagStrength)
+        // New profile fields must not affect account-overlap identity.
+        assertTrue(
+            RuleOverlap.sameProfileAccount(
+                tuned,
+                tuned.copy(
+                    customCaPem = null,
+                    proxyType = null,
+                    proxyHost = null,
+                    proxyPort = null,
+                    lastCapabilities = null,
+                    lastCapabilitiesAtEpochMs = null,
+                ),
+            ),
+        )
     }
 
     @Test

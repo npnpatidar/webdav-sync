@@ -1,0 +1,110 @@
+package com.webdavsync.sync
+
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.WebDavAuth
+
+/**
+ * Complete wire/transport configuration for one [WebDavClient], built from a
+ * [ServerProfile] or an unsaved server form. Keeping this single builder
+ * guarantees connection tests, remote folder browsing, capability probes and
+ * sync workers pass every profile field (transport, TLS, proxy, secrets).
+ */
+data class WebDavClientConfig(
+    val baseUrl: String,
+    val username: String,
+    val password: String,
+    val auth: WebDavAuth = WebDavAuth.BASIC,
+    /** Total attempts incl. first (1..10; default 2). */
+    val maxRequestAttempts: Int = DEFAULT_MAX_REQUEST_ATTEMPTS,
+    val pinnedCertSha256: String = "",
+    val connectTimeoutSeconds: Int = WebDavClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    val readTimeoutSeconds: Int = WebDavClient.DEFAULT_READ_TIMEOUT_SECONDS,
+    val writeTimeoutSeconds: Int = WebDavClient.DEFAULT_WRITE_TIMEOUT_SECONDS,
+    val expectContinue: Boolean = false,
+    val http2Enabled: Boolean = true,
+    val requireHttps: Boolean = false,
+    val customCaPem: String? = null,
+    val clientP12Base64: String? = null,
+    val clientCertPassword: String? = null,
+    val proxyType: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
+    val proxyUsername: String? = null,
+    val proxyPassword: String? = null,
+) {
+    fun create(): WebDavClient = WebDavClient(
+        baseUrl = baseUrl,
+        username = username,
+        password = password,
+        auth = auth,
+        // WebDavClient's legacy parameter name is `retries`, but the retry
+        // interceptor treats the value as the maximum TOTAL attempt count
+        // (0/1 = single attempt, 2..10 = total attempts). Passing clamped
+        // maxRequestAttempts (>=1) gives exact total-attempt semantics.
+        retries = maxRequestAttempts.coerceIn(MIN_REQUEST_ATTEMPTS, MAX_REQUEST_ATTEMPTS),
+        pinnedCertSha256 = pinnedCertSha256,
+        connectTimeoutSeconds = connectTimeoutSeconds,
+        readTimeoutSeconds = readTimeoutSeconds,
+        writeTimeoutSeconds = writeTimeoutSeconds,
+        expectContinue = expectContinue,
+        http2Enabled = http2Enabled,
+        requireHttps = requireHttps,
+        customCaPem = customCaPem,
+        clientP12Base64 = clientP12Base64,
+        clientCertPassword = clientCertPassword,
+        proxyType = proxyType,
+        proxyHost = proxyHost,
+        proxyPort = proxyPort,
+        proxyUsername = proxyUsername,
+        proxyPassword = proxyPassword,
+    )
+
+    companion object {
+        const val MIN_REQUEST_ATTEMPTS = 1
+        const val MAX_REQUEST_ATTEMPTS = 10
+        const val DEFAULT_MAX_REQUEST_ATTEMPTS = 2
+
+        /**
+         * Maps every persisted profile field (transport, TLS, proxy and
+         * already-decrypted optional secrets) into client settings.
+         */
+        fun fromProfile(
+            profile: ServerProfile,
+            password: String,
+            secrets: ServerSecrets = ServerSecrets(),
+        ): WebDavClientConfig = WebDavClientConfig(
+            baseUrl = profile.baseUrl,
+            username = profile.username,
+            password = password,
+            auth = profile.auth,
+            maxRequestAttempts = profile.maxRequestAttempts.coerceIn(
+                MIN_REQUEST_ATTEMPTS,
+                MAX_REQUEST_ATTEMPTS,
+            ),
+            pinnedCertSha256 = profile.pinnedCertSha256,
+            connectTimeoutSeconds = profile.connectTimeoutSeconds.coerceIn(
+                WebDavClient.MIN_TIMEOUT_SECONDS,
+                WebDavClient.MAX_TIMEOUT_SECONDS,
+            ),
+            readTimeoutSeconds = profile.readTimeoutSeconds.coerceIn(
+                WebDavClient.MIN_TIMEOUT_SECONDS,
+                WebDavClient.MAX_TIMEOUT_SECONDS,
+            ),
+            writeTimeoutSeconds = profile.writeTimeoutSeconds.coerceIn(
+                WebDavClient.MIN_TIMEOUT_SECONDS,
+                WebDavClient.MAX_TIMEOUT_SECONDS,
+            ),
+            expectContinue = profile.expectContinue,
+            http2Enabled = profile.http2Enabled,
+            requireHttps = profile.requireHttps,
+            customCaPem = profile.customCaPem,
+            clientP12Base64 = secrets.clientP12Base64,
+            clientCertPassword = secrets.clientCertPassword,
+            proxyType = profile.proxyType,
+            proxyHost = profile.proxyHost,
+            proxyPort = profile.proxyPort,
+            proxyUsername = profile.proxyUsername,
+            proxyPassword = secrets.proxyPassword,
+        )
+    }
+}

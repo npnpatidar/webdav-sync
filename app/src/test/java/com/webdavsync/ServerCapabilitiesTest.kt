@@ -266,8 +266,9 @@ class ServerCapabilitiesTest {
 
         val caps = client.probeCapabilities()
 
-        assertTrue(caps.propfindRootOk)
-        assertTrue(caps.depth0Supported)
+        assertFalse(caps.propfindRootOk)
+        assertFalse(caps.depth0Supported)
+        assertFalse(caps.depth1Supported)
         assertNull(caps.etagSupported)
         assertNull(caps.etagStrength)
         assertTrue(caps.errors.isEmpty())

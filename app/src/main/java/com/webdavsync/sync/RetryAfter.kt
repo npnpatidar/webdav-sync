@@ -6,6 +6,10 @@ package com.webdavsync.sync
  * asctime). Past dates mean "retry immediately" (0 seconds). Values are
  * capped at [MAX_SECONDS] so a hostile/far-future header can never cause an
  * unbounded wait.
+ *
+ * Documented limitation: [WebDavClient]'s automatic retry sleeps at most
+ * 2 seconds per retry (Retry-After delta-seconds/date are further capped
+ * there), rather than honouring very long Retry-After values.
  */
 object RetryAfter {
     const val MAX_SECONDS = 3600L
