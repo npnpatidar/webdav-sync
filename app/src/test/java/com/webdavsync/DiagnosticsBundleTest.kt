@@ -1,0 +1,502 @@
+package com.webdavsync
+
+import com.webdavsync.data.ConflictInfo
+import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.DebugBundleInput
+import com.webdavsync.sync.DiagnosticsBundle
+import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.buildDiagnosticsBundle
+import com.webdavsync.sync.diagnosticsBundleFileName
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DiagnosticsBundleTest {
+
+    private val pem = """
+        -----BEGIN RSA PRIVATE KEY-----
+        MIIEowIBAAKCAQEAPemSecretBodyLine
+        -----END RSA PRIVATE KEY-----
+    """.trimIndent()
+
+    private fun baseInput(
+        settingsSummary: Map<String, String> = linkedMapOf(
+            "scheduleHours" to "4",
+            "networkMode" to "WIFI_ONLY",
+            "themeMode" to "SYSTEM",
+        ),
+    ) = DebugBundleInput(
+        appVersion = "0.7.0",
+        androidVersion = "14",
+        deviceModel = "Pixel 8",
+        locale = "en-IN",
+        timezone = "Asia/Kolkata",
+        profileCount = 2,
+        ruleCount = 3,
+        settingsSummary = settingsSummary,
+        logs = listOf(
+            SyncLogEntry(
+                id = "log-1",
+                timestampEpochMs = 1700000000000L,
+                title = "Sync: Photos Sync",
+                message = "Uploaded 4, downloaded 1, conflicts 0, errors 0",
+                success = true,
+                outcome = "SUCCESS",
+                ruleId = "rule-uuid-1234",
+            ),
+        ),
+        redactionLevel = LogRedactionLevel.PATHS,
+        ruleNames = listOf("Photos Sync"),
+        profileNames = listOf("Home NAS"),
+        filePaths = listOf("/storage/emulated/0/Documents/Report.pdf"),
+        sensitiveValues = listOf("HomeWiFi"),
+        extraNotes = emptyList(),
+        generatedAtEpochMs = 1700000000000L,
+    )
+
+    private fun parse(bundle: String): JsonObject {
+        assertTrue(bundle.isNotBlank())
+        return Json.parseToJsonElement(bundle).jsonObject
+    }
+
+    private fun assertNoSecrets(bundle: String, secrets: Collection<String>) {
+        for (secret in secrets) {
+            assertFalse("bundle leaked [$secret]", bundle.contains(secret))
+        }
+    }
+
+    @Test
+    fun buildsValidJsonWithExpectedSectionsCountsAndVersions() {
+        val bundle = DiagnosticsBundle.build(baseInput())
+        val root = parse(bundle)
+        assertEquals(DiagnosticsBundle.FORMAT, root["format"]!!.jsonPrimitive.content)
+        assertEquals(DiagnosticsBundle.FORMAT_VERSION, root["formatVersion"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1700000000000L, root["generatedAtEpochMs"]!!.jsonPrimitive.content.toLong())
+
+        val app = root["app"]!!.jsonObject
+        assertEquals("0.7.0", app["version"]!!.jsonPrimitive.content)
+        assertEquals("14", app["androidVersion"]!!.jsonPrimitive.content)
+        assertEquals("Pixel 8", app["deviceModel"]!!.jsonPrimitive.content)
+        assertEquals("en-IN", app["locale"]!!.jsonPrimitive.content)
+        assertEquals("Asia/Kolkata", app["timezone"]!!.jsonPrimitive.content)
+
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(2, counts["profiles"]!!.jsonPrimitive.content.toInt())
+        assertEquals(3, counts["rules"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1, counts["logsTotal"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1, counts["logsIncluded"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, counts["logsOmitted"]!!.jsonPrimitive.content.toInt())
+
+        assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
+        val settings = root["settings"]!!.jsonObject
+        assertEquals("4", settings["scheduleHours"]!!.jsonPrimitive.content)
+        assertEquals("WIFI_ONLY", settings["networkMode"]!!.jsonPrimitive.content)
+        assertEquals("SYSTEM", settings["themeMode"]!!.jsonPrimitive.content)
+
+        val logs = root["logs"]!!.jsonArray
+        assertEquals(1, logs.size)
+        val log = logs[0].jsonObject
+        assertEquals("log-1", log["id"]!!.jsonPrimitive.content)
+        assertEquals("rule-uuid-1234", log["ruleId"]!!.jsonPrimitive.content)
+        assertEquals("SUCCESS", log["outcome"]!!.jsonPrimitive.content)
+        assertEquals(true, log["success"]!!.jsonPrimitive.content.toBoolean())
+
+        val truncation = root["truncation"]!!.jsonObject
+        assertEquals(false, truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(false, truncation["sizeLimited"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(DiagnosticsBundle.MAX_LOG_ENTRIES, truncation["maxLogEntries"]!!.jsonPrimitive.content.toInt())
+        assertEquals(DiagnosticsBundle.MAX_BUNDLE_CHARS, truncation["maxBundleChars"]!!.jsonPrimitive.content.toInt())
+        assertEquals(bundle, buildDiagnosticsBundle(baseInput()))
+    }
+
+    @Test
+    fun settingsSummaryRejectsSecretLookingKeysAndRedactsValues() {
+        val settings = linkedMapOf(
+            "scheduleHours" to "4",
+            "networkMode" to "WIFI_ONLY",
+            "themeMode" to "https://user:s3cr3t@dav.example.com/remote.php/dav/files/me/Private/Report.pdf?token=abc123",
+            "password" to "pw-secret-123",
+            "passphrase" to "pp-secret-123",
+            "secret" to "secret-123",
+            "token" to "token-123",
+            "apiToken" to "api-token-123",
+            "clientCert" to "cert-secret",
+            "keystoreKey" to "keystore-secret",
+            "username" to "alice-user",
+            "hunter2" to "known-secret-key-value",
+            "foo.bar" to "dotted-key-value",
+            "serverUrl" to "https://dav.example.com",
+            "serverHost" to "nas.local",
+            "bad key" to "value",
+            "9startsDigit" to "value",
+        )
+        val input = baseInput(settings).copy(
+            knownSecrets = listOf("pw-secret-123", "s3cr3t", "abc123", "token-123", "hunter2"),
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        val root = parse(bundle)
+        val outSettings = root["settings"]!!.jsonObject
+        assertTrue(outSettings.containsKey("scheduleHours"))
+        assertTrue(outSettings.containsKey("networkMode"))
+        assertTrue(outSettings.containsKey("themeMode"))
+        for (forbidden in listOf(
+            "password",
+            "passphrase",
+            "secret",
+            "token",
+            "apiToken",
+            "clientCert",
+            "keystoreKey",
+            "username",
+            "hunter2",
+            "foo.bar",
+            "serverUrl",
+            "serverHost",
+            "bad key",
+            "9startsDigit",
+        )) {
+            assertFalse("settings leaked key $forbidden", outSettings.containsKey(forbidden))
+        }
+        val themeValue = outSettings["themeMode"]!!.jsonPrimitive.content
+        assertTrue(themeValue.startsWith("https://<redacted>@dav.example.com/<path:"))
+        assertTrue(themeValue.contains("?<redacted>"))
+        assertNoSecrets(bundle, listOf(
+            "pw-secret-123",
+            "pp-secret-123",
+            "secret-123",
+            "token-123",
+            "api-token-123",
+            "cert-secret",
+            "keystore-secret",
+            "alice-user",
+            "known-secret-key-value",
+            "s3cr3t",
+            "abc123",
+            "Report.pdf",
+            "Private",
+        ))
+        assertTrue(bundle.contains("<path:"))
+    }
+
+    @Test
+    fun secretScannerAcrossLogsMetadataNotesSettingsAndPem() {
+        val secrets = listOf(
+            "hunter2",
+            "s3cr3tPass",
+            "BearerSecretToken123456",
+            "cookie-secret-value",
+            "api-key-secret-value",
+            "MyPassphrase!",
+            "PemSecretBodyLine",
+            "query-token-value",
+            "oauth-code-value",
+        )
+        val logMessage = """
+            GET https://bob:s3cr3tPass@dav.example.com/remote.php/dav/files/bob/Private/Report.pdf?token=query-token-value&x=1
+            Authorization: Bearer BearerSecretToken123456
+            Cookie: session=cookie-secret-value; theme=dark
+            X-Api-Key: api-key-secret-value
+            password=hunter2 passphrase=MyPassphrase! code=oauth-code-value
+            $pem
+            profile note with MyPassphrase!
+        """.trimIndent()
+        val input = DebugBundleInput(
+            appVersion = "0.7.0-secret-$pem",
+            androidVersion = "14",
+            deviceModel = "Pixel 8 hunter2",
+            locale = "en-IN",
+            timezone = "Asia/Kolkata",
+            profileCount = 1,
+            ruleCount = 1,
+            settingsSummary = mapOf(
+                "themeMode" to "Authorization: Bearer BearerSecretToken123456",
+                "chargingOnly" to "true",
+                "note" to logMessage,
+            ),
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-secret-hunter2",
+                    timestampEpochMs = 1L,
+                    title = "Sync $pem",
+                    message = logMessage,
+                    success = false,
+                    outcome = "ERROR",
+                    ruleId = "rule-1",
+                    conflicts = listOf(ConflictInfo("Private/Report.pdf", 10L, 20L)),
+                ),
+            ),
+            redactionLevel = LogRedactionLevel.PATHS,
+            knownSecrets = secrets + listOf("hunter2", "s3cr3tPass"),
+            extraNotes = listOf("extra $logMessage"),
+            generatedAtEpochMs = 5L,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        parse(bundle) // valid JSON
+        assertNoSecrets(bundle, secrets)
+        assertNoSecrets(bundle, listOf("Private", "Report.pdf", "dav.example.com/remote.php"))
+        assertFalse(bundle.contains("PemSecretBodyLine"))
+        assertFalse(bundle.contains("-----BEGIN"))
+        assertTrue(bundle.contains("<path:"))
+        assertTrue(bundle.contains("<redacted>"))
+    }
+
+    @Test
+    fun redactionLevelsDifferAndAlwaysRedactSecrets() {
+        val message = "Uploaded 4, downloaded 1. " +
+            "GET https://user:s3cr3t@dav.example.com/remote.php/dav/files/me/Private/Report.pdf?token=abc123\n" +
+            "Sync: Photos Sync profile Home NAS wifi HomeWiFi path /storage/emulated/0/Documents/Report.pdf"
+        val base = baseInput().copy(
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-1",
+                    timestampEpochMs = 1L,
+                    title = "Sync: Photos Sync",
+                    message = message,
+                    success = true,
+                ),
+            ),
+            knownSecrets = listOf("s3cr3t", "abc123"),
+        )
+        val secrets = listOf("s3cr3t", "abc123")
+
+        val none = DiagnosticsBundle.build(base.copy(redactionLevel = LogRedactionLevel.NONE))
+        val paths = DiagnosticsBundle.build(base.copy(redactionLevel = LogRedactionLevel.PATHS))
+        val strict = DiagnosticsBundle.build(base.copy(redactionLevel = LogRedactionLevel.STRICT))
+
+        parse(none); parse(paths); parse(strict)
+        assertNoSecrets(none, secrets)
+        assertNoSecrets(paths, secrets)
+        assertNoSecrets(strict, secrets)
+        assertNotEquals(none, paths)
+        assertNotEquals(paths, strict)
+
+        assertTrue(none.contains("Report.pdf"))
+        assertTrue(none.contains("Photos Sync"))
+        assertTrue(none.contains("dav.example.com"))
+        assertTrue(none.contains("HomeWiFi"))
+
+        assertFalse(paths.contains("Report.pdf"))
+        assertFalse(paths.contains("Private"))
+        assertTrue(paths.contains("Photos Sync"))
+        assertTrue(paths.contains("dav.example.com"))
+        assertTrue(paths.contains("Uploaded 4, downloaded 1"))
+
+        assertFalse(strict.contains("Report.pdf"))
+        assertFalse(strict.contains("Photos Sync"))
+        assertFalse(strict.contains("Home NAS"))
+        assertFalse(strict.contains("HomeWiFi"))
+        assertFalse(strict.contains("dav.example.com"))
+        assertTrue(strict.contains("Uploaded 4, downloaded 1"))
+        assertTrue(strict.contains("<url:") || strict.contains("<host:"))
+    }
+
+    @Test
+    fun deterministicOutputSameInputAndSameSettingsRegardlessOfMapOrder() {
+        val a = baseInput(
+            linkedMapOf("scheduleHours" to "4", "networkMode" to "WIFI_ONLY", "themeMode" to "SYSTEM"),
+        )
+        val b = baseInput(
+            linkedMapOf("themeMode" to "SYSTEM", "networkMode" to "WIFI_ONLY", "scheduleHours" to "4"),
+        )
+        assertEquals(DiagnosticsBundle.build(a), DiagnosticsBundle.build(a))
+        assertEquals(DiagnosticsBundle.build(a), DiagnosticsBundle.build(b))
+
+        val differentTimestamp = a.copy(generatedAtEpochMs = 1700000000001L)
+        assertNotEquals(DiagnosticsBundle.build(a), DiagnosticsBundle.build(differentTimestamp))
+    }
+
+    @Test
+    fun truncatesLogCountToNewestAndReportsOmittedCount() {
+        val logs = (0 until DiagnosticsBundle.MAX_LOG_ENTRIES + 50).map { i ->
+            SyncLogEntry(
+                id = "log-$i",
+                timestampEpochMs = i.toLong(),
+                title = "Run $i",
+                message = "Uploaded $i files",
+                success = true,
+            )
+        }
+        val input = baseInput().copy(logs = logs, redactionLevel = LogRedactionLevel.PATHS)
+        val bundle = DiagnosticsBundle.build(input)
+        val root = parse(bundle)
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(logs.size, counts["logsTotal"]!!.jsonPrimitive.content.toInt())
+        assertEquals(DiagnosticsBundle.MAX_LOG_ENTRIES, counts["logsIncluded"]!!.jsonPrimitive.content.toInt())
+        assertEquals(50, counts["logsOmitted"]!!.jsonPrimitive.content.toInt())
+
+        val outLogs = root["logs"]!!.jsonArray
+        assertEquals(DiagnosticsBundle.MAX_LOG_ENTRIES, outLogs.size)
+        assertEquals("log-50", outLogs.first().jsonObject["id"]!!.jsonPrimitive.content)
+        assertEquals("log-${logs.size - 1}", outLogs.last().jsonObject["id"]!!.jsonPrimitive.content)
+
+        val truncation = root["truncation"]!!.jsonObject
+        assertEquals(true, truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(50, truncation["logsOmitted"]!!.jsonPrimitive.content.toInt())
+    }
+
+    @Test
+    fun enforcesBundleSizeLimitWithNewestLogsAndIndicator() {
+        val logs = (0 until 60).map { i ->
+            SyncLogEntry(
+                id = "log-$i",
+                timestampEpochMs = i.toLong(),
+                title = "Run $i",
+                message = "A".repeat(3900) + " secret-marker-xyz",
+                success = true,
+            )
+        }
+        val input = baseInput().copy(
+            logs = logs,
+            knownSecrets = listOf("secret-marker-xyz"),
+            redactionLevel = LogRedactionLevel.PATHS,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        assertTrue(bundle.length <= DiagnosticsBundle.MAX_BUNDLE_CHARS)
+        assertFalse(bundle.contains("secret-marker-xyz"))
+        val root = parse(bundle)
+        val counts = root["counts"]!!.jsonObject
+        val included = counts["logsIncluded"]!!.jsonPrimitive.content.toInt()
+        val omitted = counts["logsOmitted"]!!.jsonPrimitive.content.toInt()
+        assertTrue(included in 1 until logs.size)
+        assertEquals(logs.size, included + omitted)
+        val outLogs = root["logs"]!!.jsonArray
+        assertEquals(included, outLogs.size)
+        assertEquals("log-59", outLogs.last().jsonObject["id"]!!.jsonPrimitive.content)
+        assertEquals("log-${60 - included}", outLogs.first().jsonObject["id"]!!.jsonPrimitive.content)
+        val truncation = root["truncation"]!!.jsonObject
+        assertEquals(true, truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(true, truncation["sizeLimited"]!!.jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
+    fun capsFieldLengthsSettingsEntriesAndNotesWithIndicators() {
+        val hugeSecretText = "B".repeat(5000) + " topsecretvalue"
+        val manySettings = linkedMapOf<String, String>().apply {
+            for (i in 0 until DiagnosticsBundle.MAX_SETTING_ENTRIES + 20) {
+                put("setting$i", "value$i")
+            }
+            put("themeMode", hugeSecretText)
+        }
+        val notes = (0 until DiagnosticsBundle.MAX_NOTES + 10).map { i ->
+            "note $i $hugeSecretText"
+        }
+        val input = baseInput(manySettings).copy(
+            deviceModel = hugeSecretText,
+            logs = listOf(
+                SyncLogEntry(
+                    id = "very-long-log-id",
+                    timestampEpochMs = 1L,
+                    title = hugeSecretText,
+                    message = hugeSecretText,
+                    success = true,
+                ),
+            ),
+            extraNotes = notes,
+            knownSecrets = listOf("topsecretvalue"),
+            generatedAtEpochMs = 1L,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        assertTrue(bundle.length <= DiagnosticsBundle.MAX_BUNDLE_CHARS)
+        assertFalse(bundle.contains("topsecretvalue"))
+        val root = parse(bundle)
+        val app = root["app"]!!.jsonObject
+        assertTrue(app["deviceModel"]!!.jsonPrimitive.content.length <= DiagnosticsBundle.MAX_METADATA_CHARS)
+        val settings = root["settings"]!!.jsonObject
+        assertTrue(settings.size <= DiagnosticsBundle.MAX_SETTING_ENTRIES)
+        val notesArr = root["notes"]!!.jsonArray
+        assertTrue(notesArr.size <= DiagnosticsBundle.MAX_NOTES)
+        for (note in notesArr) {
+            assertTrue(note.jsonPrimitive.content.length <= DiagnosticsBundle.MAX_NOTE_CHARS)
+            assertTrue(note.jsonPrimitive.content.endsWith("…[truncated]"))
+        }
+        val log = root["logs"]!!.jsonArray[0].jsonObject
+        assertTrue(log["title"]!!.jsonPrimitive.content.length <= DiagnosticsBundle.MAX_LOG_TITLE_CHARS)
+        assertTrue(log["message"]!!.jsonPrimitive.content.length <= DiagnosticsBundle.MAX_LOG_MESSAGE_CHARS)
+        val truncation = root["truncation"]!!.jsonObject
+        assertEquals(true, truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(true, truncation["fieldsTruncated"]!!.jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
+    fun handlesEmptyAndInvalidValuesSafely() {
+        val minimal = DebugBundleInput(
+            appVersion = "",
+            androidVersion = "",
+            deviceModel = "",
+            locale = "",
+            timezone = "",
+            profileCount = -5,
+            ruleCount = -1,
+            settingsSummary = mapOf(
+                "bad key" to "x",
+                "" to "x",
+                "a".repeat(200) to "x",
+                "__proto__" to "x",
+            ),
+            generatedAtEpochMs = 0L,
+        )
+        val bundle = DiagnosticsBundle.build(minimal)
+        val root = parse(bundle)
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(0, counts["profiles"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, counts["rules"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, counts["logsTotal"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, root["settings"]!!.jsonObject.size)
+        assertEquals(0, root["logs"]!!.jsonArray.size)
+        assertEquals(0, root["notes"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun jsonEscapesNewlinesAndControlCharacters() {
+        val tricky = "line1\nline2\t\"quote\" \\ back \u0000 \u001b[31m"
+        val input = baseInput().copy(
+            extraNotes = listOf(tricky),
+            settingsSummary = mapOf("themeMode" to tricky),
+            redactionLevel = LogRedactionLevel.NONE,
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-tricky",
+                    timestampEpochMs = 1L,
+                    title = "title\n$tricky",
+                    message = "message\r\n$tricky",
+                    success = true,
+                ),
+            ),
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        assertFalse(bundle.contains('\u0000'))
+        val root = parse(bundle)
+        assertEquals(tricky, root["notes"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals(tricky, root["settings"]!!.jsonObject["themeMode"]!!.jsonPrimitive.content)
+        assertEquals("title\n$tricky", root["logs"]!!.jsonArray[0].jsonObject["title"]!!.jsonPrimitive.content)
+        assertEquals("message\r\n$tricky", root["logs"]!!.jsonArray[0].jsonObject["message"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun settingKeyFilterAndBundleFileName() {
+        assertTrue(DiagnosticsBundle.isSafeSettingKey("scheduleHours"))
+        assertTrue(DiagnosticsBundle.isSafeSettingKey("networkMode"))
+        assertTrue(DiagnosticsBundle.isSafeSettingKey("chargingOnly"))
+        assertTrue(DiagnosticsBundle.isSafeSettingKey("minBatteryPercent"))
+        assertTrue(DiagnosticsBundle.isSafeSettingKey("themeMode"))
+        for (bad in listOf(
+            "password", "passwd", "passphrase", "secret", "token", "apiKey",
+            "cert", "clientCert", "key", "keystore", "p12", "username", "user",
+            "ssid", "serverHost", "baseUrl", "folderPath", "has space", "", "1abc", "foo.bar",
+        )) {
+            assertFalse("key $bad should be rejected", DiagnosticsBundle.isSafeSettingKey(bad))
+        }
+
+        assertEquals("webdav-sync-debug-123456.json", DiagnosticsBundle.fileName(123456L))
+        assertEquals(DiagnosticsBundle.fileName(123456L), diagnosticsBundleFileName(123456L))
+        assertEquals("webdav-sync-debug-0.json", DiagnosticsBundle.fileName(-10L))
+        assertTrue(DiagnosticsBundle.fileName(42L).matches(Regex("""[A-Za-z0-9._-]+""")))
+    }
+}
