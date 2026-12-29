@@ -361,7 +361,7 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.5.1 released 2026-12-28 at `727cb39`; main local HEAD `c0eba36`; `454036b` + `c0eba36` on `481b425`; origin/main still `481b425`; v0.5.2 pending owner)
+## Status (v0.6.0 release prepared 2026-12-29, version `0.6.0`/9, tag/release pending supervisor; prior v0.5.1 released 2026-12-28 at `727cb39`; main/origin HEAD `15ae7f8`, CI green `52446140010`)
 
 Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
 verifyContents content verification (requires Propagate edits), trash/retention
@@ -381,13 +381,15 @@ passed + 1 skipped, 0 failures (4/5 live pass with 1 rclone precondition
 skip; without live env 463 passed + 5 skipped, 0 failures). PR #1 (setup-gradle
 SHA bump) merged as `f3502ad` (CI green); PR #3 (Gradle wrapper + 10 deps)
 deferred. **`feat/verify-contents` merged locally as `8b8c050`**, documented at
-`481b425`. On top of `481b425`, **Batch A** is merged locally as **`454036b`**
+`481b425`. On top of `481b425`, **Batch A** is merged as **`454036b`**
 (replace copy-promote fallback + cross-run download resume) and **Batch B +
 consolidated fixes** as **`c0eba36`** (opt-in `allowWeakServerEtags`
-weak/missing ETag compatibility + diagnostics + review fixes). **Main local
-HEAD is `c0eba36`**; `origin/main` is still `481b425` until push; docs dirty
-pending commit/push/CI (supervisor); version remains `0.5.1`/8; **v0.5.2
-pending owner**. **Merged-tree live-rclone verification passed at `c0eba36`**:
+weak/missing ETag compatibility + diagnostics + review fixes). **Main/origin
+HEAD is `15ae7f8`** (`454036b` + `c0eba36` + docs, pushed, CI green
+`52446140010`); release-prep docs dirty pending supervisor commit and
+tag/release; version is **`0.6.0`/9**; **v0.6.0 release prepared** (tag/release
+pending supervisor). **Merged-tree live-rclone verification passed at
+`c0eba36`**:
 BUILD SUCCESSFUL — **557 total = 556 passed + 1 skipped, 0 failures, 29
 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip); without live
 env **557 total = 552 non-live passed + 5 `LiveWebDavTest` skipped**, 0

@@ -5,11 +5,12 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** 0.5.1 (versionCode 8) — **v0.5.1 released 2026-12-28**
+**Current version:** **0.6.0 (versionCode 9)** — **v0.6.0 release prepared
+2026-12-29** (tag/release pending supervisor). `v0.5.1` was released 2026-12-28
 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump merged as `f3502ad`
 with CI green; PR #3 Gradle wrapper + 10 deps deferred). `feat/verify-contents`
 was **merged locally as `8b8c050`**, documented at `481b425`. On top of
-`481b425`, two unreleased batches are now **merged locally on main**:
+`481b425`, two batches are merged locally on main:
 
 - **Batch A — `454036b`** (merged from local branch `feat/resume-fallback`):
   replace-existing copy-promote fallback (with hash-verified local-trash copy
@@ -22,10 +23,10 @@ was **merged locally as `8b8c050`**, documented at `481b425`. On top of
   `RuleIdentity` field), replace-download expected-ETag behavior, listing/
   resolution diagnostics, and review fixes.
 
-**Main local HEAD is `c0eba36`** (`454036b` + `c0eba36` on `481b425`); docs are
-dirty on top pending commit/push/CI (supervisor); `origin/main` is still
-`481b425` until push. Version remains `0.5.1`/8; next release **v0.5.2 pending
-owner**. Review status: Batch A 3 reviews + Batch B 3 reviews complete,
+**Main/origin HEAD is `15ae7f8`** (`454036b` + `c0eba36` + docs, pushed and CI
+green `52446140010`). Release-prep docs are dirty pending supervisor commit
+and tag/release. Version is `0.6.0`/9; **v0.6.0 release prepared** (tag pending
+supervisor). Review status: Batch A 3 reviews + Batch B 3 reviews complete,
 consolidated fixes applied, **delta verification complete: no P0/P1** (only
 P2 test-coverage notes: no direct cancel inside `moveLocalToTrash` copy-drain
 test, `resolveConflicts` success-log listing diagnostic note not directly
@@ -51,9 +52,9 @@ prior baseline, replace downloads guard against mid-sync local edits (hash
 confirmation or known size/mtime snapshot), local replace backup/promote works
 even without provider rename (verified copy fallback), and hash-guarded
 delete-local/expiry/keep-both paths avoid overwriting local edits. See
-[CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for merged-but-unreleased changes,
-and `[0.5.1] - 2026-12-28` for the released v0.5.1 history (v0.5.0 remains
-available as `[0.5.0]`).
+[CHANGELOG.md](CHANGELOG.md) `[0.6.0] - 2026-12-29` for the v0.6.0 changes,
+and `[0.5.1] - 2026-12-28` for the prior released v0.5.1 history (v0.5.0
+remains available as `[0.5.0]`).
 
 ## Features
 
@@ -597,19 +598,20 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 ## Testing status
 
 **557 tests** (`./gradlew :app:testDebugUnitTest`): 552 non-live tests plus
-5 opt-in `LiveWebDavTest` tests across 29 suites. Main local HEAD is
-**`c0eba36`** (`454036b` + `c0eba36` merged on `481b425`; `481b425` docs for
-`feat/verify-contents` merged locally at `8b8c050` on `f3502ad`/`727cb39`),
-with docs dirty on top pending commit/push/CI (supervisor); `origin/main` is
-still `481b425` until push. Version remains `0.5.1`/8; **v0.5.1 released
-2026-12-28** at `727cb39`; PR #1 merged as `f3502ad` CI green; PR #3
-deferred; next release **v0.5.2 pending owner**. **Merged-tree live-rclone
-verification passed at `c0eba36`** (`:app:testDebugUnitTest :app:lintDebug
-:app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest
---rerun-tasks` + rclone env): **BUILD SUCCESSFUL — 557 total = 556 passed + 1
-skipped, 0 failures, 29 suites** (4/5 live pass, 1 rclone precondition skip);
-without live env: **557 total = 552 non-live passed + 5 live skipped, 0
-failures/errors**; `lintDebug` + `lintRelease` clean (6 pre-existing hints).
+5 opt-in `LiveWebDavTest` tests across 29 suites. Main/origin HEAD is
+**`15ae7f8`** (`454036b` + `c0eba36` + docs, pushed and CI green
+`52446140010`; `481b425` documented `feat/verify-contents` merged locally at
+`8b8c050` on `f3502ad`/`727cb39`). Release-prep docs are dirty pending
+supervisor commit and tag/release. Version is **`0.6.0`/9**; **v0.6.0 release
+prepared** (tag pending supervisor); `v0.5.1` released 2026-12-28 at
+`727cb39`; PR #1 merged as `f3502ad` CI green; PR #3 deferred.
+**Merged-tree live-rclone verification passed at `c0eba36`**
+(`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
+:app:assembleDebugAndroidTest --rerun-tasks` + rclone env): **BUILD SUCCESSFUL
+— 557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5 live pass,
+1 rclone precondition skip); without live env: **557 total = 552 non-live
+passed + 5 live skipped, 0 failures/errors**; `lintDebug` + `lintRelease`
+clean (6 pre-existing hints).
 **Delta verification complete: no P0/P1** (only P2 test-coverage notes: no
 direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
 success-log listing diagnostic note not directly tested, pre-existing

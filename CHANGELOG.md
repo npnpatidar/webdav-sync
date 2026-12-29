@@ -6,6 +6,8 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 - **Opt-in content verification (`verifyContents`)**: new per-rule
   `FolderRule.verifyContents` flag (default `false`, detection-only, NOT a
@@ -174,14 +176,15 @@ and versions use [Semantic Versioning](https://semver.org/).
   device (documented local-only).
 
 ### Documentation / tests
-- Version remains `0.5.1` (versionCode 8); next release **v0.5.2 pending
-  owner**. `v0.5.1` was released 2026-12-28 at `727cb39`; PR #1 (setup-gradle
-  SHA bump) merged as `f3502ad` with CI green; PR #3 (Gradle wrapper + 10 deps)
-  deferred. `feat/verify-contents` was merged locally as **`8b8c050`** and
-  documented at `481b425`. On top of `481b425`, Batch A is merged locally as
-  **`454036b`** and Batch B + consolidated fixes as **`c0eba36`**; **main
-  local HEAD is `c0eba36`**, docs dirty pending commit/push/CI (supervisor);
-  `origin/main` is still `481b425` until push.
+- Version is **`0.6.0`** (versionCode 9); v0.6.0 release prepared 2026-12-29,
+  tag/release pending supervisor. Prior `v0.5.1` was released 2026-12-28 at
+  `727cb39`; PR #1 (setup-gradle SHA bump) merged as `f3502ad` with CI green;
+  PR #3 (Gradle wrapper + 10 deps) deferred. `feat/verify-contents` was merged
+  locally as **`8b8c050`** and documented at `481b425`; Batch A is merged
+  locally as **`454036b`** and Batch B + consolidated fixes as **`c0eba36`**;
+  those changes and docs are on main at **`15ae7f8`** (pushed, CI green
+  `52446140010`). Release-prep docs are dirty pending supervisor commit and
+  tag/release.
 - Tests: **557 total** across **29 suites** — **live-rclone verification
   passed at `c0eba36`** (`:app:testDebugUnitTest :app:lintDebug :app:lintRelease
   :app:assembleDebug :app:assembleDebugAndroidTest --rerun-tasks` + rclone
@@ -675,6 +678,7 @@ items are listed in `REVIEW.md` §7.
   background sync (manual/1/4/6/12 h), network and battery gates,
   activity log, and adaptive phone/tablet UI.
 
+[0.6.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.6.0
 [0.5.1]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.5.1
 [0.5.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.5.0
 [0.4.0]: https://github.com/npnpatidar/webdav-sync/releases/tag/v0.4.0

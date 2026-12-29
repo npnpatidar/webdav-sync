@@ -1031,8 +1031,9 @@ the prior 436 docs baseline / +29 vs `82b255e` (+49 vs v0.5.0 419): new
 ## 12. Verify contents, BASELINE records, fail-closed hashes and trash privacy (historical; merged locally at `8b8c050`, docs at `481b425`)
 
 **Status (historical):** merged locally as **`8b8c050`** on top of `f3502ad`
-(PR #1) and `727cb39` (released v0.5.1); docs at main HEAD `481b425`. Version
-remains `0.5.1`/8; next release v0.5.2 pending owner. **Three reviewers found
+(PR #1) and `727cb39` (released v0.5.1); docs at `481b425`. At that historical
+stage version was `0.5.1`/8; these changes are now included in **v0.6.0
+release prep** (2026-12-29). **Three reviewers found
 no P0**; 3 initial reviewers + **delta verification complete: no P0/P1**
 (P1/P2 fixes applied: verifyContents gating/scope, BASELINE records,
 unreadable legacy double-open, pre-hash cancellation, test tightening).
@@ -1130,13 +1131,16 @@ verification complete: no P0/P1.
 
 ---
 
-## 13. Batch A + Batch B review: replace copy-promote fallback, cross-run download resume, weak/missing ETag compatibility (merged locally as `454036b` + `c0eba36` on `481b425`, 2026-12-29)
+## 13. Batch A + Batch B review: replace copy-promote fallback, cross-run download resume, weak/missing ETag compatibility (merged as `454036b` + `c0eba36` on `481b425`; included in v0.6.0 release prep, 2026-12-29)
 
-**Status:** Batch A is merged locally as **`454036b`** and Batch B +
-consolidated fixes as **`c0eba36`** on `454036b`, both on top of `481b425`.
-**Main local HEAD is `c0eba36`**; `origin/main` is still `481b425` until push;
-docs are dirty on top pending commit/push/CI (supervisor). Version remains
-`0.5.1`/8; next release **v0.5.2 pending owner** (or later). **Review status:
+**Status (v0.6.0 release prepared 2026-12-29):** Batch A is merged as
+**`454036b`** and Batch B + consolidated fixes as **`c0eba36`** on
+`454036b`, both on top of `481b425`. **Main/origin HEAD is `15ae7f8`**
+(`454036b` + `c0eba36` + docs, pushed, CI green `52446140010`); release-prep
+docs are dirty on top pending supervisor commit and tag/release. Version is
+`0.6.0`/9; **v0.6.0 release prepared** (tag/release pending supervisor); prior
+v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged `f3502ad`, PR #3
+deferred. **Review status:
 Batch A 3 reviewers + Batch B 3 reviewers complete; consolidated fixes
 applied; delta verification complete: no P0/P1** (only P2 test-coverage notes:
 no direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
@@ -1253,11 +1257,12 @@ rclone precondition skip); without live env **557 total = 552 non-live passed
   listing diagnostic, `resolveConflicts` note surfacing in failure IOException
   and success log); consolidated fixes applied; delta verification complete:
   no P0/P1 (same P2 test-coverage notes only; code correct by inspection).
-- **Tests (current at `c0eba36`):** **merged-tree live-rclone verification
-  passed**: **557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
-  `LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
-  non-live passed + 5 live skipped**, 0 failures/errors, 29 suites; lint debug
-  + release clean (6 pre-existing hints).
+- **Tests (current, v0.6.0 release prepared):** **merged-tree live-rclone
+  verification passed at `c0eba36`**: **557 total = 556 passed + 1 skipped,
+  0 failures, 29 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition
+  skip); without live env **552 non-live passed + 5 live skipped**, 0
+  failures/errors, 29 suites; lint debug + release clean (6 pre-existing
+  hints).
 
 **Remaining limitations / P2 notes:** delta verification complete no P0/P1
 with P2 test-coverage notes only (no direct cancel inside `moveLocalToTrash`

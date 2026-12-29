@@ -63,17 +63,19 @@ is skipped on rclone and passes on servers that enforce preconditions
 
 ## Current suite: 557 tests (552 non-live + 5 opt-in live)
 
-**Released `v0.5.1` (2026-12-28 at `727cb39`):** 468 tests
-(463 non-live + 5 live), live-rclone verified at `af0315e` (below).
-**PR #1** (setup-gradle SHA bump) merged as `f3502ad` (CI green); **PR #3**
-(Gradle wrapper + 10 deps) deferred. **`feat/verify-contents` merged locally
-as `8b8c050`**, documented at `481b425`. On top of `481b425`, **Batch A** is
-merged locally as **`454036b`** (replace copy-promote fallback + cross-run
-download resume) and **Batch B + consolidated fixes** are merged locally as
-**`c0eba36`** (weak/missing ETag compatibility mode + diagnostics + review
-fixes, on `454036b`). **Main local HEAD is `c0eba36`**; docs dirty on top
-pending commit/push/CI (supervisor); `origin/main` is still `481b425` until
-push. Version remains `0.5.1`/8; next release v0.5.2 pending owner.
+**Release prepared: `v0.6.0` (2026-12-29, version `0.6.0`/versionCode 9;
+tag/release pending supervisor).** Prior **`v0.5.1` released 2026-12-28 at
+`727cb39`** with 468 tests (463 non-live + 5 live), live-rclone verified at
+`af0315e` (below). **PR #1** (setup-gradle SHA bump) merged as `f3502ad`
+(CI green); **PR #3** (Gradle wrapper + 10 deps) deferred.
+**`feat/verify-contents` merged locally as `8b8c050`**, documented at
+`481b425`. On top of `481b425`, **Batch A** is merged locally as **`454036b`**
+(replace copy-promote fallback + cross-run download resume) and **Batch B +
+consolidated fixes** as **`c0eba36`** (weak/missing ETag compatibility mode +
+diagnostics + review fixes, on `454036b`). Main/origin HEAD is **`15ae7f8`**
+(`454036b` + `c0eba36` + docs, pushed, CI green `52446140010`); release-prep
+docs are dirty pending supervisor commit and tag/release. Version is
+**`0.6.0`/9**; **v0.6.0 release prepared** (tag pending supervisor).
 **557 tests total across 29 suites**: **552 non-live passed, 5 skipped, 0
 failures/errors** without live env; all 552 non-live tests pass and all 5
 `LiveWebDavTest` tests skip when the live env vars are unset. **Merged-tree
@@ -363,16 +365,16 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Main local HEAD **`c0eba36`** (`454036b` Batch A + `c0eba36` Batch B +
-  consolidated fixes merged on `481b425`; docs for `feat/verify-contents`
-  merged locally at `8b8c050` are at `481b425`; docs dirty pending
-  commit/push/CI supervisor; `origin/main` still `481b425` until push; version
-  remains `0.5.1`/8; next release v0.5.2 pending owner). **Merged-tree
-  live-rclone verification passed at `c0eba36`**: **BUILD SUCCESSFUL — 557
-  total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
-  `LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
-  passed + 5 skipped**; `lintDebug` + `lintRelease` clean (6 pre-existing
-  hints). Suites: `CrossRunResumeTest` 30, `ReplaceFallbackTest` 9,
+- Main/origin HEAD **`15ae7f8`** (`454036b` Batch A + `c0eba36` Batch B +
+  consolidated fixes + docs merged on `481b425`; pushed, CI green
+  `52446140010`; release-prep docs dirty pending supervisor commit and
+  tag/release; version **`0.6.0`/9**; **v0.6.0 release prepared**, tag pending
+  supervisor; prior v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged
+  `f3502ad`, PR #3 deferred). **Merged-tree live-rclone verification passed at
+  `c0eba36`**: **BUILD SUCCESSFUL — 557 total = 556 passed + 1 skipped, 0
+  failures, 29 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition
+  skip); without live env **552 passed + 5 skipped**; `lintDebug` +
+  `lintRelease` clean (6 pre-existing hints). Suites: `CrossRunResumeTest` 30, `ReplaceFallbackTest` 9,
   `WeakCompatTest` 17, `WebDavUrlAndCodecTest` 12, `ContentHashTest` 3,
   `VerifyContentsTest` 30, `DownloadResumeTest` 40, `TrashTest` 38,
   `SyncEngineTest` 56, `WebDavClientTest` 65, `LiveWebDavTest` 5 (all skipped
