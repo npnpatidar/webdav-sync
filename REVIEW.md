@@ -1131,16 +1131,14 @@ verification complete: no P0/P1.
 
 ---
 
-## 13. Batch A + Batch B review: replace copy-promote fallback, cross-run download resume, weak/missing ETag compatibility (merged as `454036b` + `c0eba36` on `481b425`; included in v0.6.0 release prep, 2026-12-29)
+## 13. Batch A + Batch B review: replace copy-promote fallback, cross-run download resume, weak/missing ETag compatibility (historical; merged as `454036b` + `c0eba36` on `481b425`; released in v0.6.0 at `f4ce09a`, 2026-12-29)
 
-**Status (v0.6.0 release prepared 2026-12-29):** Batch A is merged as
+**Status (historical release-prep snapshot; v0.6.0 was subsequently released 2026-12-29 at `f4ce09a`):** Batch A is merged as
 **`454036b`** and Batch B + consolidated fixes as **`c0eba36`** on
-`454036b`, both on top of `481b425`. **Main/origin HEAD is `15ae7f8`**
-(`454036b` + `c0eba36` + docs, pushed, CI green `52446140010`); release-prep
-docs are dirty on top pending supervisor commit and tag/release. Version is
-`0.6.0`/9; **v0.6.0 release prepared** (tag/release pending supervisor); prior
-v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged `f3502ad`, PR #3
-deferred. **Review status:
+`454036b`, both on top of `481b425`. The release-prep tree was `15ae7f8`
+(`454036b` + `c0eba36` + docs, CI green `52446140010`); version `0.6.0`/9
+(tag `v0.6.0` at `f4ce09a`); prior v0.5.1 released 2026-12-28 at `727cb39`;
+PR #1 merged `f3502ad`, PR #3 deferred. **Review status:
 Batch A 3 reviewers + Batch B 3 reviewers complete; consolidated fixes
 applied; delta verification complete: no P0/P1** (only P2 test-coverage notes:
 no direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
@@ -1257,7 +1255,7 @@ rclone precondition skip); without live env **557 total = 552 non-live passed
   listing diagnostic, `resolveConflicts` note surfacing in failure IOException
   and success log); consolidated fixes applied; delta verification complete:
   no P0/P1 (same P2 test-coverage notes only; code correct by inspection).
-- **Tests (current, v0.6.0 release prepared):** **merged-tree live-rclone
+- **Tests (historical release-prep snapshot; released in v0.6.0 at `f4ce09a`):** **merged-tree live-rclone
   verification passed at `c0eba36`**: **557 total = 556 passed + 1 skipped,
   0 failures, 29 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition
   skip); without live env **552 non-live passed + 5 live skipped**, 0
@@ -1278,3 +1276,118 @@ local `.wds-trash-*` siblings stay plaintext on device; earlier `8b8c050`
 verify-contents/BASELINE/laundering P2s and older v0.5.1 P2s remain unless
 superseded (backup→promote TOCTOU, expiry skip repeat, etc.); no newer-wins
 policy.
+
+---
+
+## 14. v0.7 Phase 1 review: capability probe/report/health UI, TLS/CA/client certs, proxy, transport controls, status/encoding hardening (merged locally as `5f4442a` + `68dbb61` + `95416d5` on `2ea53d1`, 2026-12-29)
+
+**Status (current):** **Phase 1a+1b merged into local main** — `5f4442a`
+(Phase 1a protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI), and
+`95416d5` (review fixes) on plan commit `2ea53d1`. **`origin/main` is still
+`2ea53d1`** (pending push/CI); docs are dirty on top pending commit; version is
+still `0.6.0`/9 and `v0.7.0` release is pending owner. **Review status:
+Phase 1a 3 independent reviewers + Phase 1b 3 independent reviewers complete
+(6 total); review fixes applied in `95416d5`; delta verification complete:
+no P0/P1, only P2 notes documented** (legacy message fallback missing 507
+code; direct-`<prop>` responses without status line tolerated; capability
+report dropped on edit-and-revert; cert-chain ordering edge; P12 base64
+fingerprint/encode main-thread work). **Live-rclone verification on main completed: BUILD SUCCESSFUL —
+631 total = 630 passed + 1 skipped, 0 failures, 34 suites** (4/5
+`LiveWebDavTest` pass, 1 rclone precondition skip; `/tmp/opencode/
+v07-merge-live.log`, `EXIT:0`); without live env **631 total = 626 non-live
+passed + 5 `LiveWebDavTest` skipped, 0 failures**; `lintDebug` + `lintRelease`
+clean; `assembleDebug` + `assembleDebugAndroidTest` compiled. Deltas vs
+released v0.6.0 (557, 29 suites): +74 tests across 5 new suites and 3
+expanded suites — new `ServerCapabilitiesTest` 10,
+`WebDavTransportAndStatusTest` 11, `TlsProxyTest` 15, `Phase1bFixesTest` 17,
+`ServerSettingsUiHelpersTest` 9; `PropfindParserTest` 15→18,
+`WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest` 12→16.
+
+**Scope delivered (DAV-01/UX-06 partial-done-with-limits, DAV-03 Done-with-
+limits, DAV-05 Done-with-limits, DAV-06 Done-with-limits, DAV-10 Partial,
+DAV-12 Done, DAV-13 Partial, SEC-05 Partial/Done-with-limits):**
+- **Capability probe/report/UI (DAV-01, UX-06, `5f4442a`/`68dbb61`):**
+  `WebDavClient.probeCapabilities` + `ServerCapabilities` from OPTIONS and root
+  Depth-0 PROPFIND (Depth-1 fallback): DAV classes, allowed methods,
+  Server/MS-Author-Via, Depth-0/1 support, ETag presence/strength,
+  `supported-report-set`/sync-collection advertisement, LOCK/COPY/MOVE/MKCOL/
+  DELETE/PUT flags, quota available/used, self-entry reports, notes/errors;
+  conservative defaults, never throws on HTTP/network/malformed responses.
+  `ServerSettingsUi` summary/recommendations/report lines/form validation;
+  report tied to config fingerprint, persisted only on committed save, stale
+  reports cleared. Limits: no deep csync/checksum/partial-PUT probe; no
+  capability report copy/share; sync-collection advertised-only; DAV-13
+  recommendations only (no automatic fallbacks/presets).
+- **TLS/cert management (DAV-03, SEC-05, `5f4442a`/`68dbb61`):** custom CA PEM
+  import (validated, added to system trust; pinned leaf takes precedence),
+  PKCS#12 client cert encrypted in Keystore with metadata/removal UI and
+  confirmations, expired/future pinned certs rejected, pin validated as 64 hex,
+  hostname verification always on, unreadable-secret guidance, cert parsing off
+  main thread/debounced, Trust-server-certificate fetch supports proxy/mTLS/
+  transport (temporarily disables trust/hostname only to show fingerprint; sends
+  no server credentials). Limits: TLS version hints absent; PKCS12 device-bound
+  re-import after restore/device change; no automated expiry warning/rotation.
+- **Proxy (DAV-05, `5f4442a`/`68dbb61`):** per-profile HTTP/SOCKS proxy wired
+  through shared `WebDavClientConfig` to all calls/test/probe/picker; HTTP Basic
+  407 proxy auth via OkHttp proxy authenticator; proxy password encrypted in
+  Keystore; clearing username clears password; validation. Limits: per-profile
+  only (no global proxy/PAC); SOCKS credentials stored but unsupported by
+  OkHttp; HTTP Basic proxy auth only.
+- **Transport controls (DAV-06, `5f4442a`):** per-profile connect/read/write
+  timeouts 1..600 s (default 15/120/120), `maxRequestAttempts` 1..10 default 2
+  (1 = no retry; legacy `retryCount` migration), HTTP/2 toggle, `Expect:
+  100-continue` on PUT with 417 retry-once without Expect, HTTPS-only validated
+  before client/TLS/proxy/key construction, injected OkHttp timeout preservation
+  and forced no-redirect. Limits: no keep-alive tuning; ignored Expect waits up
+  to read timeout; automatic retry sleep capped 2 s.
+- **Status/encoding hardening (DAV-10, DAV-12, `5f4442a`/`95416d5`):**
+  HTTP-date Retry-After strict GMT/UTC/ISO-Z, strict 207 multistatus for
+  MOVE/DELETE/PUT/putReplace/deleteRemoteConditional with capped failure detail
+  (10 failures/4096 chars), strict status parsing for listings/root capability,
+  413/423/424/507/417/429 messages, upload ambiguity treats 207/507/all 4xx
+  except 408 as explicit; locale-independent percent encoding, path/Unicode/
+  whitespace/traversal/no-double-encoding tests. Remaining DAV-10: `If`
+  header/lock tokens, COPY 207, `If-Unmodified-Since`, global 429 backoff;
+  live cross-server/fuzz matrix remains QA-02/QA-04.
+- **Shared wiring/review fixes (`95416d5`):**
+  `WebDavClientConfig.fromProfile`/`WebDavClient.fromProfile` used by engine,
+  connection test, probe and picker; form save preserves all fields; capability
+  report tied to config fingerprint and persisted only on committed save; cert
+  parsing off main thread/debounced; FlowRow large-font fixes. New main files
+  `ProfileSecrets.kt`, `ProxyConfig.kt`, `WebDavClientConfig.kt`,
+  `ServerSettingsUi.kt`, `ServerCapabilities.kt`, `RetryAfter.kt`; test-only TLS
+  fixtures under `app/src/test/resources/tls/` (RSA-2048/SHA-256 CA/server/
+  client incl. expired/future fixtures; passwords `serverpass`/`clientpass`;
+  valid to 2036; not packaged). Review-fix highlights covered by
+  `Phase1bFixesTest`: mixed propstat failure reasons, malformed/missing
+  href/status rejection, 207 message sanitization/caps, capability header
+  merge only successful/405, strict ETag strength, conservative root probe,
+  strict HTTP-date parser, Expect 417 retry-once preserving create-only,
+  explicit 207/507/4xx upload failures, injected timeout/no-redirect, profile
+  clamping, strict status lines, failure detail caps, HTTPS/embedded-credential
+  validation before TLS/proxy/key material.
+
+**Review findings:** Phase 1a 3 reviewers + Phase 1b 3 reviewers reviewed the
+domain/security/protocol/UI changes; findings fixed in `95416d5` (TLS/proxy/
+capability report/transport hardening, parser/status strictness, UI/form
+wiring). **Delta verification is complete: no P0/P1; only P2 notes
+documented:** legacy message fallback missing 507 code; direct-`<prop>`
+responses without status line tolerated; capability report dropped on
+edit-and-revert; cert-chain ordering edge; P12 base64 fingerprint/encode
+main-thread work.
+
+**Remaining P2/test gaps / limits:** delta verification complete: no P0/P1,
+with P2 notes documented (legacy message fallback missing 507 code;
+direct-`<prop>` responses without status line tolerated; capability report
+dropped on edit-and-revert; cert-chain ordering edge; P12 base64
+fingerprint/encode main-thread work); no real-device
+verification of Keystore/PKCS#12 import/restore re-import, TLS trust/CA/mTLS,
+proxy/SOCKS, or UI rendering/copy/share; TLS version hints, keep-alive tuning,
+automated cert expiry warning/rotation, capability copy/share, deep
+csync/checksum/partial-PUT probe absent; SOCKS auth unsupported by OkHttp; HTTP
+Basic proxy auth only; per-profile proxy only; custom CA added to system trust;
+hostname verification always on; ignored Expect waits up to read timeout; retry
+sleep capped 2 s; `If`/lock tokens, COPY 207, `If-Unmodified-Since`, global 429
+backoff not implemented; DAV-13 recommendations only; live cross-server/fuzz
+matrix QA-02/QA-04 pending. Prior v0.6.0 §13 P2s/limitations remain unless
+superseded.

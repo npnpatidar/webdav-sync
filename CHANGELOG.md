@@ -6,6 +6,103 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **v0.7 Phase 1a — server capability probe and persisted report (DAV-01, `5f4442a`)**:
+  `WebDavClient.probeCapabilities` + `ServerCapabilities` (DAV classes, OPTIONS
+  `Allow` methods, `Server`/`MS-Author-Via`, root PROPFIND Depth-0 with Depth-1
+  fallback, ETag presence/strength, `supported-report-set`/`sync-collection`
+  advertisement, LOCK/COPY/MOVE/MKCOL/DELETE/PUT flags, quota availability/used,
+  self-entry reports, notes/errors, conservative defaults, never throws on
+  HTTP/network/malformed responses). Capability report tied to the resolved
+  client-config fingerprint and persisted per profile only on a committed save;
+  stale reports cleared when the fingerprint no longer matches.
+- **v0.7 Phase 1a — transport controls (DAV-06, `5f4442a`)**: per-profile
+  connect/read/write timeouts (1..600 s; defaults 15/120/120), total request
+  attempts via `maxRequestAttempts` (1..10; default 2 = previous two-attempt
+  behavior; 1 = no retry), legacy unreleased `retryCount` JSON migrated, HTTP/2
+  toggle (off forces HTTP/1.1), `Expect: 100-continue` on PUT with one retry
+  without `Expect` on 417, HTTPS-only validation before client/TLS/proxy/key
+  construction, preserved injected OkHttp timeout configuration, and forced
+  no-redirect behavior.
+- **v0.7 Phase 1a — per-profile proxy (DAV-05, `5f4442a`)**: HTTP/SOCKS proxy
+  wired to every WebDAV call, connection test, capability probe and picker;
+  HTTP Basic proxy authentication answered on 407 via OkHttp's
+  `proxyAuthenticator` (never in origin `Authorization`); proxy password stored
+  encrypted in Android Keystore; clearing proxy username clears proxy password;
+  validation of type/host/port/username; proxy config applies via one shared
+  `WebDavClientConfig`.
+- **v0.7 Phase 1a/1b — TLS/auth expansion and certificate management (DAV-03,
+  SEC-05, `5f4442a`/`68dbb61`)**: custom CA PEM import (validated, added to
+  system trust; pinned leaf still takes precedence), PKCS#12 client certificate
+  imported off the main thread (debounced) with password encrypted in Keystore,
+  certificate metadata/removal confirmations and UI, expired/future pinned leaf
+  certificates rejected, pinned fingerprint validated as 64 hex chars, hostname
+  verification always on, unreadable-secret guidance. Trust-server-certificate
+  TOFU fetch now supports proxy/mTLS/transport (temporarily disables trust and
+  hostname checks only to show the fingerprint; sends no server credentials).
+- **v0.7 Phase 1a/1b — server health/capability UI (UX-06, `68dbb61`)**:
+  structured capability report with sections, quota, notes/errors and
+  actionable recommendations (e.g. weak/missing ETag or missing Depth-0 stat);
+  capability report copy/share is not implemented yet.
+- **v0.7 Phase 1a — protocol/status hardening (DAV-10, DAV-12, `5f4442a`)**:
+  HTTP-date `Retry-After` parsing (strict IMF-fixdate GMT/UTC plus documented
+  ISO-Z forms), strict 207 Multi-Status parsing for MOVE/DELETE/PUT/
+  `putReplace`/`deleteRemoteConditional` with per-resource failures and capped
+  detail (10 failures / 4096 chars), strict HTTP status parsing for listings
+  and root capability properties, clearer 413/423/424/507/417/429 messages,
+  upload ambiguity treats 207/507/all 4xx except 408 as explicit failure,
+  locale-independent percent encoding and exact-once path/Unicode/whitespace/
+  traversal encoding tests.
+
+### Changed / fixed
+- **Shared server wiring (Phase 1a+1b, `5f4442a`/`68dbb61`/`95416d5`)**:
+  `WebDavClientConfig.fromProfile` / `WebDavClient.fromProfile` are used by the
+  sync engine, connection test, capability probe and remote folder picker;
+  saving the server form preserves all fields; TLS/certificate parsing runs off
+  the main thread; FlowRow large-font layout fixes; `ProfileSecrets.kt`,
+  `ProxyConfig.kt`, `WebDavClientConfig.kt`, `ServerSettingsUi.kt`,
+  `ServerCapabilities.kt`, `RetryAfter.kt` added. Review fixes in `95416d5`
+  cover review round findings (TLS/proxy/capability reports/transport
+  settings). Test-only TLS fixtures were added under
+  `app/src/test/resources/tls/` (RSA-2048/SHA-256 CA/server/client incl.
+  expired/future server fixtures; passwords `serverpass`/`clientpass`; valid to
+  2036; not packaged).
+- **Still pending:** commits `5f4442a`, `68dbb61`, `95416d5` are merged on local
+  main on top of plan commit `2ea53d1`; `origin/main` is still `2ea53d1`.
+  Push/CI, Phase 1a 3 reviewers + Phase 1b 3 reviewers complete with fixes in
+  `95416d5`, **delta verification complete: no P0/P1** (only P2 notes: legacy
+  message fallback missing 507 code; direct-`<prop>` responses without status
+  line tolerated; capability report dropped on edit-and-revert; cert-chain
+  ordering edge; P12 base64 fingerprint/encode main-thread work), and v0.7.0
+  version bump/release (owner decision) remain. Full live-rclone verification on main
+  **passed** (BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0
+  failures, 34 suites; `/tmp/opencode/v07-merge-live.log`, `EXIT:0`). Version
+  stays `0.6.0`/9 until then.
+
+### Limits of this Phase 1
+- Capability probe does not deep-probe csync/checksum/partial-PUT; capability
+  copy/share absent; sync-collection is advertised-only.
+- Custom CA is added to system trust; pinned leaf overrides CA; hostname
+  verification always on; TLS version hints not implemented; PKCS#12 Keystore
+  material is device-bound (re-import after restore/device change); no
+  automated certificate expiry warning/rotation.
+- Proxy is per-profile only (no global proxy/PAC); SOCKS credentials are stored
+  but unsupported by OkHttp; only HTTP Basic proxy auth is supported.
+- No keep-alive tuning; if a server silently ignores `Expect: 100-continue`,
+  OkHttp may wait up to the read timeout; automatic retry sleep is capped at
+  2 s.
+- Remaining DAV-10 scope: `If` header/lock tokens, COPY 207,
+  `If-Unmodified-Since`, global 429 backoff. DAV-13: capability-aware
+  recommendations only (no automatic fallback/presets).
+- Tests at Phase 1 worktree: **631 total = 626 non-live passed + 5
+  `LiveWebDavTest` skipped, 0 failures, 34 suites** (new `ServerCapabilitiesTest`
+  10, `WebDavTransportAndStatusTest` 11, `TlsProxyTest` 15, `Phase1bFixesTest`
+  17, `ServerSettingsUiHelpersTest` 9; `PropfindParserTest` 15→18,
+  `WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest` 12→16); lint debug+release
+  clean; androidTest APK compiled. Full live-rclone verification on main
+  passed: **BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0 failures,
+  34 suites** (without live env 626 non-live passed + 5 skipped).
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -176,15 +273,14 @@ and versions use [Semantic Versioning](https://semver.org/).
   device (documented local-only).
 
 ### Documentation / tests
-- Version is **`0.6.0`** (versionCode 9); v0.6.0 release prepared 2026-12-29,
-  tag/release pending supervisor. Prior `v0.5.1` was released 2026-12-28 at
-  `727cb39`; PR #1 (setup-gradle SHA bump) merged as `f3502ad` with CI green;
-  PR #3 (Gradle wrapper + 10 deps) deferred. `feat/verify-contents` was merged
-  locally as **`8b8c050`** and documented at `481b425`; Batch A is merged
-  locally as **`454036b`** and Batch B + consolidated fixes as **`c0eba36`**;
-  those changes and docs are on main at **`15ae7f8`** (pushed, CI green
-  `52446140010`). Release-prep docs are dirty pending supervisor commit and
-  tag/release.
+- Version is **`0.6.0`** (versionCode 9); **v0.6.0 released 2026-12-29 at
+  `f4ce09a`** (tag `v0.6.0`; release-prep tree `15ae7f8`). Prior `v0.5.1` was
+  released 2026-12-28 at `727cb39`; PR #1 (setup-gradle SHA bump) merged as
+  `f3502ad` with CI green; PR #3 (Gradle wrapper + 10 deps) deferred.
+  `feat/verify-contents` was merged locally as **`8b8c050`** and documented
+  at `481b425`; Batch A is merged locally as **`454036b`** and Batch B +
+  consolidated fixes as **`c0eba36`**; those changes and docs are on main at
+  **`15ae7f8`** (pushed, CI green `52446140010`).
 - Tests: **557 total** across **29 suites** — **live-rclone verification
   passed at `c0eba36`** (`:app:testDebugUnitTest :app:lintDebug :app:lintRelease
   :app:assembleDebug :app:assembleDebugAndroidTest --rerun-tasks` + rclone

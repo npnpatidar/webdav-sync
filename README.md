@@ -5,56 +5,47 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** **0.6.0 (versionCode 9)** — **v0.6.0 release prepared
-2026-12-29** (tag/release pending supervisor). `v0.5.1` was released 2026-12-28
-at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump merged as `f3502ad`
-with CI green; PR #3 Gradle wrapper + 10 deps deferred). `feat/verify-contents`
-was **merged locally as `8b8c050`**, documented at `481b425`. On top of
-`481b425`, two batches are merged locally on main:
+**Current version:** **0.6.0 (versionCode 9)** — `v0.6.0` is **released** at
+`f4ce09a` (tag `v0.6.0`; changelog `[0.6.0] - 2026-12-29`). `v0.5.1` was
+released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
+merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
 
-- **Batch A — `454036b`** (merged from local branch `feat/resume-fallback`):
-  replace-existing copy-promote fallback (with hash-verified local-trash copy
-  fallback) and cross-run download resume (strong ETag + known size only,
-  `.wds-part-<key>` + `.wds-resume-<key>` pair, strict v1 sidecar, 7-day
-  expiry).
-- **Batch B + consolidated fixes — `c0eba36`** (merged from local branch
-  `feat/weak-compat` on `454036b`): opt-in `allowWeakServerEtags`
-  weak/missing ETag compatibility mode (default `false` fail-closed, not a
-  `RuleIdentity` field), replace-download expected-ETag behavior, listing/
-  resolution diagnostics, and review fixes.
+**v0.7 Phase 1a+1b is merged into local main** as commits **`5f4442a`**
+(Phase 1a protocol core), **`68dbb61`** (Phase 1b TLS/proxy/capability UI) and
+**`95416d5`** (review fixes) on plan commit `2ea53d1`. **`origin/main` is still
+`2ea53d1`** until push/CI; docs are dirty on top pending commit/push; version
+stays **`0.6.0`/9** and the **v0.7.0 release is pending owner**. Phase 1 adds:
+server capability probe + persisted per-profile report + health UI and
+recommendations (DAV-01/UX-06, partial), custom CA + system trust and PKCS#12
+client certificates encrypted in Keystore with cert metadata/remove UI
+(DAV-03/SEC-05, with limits), per-profile HTTP/SOCKS proxy with HTTP Basic 407
+auth (DAV-05, with limits), per-profile timeouts/retries/HTTP2/Expect/
+HTTPS-only transport controls (DAV-06, with limits), strict 207/HTTP-date
+Retry-After/status messages and encoding hardening (DAV-10 partial, DAV-12
+done), and capability-aware recommendations (DAV-13 partial). Details and
+limits are in [CHANGELOG.md](CHANGELOG.md) `[Unreleased]`.
 
-**Main/origin HEAD is `15ae7f8`** (`454036b` + `c0eba36` + docs, pushed and CI
-green `52446140010`). Release-prep docs are dirty pending supervisor commit
-and tag/release. Version is `0.6.0`/9; **v0.6.0 release prepared** (tag pending
-supervisor). Review status: Batch A 3 reviews + Batch B 3 reviews complete,
-consolidated fixes applied, **delta verification complete: no P0/P1** (only
-P2 test-coverage notes: no direct cancel inside `moveLocalToTrash` copy-drain
-test, `resolveConflicts` success-log listing diagnostic note not directly
-tested, pre-existing blank-ETag mtime-unknown size-only fallback; code correct
-by inspection). **Merged-tree live-rclone verification passed at `c0eba36`**
-(`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
-:app:assembleDebugAndroidTest --rerun-tasks` + rclone env): **BUILD SUCCESSFUL
-— 557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
-`LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
-passed + 5 skipped**; lint debug + release clean (6 pre-existing hints).
-Deltas: +89 vs released v0.5.1 (468); +57 vs `481b425` (500): new
-`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17,
-`WebDavUrlAndCodecTest` 11→12. The earlier merged change added opt-in
-`verifyContents` (requires Propagate edits, extension-visible files),
-`BASELINE` records (one-time hash; accepted snapshot semantics), fail-closed
-download/PUT hash handling, and remote-trash basename privacy under any
-encrypted rule (local trash stays plaintext on device). Contains the
-post-v0.5.0 follow-ups `b82a138`, `1e4be0a`, `82b255e`, `af0315e`, `880aa32`.
-With **Propagate edits** on, a remote ETag mismatch is treated as a
-remote-side edit and remote-only edits auto-download in two-way/download-only
-rules when local is provably unchanged; failed/conflicted paths keep their
-prior baseline, replace downloads guard against mid-sync local edits (hash
-confirmation or known size/mtime snapshot), local replace backup/promote works
-even without provider rename (verified copy fallback), and hash-guarded
-delete-local/expiry/keep-both paths avoid overwriting local edits. See
-[CHANGELOG.md](CHANGELOG.md) `[0.6.0] - 2026-12-29` for the v0.6.0 changes,
-and `[0.5.1] - 2026-12-28` for the prior released v0.5.1 history (v0.5.0
-remains available as `[0.5.0]`).
+Review status: **Phase 1a 3 reviewers + Phase 1b 3 reviewers complete**, fixes
+applied in `95416d5`; **delta verification complete: no P0/P1** (only P2 notes:
+legacy message fallback missing 507 code; direct-`<prop>` responses without
+status line tolerated; capability report dropped on edit-and-revert; cert-chain
+ordering edge; P12 base64 fingerprint/encode main-thread work). Tests at the
+Phase 1 worktree after fixes: **631 total = 626 non-live passed + 5
+`LiveWebDavTest` skipped, 0 failures, 34 suites** (new `ServerCapabilitiesTest`
+10, `WebDavTransportAndStatusTest` 11, `TlsProxyTest` 15, `Phase1bFixesTest`
+17, `ServerSettingsUiHelpersTest` 9; `PropfindParserTest` 15→18,
+`WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest` 12→16); `lintDebug` +
+`lintRelease` clean; androidTest APK compiled. Full live-rclone verification on
+main **passed**: **BUILD SUCCESSFUL — 631 total = 630 passed + 1 skipped, 0
+failures, 34 suites** (4/5 live pass, 1 rclone precondition skip;
+`/tmp/opencode/v07-merge-live.log`, `EXIT:0`).
+Historical v0.6.0 release verification at `f4ce09a`/`15ae7f8`: 557 total = 556
+passed + 1 skipped with live rclone, 552 non-live passed + 5 skipped without
+live env, 29 suites. See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for v0.7
+Phase 1, `[0.6.0] - 2026-12-29` for released v0.6.0 (`verifyContents`,
+`BASELINE` records, Batch A copy-promote fallback + cross-run download resume,
+Batch B weak/missing ETag compatibility), and `[0.5.1] - 2026-12-28` for prior
+history.
 
 ## Features
 
@@ -77,11 +68,40 @@ remains available as `[0.5.0]`).
   a dialog (breadcrumbs, search, retry/parent recovery), create a new
   folder inline (MKCOL), or type the path manually. The same picker pattern
   is used for choosing where a rule syncs on the server.
-- **Authentication**: Basic or Digest (RFC 7616/2617), plus optional SHA-256
-  certificate pinning for self-signed servers (trust-on-first-use with a
-  fingerprint confirmation). Transient WebDAV request failures are retried
-  and ambiguous upload responses are verified with HEAD; `MOVE` is never
-  retried.
+- **Authentication / TLS / proxy / transport (v0.7 Phase 1)**: Basic or Digest
+  (RFC 7616/2617), optional SHA-256 leaf-certificate pinning (TOFU with
+  fingerprint confirmation; pin is validated as 64 hex chars and expired/future
+  pinned certs are rejected), custom CA PEM import (added to system trust; pin
+  takes precedence; hostname verification always on), PKCS#12 client
+  certificate stored encrypted in Android Keystore with metadata/remove UI and
+  confirmation (device-bound; re-import after restore), and per-profile
+  HTTP/SOCKS proxy with HTTP Basic 407 proxy auth (SOCKS credentials stored but
+  unsupported by OkHttp; per-profile only, no global proxy/PAC). Per-profile
+  transport settings: connect/read/write timeouts (1..600 s, default
+  15/120/120), max total request attempts (1..10, default 2; 1 = no retry),
+  HTTP/2 toggle, `Expect: 100-continue` on PUT with one 417 retry without
+  `Expect`, and HTTPS-only enforcement. Transient WebDAV request failures are
+  retried (sleep capped at 2 s) and ambiguous upload responses are verified
+  with HEAD; `MOVE` is never retried. Limits: no keep-alive tuning, TLS version
+  hints absent, ignored `Expect` may wait up to the read timeout, no automated
+  certificate expiry warning/rotation.
+- **Server capability probe and health screen (v0.7 Phase 1, partial)**: uses
+  OPTIONS + root PROPFIND to report DAV classes, methods, Depth-0/1 support,
+  ETag presence/strength, `sync-collection`/LOCK/COPY/MOVE/MKCOL flags, quota,
+  server header, notes/errors, and actionable recommendations (e.g. enable
+  weak/missing ETag compatibility). The report is tied to the server config
+  fingerprint and persisted per profile only on a committed save; shown in the
+  server settings/health UI. Limits: no deep csync/checksum/partial-PUT probe;
+  capability copy/share absent; `sync-collection` is advertised-only.
+- **Protocol/status hardening (v0.7 Phase 1)**: strict 207 Multi-Status parsing
+  for MOVE/DELETE/PUT/putReplace/deleteRemoteConditional with per-resource
+  failure detail capped at 10 failures/4096 chars; HTTP-date `Retry-After`
+  (strict GMT/UTC/ISO-Z) with automatic retry sleep capped at 2 s; strict
+  status parsing; clear 413/423/424/507/417/429 messages; upload ambiguity
+  treats 207/507/all 4xx except 408 as explicit failure; locale-independent
+  percent encoding with exact-once path/Unicode/whitespace/traversal tests.
+  Remaining: `If` header/lock tokens, COPY 207, `If-Unmodified-Since`, global
+  429 backoff.
 - **File-type filter** per rule (include/exclude extensions), plus
   recursive on/off. Overlapping rules on one folder are rejected at save
   time unless their filters are disjoint; duplicate accounts for the same
@@ -339,11 +359,6 @@ remains available as `[0.5.0]`).
   **hide file names** (`wds1-` tokens) and **folder names** (`wdsd1-` tokens)
   on the server while legacy plaintext folders and `<name>.enc` files remain
   readable.
-- **Authentication**: Basic or Digest (RFC 7616/2617), plus optional SHA-256
-  certificate pinning for self-signed servers (trust-on-first-use with a
-  fingerprint confirmation). Transient WebDAV request failures are retried
-  and ambiguous upload responses are verified with HEAD; `MOVE` is never
-  retried.
 - **Activity log** with search, counted outcome filters (All / Issues /
   Failed / Conflicts / Success), outcome-aware icons, expandable cards,
   and per-folder attribution (each entry records its rule and outcome).
@@ -556,6 +571,25 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   on every device; disabling folder-name hiding exposes existing token
   folders under their encrypted names. Turning off size padding later makes
   existing WDS4 files show up as conflicts.
+- **TLS/proxy/transport limits (v0.7 Phase 1)**: custom CA is added to system
+  trust (a pinned leaf overrides the CA); hostname verification is always on;
+  TLS version hints are not implemented; PKCS#12 client-certificate Keystore
+  entries are device-bound and must be re-imported after backup/restore or
+  device change; there is no automated certificate expiry warning/rotation.
+  Proxy is per-profile only (no global proxy or PAC); SOCKS username/password
+  fields are stored but OkHttp does not support SOCKS authentication; proxy
+  authentication is HTTP Basic on 407 only. Clearing the proxy username clears
+  the proxy password. There is no keep-alive tuning. If a server silently
+  ignores `Expect: 100-continue`, OkHttp may wait up to the read timeout for a
+  `100 Continue`; a `417` is retried once without `Expect`. Automatic retries
+  use at most a 2 s sleep even for longer `Retry-After` values.
+- **Capability-probe limits (v0.7 Phase 1)**: the probe does not deep-test
+  csync, checksum properties or partial PUT; `sync-collection` support is only
+  what the server advertises; capability report copy/share is not implemented;
+  capability-aware behavior is limited to recommendations (no automatic
+  fallbacks/presets). The Trust-server-certificate fetch temporarily disables
+  trust and hostname checks only to display the fingerprint and sends no
+  server credentials.
 - Instrumented `androidTest` tests compile in CI but are not executed on the
   build host/CI (no device/KVM); see TESTING.md for the on-device follow-up
   list.
@@ -597,54 +631,39 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**557 tests** (`./gradlew :app:testDebugUnitTest`): 552 non-live tests plus
-5 opt-in `LiveWebDavTest` tests across 29 suites. Main/origin HEAD is
-**`15ae7f8`** (`454036b` + `c0eba36` + docs, pushed and CI green
-`52446140010`; `481b425` documented `feat/verify-contents` merged locally at
-`8b8c050` on `f3502ad`/`727cb39`). Release-prep docs are dirty pending
-supervisor commit and tag/release. Version is **`0.6.0`/9**; **v0.6.0 release
-prepared** (tag pending supervisor); `v0.5.1` released 2026-12-28 at
-`727cb39`; PR #1 merged as `f3502ad` CI green; PR #3 deferred.
-**Merged-tree live-rclone verification passed at `c0eba36`**
-(`:app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleDebug
-:app:assembleDebugAndroidTest --rerun-tasks` + rclone env): **BUILD SUCCESSFUL
-— 557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5 live pass,
-1 rclone precondition skip); without live env: **557 total = 552 non-live
-passed + 5 live skipped, 0 failures/errors**; `lintDebug` + `lintRelease`
-clean (6 pre-existing hints).
-**Delta verification complete: no P0/P1** (only P2 test-coverage notes: no
-direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
-success-log listing diagnostic note not directly tested, pre-existing
-blank-ETag mtime-unknown size-only fallback; code correct by inspection). A 3
-reviews + B 3 reviews done, consolidated fixes applied. Deltas: +89 vs
-released v0.5.1 (468); +57 vs `481b425`/`8b8c050` (500): new
-`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17,
-`WebDavUrlAndCodecTest` 11→12. Historical merged-tree live-rclone verification
-at `8b8c050` (`:app:testDebugUnitTest :app:lintDebug :app:lintRelease
-:app:assembleDebug :app:assembleDebugAndroidTest --rerun-tasks` with
-`WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone): **BUILD SUCCESSFUL — 500
-total = 499 passed + 1 skipped, 0 failures** (4/5 live pass, 1 rclone
-precondition skip), 26 suites; lint debug + release clean; without live env
-495 passed + 5 skipped. That was +32 vs released v0.5.1 (468): new
-`VerifyContentsTest` 30, `ContentHashTest` 2→3, `WebDavUrlAndCodecTest`
-10→11; +12 since the 488 review pass. Historical v0.5.1 live verification at
-`af0315e` (before PR #1): merged-tree live-rclone (same Gradle task command
-with `WEBDAV_TEST_URL`/`USER`/`PASSWORD` against rclone) **BUILD SUCCESSFUL:
-468 total = 467 passed + 1 skipped, 0 failures** (463 non-live pass + 4/5 live
-pass; 1 rclone precondition test skipped); `lintDebug` + `lintRelease` clean.
-Historical main commit `82b255e` had **439 tests** (+3 `WebDavClientTest`
-weak-ETag response tests vs `b82a138`). The released v0.5.0 local verification
-at `a9e9a61` with live rclone was **419 tests = 418 passed, 1 skipped, 0
-failures** (414 non-live + 5 live; the `If-None-Match` precondition test skips
-on rclone because rclone ignores it; Nextcloud enforces it). Coverage includes
-pure-JVM logic, MockWebServer WebDAV client tests (65), crypto WDS2/WDS3/WDS4
-and encrypted-name tests, parser/codec/presentation helpers, Keystore blob
-framing, trash/retention (38), Range resume (40), download caps (4), encrypted
+**631 tests at v0.7 Phase 1 worktree** (`./gradlew :app:testDebugUnitTest`):
+**626 non-live passed + 5 opt-in `LiveWebDavTest` skipped, 0 failures across
+34 suites** (new `ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest`
+11, `TlsProxyTest` 15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9;
+`PropfindParserTest` 15→18, `WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest`
+12→16). Phase 1 commits `5f4442a`, `68dbb61`, `95416d5` are merged into local
+main on plan commit `2ea53d1`; **`origin/main` is still `2ea53d1`** (push/CI
+pending); docs are dirty on top pending supervisor commit. Version stays
+`0.6.0`/9; **v0.7.0 release pending owner**. Review: Phase 1a 3 + Phase 1b 3
+reviewers complete, fixes applied in `95416d5`, **delta verification
+complete: no P0/P1** (only P2 notes: legacy message fallback missing 507 code;
+direct-`<prop>` responses without status line tolerated; capability report
+dropped on edit-and-revert; cert-chain ordering edge; P12 base64
+fingerprint/encode main-thread work); lint debug+release clean; androidTest APK
+compiled. Full live-rclone
+verification on main **passed**: BUILD SUCCESSFUL — 631 total = 630 passed + 1
+skipped, 0 failures, 34 suites (`/tmp/opencode/v07-merge-live.log`, `EXIT:0`).
+Historical v0.6.0 release: `v0.6.0` released 2026-12-29 at `f4ce09a`
+(tag `v0.6.0`; release-prep docs `15ae7f8`); 557 tests across 29 suites, live
+rclone passed 556 passed + 1 skipped, no live env 552 passed + 5 skipped, lint
+clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests = 499 passed +
+1 skipped with live rclone, 26 suites. Historical v0.5.1 at `af0315e`: 468
+tests = 467 passed + 1 skipped with live rclone, 25 suites; `v0.5.0` at
+`a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone. Coverage
+includes pure-JVM logic, MockWebServer WebDAV client tests (65), capability
+probe/capability UI helpers, TLS/CA/client-cert/proxy tests, transport/status
+hardening, parser/codec/presentation helpers, Keystore blob framing,
+trash/retention (38), Range resume (40), download caps (4), encrypted
 folders/padding (29), final review fixes (43), planner (23), hash hardening
 (25), content hash (3), verify contents (30), cross-run resume (30), replace
-fallback (9), weak ETag compatibility (17), URL/codec (12), and end-to-end
-`SyncEngine` tests (56) against in-memory SAF/WebDAV fakes. Lint debug +
-release (`abortOnError`, `warningsAsErrors`), R8 release builds and
+fallback (9), weak ETag compatibility (17), URL/codec (16), paths (9), and
+end-to-end `SyncEngine` tests (56) against in-memory SAF/WebDAV fakes. Lint
+debug + release (`abortOnError`, `warningsAsErrors`), R8 release builds and
 `:app:assembleDebugAndroidTest` compile run in CI. The 3 instrumented
 `androidTest` classes are compiled only (no device/KVM on host/CI); see
 TESTING.md for the on-device follow-up list and signed-release verification.

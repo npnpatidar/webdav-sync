@@ -15,6 +15,41 @@ Source wish-list (Christmas wish 2027 screenshot): an Android app that
   certificate pinning for self-signed servers (TOFU, SHA-256 leaf
   fingerprint confirmed by the user before pinning). No OAuth or
   provider-specific protocol.
+- **TLS/auth expansion (v0.7 Phase 1)**: custom CA certificate PEM import
+  (added to system trust; pinned leaf still takes precedence; hostname
+  verification always on), PKCS#12 client certificate stored encrypted in
+  Android Keystore with metadata/removal confirmation UI and unreadable-secret
+  guidance; pinned fingerprint validated as 64 hex chars; expired/future pinned
+  certificates rejected; certificate parsing off the main thread/debounced;
+  Trust-server-certificate fetch supports proxy/mTLS/transport (temporarily
+  disables trust/hostname only to show the fingerprint; no server credentials
+  sent). Limits: PKCS#12 Keystore entries are device-bound (re-import after
+  restore/device change); TLS version hints not implemented; no automated
+  certificate expiry warning/rotation.
+- **Proxy (v0.7 Phase 1)**: per-profile HTTP or SOCKS proxy host/port and
+  optional username/password (proxy password encrypted in Keystore; clearing
+  username clears password). Applies to all WebDAV calls, connection tests,
+  capability probes and remote picker. HTTP Basic proxy auth is answered on 407
+  through OkHttp's proxy authenticator (never origin `Authorization`). Limits:
+  per-profile only (no global proxy/PAC); SOCKS credentials are stored but
+  OkHttp does not support SOCKS authentication; HTTP Basic proxy auth only.
+- **Transport controls (v0.7 Phase 1)**: per-profile connect/read/write
+  timeouts 1..600 s (default 15/120/120), `maxRequestAttempts` total attempts
+  1..10 (default 2; 1 = no retry; legacy `retryCount` JSON migrated), HTTP/2
+  toggle (off forces HTTP/1.1), `Expect: 100-continue` on PUT with one 417
+  retry without `Expect`, HTTPS-only validated before client/TLS/proxy/key
+  construction, injected OkHttp timeout preservation and forced no-redirect.
+  Limits: no keep-alive tuning; a server that silently ignores `Expect` can
+  make OkHttp wait up to the read timeout; automatic retry sleep capped at 2 s.
+- **Capability probe / server health (v0.7 Phase 1, partial)**: OPTIONS + root
+  PROPFIND report DAV classes, methods, Depth-0/1 support, ETag
+  presence/strength, `sync-collection`/LOCK/COPY/MOVE/MKCOL flags, quota,
+  server header, notes/errors and actionable recommendations (e.g. enable
+  weak/missing ETag compatibility). Report is tied to config fingerprint and
+  persisted per profile only on committed save; shown in server settings/health
+  UI. Limits: no deep csync/checksum/partial-PUT probe; capability copy/share
+  absent; `sync-collection` advertised-only; recommendations only (no automatic
+  fallback/presets).
 - Base URL validated and normalised (http/https only, no userinfo/query/
   fragment). HTTPS strongly recommended; plain HTTP allowed with a visible
   warning (LAN use). Redirects are never followed automatically
@@ -361,95 +396,108 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.6.0 release prepared 2026-12-29, version `0.6.0`/9, tag/release pending supervisor; prior v0.5.1 released 2026-12-28 at `727cb39`; main/origin HEAD `15ae7f8`, CI green `52446140010`)
+## Status (v0.7 Phase 1a+1b merged locally 2026-12-29, pending push/CI/v0.7.0 release; delta verification complete: no P0/P1; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`; `origin/main` still plan commit `2ea53d1`; live-rclone verification passed on main)
 
-Implemented: all R1–R9 above, including opt-in edit/deletion propagation,
-verifyContents content verification (requires Propagate edits), trash/retention
-(remote basename privacy under any encrypted rule), within-run Range-resume
-downloads, WDS4 size padding, encrypted folder names, ETag conditionals with
-post-upload baselines, BASELINE records for newly seen matching files,
-fail-closed download/PUT hash handling, keep-both conflict copies, explicit
-conflict resolution, and an instrumented `androidTest` suite that compiles in
-CI. Final review round complete (all findings fixed, no P0 unfixed; see
-`REVIEW.md` §9).
+Implemented: all R1–R9 above, plus **v0.7 Phase 1a+1b merged into local main**
+as commits `5f4442a` (Phase 1a protocol core), `68dbb61` (Phase 1b TLS/proxy/
+capability UI) and `95416d5` (review fixes) on plan commit `2ea53d1`:
+- **DAV-01 Partial / UX-06 Done-with-limits**: capability probe backend
+  (`ServerCapabilities`, `WebDavClient.probeCapabilities`), persisted per-profile
+  report tied to config fingerprint and saved only on committed save, health UI
+  + recommendations, form validation; limits: no deep csync/checksum/partial-PUT
+  probe, no capability report copy/share, sync-collection advertised-only.
+- **DAV-03 Done-with-limits / SEC-05 Partial-Done-with-limits**: custom CA PEM
+  import + system trust, PKCS#12 client cert encrypted in Keystore, cert
+  metadata/remove UI, pin precedence, hostname verification always on,
+  expired/future pinned certs rejected, 64-hex pin validation, unreadable
+  secret guidance, cert parsing off main thread/debounced, TOFU fetch supports
+  proxy/mTLS/transport; limits: TLS version hints absent, PKCS12 device-bound
+  re-import after restore, no automated expiry warning/rotation.
+- **DAV-05 Done-with-limits**: per-profile HTTP/SOCKS proxy + HTTP Basic 407
+  proxy auth wired through shared `WebDavClientConfig`; limits: no global
+  proxy, SOCKS auth unsupported by OkHttp, HTTP Basic proxy auth only.
+- **DAV-06 Done-with-limits**: per-profile timeouts 1..600 s (default
+  15/120/120), `maxRequestAttempts` 1..10 default 2 (legacy `retryCount`
+  migration), HTTP/2 toggle, Expect with 417 retry-once, HTTPS-only validated
+  before client construction, injected timeout preservation; limits: no
+  keep-alive tuning, ignored Expect can wait up to read timeout, retry sleep
+  capped 2 s.
+- **DAV-10 Partial / DAV-12 Done**: HTTP-date Retry-After strict GMT/UTC/ISO-Z,
+  strict 207 multistatus MOVE/DELETE/PUT/putReplace/deleteRemoteConditional
+  with capped failure detail (10/4096), strict status parsing, 413/423/424/
+  507/417/429 mapping, upload ambiguity 207/507/all 4xx except 408 explicit,
+  locale-independent percent encoding + path/Unicode/whitespace/traversal/
+  no-double-encoding tests; remaining DAV-10: If header/lock tokens, COPY 207,
+  If-Unmodified-Since, global 429 backoff; live cross-server/fuzz remains
+  QA-02/QA-04.
+- **DAV-13 Partial**: capability-aware recommendations only (no automatic
+  fallback/presets).
+- Shared `WebDavClientConfig.fromProfile`/`WebDavClient.fromProfile` used by
+  engine, connection test, probe, picker; form save preserves all fields; new
+  main files `ProfileSecrets.kt`, `ProxyConfig.kt`, `WebDavClientConfig.kt`,
+  `ServerSettingsUi.kt`, `ServerCapabilities.kt`, `RetryAfter.kt`; test-only TLS
+  fixtures under `app/src/test/resources/tls/` (RSA-2048/SHA-256 CA/server/
+  client incl. expired/future fixtures; passwords `serverpass`/`clientpass`;
+  valid to 2036; not packaged).
+- **Tests at current main (live rclone run, commits `5f4442a`/`68dbb61`/
+  `95416d5`, `/tmp/opencode/v07-merge-live.log`): BUILD SUCCESSFUL — 631 total
+  = 630 passed + 1 skipped, 0 failures, 34 suites** (4/5 `LiveWebDavTest` pass,
+  1 rclone precondition skip); without live env **626 non-live passed + 5
+  `LiveWebDavTest` skipped**, 0 failures; `lintDebug` + `lintRelease` clean;
+  `assembleDebug` + `assembleDebugAndroidTest` compiled. New/changed suites:
+  `ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest` 11, `TlsProxyTest`
+  15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9; `PropfindParserTest`
+  15→18, `WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest` 12→16. Review: Phase 1a
+  3 reviewers + Phase 1b 3 reviewers complete, fixes in `95416d5`, **delta
+  verification complete: no P0/P1** (only P2 notes: legacy message fallback
+  missing 507 code; direct-`<prop>` responses without status line tolerated;
+  capability report dropped on edit-and-revert; cert-chain ordering edge; P12
+  base64 fingerprint/encode main-thread work). Version remains `0.6.0`/9; commits are
+  merged on local main only (origin/main `2ea53d1`); docs dirty pending
+  commit/push; **v0.7.0 release pending owner**.
 
-**Releases/PRs:** released v0.5.0 has 419 tests (414 non-live + 5 live).
-**v0.5.1 released 2026-12-28 at `727cb39`** (tag `v0.5.1`, version `0.5.1`/8,
-changelog `[0.5.1]`): 468 tests (463 non-live + 5 live); historical
-merged-tree live-rclone verification at `af0315e`: BUILD SUCCESSFUL, 467
-passed + 1 skipped, 0 failures (4/5 live pass with 1 rclone precondition
-skip; without live env 463 passed + 5 skipped, 0 failures). PR #1 (setup-gradle
-SHA bump) merged as `f3502ad` (CI green); PR #3 (Gradle wrapper + 10 deps)
-deferred. **`feat/verify-contents` merged locally as `8b8c050`**, documented at
-`481b425`. On top of `481b425`, **Batch A** is merged as **`454036b`**
-(replace copy-promote fallback + cross-run download resume) and **Batch B +
-consolidated fixes** as **`c0eba36`** (opt-in `allowWeakServerEtags`
-weak/missing ETag compatibility + diagnostics + review fixes). **Main/origin
-HEAD is `15ae7f8`** (`454036b` + `c0eba36` + docs, pushed, CI green
-`52446140010`); release-prep docs dirty pending supervisor commit and
-tag/release; version is **`0.6.0`/9**; **v0.6.0 release prepared** (tag/release
-pending supervisor). **Merged-tree live-rclone verification passed at
-`c0eba36`**:
-BUILD SUCCESSFUL — **557 total = 556 passed + 1 skipped, 0 failures, 29
-suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip); without live
-env **557 total = 552 non-live passed + 5 `LiveWebDavTest` skipped**, 0
-failures/errors across **29 suites**; `lintDebug` + `lintRelease` clean (6
-pre-existing hints). Deltas: +89 vs v0.5.1 468; +57 vs `481b425` 500 (new
-`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17,
-`WebDavUrlAndCodecTest` 11→12). Batch A 3 reviews + Batch B 3 reviews done,
-consolidated fixes applied, **delta verification complete: no P0/P1** (only P2
-test-coverage notes: no direct cancel inside `moveLocalToTrash` copy-drain
-test, `resolveConflicts` success-log listing diagnostic note not directly
-tested, pre-existing blank-ETag mtime-unknown size-only fallback; code correct
-by inspection). Historical merged-tree live-rclone verification at `8b8c050`:
-500 total = 499 passed + 1 skipped, 26 suites; without live env 495 passed + 5
-skipped; delta verification complete no P0/P1; §12 P2 notes documented. Recent
-features in v0.5.1 + `8b8c050`: ETag mismatch = remote-side edit, auto-download remote-only
-edits in two-way/download-only when local unchanged, baseline preservation on
-failed/conflicted paths, mid-sync replace guard/hash confirmation, hash-confirmed
-keep-both restore, `localHash` content baselines/migration, replace pre-check
-late conflicts, delete-local/expiry hash guards (including migrated-hash
-same-run expiry guard), expectedEtag weak comparison, fail-closed Depth-0 stat
-re-probe; `8b8c050` adds opt-in `verifyContents` (requires propagateEdits,
-extension-visible files only, hash cost, not identity; does not affect
-expiry/delete/keep-both guards; legacy null/unreadable falls back to metadata;
-migration laundering not fixed), BASELINE records (one-time hash even with
-verifyContents off, skips unreadable, `syncedAt = now` starts/resets
-delete-after-sync timer; accepted snapshot semantics: metadata + local hash
-without proving remote bytes equal local — same-size create-both/post-recovery
-differing bytes can be recorded synced and later local deletion with deletion
-propagation could trash remote copy), fail-closed download temp hash and
-ambiguous PUT digest recovery (residual spooled pre-PUT digest caveat), remote
-trash basename privacy under any encrypted rule (local `.wds-trash-*` remains
-plaintext on device), pre-hash cancellation, and legacy unreadable not reopened
-during migration. Batch A adds local replace copy-promote fallback with
-hash-verified local-trash copy fallback and cross-run download resume
-(strong-ETag + known-size only, stable `.wds-part-<key>`/`.wds-resume-<key>`,
-strict v1 sidecar, 7-day expiry, 1-hour orphan sweep, privacy note);
-`allowWeakServerEtags` adds opt-in weak/missing ETag compatibility with
-fail-closed default, definite-change precedence, strong-ETag strictness,
-listing diagnostics, and `resolveConflicts` note surfacing.
+Previously released baseline **`v0.6.0`** at `f4ce09a` (tag `v0.6.0`;
+release-prep docs `15ae7f8`): 557 tests across 29 suites, live rclone
+verification 556 passed + 1 skipped, 0 failures; without live env 552 passed
++ 5 skipped. `v0.6.0` includes `verifyContents` content verification (requires
+Propagate edits), BASELINE records for newly seen matching files, fail-closed
+download/PUT hash handling, keep-both conflict copies, explicit conflict
+resolution, `allowWeakServerEtags` weak/missing ETag compatibility, Batch A
+copy-promote replace fallback + cross-run download resume (strong ETag +
+known size only, stable `.wds-part-<key>`/`.wds-resume-<key>`, strict v1
+sidecar, 7-day expiry, 1-hour orphan sweep, privacy note), remote trash
+basename privacy under any encrypted rule, within-run Range resume, WDS4 size
+padding, encrypted folder names, and an instrumented `androidTest` suite that
+compiles in CI. Historical merged `8b8c050` verification: 500 tests = 499
+passed + 1 skipped with live rclone, 26 suites; historical v0.5.1 at `af0315e`:
+468 tests = 467 passed + 1 skipped, 25 suites; released v0.5.0: 419 tests =
+418 passed + 1 skipped. PR #1 merged as `f3502ad`; PR #3 deferred.
 
-Remaining optional/device/P2 work: automatic newer-wins policy, running
-instrumented tests on a device/KVM emulator, on-device verification of
-SAF/Keystore/WorkManager/TLS pinning, post-upload `stat` fallback, PR #3
-deferred, optional P2 test-coverage additions from delta verification (cancel
-inside `moveLocalToTrash` copy-drain test, direct `resolveConflicts`
-success-log listing diagnostic test, blank-ETag mtime-unknown size-only
-fallback test), copy-promote non-atomic crash window (partial target + backup
-in trash, manual/next-sync recovery) and unknown-size backup copy fallback
+Active v0.7 Phase 1 limitations: custom CA added to system trust (pin takes
+precedence); hostname verification always on; TLS version hints absent; PKCS12
+device-bound re-import; no automated cert expiry warning/rotation; per-profile
+proxy only (no global/PAC), SOCKS auth unsupported by OkHttp, HTTP Basic proxy
+auth only; no keep-alive tuning; ignored Expect waits up to read timeout; retry
+sleep capped 2 s; capability probe no deep csync/checksum/partial-PUT probe,
+copy/share absent, sync-collection advertised-only, recommendations only
+(DAV-13); remaining DAV-10 If/lock tokens, COPY 207, If-Unmodified-Since,
+global 429 backoff.
+
+Remaining optional/device/P2 work (including historical v0.6.0 items): run
+instrumented tests on device/KVM; on-device verification of SAF/Keystore/
+WorkManager/TLS pinning; post-upload `stat` fallback; PR #3 deferred; optional
+P2 test-coverage additions from v0.6.0 delta verification (cancel inside
+`moveLocalToTrash` copy-drain test, direct `resolveConflicts` success-log
+listing diagnostic test, blank-ETag mtime-unknown size-only fallback test),
+copy-promote non-atomic crash window and unknown-size backup copy fallback
 fail-closed, unencrypted partial plaintext may persist locally up to 7 days,
 cross-run resume strong-ETag/known-size only (no upload resume/generic
-chunking), weak-compat residual risks (stat exceptions/timeouts/missing
-metadata proceed only opted in; trash retention recovery window;
-stat→MOVE/PUT race; malformed listing ETag treated as no ETag only in compat
-mode), and P2 limitations
-(local-only same-size/same-mtime edits not proactively uploaded when
-verifyContents is off, migration laundering (not fixed by verifyContents),
-BASELINE one-time hash cost + timer start/reset + diff-bytes snapshot semantics,
-verifyContents Propagate-edits dependency/visible-only/legacy fallback,
-spooled pre-PUT digest caveat, local `.wds-trash-*` plaintext on device,
-blank-ETag stat size-only fallback when listing mtime unknown, stat residual
-race, empty quoted ETags rejected strictly, weak server ETag response
-requirement, expiry skip repeat, backup→promote TOCTOU) (see `TESTING.md`,
-`HANDOFF.md`).
+chunking), weak-compat residual risks, and P2 limitations (local-only
+same-size/same-mtime edits not proactively uploaded when verifyContents is off,
+migration laundering, BASELINE one-time hash cost + timer start/reset +
+diff-bytes snapshot semantics, verifyContents Propagate-edits
+dependency/visible-only/legacy fallback, spooled pre-PUT digest caveat, local
+`.wds-trash-*` plaintext on device, blank-ETag stat size-only fallback when
+listing mtime unknown, stat residual race, empty quoted ETags rejected
+strictly, weak server ETag response requirement, expiry skip repeat,
+backup→promote TOCTOU) (see `TESTING.md`, `HANDOFF.md`).

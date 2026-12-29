@@ -61,51 +61,56 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 557 tests (552 non-live + 5 opt-in live)
+## Current suite: 631 tests (626 non-live + 5 opt-in live)
 
-**Release prepared: `v0.6.0` (2026-12-29, version `0.6.0`/versionCode 9;
-tag/release pending supervisor).** Prior **`v0.5.1` released 2026-12-28 at
-`727cb39`** with 468 tests (463 non-live + 5 live), live-rclone verified at
-`af0315e` (below). **PR #1** (setup-gradle SHA bump) merged as `f3502ad`
-(CI green); **PR #3** (Gradle wrapper + 10 deps) deferred.
-**`feat/verify-contents` merged locally as `8b8c050`**, documented at
-`481b425`. On top of `481b425`, **Batch A** is merged locally as **`454036b`**
-(replace copy-promote fallback + cross-run download resume) and **Batch B +
-consolidated fixes** as **`c0eba36`** (weak/missing ETag compatibility mode +
-diagnostics + review fixes, on `454036b`). Main/origin HEAD is **`15ae7f8`**
-(`454036b` + `c0eba36` + docs, pushed, CI green `52446140010`); release-prep
-docs are dirty pending supervisor commit and tag/release. Version is
-**`0.6.0`/9**; **v0.6.0 release prepared** (tag pending supervisor).
-**557 tests total across 29 suites**: **552 non-live passed, 5 skipped, 0
-failures/errors** without live env; all 552 non-live tests pass and all 5
-`LiveWebDavTest` tests skip when the live env vars are unset. **Merged-tree
-live-rclone verification passed at `c0eba36`** (`:app:testDebugUnitTest
-:app:lintDebug :app:lintRelease :app:assembleDebug
-:app:assembleDebugAndroidTest --rerun-tasks` + rclone env): **BUILD SUCCESSFUL
-— 557 total = 556 passed + 1 skipped, 0 failures, 29 suites** (4/5
-`LiveWebDavTest` pass, 1 rclone precondition skip); without live env **552
-passed + 5 skipped**. `lintDebug` + `lintRelease` clean (6 pre-existing hints).
-**Delta verification complete: no P0/P1** (only P2 test-coverage notes: no
-direct cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
-success-log listing diagnostic note not directly tested, pre-existing
-blank-ETag mtime-unknown size-only fallback; code correct by inspection).
-Batch A 3 reviews + Batch B 3 reviews done; consolidated fixes applied.
-Deltas: +89 vs released v0.5.1 468 (+57 vs `481b425`/`8b8c050` 500): new
-`CrossRunResumeTest` 30, `ReplaceFallbackTest` 9, `WeakCompatTest` 17;
-`WebDavUrlAndCodecTest` 11→12 (weak-compat codec test); `ContentHashTest` 3 and
-`VerifyContentsTest` 30 unchanged from `8b8c050`. Per-suite counts below are
-read from the current `TEST-*.xml` results.
+**Current local main: v0.7 Phase 1a+1b merged locally (pending push/CI/release;
+delta verification complete: no P0/P1).** Version remains **`0.6.0`/9**; `v0.6.0` is **released**
+at `f4ce09a` (tag `v0.6.0`; 557 tests across 29 suites). Prior **`v0.5.1`
+released 2026-12-28 at `727cb39`** (468 tests; historical). On top of plan
+commit `2ea53d1`, local main has **`5f4442a`** (Phase 1a protocol core),
+**`68dbb61`** (Phase 1b TLS/proxy/capability UI) and **`95416d5`** (review
+fixes); **`origin/main` is still `2ea53d1`** until push/CI; docs are dirty on
+top pending commit. **631 tests total across 34 suites**: **626 non-live
+passed + 5 `LiveWebDavTest` skipped, 0 failures/errors** without live env
+(worktree XML in `/tmp/opencode/wt/v07-server-ui/app/build/test-results/
+testDebugUnitTest`). New/changed vs released v0.6.0 (557, 29 suites, +74):
+new `ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest` 11,
+`TlsProxyTest` 15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9;
+`PropfindParserTest` 15→18, `WebDavPathsTest` 4→9, `WebDavUrlAndCodecTest`
+12→16. `lintDebug` + `lintRelease` clean; androidTest APK compiled. Review:
+Phase 1a 3 reviewers + Phase 1b 3 reviewers complete, fixes applied in
+`95416d5`; **delta verification complete: no P0/P1** (only P2 notes: legacy
+message fallback missing 507 code; direct-`<prop>` responses without status
+line tolerated; capability report dropped on edit-and-revert; cert-chain
+ordering edge; P12 base64 fingerprint/encode main-thread work). **Full
+live-rclone verification on main passed**: **BUILD SUCCESSFUL — 631 total = 630 passed +
+1 skipped, 0 failures, 34 suites** (4/5 `LiveWebDavTest` pass, 1 rclone
+precondition skip; `/tmp/opencode/v07-merge-live.log`, `EXIT:0`). Test-only TLS fixtures live under
+`app/src/test/resources/tls/` (CA/server/client RSA-2048/SHA-256 incl.
+expired/future fixtures; passwords `serverpass`/`clientpass`; valid to 2036;
+not packaged).
+
+**Historical released v0.6.0 verification** (`f4ce09a`; release-prep docs
+`15ae7f8`, CI green `52446140010`): merged-tree live-rclone verification passed
+at `c0eba36` — **BUILD SUCCESSFUL — 557 total = 556 passed + 1 skipped, 0
+failures, 29 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition skip);
+without live env **557 total = 552 non-live passed + 5 `LiveWebDavTest`
+skipped**, 0 failures/errors across **29 suites**; `lintDebug` + `lintRelease`
+clean (6 pre-existing hints). Batch A 3 reviews + Batch B 3 reviews done,
+consolidated fixes applied, delta verification complete: no P0/P1 (P2
+test-coverage notes: no direct cancel inside `moveLocalToTrash` copy-drain
+test, `resolveConflicts` success-log listing diagnostic note not directly
+tested, pre-existing blank-ETag mtime-unknown size-only fallback; code correct
+by inspection). Deltas vs v0.5.1 468: new `CrossRunResumeTest` 30,
+`ReplaceFallbackTest` 9, `WeakCompatTest` 17; `WebDavUrlAndCodecTest` 11→12;
+`ContentHashTest` 3 and `VerifyContentsTest` 30 unchanged from `8b8c050`.
 
 **Historical merged `feat/verify-contents` verification** (merged locally as
 `8b8c050` on `f3502ad`/`727cb39`; docs `481b425`): merged-tree live-rclone
 verification passed (**500 total = 499 passed + 1 skipped**, 4/5
 `LiveWebDavTest` pass, 1 rclone precondition skip, 26 suites; without live env
 495 passed + 5 skipped); delta verification complete: no P0/P1; remaining P2
-notes documented (BASELINE snapshot/diff-bytes semantics + expiry-timer reset,
-verifyContents dependency/visible-only/legacy fallback/laundering, local trash
-plaintext on device). +32 vs v0.5.1 468: new `VerifyContentsTest` 30,
-`ContentHashTest` 2→3, `WebDavUrlAndCodecTest` 10→11; +12 since the 488 review
-pass.
+notes documented.
 
 **Historical v0.5.1 live verification** (hash hardening at `af0315e` on
 `82b255e`, pushed through `880aa32`, CI `Build & Test` green `52070898662`;
@@ -115,20 +120,23 @@ merged-tree `:app:testDebugUnitTest :app:lintDebug :app:lintRelease
 `app/build/test-results`): **BUILD SUCCESSFUL — 468 total = 467 passed + 1
 skipped, 0 failures** (4 of 5 `LiveWebDavTest` pass; 1 precondition test skips
 on rclone); `lintDebug` + `lintRelease` clean; without live env 463 passed + 5
-skipped. That was +32 over the prior 436-test docs baseline: +3
-`WebDavClientTest` weak-ETag response tests from `82b255e` (that commit had 439
-tests), then +29 from hash worktree/merge: new `HashHardeningTest` 25 and
-`ContentHashTest` 2, `FinalReviewFixesTest` 42→43, `WebDavUrlAndCodecTest`
-9→10; `PlannerTest` 23, `TrashTest` 38, `EncryptedFoldersAndPaddingTest` 29
-unchanged counts (updated tests). The released v0.5.0 live rclone verification
-at `a9e9a61` was **419 tests total = 418 passed + 1 skipped, 0
-failures/errors** (all 414 non-live tests passed, 4 of 5 `LiveWebDavTest`
-passed, and the `If-None-Match` precondition test skipped on rclone because
-rclone ignores it; Nextcloud enforces it). Without live env that baseline was
-414 pass + 5 skipped.
+skipped. The released v0.5.0 live rclone verification at `a9e9a61` was **419
+tests total = 418 passed + 1 skipped, 0 failures/errors** (414 non-live passed,
+4 of 5 `LiveWebDavTest` passed, 1 precondition skipped on rclone; without live
+env 414 pass + 5 skipped). Per-suite counts below are read from the current
+Phase 1 worktree `TEST-*.xml` results unless marked historical.
 
 | Suite | Tests | Focus |
 |---|---|---|
+| `ServerCapabilitiesTest` | 10 | DAV-01 probe: normal WebDAV capabilities (DAV classes, methods, Depth-0/1, ETag, quota, sync-collection advertisement, reports), conservative defaults without OPTIONS headers, weak root ETag, auth failure without throwing, forbidden + Depth-0 rejection with Depth-1 fallback, 405 on OPTIONS/all PROPFIND depths, redirects reported/not followed, HTML/malformed multistatus without crash, empty multistatus, connection failure in errors |
+| `WebDavTransportAndStatusTest` | 11 | DAV-06/DAV-10: timeouts/protocols applied+clamped, HTTPS-only rejects plain HTTP/accepts HTTPS, Expect only on PUT when enabled, retries disabled (1 attempt) and clamped at 10 attempts, retry interceptor honours delta/HTTP-date Retry-After without long sleep, Retry-After parser seconds/HTTP dates/invalid/cap, 413/423/424/507/429 status messages with HTTP-date, MOVE 207 per-resource failures, DELETE/PUT 207 failures, risky Unicode/path encoding exactly once, root-prefix/multiple slashes/long names |
+| `TlsProxyTest` | 15 | DAV-03/DAV-05/SEC-05: custom CA PEM parsing (multiple DER + metadata), PKCS#12 metadata/clear errors, chain info + private-key validation, parser caps in core, pinned fingerprint 64-hex + time validity, TOFU fetch uses client cert/proxy and is cancellable, secret resolver contexts/unreadable secrets, custom CA trusts test server and pin takes precedence, mTLS client cert required server works with PKCS#12/fails without, HTTP proxy absolute-URI + 407 Basic challenge, direct proxy without credentials no auth header, persistent 407 stops without loop, TLS CONNECT through proxy with custom CA, SOCKS proxy + invalid proxy validation, profile client factory wires every transport/TLS/proxy/secret field |
+| `Phase1bFixesTest` | 17 | Phase 1 review fixes: mixed propstat non-2xx except 404 combined reasons, missing href/status rejected + malformed status, 207 failure message sanitization/cap, capability headers merged only successful/405, strict quoted strong/weak ETag strength, non-collection/404 root props, probe never throws for malformed/relative URL, HTTP-date literal GMT/UTC/ISO-Z only, Expect 417 retried once preserving create-only, putReplace 417 fallback/persistent 417 message, all non-retryable 4xx/207 real HTTP failures never recovered, timeout/5xx/network upload remain ambiguous/recoverable, injected OkHttp timeouts/no redirect enforcement, maxRequestAttempts semantics + profile clamping, strict listing status lines, multistatus failure count/detail caps, HTTPS/embedded credentials validated before TLS/proxy/key material |
+| `ServerSettingsUiHelpersTest` | 9 | UX-06/SEC-05 UI helpers: capability summary sections/quota/notes/errors, weak/missing ETag + missing Depth-0 recommendations, report lines capped/sanitized, capped stream read + cancellation, form draft validation normalizes and handles proxy/TLS errors, capability save resolution uses only matching fingerprint and clears stale, formatting helpers stable, transport parsing clamps like client/rejects invalid fields, proxy parsing matches client validation |
+| `WebDavPathsTest` | 9 | DAV-12: normalization trim/collapse/traversal drop, URL join segment encoding, `.enc` suffix round-trip, edge segments encoded exactly once, dot/slash traversal safe, whitespace semantics trim root/preserve segments, root prefix/Unicode/leading slashes preserved, very long names encoded without truncation |
+| `PropfindParserTest` | 18 | linear tokenizer parser: namespaces/prefixes, encoded names, real HTTP-date formats GMT, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape, multistatus outcome per-resource/status failures, root capability props self-entry reports/quota |
+| `WebDavUrlAndCodecTest` | 16 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents`/`allowWeakServerEtags` legacy defaults/round-trip/not identity; TLS fingerprint/auth fields, profile transport controls + legacy defaults, TLS/proxy/capability fields + legacy defaults, legacy `retryCount`→`maxRequestAttempts` migration/encode; baseUrl Unicode/edge encoding exactly once |
+| `KeystoreCryptoTest` | 4 | JVM framing: versioned + context AAD, legacy unversioned decrypt, legacy blob whose random IV starts with 0x01, tamper failure |
 | `VerifyContentsTest` | 30 | opt-in verifyContents (planner hash mismatch in all modes, null-hash fallback, remote-change combinations, engine two-way/upload-only replace vs download-only conflict, off/requires-propagateEdits no prehash, hashes only extension-visible files, unreadable hash fallback, legacy null-hash migration then next same-size edit, migration hash reuse/unreadable not reopened, pre-hash cancellation, ambiguous PUT failure then BASELINE + detection, create-both same-size BASELINE, baseline skips excluded/conflict/error/unreadable, download temp hash failure aborts plain/encrypted/replace preserving old local/baseline/no mid-temp, ambiguous PUT recovery requires captured digest (plain/spooled encrypted/WDS4 plaintext digest/download plaintext hash), remote trash basename hidden for folder-name-only/content-only/folder+file encryption, random-hex collision suffix, encrypted-filename token/collision unchanged, plaintext rule keeps basename, retention sweeps hidden trash) |
 | `ContentHashTest` | 3 | SHA-256 known vectors; per-chunk callback aborts and propagates cancellation; streaming in bounded 64 KiB chunks without closing input |
 | `HashHardeningTest` | 25 | content-hash hardening: plain upload/replace/conflict-copy records store `localHash`; encrypted WDS3/WDS4 uploads/downloads store plaintext hash; legacy migration populates missing hash only on unchanged metadata and negative cases do not overwrite/hash changed records; migrated hash catches edit before replace/delete-local same run, expiry uses migrated hash to catch same-run edit and still deletes unchanged legacy, and persisted hash triggers late conflict later; legacy null-hash replace stores new hash; same-size/same-mtime local edit before replace becomes late conflict and keep-both resolves both sides; mid-replace hash guard aborts; delete-local hash mismatch keeps local/removes stale record and next run uploads (two-way) or leaves local without remote mutation (download-only); replace/keep-both downloads pass listing ETag as `expectedEtag`; upload hash reflects actually uploaded bytes when local edited during upload; expiry hash guard keeps edited/unreadable file and deletes unchanged; keep-both hash-unavailable with unknown metadata aborts fail-safe; strong ETag paths skip stat probe; replace-upload/delete-remote/KEEP_LOCAL MOVE weak/no-ETag stat re-probe confirms or aborts safely |
@@ -144,10 +152,6 @@ rclone ignores it; Nextcloud enforces it). Without live env that baseline was
 | `EncryptedNamesTest` | 9 | file (`wds1-`) and folder (`wdsd1-`) key separation/iterations, token round-trips (ASCII/Unicode/emoji/spaces), 240-char limit, wrong key/plaintext null, tamper rejection, unsafe decrypted names rejected, non-interchangeable tokens, legacy file-name behaviour unchanged |
 | `ExtensionFilterTest` | 5 | normalisation, include/exclude, dotfiles, no-extension, exclude wins |
 | `PlannerTest` | 23 | upload/download/two-way, conflicts in all modes, same-folder split rules, encrypted expected-size conflicts (WDS3/WDS4/legacy WDS2), tombstone suppression + changed-remote re-download, edit/delete propagation planning, ETag mismatch as remote-side change with mode/local-change matrix (two-way/download-only remote-only auto-download, upload-only conflict, both-changed conflict, unknown local mtime or unknown local size conservative), deletion propagation still blocked by ETag mismatch, direction-aware one-way deletion propagation (upload-only only local deletion, download-only only remote deletion, two-way both), oversized padded expected-size fallback |
-| `PropfindParserTest` | 15 | linear tokenizer parser: namespaces/prefixes, encoded names, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape |
-| `KeystoreCryptoTest` | 4 | JVM framing: versioned + context AAD, legacy unversioned decrypt, legacy blob whose random IV starts with 0x01, tamper failure |
-| `WebDavPathsTest` | 4 | path normalisation, `..` traversal dropped, URL encoding (spaces, unicode), `.enc` suffix round-trip |
-| `WebDavUrlAndCodecTest` | 12 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents` legacy default false, true round-trip, and not a `RuleIdentity` field; `allowWeakServerEtags` legacy default false, true round-trip and not identity |
 | `SyncConstraintsTest` | 7 | charging-only, min-battery deferral (charging bypass), strict size+mtime fingerprint (unknown `-1`/missing mtime → keep), expiry boundaries, `expiryDecision` for every keep/delete precondition |
 | `RuleOverlapTest` | 6 | disjoint types allowed, overlaps rejected, catch-all vs specific, same remote, disabled rules, self-edit |
 | `RuleConditionsTest` | 6 | per-folder schedule due/manual-only, network/allowed Wi-Fi/roaming, charging/battery, eligibility filtering, effective global fallback, latest-run map |
@@ -230,6 +234,23 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 
 ## Not yet covered (needs a real device; follow-up)
 
+- v0.7 Phase 1 capability probe/TLS/proxy/transport: covered by JVM +
+  MockWebServer + local TLS test-server tests (`ServerCapabilitiesTest` 10,
+  `WebDavTransportAndStatusTest` 11, `TlsProxyTest` 15, `Phase1bFixesTest` 17,
+  `ServerSettingsUiHelpersTest` 9; test-only TLS fixtures under
+  `app/src/test/resources/tls/`, valid to 2036, not packaged). Not covered on
+  this host: real-device certificate/Keystore import and PKCS#12 re-import
+  after restore; UX-06 report rendering/copy/share (copy/share not
+  implemented); live proxy/SOCKS/mTLS servers; capability probe against diverse
+  real servers (rclone live suite passed on main 630 passed + 1 skipped, 34
+  suites, but no multi-server live matrix); deep
+  csync/checksum/partial-PUT (not implemented); automated cert expiry
+  warning/rotation (not implemented); hostname verification policy override
+  (always on); TLS version hints (not implemented); keep-alive tuning (not
+  implemented); `Expect` against servers that silently ignore it (can wait up
+  to read timeout); HTTP-date Retry-After long sleeps (capped 2 s);
+  `If`/lock tokens, COPY 207, `If-Unmodified-Since`, global 429 backoff (not
+  implemented).
 - Instrumented `androidTest` suite (`KeystoreCryptoInstrumentedTest`,
   `StoreInstrumentedTest`, `MainActivitySmokeTest`): **compiled only** on
   this host and CI; not executed (no device/emulator/KVM). Run on a device
@@ -365,31 +386,38 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Main/origin HEAD **`15ae7f8`** (`454036b` Batch A + `c0eba36` Batch B +
-  consolidated fixes + docs merged on `481b425`; pushed, CI green
-  `52446140010`; release-prep docs dirty pending supervisor commit and
-  tag/release; version **`0.6.0`/9**; **v0.6.0 release prepared**, tag pending
-  supervisor; prior v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged
-  `f3502ad`, PR #3 deferred). **Merged-tree live-rclone verification passed at
-  `c0eba36`**: **BUILD SUCCESSFUL — 557 total = 556 passed + 1 skipped, 0
-  failures, 29 suites** (4/5 `LiveWebDavTest` pass, 1 rclone precondition
-  skip); without live env **552 passed + 5 skipped**; `lintDebug` +
-  `lintRelease` clean (6 pre-existing hints). Suites: `CrossRunResumeTest` 30, `ReplaceFallbackTest` 9,
-  `WeakCompatTest` 17, `WebDavUrlAndCodecTest` 12, `ContentHashTest` 3,
-  `VerifyContentsTest` 30, `DownloadResumeTest` 40, `TrashTest` 38,
-  `SyncEngineTest` 56, `WebDavClientTest` 65, `LiveWebDavTest` 5 (all skipped
-  without live env). +89 vs v0.5.1 468; +57 vs `481b425` 500. Batch A 3
-  reviews + Batch B 3 reviews done with consolidated fixes applied; **delta
-  verification complete: no P0/P1** (only P2 test-coverage notes: no direct
-  cancel inside `moveLocalToTrash` copy-drain test, `resolveConflicts`
-  success-log listing diagnostic note not directly tested, pre-existing
-  blank-ETag mtime-unknown size-only fallback; code correct by inspection).
-  Remaining P2/limitations: unencrypted partial plaintext may
-  persist locally up to 7 days; non-atomic crash window during copy-promote
-  (partial target + backup in trash, manual/next-sync recovery); unknown-size
-  backup copy fallback fails closed; weak-compat residual stat/metadata/trash
-  retention/malformed-ETag risks proceed only on explicit opt-in;
-  cross-run resume is strong-ETag + known-size only; local `.wds-trash-*`
-  siblings stay plaintext on device; earlier `8b8c050` P2 notes remain
-  (BASELINE snapshot/diff-bytes semantics, verifyContents gating/visible-only/
-  legacy fallback/laundering).
+- Current local main: **v0.7 Phase 1a+1b merged locally** (`5f4442a`,
+  `68dbb61`, `95416d5` on plan `2ea53d1`); `origin/main` still `2ea53d1`
+  (pending push/CI); docs dirty pending supervisor commit; version
+  **`0.6.0`/9**; **v0.7.0 release pending owner**. Worktree tests **631 total
+  = 626 non-live passed + 5 `LiveWebDavTest` skipped, 0 failures, 34 suites**;
+  new `ServerCapabilitiesTest` 10, `WebDavTransportAndStatusTest` 11,
+  `TlsProxyTest` 15, `Phase1bFixesTest` 17, `ServerSettingsUiHelpersTest` 9;
+  `PropfindParserTest` 18, `WebDavPathsTest` 9, `WebDavUrlAndCodecTest` 16;
+  lint debug+release clean; androidTest APK compiled; Phase 1a 3 + Phase 1b 3
+  reviewers complete with fixes in `95416d5`; **delta verification complete:
+  no P0/P1** (only P2 notes: legacy message fallback missing 507 code;
+  direct-`<prop>` responses without status line tolerated; capability report
+  dropped on edit-and-revert; cert-chain ordering edge; P12 base64
+  fingerprint/encode main-thread work); **live-rclone verification on main
+  passed** (630 passed + 1 skipped, 34 suites; `/tmp/opencode/v07-merge-live.log`,
+  `EXIT:0`). Historical released **`v0.6.0`** at `f4ce09a` (tag
+  `v0.6.0`; release-prep docs `15ae7f8`): 557 tests across 29 suites, live
+  rclone passed 556 passed + 1 skipped, without live env 552 passed + 5
+  skipped, lint clean; Batch A/B 3+3 reviews + delta verification complete no
+  P0/P1. Prior v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged
+  `f3502ad`, PR #3 deferred.
+- Active v0.7 Phase 1 limitations: capability probe no deep
+  csync/checksum/partial-PUT probe, copy/share absent, sync-collection
+  advertised-only; custom CA adds to system trust, pinned leaf overrides CA,
+  hostname verification always on, TLS version hints absent, PKCS12
+  device-bound re-import after restore; per-profile proxy only, SOCKS auth
+  stored but unsupported by OkHttp, HTTP Basic proxy auth only; no keep-alive
+  tuning, ignored Expect waits up to read timeout, retry sleep capped 2 s;
+  no automated cert expiry warning/rotation; remaining DAV-10
+  If/lock tokens, COPY 207, If-Unmodified-Since, global 429 backoff; DAV-13
+  recommendations only. Earlier v0.6.0 P2/limitations remain (unencrypted
+  partial plaintext up to 7 days, copy-promote crash window, unknown-size
+  backup fails closed, weak-compat residual risks, cross-run resume
+  strong-ETag/known-size only, local `.wds-trash-*` plaintext, `8b8c050`
+  BASELINE/verifyContents P2s).
