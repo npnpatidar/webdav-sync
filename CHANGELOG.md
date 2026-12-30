@@ -6,7 +6,146 @@ and versions use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### v0.7 Phase 4 — current (encrypted configuration archive export/import engine + transfer progress/control backend and rich sync notifications/AUTO-07/SEC-04 notification content privacy; merged locally at `5b1729a` via merges `07cb62f` (`df1d3b9` SEC-02 engine + `7293670` review fix) and `73cca8f` (`6200201` transfer backend + `af1a6c8` review fix) plus fast-forward `5b1729a` (transfer fix2: cancel running retry worker cooperatively) on Phase 3c docs `f74e841`; docs dirty pending commit/push/CI; `origin/main` still `f74e841`; branch `feature/v1-webdav-sync`, 7 ahead; **worktree XML `/tmp/opencode/wt/v07-transfer-fix2/app/build/test-results/testDebugUnitTest`: 1054 total = 1049 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 52 suites**; **main live-rclone verification on `5b1729a` passed** (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): **1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built; config archive delta verification complete no P0/P1; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2; version remains `0.6.0`/9; `v0.7.0` release pending owner)
+### v0.7 Phase 4b — current (transfer dashboard/notification privacy/config backup UI + AUTO-04/SEC-08 automation contract core; merged locally at `198d28e` on Phase 4 backend docs `ffc8d1e` via merges `eecc281` (`507eb3c` UI feature + `82b4aaa` review fixes) and `198d28e` (`507570e` automation contract core + `cf9f062` review fixes); branch `feature/v1-webdav-sync`, 6 ahead of `origin/main` `ffc8d1e`; docs dirty pending commit/push/CI; **main live-rclone verification on `198d28e` passed** (`/tmp/opencode/v07-phase4b-live.log`, `EXIT:0`): **1124 total = 1123 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 56 suites**; non-live worktree equivalents UI fix `1092 total = 1087 passed + 5 live skipped, 54 suites`, automation fix `1086 total = 1081 passed + 5 live skipped, 54 suites`; +70 tests/+4 suites vs Phase 4 backend baseline 1054/52; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built; UI and automation reviews final deltas complete with no P0/P1; version remains `0.6.0`/9; `v0.7.0` release pending owner)
+
+#### Added
+- **Transfer dashboard, active-transfer hub and notification privacy UI
+  (XFER-02/XFER-03/AUTO-07/SEC-04 final UI)**:
+  `sync/TransferProgress.kt` adds process-local `ActiveTransferSnapshot`
+  (`progress`, `source`, `paused`, `cancelled`, `startedAtMs`, `control`) and
+  `ActiveTransfer` StateFlow hub with owner-scoped `publishOwned`/
+  `publishRetainedPaused`/`clearIfControl`/`releaseIfOwner`/`clear`; manual,
+  scheduled and retry workers publish via `SyncWorker`, manual publishing via
+  `SyncViewModel`; initial SCANNING snapshot, terminal phases clear, paused runs
+  retained with `control=null`; owners cannot overwrite a newer run.
+  `SyncViewModel` adds `pauseActiveTransfer`/`resumeActiveTransfer`/
+  `cancelActiveTransfer`/`clearPausedTransfer`. Home dashboard/card via
+  `ui/TransferUi.kt` shows phase/rule/queue/current path/files/bytes/percent/
+  speed/ETA/errors, expandable details, Pause/Resume/Cancel actions, "Resume
+  starts a new sync run" on retained pauses, FlowRow/48dp/live-region/large
+  font; uses the SEC-04 redaction context cache (retains a ready context
+  during log/synced rebuilds, drops on profile/rule/level changes) and hides
+  the active card while the context is unavailable for non-NONE redaction
+  levels; no raw paths/rule names when redacted. Settings "Hide notification
+  content" switch is wired, persists via dirty/save/reset/FormPreservation;
+  backend hides rule names/paths/error text while keeping counts/status;
+  default false; corrupt field/whole-settings fallback fail-closed true with
+  `ok=false` while missing/legacy defaults false. Paused-card in-app Cancel
+  uses the safe router to cancel pending retry work and dismiss the paused
+  notification.
+- **SEC-02 configuration backup export/import UI (Done-with-limits)**:
+  Settings → Configuration backup with export passphrase+confirm masked
+  fields (NFC-normalized, min 8/max 1024 raw+normalized lengths), optional
+  "Include saved secrets" default off (decrypts existing `ProfileSecrets` and
+  `rule:<id>:passphrase`, skips unreadable saved secrets with secret-free
+  warnings, handles missing secrets), off-main PBKDF2 310k/encryption with
+  cancellation checks before/after each stage (PBKDF2 itself is non-abortable
+  mid-call), SAF `CreateDocument("application/json")` filename, IO write,
+  passphrases cleared/references released, generation tokens preventing stale
+  jobs/cancel/errors from clobbering a new operation, Activity-scoped
+  `ConfigArchiveViewModel` pending export/import state surviving rotation/lock
+  gate (not process-death durable), secret-free summaries/errors with no
+  secrets in logs/snackbars. Import: SAF `OpenDocument("application/json")`
+  bounded 16 MiB stream read, passphrase, default MERGE + Stop on conflict
+  (FAIL), choose Replace/Merge and FAIL/SKIP_EXISTING/REPLACE_EXISTING, explicit
+  confirmations for Replace and Merge+ReplaceExisting; archive engine split
+  into `openArchive`/`mergeArchive` preserving `importArchive`;
+  `Store.applyConfigImport` reads fresh state inside a single atomic DataStore
+  edit (single transaction for settings/profiles/rules/synced records, config
+  keys only; preserves logs/`lastSeenLogId`/`corruptKeys`/`storeReset`; fresh
+  in-transaction state so concurrent record updates are not overwritten;
+  corrupt backup behavior preserved). Pre-encrypted secrets flow re-encrypts
+  ONLY fields present in `ImportedSecrets` updating target ids; untouched/
+  skipped retained ciphertexts preserved; added/replaced/failed present fields
+  cleared to blank/null with secret-free warnings, never plaintext;
+  REPLACE/SKIP/REPLACE_EXISTING/account-mismatch engine semantics preserved.
+  APPLYING phase is non-cancellable and hides Stop/Cancel showing Saving;
+  cancel honored before apply; summaries/errors generation-gated; active-sync
+  guard checked in UI/VM/store (process-local ActiveTransfer/Control + busy;
+  aborts safely before writes; final guard is process-local, not cross-process
+  — documented caveat); scheduler rescheduled after success; Settings form
+  external-change reconcile rebases drafts/baseline with notice so imported
+  settings cannot be overwritten by stale save; import read/apply errors
+  visible/saveable.
+- **AUTO-04/SEC-08 automation contract core (Partial; pure contract only,
+  not wired)**: new `automation/AutomationContract.kt`,
+  `AutomationDeepLink.kt`, `AutomationPlugin.kt`, `AutomationSecurity.kt`.
+  Permission constant `com.webdavsync.permission.TRIGGER_AUTOMATION`
+  (protectionLevel deferred); wire actions
+  `com.webdavsync.automation.action.SYNC_RULE`/`SYNC_ALL`/`PAUSE_SYNC`/
+  `CANCEL_SYNC`/`OPEN_RULE`/`OPEN_SETTINGS`, extras `RULE_ID`/
+  `BYPASS_CONDITIONS` with strict exact booleans `true`/`false`/`1`/`0`,
+  strict allowlists/caps (action/ruleId/key 128, value 256, 8 extras), ruleId
+  charset `[A-Za-z0-9][A-Za-z0-9._~-]{0,127}` (non-ASCII/other stored ids not
+  externally addressable); bypass default false respects `RuleConditions`;
+  bypass skips condition gates only, never safety; disabled rules never run;
+  pause/cancel cooperative active-transfer only. Deep links
+  `webdavsync://settings|logs|transfer|rule/<id>|rule/<id>/sync?action=sync&bypassConditions=false`
+  strict ASCII/2048/percent/traversal/encoded slash/backslash/null/duplicates/
+  unknown rejection, no destructive routes; optional query safe default false;
+  `DeepLink.requiresUserConfirmation`/`DeepLinkAccessPolicy` treat explicit
+  bypass as request, not authorization (integration must confirm). Plugin
+  Locale/Tasker/MacroDroid constants version 1, flat string map/JSON with
+  strict duplicate keys/allowlist/caps, `PluginRequest` subset (no
+  OPEN_SETTINGS), bounded notices (blurb 160/description 320), setting/action
+  only not condition plugin. `CallerIdentity` same-app/permission/privileged-
+  system policy with generic denial; integration must derive caller identity
+  from Binder/PackageManager, never extras. Audit `AuditRecord`/
+  `auditLogEntry` always `ruleId=null` so rule health/schedule ignore audit
+  entries (target id only in sanitized message), sanitized/bounded toString,
+  `sanitizeAuditDetail` redacts STRICT first with optional context then strips
+  Unicode bidi/format/control/lone surrogates, collapses whitespace, safe-
+  boundary truncates ≤256 (input cap 2048, log message 512), `LogOutcome`
+  mapping SUCCESS/ERROR, shares 200-log cap; conservative sanitizer cannot
+  detect arbitrary plain words so integration uses generated descriptions.
+- **Review fixes (`82b4aaa`, `cf9f062`)**: preserved secrets and made config
+  import atomic/fresh-state/race-safe (merge import secret wipe, job
+  generations, APPLYING cancellation/state, Settings external rebase); kept
+  automation audit entries out of rule health/schedule and hardened deep
+  links/plugin/auth parsing.
+
+#### Limits (Phase 4b)
+- Transfer/notification UI: `ActiveTransfer` hub is process-local with no
+  process-death recovery (paused card lost, paused notification remains);
+  pause/cancel cooperative at file boundaries only; rules sequential; no
+  per-file pause/mid-transfer abort; per-rule result notifications remain
+  app-level aggregate; Android receiver/worker/WorkManager integration
+  pure-JVM tested only; no Compose/device tests; UX-01 dashboard is
+  active-transfer only (not a full historical queue/expandable retry errors
+  view).
+- SEC-02 backup UI: no backup scheduling or separate encryption settings; no
+  interactive warning reconciliation; archive v1 only/no migration; excludes
+  physical trash folders/sidecars/logs; Kotlin String passphrase/payload
+  zeroization limitation; no process-death durability for pending SAF/import
+  state; active-sync guard final check is process-local; PBKDF2 mid-call
+  non-abortable; store transaction M3 caveat documented in review notes.
+- AUTO-04/SEC-08 contract: no Manifest permission/receiver/plugin activity/
+  intent filters, deep-link UI handler, audit persistence or runtime wiring;
+  confirmation enforcement, permission protectionLevel and privileged-system
+  allowlist binding remain integration work.
+
+#### Tests / reviews (Phase 4b)
+- Main live-rclone verification on `198d28e` passed
+  (`/tmp/opencode/v07-phase4b-live.log`, `EXIT:0`): **1124 total = 1123 passed
+  + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 56 suites**; +70
+  tests/+4 suites vs Phase 4 backend baseline 1054/52. New suites:
+  `TransferUiTest` 14, `ConfigArchiveUiTest` 21, `AutomationContractTest` 18,
+  `AutomationLinksAndPluginTest` 14 (+67); changed: `ConfigArchiveTest`
+  40→41 (+1), `RulesAndWorkerTest` 40→42 (+2). Worktree non-live equivalents:
+  UI fix worktree `1092 total = 1087 passed + 5 skipped, 54 suites`;
+  automation fix worktree `1086 total = 1081 passed + 5 skipped, 54 suites`.
+  `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug + androidTest
+  APKs built.
+- Reviews: UI 3 specialist reviews found P0 merge-import secret wipe + P1 job
+  generation/stale-snapshot non-atomic import/APPLYING cancel/Settings stale
+  rebase (plus P2s), fixed in `82b4aaa`; delta verification complete: no
+  P0/P1 (P2: process-local active-sync guard caveat, no Compose/device tests;
+  `REVIEW.md` §22). Automation 3 specialist reviews found P1 audit entries
+  hijacking rule health/schedule (plus P2s), fixed in `cf9f062`; delta
+  verification complete: no P0/P1/P2 on contract; 1086/54 verified; merge
+  integrity verified (`REVIEW.md` §23).
+
+### v0.7 Phase 4 — historical (superseded as current by Phase 4b above; encrypted configuration archive export/import engine + transfer progress/control backend and rich sync notifications/AUTO-07/SEC-04 notification content privacy; merged locally at `5b1729a` via merges `07cb62f` (`df1d3b9` SEC-02 engine + `7293670` review fix) and `73cca8f` (`6200201` transfer backend + `af1a6c8` review fix) plus fast-forward `5b1729a` (transfer fix2: cancel running retry worker cooperatively) on Phase 3c docs `f74e841`; docs dirty pending commit/push/CI; `origin/main` still `f74e841`; branch `feature/v1-webdav-sync`, 7 ahead; **worktree XML `/tmp/opencode/wt/v07-transfer-fix2/app/build/test-results/testDebugUnitTest`: 1054 total = 1049 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 52 suites**; **main live-rclone verification on `5b1729a` passed** (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): **1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built; config archive delta verification complete no P0/P1; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2; version remains `0.6.0`/9; `v0.7.0` release pending owner)
 
 #### Added
 - **Encrypted configuration archive engine (SEC-02 Partial/Done-with-limits, `df1d3b9` + `7293670`)**:
@@ -158,7 +297,7 @@ and versions use [Semantic Versioning](https://semver.org/).
   cancel-running-retry fixed `5b1729a` and its focused delta verified no
   P0/P1/P2 (P2/limits notes in `REVIEW.md` §21).
 
-### v0.7 Phase 3c — historical (superseded as current by Phase 4 above; security UI/integration: app-lock gate + settings, log privacy controls/display redaction, debug bundle export; merged locally at `d629a1c` on Phase 3 docs `e23e95e`; docs dirty pending commit/push/CI; `origin/main` still `e23e95e`; **worktree XML `/tmp/opencode/wt/v07-security-ui-fix2/app/build/test-results/testDebugUnitTest`: 947 total = 942 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 49 suites**; **main live-rclone verification on `d629a1c` passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built; final closure verification of `d629a1c` complete: no P0/P1 (P2 notes: `SyncViewModel.consumeMessage` has no direct unit test though UI wiring/clear helper tested; generic path heuristic is bounded/conservative with deliberate over-redaction limits; prepared over-bound conflict chunks are privacy-covering but cost scales; no Compose/instrumented tests); version remains `0.6.0`/9; `v0.7.0` release pending owner; commits `f8af5d3` feature, `0836f9c` review fixes, `d260a6f` fix2, `d629a1c` fix3)
+### v0.7 Phase 3c — historical (superseded as current by Phase 4b/Phase 4 above; security UI/integration: app-lock gate + settings, log privacy controls/display redaction, debug bundle export; merged locally at `d629a1c` on Phase 3 docs `e23e95e`; docs dirty pending commit/push/CI; `origin/main` still `e23e95e`; **worktree XML `/tmp/opencode/wt/v07-security-ui-fix2/app/build/test-results/testDebugUnitTest`: 947 total = 942 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 49 suites**; **main live-rclone verification on `d629a1c` passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built; final closure verification of `d629a1c` complete: no P0/P1 (P2 notes: `SyncViewModel.consumeMessage` has no direct unit test though UI wiring/clear helper tested; generic path heuristic is bounded/conservative with deliberate over-redaction limits; prepared over-bound conflict chunks are privacy-covering but cost scales; no Compose/instrumented tests); version remains `0.6.0`/9; `v0.7.0` release pending owner; commits `f8af5d3` feature, `0836f9c` review fixes, `d260a6f` fix2, `d629a1c` fix3)
 
 #### Added
 - **App lock (SEC-01 Done-with-limits, `f8af5d3` + fixes `0836f9c`/`d260a6f`/`d629a1c`)**:
@@ -272,7 +411,7 @@ and versions use [Semantic Versioning](https://semver.org/).
   XFER/DAV/QA/SYNC items and Phase 1/2/3 limits listed in `PLAN.md`. Version
   remains `0.6.0`/9; `v0.7.0` release pending owner.
 
-### v0.7 Phase 3 — historical (flexible schedules, expanded conditions, background reliability, security/privacy core helpers, schedule/conditions UI; merged locally at `4f91d4c` on Phase 2 docs commit `3b8c3c8`, docs `e23e95e`; superseded as current by Phase 4 above (Phase 3c historical); live-rclone verification on main passed **892 total = 891 passed + 1 rclone skip, 0 failures/errors, 46 suites**; non-live equivalent 887 passed + 5 `LiveWebDavTest` skipped; lint debug+release clean; debug+androidTest APKs built; UI fix2/merge `4f91d4c` final delta verification complete: no P0/P1 (P2 notes: CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim tested); off-main UI coroutine cancellation not exercised by Compose/UI tests (safe by inspection); save status checks pending-cron before non-cron errors (field-level non-cron errors still immediate); version remains `0.6.0`/9; `v0.7.0` release pending owner)
+### v0.7 Phase 3 — historical (flexible schedules, expanded conditions, background reliability, security/privacy core helpers, schedule/conditions UI; merged locally at `4f91d4c` on Phase 2 docs commit `3b8c3c8`, docs `e23e95e`; superseded as current by Phase 4b above (Phase 4 and Phase 3c historical); live-rclone verification on main passed **892 total = 891 passed + 1 rclone skip, 0 failures/errors, 46 suites**; non-live equivalent 887 passed + 5 `LiveWebDavTest` skipped; lint debug+release clean; debug+androidTest APKs built; UI fix2/merge `4f91d4c` final delta verification complete: no P0/P1 (P2 notes: CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim tested); off-main UI coroutine cancellation not exercised by Compose/UI tests (safe by inspection); save status checks pending-cron before non-cron errors (field-level non-cron errors still immediate); version remains `0.6.0`/9; `v0.7.0` release pending owner)
 
 #### Added
 - **Flexible schedules and expanded device conditions (AUTO-02/AUTO-03, `62a568d` + fixes `309fa46`/`82bbf53`)**:
@@ -617,7 +756,7 @@ and versions use [Semantic Versioning](https://semver.org/).
   in UI wording (KDoc at `SyncPresentation.kt:304-305` is slightly broader
   than the global branch — known note). No other final-delta issues.
 
-### v0.7 Phase 1 — historical (unreleased; merged locally as `5f4442a` + `68dbb61` + `95416d5` on plan `2ea53d1`, docs `677c09f`; superseded by Phase 4 current above (and historical Phase 3/3c); Phase 1 live-rclone verification passed at that time, 631 total = 630 passed + 1 skipped, 34 suites; delta verification complete: no P0/P1, P2 notes in `REVIEW.md` §14)
+### v0.7 Phase 1 — historical (unreleased; merged locally as `5f4442a` + `68dbb61` + `95416d5` on plan `2ea53d1`, docs `677c09f`; superseded by Phase 4b current above (and historical Phase 4/3/3c); Phase 1 live-rclone verification passed at that time, 631 total = 630 passed + 1 skipped, 34 suites; delta verification complete: no P0/P1, P2 notes in `REVIEW.md` §14)
 
 #### Added
 - **v0.7 Phase 1a — server capability probe and persisted report (DAV-01, `5f4442a`)**:
