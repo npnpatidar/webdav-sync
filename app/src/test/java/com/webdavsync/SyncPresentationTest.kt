@@ -6,10 +6,15 @@ import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.TimeWindow
+import com.webdavsync.sync.RuleConditions
+import com.webdavsync.ui.ScheduleFormUi
 import com.webdavsync.ui.SyncHealth
 import com.webdavsync.ui.SyncPresentation
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -400,100 +405,113 @@ class SyncPresentationTest {
         assertEquals("Deferred", SyncPresentation.outcomeStatus(health.second?.outcome))
     }
 
+    private val utc = java.time.ZoneOffset.UTC
+    private val locale = Locale.US
+    private fun at(year: Int = 2026, month: Int = 1, day: Int = 5, hour: Int = 10, minute: Int = 0): Long =
+        java.time.ZonedDateTime.of(year, month, day, hour, minute, 0, 0, utc).toInstant().toEpochMilli()
+
     @Test
-    fun nextRunExpectationCoversManualDisabledGlobalPerFolderNoLogDueAndFuture() {
-        val now = 1_000L * 3_600_000L
-        assertEquals(
-            "Manual only" to null,
-            SyncPresentation.nextRunExpectation(now, now - 1000, 0, true, perFolderConditions = true),
+    fun latestActualRunForRuleIgnoresDeferredFutureAndUsesTimestampTieBreak() {
+        val now = at()
+        val logs = listOf(
+            log("ok", LogOutcome.SUCCESS, "r1", timestamp = now - 60_000L),
+            log("deferred", LogOutcome.DEFERRED, "r1", timestamp = now - 10_000L),
+            log("future", LogOutcome.SUCCESS, "r1", timestamp = now + 60_000L),
+            log("other", LogOutcome.ERROR, "r2", timestamp = now - 5_000L),
         )
-        assertEquals(
-            "Manual only" to null,
-            SyncPresentation.nextRunExpectation(now, now - 1000, 0, true, perFolderConditions = false),
+        assertEquals("ok", SyncPresentation.latestActualRunForRule(logs, "r1", now)?.id)
+        // Latest status still includes DECEIVED/future entries for display.
+        assertEquals("future", SyncPresentation.latestLogForRule(logs, "r1")?.id)
+        val tied = listOf(
+            log("first", LogOutcome.SUCCESS, "r1", timestamp = now - 1_000L),
+            log("second", LogOutcome.ERROR, "r1", timestamp = now - 1_000L),
         )
+        assertEquals("second", SyncPresentation.latestActualRunForRule(tied, "r1", now)?.id)
+        assertNull(SyncPresentation.latestActualRunForRule(logs, "missing", now))
+    }
+
+    @Test
+    fun nextRunExpectationCoversDisabledManualLegacyAndFlexibleSpecsWithExplicitZone() {
+        val now = at()
         assertEquals(
             "Disabled" to null,
-            SyncPresentation.nextRunExpectation(now, now - 1000, 4, false, perFolderConditions = true),
-        )
-        assertEquals(
-            "Disabled" to null,
-            SyncPresentation.nextRunExpectation(now, null, 0, false, perFolderConditions = false),
-        )
-
-        // Global/app-wide rules run on WorkManager's periodic timer, never
-        // derived from this rule's last log (manual or scheduled).
-        val globalLabel = "Background schedule (approx.) · about every 4 h"
-        assertEquals(
-            globalLabel to null,
-            SyncPresentation.nextRunExpectation(now, null, 4, true, perFolderConditions = false),
-        )
-        assertEquals(
-            globalLabel to null,
-            SyncPresentation.nextRunExpectation(now, now - 1000, 4, true, perFolderConditions = false),
-        )
-        // Global rule wording reflects the effective worker interval (min of
-        // global and per-folder schedules), not an overstated app schedule.
-        assertEquals(
-            "Background schedule (approx.) · about every 1 h" to null,
-            SyncPresentation.nextRunExpectation(
-                now, null, 12, true, perFolderConditions = false, backgroundIntervalHours = 1,
-            ),
+            SyncPresentation.nextRunExpectation(now, now - 1000, 4, false, null, zone = utc, locale = locale),
         )
         assertEquals(
             "Manual only" to null,
-            SyncPresentation.nextRunExpectation(
-                now, null, 0, true, perFolderConditions = false, backgroundIntervalHours = 0,
-            ),
+            SyncPresentation.nextRunExpectation(now, now - 1000, 0, true, null, zone = utc, locale = locale),
         )
-
-        // Per-folder scheduled rules with no log are immediately eligible.
+        // Legacy no-log scheduled rule is eligible now (never "after first run").
         assertEquals(
             "Eligible now (next background run)" to null,
-            SyncPresentation.nextRunExpectation(now, null, 4, true, perFolderConditions = true),
+            SyncPresentation.nextRunExpectation(now, null, 4, true, null, zone = utc, locale = locale),
         )
-
+        // Future timestamps are ignored (clock rollback/corrupt logs).
+        assertEquals(
+            "Eligible now (next background run)" to null,
+            SyncPresentation.nextRunExpectation(now, now + 60_000L, 4, true, null, zone = utc, locale = locale),
+        )
         val last = now - 2 * 3_600_000L
-        val future = SyncPresentation.nextRunExpectation(now, last, 4, true, perFolderConditions = true)
-        assertEquals("in about 2 h", future.first)
+        val future = SyncPresentation.nextRunExpectation(now, last, 4, true, null, zone = utc, locale = locale)
+        assertEquals("in about 2 h (approx. 12:00)", future.first)
         assertEquals(last + 4 * 3_600_000L, future.second)
 
-        val soon = SyncPresentation.nextRunExpectation(
-            now, now - 30 * 60_000L, 1, true, perFolderConditions = true,
-        )
-        assertEquals("in about 30 min", soon.first)
-
-        val days = SyncPresentation.nextRunExpectation(
-            now, now - 1 * 3_600_000L, 50, true, perFolderConditions = true,
-        )
-        assertEquals("in about 2 days", days.first)
-
-        val oneDay = SyncPresentation.nextRunExpectation(
-            now, now - 3_600_000L, 25, true, perFolderConditions = true,
-        )
-        assertEquals("in about 1 day", oneDay.first)
-
         val due = SyncPresentation.nextRunExpectation(
-            now, now - 4 * 3_600_000L, 4, true, perFolderConditions = true,
+            now, now - 4 * 3_600_000L, 4, true, null, zone = utc, locale = locale,
         )
         assertEquals("Due now (next background run)", due.first)
         assertEquals(now, due.second)
-
         val overdue = SyncPresentation.nextRunExpectation(
-            now, now - 5 * 3_600_000L, 4, true, perFolderConditions = true,
+            now, now - 5 * 3_600_000L, 4, true, null, zone = utc, locale = locale,
         )
         assertEquals("Overdue — eligible at next background run", overdue.first)
         assertEquals(now - 3_600_000L, overdue.second)
 
-        val far = SyncPresentation.nextRunExpectation(
-            now, now - 1 * 3_600_000L, 24 * 10, true, perFolderConditions = true,
+        // Interval spec: never run is eligible now; 5 min after a run waits 10 min.
+        val intervalSpec = ScheduleSpec(intervalMinutes = 15)
+        assertEquals(
+            "Eligible now (next background run)" to null,
+            SyncPresentation.nextRunExpectation(now, null, 0, true, intervalSpec, zone = utc, locale = locale),
         )
-        assertTrue(far.first.startsWith("around "))
-        assertEquals(now - 3_600_000L + 24 * 10 * 3_600_000L, far.second)
+        val notDue = SyncPresentation.nextRunExpectation(
+            now, now - 5 * 60_000L, 0, true, intervalSpec, zone = utc, locale = locale,
+        )
+        assertEquals("in about 10 min (approx. 10:10)", notDue.first)
+        assertEquals(now + 10 * 60_000L, notDue.second)
+
+        // Calendar window spec: preview jumps to the next allowed window.
+        val windowSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60)))
+        val outside = SyncPresentation.nextRunExpectation(
+            now + 30 * 60_000L, null, 0, true, windowSpec, zone = utc, locale = locale,
+        )
+        assertEquals("in about 22 h (approx. 09:00)", outside.first)
+        assertEquals(at(day = 6, hour = 9), outside.second)
+
+        // Cron preview uses backend nextRun in the supplied zone.
+        val cronSpec = ScheduleSpec(cron = "0 9 * * *")
+        val cron = SyncPresentation.nextRunExpectation(
+            now, null, 0, true, cronSpec, zone = utc, locale = locale,
+        )
+        // Never-run cron at 10:00 with today's 09:00 occurrence passed is due now.
+        assertEquals("Eligible now (next background run)", cron.first)
+        val cronNotDue = SyncPresentation.nextRunExpectation(
+            at(hour = 8), null, 0, true, cronSpec, zone = utc, locale = locale,
+        )
+        assertEquals("in about 1 h (approx. 09:00)", cronNotDue.first)
+        assertEquals(at(hour = 9), cronNotDue.second)
+
+        // Invalid spec never silently previews a run.
+        val invalid = SyncPresentation.nextRunExpectation(
+            now, null, 0, true, ScheduleSpec(cron = "not a cron"), zone = utc, locale = locale,
+        )
+        assertTrue(invalid.first.startsWith("Invalid schedule:"))
+        assertNull(invalid.second)
     }
 
     @Test
     fun ruleHealthSummaryReportsLatestOutcomeStatusConflictsNextRunAndTrackedFiles() {
-        val now = 1_000L * 3_600_000L
+        val now = at()
+        val settings = AppSettings()
         val r = rule("r1", "Photos").copy(perFolderConditions = true, scheduleHours = 4)
         val records = listOf(
             record(ruleId = "r1", path = "a.jpg", localSize = 1024L),
@@ -505,13 +523,18 @@ class SyncPresentationTest {
             id = "e", timestampEpochMs = now - 2 * 3_600_000L,
             title = "Sync failed", message = "PUT 412", success = false, outcome = LogOutcome.ERROR, ruleId = "r1",
         )
-        val error = SyncPresentation.ruleHealthSummary(r, listOf(errorLog), records, false, now, 4)
+        val error = SyncPresentation.ruleHealthSummary(
+            r, listOf(errorLog), records, false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals(SyncHealth.NEEDS_REVIEW, error.health)
         assertEquals(now - 2 * 3_600_000L, error.lastRunAtEpochMs)
+        assertEquals(now - 2 * 3_600_000L, error.lastActualRunAtEpochMs)
         assertEquals(LogOutcome.ERROR, error.lastOutcome)
         assertEquals("Error", error.statusLabel)
         assertEquals(0, error.conflictCount)
-        assertEquals("in about 2 h", error.nextRunLabel)
+        assertEquals("in about 2 h (approx. 12:00)", error.nextRunLabel)
+        assertEquals(r.priority, 0)
+        assertEquals("Every 4 h", error.scheduleSummary)
         assertEquals(2, error.trackedFiles)
         assertEquals(3072L, error.trackedBytes)
 
@@ -520,73 +543,490 @@ class SyncPresentationTest {
             title = "Conflicts", message = "2 conflicts", success = false, outcome = LogOutcome.CONFLICTS,
             ruleId = "r1", conflicts = listOf(ConflictInfo("a.jpg", 1, 2), ConflictInfo("b.jpg", 3, 4)),
         )
-        val conflict = SyncPresentation.ruleHealthSummary(r, listOf(conflictLog), records, false, now, 4)
+        val conflict = SyncPresentation.ruleHealthSummary(
+            r, listOf(conflictLog), records, false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals("Conflict", conflict.statusLabel)
         assertEquals(2, conflict.conflictCount)
         assertEquals("Overdue — eligible at next background run", conflict.nextRunLabel)
         assertEquals(now - 5 * 3_600_000L + 4 * 3_600_000L, conflict.nextRunAtEpochMs)
 
+        // Latest status shows Deferred, but cadence ignores DEFERRED entries
+        // and stays anchored to the actual error run.
         val deferredLog = SyncLogEntry(
             id = "d", timestampEpochMs = now - 3_600_000L,
             title = "Deferred", message = "Battery 12%", success = false, outcome = LogOutcome.DEFERRED, ruleId = "r1",
         )
-        val deferred = SyncPresentation.ruleHealthSummary(r, listOf(errorLog, deferredLog), records, false, now, 4)
+        val deferred = SyncPresentation.ruleHealthSummary(
+            r, listOf(errorLog, deferredLog), records, false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals("Deferred", deferred.statusLabel)
-        assertEquals("in about 3 h", deferred.nextRunLabel)
+        assertEquals(deferredLog.timestampEpochMs, deferred.lastRunAtEpochMs)
+        assertEquals(errorLog.timestampEpochMs, deferred.lastActualRunAtEpochMs)
+        assertEquals("in about 2 h (approx. 12:00)", deferred.nextRunLabel)
 
         val successLog = SyncLogEntry(
             id = "s", timestampEpochMs = now - 3_600_000L,
             title = "OK", message = "ok", success = true, outcome = LogOutcome.SUCCESS, ruleId = "r1",
         )
-        val clean = SyncPresentation.ruleHealthSummary(r, listOf(errorLog, successLog), records, false, now, 4)
+        val clean = SyncPresentation.ruleHealthSummary(
+            r, listOf(errorLog, successLog), records, false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals(SyncHealth.CLEAN, clean.health)
         assertEquals("Clean", clean.statusLabel)
 
-        val busy = SyncPresentation.ruleHealthSummary(r, listOf(successLog), records, true, now, 4)
+        val busy = SyncPresentation.ruleHealthSummary(
+            r, listOf(successLog), records, true, now, settings, zone = utc, locale = locale,
+        )
         assertEquals(SyncHealth.SYNCING, busy.health)
 
         // Manual schedule, no logs, disabled.
-        val manual = SyncPresentation.ruleHealthSummary(rule("r1"), emptyList(), emptyList(), false, now, 0)
+        val manual = SyncPresentation.ruleHealthSummary(
+            rule("r1"), emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals(SyncHealth.NO_RUN, manual.health)
         assertEquals("No runs", manual.statusLabel)
         assertEquals("Manual only", manual.nextRunLabel)
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, manual.scheduleStatus)
+        assertEquals("manual sync only", manual.scheduleReason)
         assertNull(manual.lastRunAtEpochMs)
+        assertNull(manual.lastActualRunAtEpochMs)
         assertEquals(0, manual.trackedFiles)
         assertEquals(0L, manual.trackedBytes)
 
         val disabledRule = rule("r1", enabled = false).copy(scheduleHours = 4)
-        val disabled = SyncPresentation.ruleHealthSummary(disabledRule, listOf(successLog), records, false, now, 4)
+        val disabled = SyncPresentation.ruleHealthSummary(
+            disabledRule, listOf(successLog), records, false, now, settings, zone = utc, locale = locale,
+        )
         assertEquals(SyncHealth.DISABLED, disabled.health)
         assertEquals("Disabled", disabled.nextRunLabel)
         assertNull(disabled.nextRunAtEpochMs)
         assertEquals(2, disabled.trackedFiles)
 
-        // Global rule next run is the periodic schedule, not derived from its log.
-        val globalRule = rule("r1", enabled = true).copy(perFolderConditions = false, scheduleHours = 0)
-        val global = SyncPresentation.ruleHealthSummary(
-            globalRule, listOf(successLog), records, false, now, 6,
-        )
-        assertEquals("Background schedule (approx.) · about every 6 h", global.nextRunLabel)
-        assertNull(global.nextRunAtEpochMs)
-
-        // Global rule on a 12h app schedule with a 1h per-folder sibling uses
-        // the effective worker cadence (1h), not the overstated 12h.
-        val globalMin = SyncPresentation.ruleHealthSummary(
-            globalRule, listOf(successLog), records, false, now, 12, workerIntervalHours = 1,
-        )
-        assertEquals("Background schedule (approx.) · about every 1 h", globalMin.nextRunLabel)
-        assertNull(globalMin.nextRunAtEpochMs)
-
-        // Per-folder rule with no log is immediately eligible, not "after first run".
-        val noLogScheduled = rule("r1").copy(perFolderConditions = true, scheduleHours = 4)
-        val noLog = SyncPresentation.ruleHealthSummary(noLogScheduled, emptyList(), emptyList(), false, now, 4)
-        assertEquals("Eligible now (next background run)", noLog.nextRunLabel)
-        assertNull(noLog.nextRunAtEpochMs)
-
         // Logs for other rules never leak into this rule's status.
         val otherOnly = SyncPresentation.ruleHealthSummary(
-            rule("r1"), listOf(log("x", LogOutcome.ERROR, ruleId = "r2")), records, false, now, 4,
+            rule("r1"), listOf(log("x", LogOutcome.ERROR, ruleId = "r2")), records, false, now, settings,
+            zone = utc, locale = locale,
         )
         assertEquals("No runs", otherOnly.statusLabel)
+    }
+
+    @Test
+    fun futureActualLogsAreIgnoredForCadence() {
+        val now = at()
+        val settings = AppSettings(scheduleHours = 6)
+        val globalRule = rule("r1").copy(perFolderConditions = false)
+        val logs = listOf(
+            log("future", LogOutcome.SUCCESS, "r1", timestamp = now + 7 * 86_400_000L),
+        )
+        val summary = SyncPresentation.ruleHealthSummary(
+            globalRule, logs, emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        // Future timestamp is not a valid actual run; legacy global rule with
+        // schedule 6h and no prior actual run is eligible now.
+        assertNull(summary.lastActualRunAtEpochMs)
+        assertEquals("Eligible now (next background run)", summary.nextRunLabel)
+        assertEquals("Clean", summary.statusLabel)
+        assertEquals(RuleConditions.Status.ELIGIBLE, summary.scheduleStatus)
+    }
+
+    @Test
+    fun invalidEffectiveScheduleFlagsNeedsReviewAndReportsError() {
+        val now = at()
+        val spec = ScheduleSpec(cron = "not a cron")
+        val settings = AppSettings(scheduleSpec = spec)
+        val globalRule = rule("r1").copy(perFolderConditions = false)
+        val success = log("s", LogOutcome.SUCCESS, "r1", timestamp = now - 60_000L)
+        val summary = SyncPresentation.ruleHealthSummary(
+            globalRule, listOf(success), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(SyncHealth.NEEDS_REVIEW, summary.health)
+        // Latest log status is still shown separately from schedule validity.
+        assertEquals("Clean", summary.statusLabel)
+        assertTrue(summary.nextRunLabel.startsWith("Invalid schedule:"))
+        assertNull(summary.nextRunAtEpochMs)
+        assertTrue(summary.scheduleError!!.isNotEmpty())
+        assertEquals(RuleConditions.Status.INVALID_SCHEDULE, summary.scheduleStatus)
+        assertTrue(summary.scheduleReason!!.startsWith("invalid schedule:"))
+        assertEquals(
+            listOf("r1"),
+            SyncPresentation.rulesNeedingReview(listOf(globalRule), listOf(success), settings).map { it.id },
+        )
+        assertEquals(
+            "Needs review: 1 folder",
+            SyncPresentation.dashboardHeadline(1, listOf(globalRule), listOf(success), false, settings),
+        )
+        // Disabled invalid schedule is disabled, not needs review.
+        val disabled = SyncPresentation.ruleHealthSummary(
+            globalRule.copy(enabled = false), emptyList(), emptyList(), false, now, settings,
+            zone = utc, locale = locale,
+        )
+        assertEquals(SyncHealth.DISABLED, disabled.health)
+        assertTrue(disabled.scheduleError!!.isNotEmpty())
+        assertEquals(
+            emptyList<String>(),
+            SyncPresentation.rulesNeedingReview(listOf(globalRule.copy(enabled = false)), emptyList(), settings)
+                .map { it.id },
+        )
+    }
+
+    @Test
+    fun effectiveScopeUsesGlobalSettingsForGlobalRulesAndSpecOverridesLegacy() {
+        val now = at()
+        val globalSpec = ScheduleSpec(intervalMinutes = 60, weekdays = setOf(1, 3, 5), windows = listOf(TimeWindow(8 * 60, 12 * 60)))
+        val settings = AppSettings(scheduleHours = 6, scheduleSpec = globalSpec)
+        val globalRule = rule("r1").copy(perFolderConditions = false)
+
+        // Global rule with global spec: 30 min since last actual run -> 30 min remain.
+        val last = now - 30 * 60_000L
+        val summary = SyncPresentation.ruleHealthSummary(
+            globalRule,
+            listOf(log("ok", LogOutcome.SUCCESS, "r1", timestamp = last)),
+            emptyList(), false, now, settings,
+            workerTickMinutes = SyncPresentation.workerTickMinutes(settings, listOf(globalRule)),
+            zone = utc, locale = locale,
+        )
+        assertEquals("App schedule: Every 1 h · Mon, Wed, Fri · 08:00–12:00", summary.scheduleSummary)
+        assertEquals("in about 30 min (approx. 10:30)", summary.nextRunLabel)
+        assertEquals(last + 60 * 60_000L, summary.nextRunAtEpochMs)
+        // Calendar restriction ticks every 15 minutes.
+        assertEquals(15, summary.workerTickMinutes)
+
+        // Per-folder override spec wins over global settings.
+        val ownSpec = ScheduleSpec(cron = "0 9 * * *")
+        val overrideRule = rule("r2").copy(perFolderConditions = true, scheduleHours = 0, scheduleSpec = ownSpec, priority = 5)
+        val overrideSummary = SyncPresentation.ruleHealthSummary(
+            overrideRule, emptyList(), emptyList(), false, now, settings,
+            workerTickMinutes = SyncPresentation.workerTickMinutes(settings, listOf(globalRule, overrideRule)),
+            zone = utc, locale = locale,
+        )
+        assertEquals("Cron 0 9 * * * · Priority 5", overrideSummary.scheduleSummary)
+        assertEquals("Eligible now (next background run)", overrideSummary.nextRunLabel)
+        assertEquals(15, overrideSummary.workerTickMinutes)
+
+        // Global legacy settings without spec apply to global rules too.
+        val legacySettings = AppSettings(scheduleHours = 6, scheduleSpec = null)
+        val legacy = SyncPresentation.ruleHealthSummary(
+            globalRule,
+            listOf(log("ok", LogOutcome.SUCCESS, "r1", timestamp = now - 3_600_000L)),
+            emptyList(), false, now, legacySettings,
+            zone = utc, locale = locale,
+        )
+        assertEquals("App schedule: Every 6 h", legacy.scheduleSummary)
+        assertEquals("in about 5 h (approx. 15:00)", legacy.nextRunLabel)
+        assertEquals(now - 3_600_000L + 6 * 3_600_000L, legacy.nextRunAtEpochMs)
+        assertEquals(360, legacy.workerTickMinutes)
+    }
+
+    @Test
+    fun scheduleStatusReasonCoversManualWindowWeekdayAndEligible() {
+        val now = at() // Monday 10:00 UTC
+        val settings = AppSettings()
+        val outsideRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60))),
+        )
+        // 10:00 is the exclusive end -> outside window.
+        val summary = SyncPresentation.ruleHealthSummary(
+            outsideRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.SCHEDULE_WINDOW, summary.scheduleStatus)
+        assertEquals("outside schedule window", summary.scheduleReason)
+        assertEquals(SyncHealth.NO_RUN, summary.health)
+        assertEquals("in about 23 h (approx. 09:00)", summary.nextRunLabel)
+
+        val tuesdayOnly = rule("r2").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(weekdays = setOf(2)),
+        )
+        val weekdaySummary = SyncPresentation.ruleHealthSummary(
+            tuesdayOnly, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.SCHEDULE_WEEKDAY, weekdaySummary.scheduleStatus)
+        assertEquals("waiting for allowed weekday", weekdaySummary.scheduleReason)
+
+        val eligibleSpec = ScheduleSpec(intervalMinutes = 15)
+        val eligibleRule = rule("r3").copy(perFolderConditions = true, scheduleSpec = eligibleSpec)
+        val eligible = SyncPresentation.ruleHealthSummary(
+            eligibleRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.ELIGIBLE, eligible.scheduleStatus)
+        assertNull(eligible.scheduleReason)
+        assertEquals("Eligible now (next background run)", eligible.nextRunLabel)
+    }
+
+    @Test
+    fun cronPlusWindowPreviewAndHealthUseNextActualCronOccurrence() {
+        val now = at(hour = 10, minute = 30)
+        val spec = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = at(day = 4, hour = 9, minute = 30)
+        val settings = AppSettings(scheduleSpec = spec)
+        val globalRule = rule("r1").copy(perFolderConditions = false)
+        val summary = SyncPresentation.ruleHealthSummary(
+            globalRule,
+            listOf(log("last", LogOutcome.SUCCESS, "r1", timestamp = last)),
+            emptyList(),
+            false,
+            now,
+            settings,
+            zone = utc,
+            locale = locale,
+        )
+        assertEquals(RuleConditions.Status.SCHEDULE_WINDOW, summary.scheduleStatus)
+        assertEquals("outside schedule window", summary.scheduleReason)
+        val expectedNext = at(day = 6, hour = 9, minute = 30)
+        assertEquals("in about 23 h (approx. 09:30)", summary.nextRunLabel)
+        assertEquals(expectedNext, summary.nextRunAtEpochMs)
+
+        val direct = SyncPresentation.nextRunExpectation(
+            nowMs = now,
+            lastActualRunMs = last,
+            scheduleHours = 0,
+            enabled = true,
+            scheduleSpec = spec,
+            zone = utc,
+            locale = locale,
+        )
+        assertEquals(summary.nextRunLabel to summary.nextRunAtEpochMs, direct)
+        // Preview helper produces the same next instant.
+        assertEquals(
+            listOf(expectedNext, at(day = 7, hour = 9, minute = 30)),
+            ScheduleFormUi.previewRuns(spec, now, utc, lastActualRunMs = last, count = 2),
+        )
+    }
+
+    @Test
+    fun whyDidntRunHelperHidesHealthyWaitingAndHandlesBlankDeferredFallback() {
+        val now = at()
+        val settings = AppSettings()
+        // Healthy rule merely waiting for its next cron occurrence -> no noisy action.
+        val cronRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(cron = "0 12 * * *"),
+        )
+        val cronSummary = SyncPresentation.ruleHealthSummary(
+            cronRule, emptyList(), emptyList(), false, at(hour = 11), settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.NOT_DUE, cronSummary.scheduleStatus)
+        assertNull(SyncPresentation.whyDidntRun(cronRule, cronSummary, null))
+
+        // Eligible healthy rule -> no action.
+        val eligibleRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val eligibleSummary = SyncPresentation.ruleHealthSummary(
+            eligibleRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.ELIGIBLE, eligibleSummary.scheduleStatus)
+        assertNull(SyncPresentation.whyDidntRun(eligibleRule, eligibleSummary, null))
+
+        // Disabled rule -> explicit disabled reason.
+        val disabled = SyncPresentation.whyDidntRun(
+            cronRule.copy(enabled = false),
+            cronSummary,
+            null,
+        )!!
+        assertFalse(disabled.scheduleOnly)
+        assertEquals("rule is disabled", disabled.message)
+
+        // Window-blocked schedule is labelled schedule-only (neutral snapshot).
+        val windowRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60))),
+        )
+        val windowSummary = SyncPresentation.ruleHealthSummary(
+            windowRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        val window = SyncPresentation.whyDidntRun(windowRule, windowSummary, null)!!
+        assertTrue(window.scheduleOnly)
+        assertTrue(window.message.startsWith("schedule only: outside schedule window"))
+        assertTrue(window.message.contains("device conditions not evaluated"))
+
+        // Invalid schedule is surfaced as invalid, not merely schedule-only waiting.
+        val invalidRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(cron = "bad"),
+        )
+        val invalidSummary = SyncPresentation.ruleHealthSummary(
+            invalidRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        val invalid = SyncPresentation.whyDidntRun(invalidRule, invalidSummary, null)!!
+        assertFalse(invalid.scheduleOnly)
+        assertTrue(invalid.message.startsWith("invalid schedule:"))
+
+        // Deferred log: first non-blank line wins; empty/blank first lines use a non-blank fallback.
+        val deferredWithMessage = log(
+            "d1", LogOutcome.DEFERRED, "r1", message = "\n  \nScheduled sync postponed: battery\nretry",
+        )
+        val deferred = SyncPresentation.whyDidntRun(cronRule, cronSummary, deferredWithMessage)!!
+        assertFalse(deferred.scheduleOnly)
+        assertEquals("Scheduled sync postponed: battery", deferred.message)
+        val deferredBlank = log("d2", LogOutcome.DEFERRED, "r1", message = "  \n \t\n")
+        val blank = SyncPresentation.whyDidntRun(cronRule, cronSummary, deferredBlank)!!
+        assertTrue(blank.message.isNotBlank())
+        assertTrue(blank.message.contains("deferred"))
+        assertEquals("fallback", SyncPresentation.firstNonBlankLine("\n  fallback \nignored"))
+        assertNull(SyncPresentation.firstNonBlankLine(" \n\t "))
+
+        // Error log also gives a non-blank reason.
+        val errorLog = log("e1", LogOutcome.ERROR, "r1", message = "\nPUT 412 Failed")
+        val error = SyncPresentation.whyDidntRun(cronRule, cronSummary, errorLog)!!
+        assertFalse(error.scheduleOnly)
+        assertEquals("last run failed: PUT 412 Failed", error.message)
+    }
+
+    @Test
+    fun inspectorScheduleCheckLabelsScheduleOnlyAndUsesRuntimeSnapshotWhenPresent() {
+        val now = at()
+        val settings = AppSettings()
+        val windowRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60))),
+        )
+        val windowSummary = SyncPresentation.ruleHealthSummary(
+            windowRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        val scheduleOnly = SyncPresentation.inspectorScheduleCheck(windowRule, windowSummary, null)
+        assertTrue(scheduleOnly.startsWith("Schedule-only check: outside schedule window"))
+        assertTrue(scheduleOnly.contains("runtime network/battery conditions not evaluated"))
+        assertEquals(
+            "Why didn't it run? (schedule only)",
+            SyncPresentation.inspectorWhyNotRunLabel(null),
+        )
+        assertEquals(
+            "Why didn't it run? (schedule only)",
+            SyncPresentation.inspectorWhyNotRunLabel(log("ok", LogOutcome.SUCCESS, "r1")),
+        )
+
+        val eligibleRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val eligibleSummary = SyncPresentation.ruleHealthSummary(
+            eligibleRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        val eligibleCheck = SyncPresentation.inspectorScheduleCheck(eligibleRule, eligibleSummary, null)
+        assertTrue(eligibleCheck.startsWith("Schedule-eligible now (schedule-only check"))
+        assertTrue(eligibleCheck.contains("may still defer"))
+
+        val deferredLog = log("d", LogOutcome.DEFERRED, "r1", message = "\nBattery 12%")
+        val deferredCheck = SyncPresentation.inspectorScheduleCheck(windowRule, windowSummary, deferredLog)
+        assertEquals("Last scheduled run was deferred: Battery 12%", deferredCheck)
+        assertEquals(
+            "Why didn't it run?",
+            SyncPresentation.inspectorWhyNotRunLabel(deferredLog),
+        )
+        val blankDeferred = log("d2", LogOutcome.DEFERRED, "r1", message = "\n \n")
+        val blankCheck = SyncPresentation.inspectorScheduleCheck(windowRule, windowSummary, blankDeferred)
+        assertTrue(blankCheck.startsWith("Last scheduled run was deferred:"))
+        assertTrue(blankCheck.contains("see Logs"))
+
+        val invalidRule = rule("r1").copy(
+            perFolderConditions = true,
+            scheduleSpec = ScheduleSpec(cron = "bad"),
+        )
+        val invalidSummary = SyncPresentation.ruleHealthSummary(
+            invalidRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        val invalidCheck = SyncPresentation.inspectorScheduleCheck(invalidRule, invalidSummary, null)
+        assertTrue(invalidCheck.startsWith("Invalid schedule:"))
+    }
+
+    @Test
+    fun manualOnlyRuleWordingClarifiesManualSyncWithoutScheduleOnlyOrDevicePhrase() {
+        val now = at()
+        val settings = AppSettings()
+        val manualRule = rule("r1")
+        val summary = SyncPresentation.ruleHealthSummary(
+            manualRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, summary.scheduleStatus)
+
+        val why = SyncPresentation.whyDidntRun(manualRule, summary, null)!!
+        assertFalse(why.scheduleOnly)
+        assertTrue(why.message.startsWith("Manual sync only"))
+        assertTrue(why.message.contains("Sync now"))
+        assertFalse(why.message.contains("schedule only"))
+        assertFalse(why.message.contains("device conditions not evaluated"))
+
+        val check = SyncPresentation.inspectorScheduleCheck(manualRule, summary, null)
+        assertTrue(check.startsWith("Manual sync only"))
+        assertTrue(check.contains("Sync now"))
+        assertFalse(check.contains("Schedule-only check"))
+        assertFalse(check.contains("conditions not evaluated"))
+        assertEquals(
+            "Why didn't it run?",
+            SyncPresentation.inspectorWhyNotRunLabel(null, RuleConditions.Status.MANUAL_ONLY),
+        )
+        // Default label stays schedule-only for non-manual waiting states.
+        assertEquals(
+            "Why didn't it run? (schedule only)",
+            SyncPresentation.inspectorWhyNotRunLabel(null),
+        )
+
+        // Per-folder manual-only override also gets the clear manual wording.
+        val perFolderManual = rule("r2").copy(perFolderConditions = true, scheduleHours = 0)
+        val perFolderSummary = SyncPresentation.ruleHealthSummary(
+            perFolderManual, emptyList(), emptyList(), false, now, AppSettings(scheduleHours = 6),
+            zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, perFolderSummary.scheduleStatus)
+        assertTrue(
+            SyncPresentation.whyDidntRun(perFolderManual, perFolderSummary, null)!!
+                .message.startsWith("Manual sync only"),
+        )
+        assertTrue(
+            SyncPresentation.inspectorScheduleCheck(perFolderManual, perFolderSummary, null)
+                .startsWith("Manual sync only"),
+        )
+    }
+
+    @Test
+    fun firstNonBlankLineSkipsLeadingBlankLinesForLogSummaries() {
+        assertEquals(
+            "Uploaded 2 files",
+            SyncPresentation.firstNonBlankLine("\n  \nUploaded 2 files\nmore detail"),
+        )
+        assertEquals(
+            "Uploaded 2 files",
+            SyncPresentation.firstNonBlankLine("\r\n\t\r\n  Uploaded 2 files  \r\nmore"),
+        )
+        assertEquals("", SyncPresentation.firstNonBlankLine(" \n\t\r\n").orEmpty())
+        assertNull(SyncPresentation.firstNonBlankLine(null))
+    }
+
+    @Test
+    fun groupLogsByDayCoversTimezoneMidnightAndFutureDateBranches() {
+        val ist = ZoneId.of("Asia/Kolkata")
+        // 2026-12-26 00:00:30 IST = 2026-12-25 18:30:30 UTC.
+        val now = java.time.ZonedDateTime.of(2026, 12, 26, 0, 0, 30, 0, ist).toInstant().toEpochMilli()
+        val logs = listOf(
+            log("today", LogOutcome.SUCCESS, "r1", timestamp = now - 30_000L),
+            log("yesterday", LogOutcome.SUCCESS, "r1", timestamp = now - 31_000L),
+            log("future", LogOutcome.SUCCESS, "r1", timestamp = now + 2 * 86_400_000L),
+            log("older", LogOutcome.ERROR, "r1", timestamp = now - 5 * 86_400_000L),
+        )
+        val groups = SyncPresentation.groupLogsByDay(
+            logs, now, ist, Locale.forLanguageTag("en-IN"),
+        )
+        assertEquals(listOf("28 Dec 2026", "Today", "Yesterday", "21 Dec 2026"), groups.map { it.label })
+        assertEquals(listOf("future"), groups[0].logs.map { it.id })
+        assertEquals(listOf("today"), groups[1].logs.map { it.id })
+        assertEquals(listOf("yesterday"), groups[2].logs.map { it.id })
+        assertEquals(listOf("older"), groups[3].logs.map { it.id })
+        // Same instant grouped in UTC falls on the prior calendar date.
+        assertEquals("2026-12-26", groups[1].key)
+        val utcGroups = SyncPresentation.groupLogsByDay(
+            listOf(log("mid", LogOutcome.SUCCESS, "r1", timestamp = now)),
+            now,
+            java.time.ZoneOffset.UTC,
+            Locale.US,
+        )
+        assertEquals("2026-12-25", utcGroups.single().key)
+        assertEquals("Today", utcGroups.single().label)
     }
 }

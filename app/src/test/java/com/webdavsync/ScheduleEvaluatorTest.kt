@@ -495,6 +495,125 @@ class ScheduleEvaluatorTest {
     }
 
     @Test
+    fun nextRunWithCronAndCalendarPrefersNextCronOccurrenceAfterMissedWindow() {
+        // Missed 09:30 occurrence, now 10:30 outside the 09:00-10:00 window.
+        val spec = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 4, 9, 30)
+        val after = ms(utc, 2026, 1, 5, 10, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, after, utc, lastActualRunMs = last),
+        )
+        // Without a last-run anchor the existing strictly-after behavior holds.
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, after, utc),
+        )
+        // Inside the allowed window after the missed cron minute from the
+        // previous day, catch-up is due now (preview returns the current instant).
+        val previousDayLast = ms(utc, 2026, 1, 4, 9, 30)
+        val inside = ms(utc, 2026, 1, 5, 9, 45)
+        assertEquals(
+            inside,
+            ScheduleEvaluator.nextRun(spec, inside, utc, lastActualRunMs = previousDayLast),
+        )
+        // After an actual run at 09:30 today, the next occurrence is tomorrow.
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, inside, utc, lastActualRunMs = ms(utc, 2026, 1, 5, 9, 30)),
+        )
+
+        // Weekday + window: Friday missed run previews Monday 09:30, not Monday 09:00.
+        val weekday = ScheduleSpec(
+            cron = "30 9 * * 1-5",
+            weekdays = setOf(1, 2, 3, 4, 5),
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val thursdayLast = ms(utc, 2026, 1, 8, 9, 30)
+        val fridayAfter = ms(utc, 2026, 1, 9, 10, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 12, 9, 30),
+            ScheduleEvaluator.nextRun(weekday, fridayAfter, utc, lastActualRunMs = thursdayLast),
+        )
+
+        // Cron + window + interval: cadence threshold is respected and preview
+        // still lands on an actual cron occurrence inside the window.
+        val withInterval = ScheduleSpec(
+            cron = "*/15 * * * *",
+            intervalMinutes = 60,
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val nine = ms(utc, 2026, 1, 5, 9, 0)
+        // 10:00 is the exclusive window end, so the next eligible cron is tomorrow 09:00.
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 0),
+            ScheduleEvaluator.nextRun(withInterval, ms(utc, 2026, 1, 5, 9, 30), utc, lastActualRunMs = nine),
+        )
+        // After 60+ min inside the window, catch-up is due now.
+        val tenThirtyOutside = ms(utc, 2026, 1, 5, 10, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 0),
+            ScheduleEvaluator.nextRun(withInterval, tenThirtyOutside, utc, lastActualRunMs = nine),
+        )
+        val lastAt840 = ms(utc, 2026, 1, 5, 8, 40)
+        // Missed 09:45 occurrence while now outside the window -> tomorrow 09:00.
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 0),
+            ScheduleEvaluator.nextRun(withInterval, ms(utc, 2026, 1, 5, 10, 30), utc, lastActualRunMs = lastAt840),
+        )
+        val dueInside = ms(utc, 2026, 1, 5, 9, 50)
+        assertEquals(
+            dueInside,
+            ScheduleEvaluator.nextRun(withInterval, dueInside, utc, lastActualRunMs = lastAt840),
+        )
+    }
+
+    @Test
+    fun nextRunCronAndCalendarRespectsTimezoneAndDstGaps() {
+        val kolkata = ZoneId.of("Asia/Kolkata")
+        val spec = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(kolkata, 2026, 1, 5, 9, 30)
+        val after = ms(kolkata, 2026, 1, 5, 10, 30)
+        assertEquals(
+            ms(kolkata, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, after, kolkata, lastActualRunMs = last),
+        )
+
+        // Spring-forward gap swallows 02:30 on 2026-03-08 in New York, so a
+        // missed Mar 7 occurrence previews Mar 9 02:30, still inside the window.
+        val ny = ZoneId.of("America/New_York")
+        val dst = ScheduleSpec(
+            cron = "30 2 * * *",
+            windows = listOf(TimeWindow(2 * 60, 3 * 60)),
+        )
+        val mar6Last = ms(ny, 2026, 3, 6, 2, 30)
+        val mar7After = ms(ny, 2026, 3, 7, 3, 10)
+        assertEquals(
+            ms(ny, 2026, 3, 9, 2, 30),
+            ScheduleEvaluator.nextRun(dst, mar7After, ny, lastActualRunMs = mar6Last),
+        )
+
+        // Fall-back repeated wall time still fires once at the earlier offset.
+        val fallback = ScheduleSpec(
+            cron = "30 1 * * *",
+            windows = listOf(TimeWindow(1 * 60, 2 * 60)),
+        )
+        val oct31Last = ms(ny, 2026, 10, 31, 1, 30)
+        val beforeEarlier = ms(ny, 2026, 11, 1, 1, 0, laterOffset = false)
+        val earlier130 = ms(ny, 2026, 11, 1, 1, 30, laterOffset = false)
+        assertEquals(
+            earlier130,
+            ScheduleEvaluator.nextRun(fallback, beforeEarlier, ny, lastActualRunMs = oct31Last),
+        )
+    }
+
+    @Test
     fun dstFallBackIntervalIsAbsoluteAndWindowFiresDeterministically() {
         val ny = ZoneId.of("America/New_York")
         // 2026-11-01 02:00 -> 01:00 local; 01:00 occurs twice.
@@ -527,5 +646,132 @@ class ScheduleEvaluatorTest {
         )
         assertFalse(ScheduleEvaluator.isDue(windowed, later0145, earlier0145, ny))
         assertFalse(ScheduleEvaluator.isDue(windowed, later0145, later0145, ny))
+    }
+
+    @Test
+    fun cronWindowPreviewAndEvaluateAlignAtCronOccurrenceNotWindowOpening() {
+        val spec = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 3, 9, 30)
+
+        // Before the window, preview points at the actual cron occurrence
+        // inside the window (09:30), while evaluate is window-blocked.
+        val preWindow = ms(utc, 2026, 1, 5, 8, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 5, 9, 30),
+            ScheduleEvaluator.nextRun(spec, preWindow, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, preWindow, last, utc).block,
+        )
+
+        // Window opening 09:00 is NOT due for a stale missed occurrence from
+        // an earlier day: preview and evaluate both wait for today's 09:30.
+        val windowOpen = ms(utc, 2026, 1, 5, 9, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 5, 9, 30),
+            ScheduleEvaluator.nextRun(spec, windowOpen, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, windowOpen, last, utc))
+        assertEquals(
+            Block.CRON_NOT_DUE,
+            ScheduleEvaluator.evaluate(spec, windowOpen, last, utc).block,
+        )
+
+        // At the cron occurrence itself, preview is due now and evaluate is due.
+        val occurrence = ms(utc, 2026, 1, 5, 9, 30)
+        assertEquals(
+            occurrence,
+            ScheduleEvaluator.nextRun(spec, occurrence, utc, lastActualRunMs = last),
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, occurrence, last, utc))
+
+        // Missed today's 09:30 while the window is still open: both catch up
+        // once at the tick (09:45), then advance to tomorrow 09:30 without a
+        // duplicate within the same minute/window.
+        val missedTick = ms(utc, 2026, 1, 5, 9, 45)
+        assertEquals(
+            missedTick,
+            ScheduleEvaluator.nextRun(spec, missedTick, utc, lastActualRunMs = last),
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, missedTick, last, utc))
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, missedTick, utc, lastActualRunMs = missedTick),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, missedTick, missedTick, utc))
+
+        // Outside the window after the missed occurrence, preview points at
+        // the next cron occurrence (tomorrow 09:30), not tomorrow's window
+        // opening, and evaluate is window-blocked.
+        val outside = ms(utc, 2026, 1, 5, 10, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, outside, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, outside, last, utc).block,
+        )
+
+        // Next day's window opening still waits for its own cron occurrence.
+        val nextOpen = ms(utc, 2026, 1, 6, 9, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, nextOpen, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, nextOpen, last, utc))
+    }
+
+    @Test
+    fun cronWithoutWindowDoesNotRunBeforeTodaysCronOccurrenceOnCatchUp() {
+        val daily = ScheduleSpec(cron = "0 12 * * *")
+        val last = ms(utc, 2026, 1, 3, 12, 0)
+        val morning = ms(utc, 2026, 1, 5, 9, 0)
+        assertFalse(ScheduleEvaluator.isDue(daily, morning, last, utc))
+        assertEquals(
+            ms(utc, 2026, 1, 5, 12, 0),
+            ScheduleEvaluator.nextRun(daily, morning, utc, lastActualRunMs = last),
+        )
+        // After today's noon occurrence passed, both agree it is due now and
+        // catch up once at the tick.
+        val afterNoon = ms(utc, 2026, 1, 5, 12, 30)
+        assertTrue(ScheduleEvaluator.isDue(daily, afterNoon, last, utc))
+        assertEquals(
+            afterNoon,
+            ScheduleEvaluator.nextRun(daily, afterNoon, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            ms(utc, 2026, 1, 6, 12, 0),
+            ScheduleEvaluator.nextRun(daily, afterNoon, utc, lastActualRunMs = afterNoon),
+        )
+    }
+
+    @Test
+    fun intervalWindowPreviewAndEvaluateAlignAtWindowOpening() {
+        val spec = ScheduleSpec(
+            intervalMinutes = 60,
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 4, 9, 0)
+        val beforeWindow = ms(utc, 2026, 1, 5, 8, 30)
+        val opening = ms(utc, 2026, 1, 5, 9, 0)
+        assertEquals(
+            opening,
+            ScheduleEvaluator.nextRun(spec, beforeWindow, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, beforeWindow, last, utc).block,
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, opening, last, utc))
+        assertEquals(
+            opening,
+            ScheduleEvaluator.nextRun(spec, opening, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, opening, opening, utc))
     }
 }
