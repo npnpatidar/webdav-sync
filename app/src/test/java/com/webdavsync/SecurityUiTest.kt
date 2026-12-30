@@ -1,0 +1,311 @@
+package com.webdavsync
+
+import com.webdavsync.data.AppSettings
+import com.webdavsync.data.AppState
+import com.webdavsync.data.ConflictInfo
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.ui.SecurityUi
+import com.webdavsync.ui.SyncPresentation
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SecurityUiTest {
+
+    private val logMessage = """
+        Uploaded docs/Report.pdf and /storage/emulated/0/TaxReturn.pdf for alice_cloud on HomeWiFi
+        via https://alice_cloud:s3cretPass@dav.example.com/remote.php/dav/files/alice_cloud/docs/Report.pdf?token=querySecret123
+        home server Home NAS email alice@example.com
+        Authorization: Bearer abcdefghijklmnop1234567890
+        password=hunter2
+        cipher=ENC_PASS_CIPHER
+        -----BEGIN PRIVATE KEY-----
+        MIIESecretBodyLine
+        -----END PRIVATE KEY-----
+    """.trimIndent()
+
+    private fun state(level: String = "PATHS"): AppState = AppState(
+        profiles = listOf(
+            ServerProfile(
+                id = "p1",
+                name = "Home NAS",
+                baseUrl = "https://dav.example.com/remote.php/dav/files/alice_cloud",
+                username = "alice_cloud",
+                encryptedPassword = "ENC_PASS_CIPHER",
+                proxyHost = "proxy.internal",
+                proxyUsername = "proxyuser",
+                encryptedProxyPassword = "ENC_PROXY_CIPHER",
+            ),
+        ),
+        rules = listOf(
+            FolderRule(
+                id = "r1",
+                profileId = "p1",
+                name = "Photos Backup",
+                localTreeUri = "content://tree/primary%3ADCIM",
+                localLabel = "DCIM",
+                remotePath = "photos/2026",
+                allowedWifiNames = listOf("HomeWiFi"),
+                encryptedPassphrase = "ENC_RULE_CIPHER",
+            ),
+        ),
+        syncedFiles = listOf(
+            SyncedFileRecord(
+                localUri = "content://doc/1",
+                ruleId = "r1",
+                relativePath = "docs/Report.pdf",
+                syncedAtEpochMs = 1000L,
+                direction = "UPLOAD",
+                localSize = 10L,
+                remoteSize = 20L,
+            ),
+            SyncedFileRecord(
+                localUri = "content://doc/2",
+                ruleId = "r1",
+                relativePath = "TaxReturn.pdf",
+                syncedAtEpochMs = 1000L,
+                direction = "UPLOAD",
+                localSize = 5L,
+                remoteSize = 6L,
+            ),
+        ),
+        logs = listOf(
+            SyncLogEntry(
+                id = "l1",
+                timestampEpochMs = 1000L,
+                title = "Sync: Photos Backup",
+                message = logMessage,
+                success = false,
+                outcome = LogOutcome.CONFLICTS,
+                ruleId = "r1",
+                conflicts = listOf(ConflictInfo("docs/Report.pdf", 10L, 20L)),
+            ),
+        ),
+        settings = AppSettings(logRedactionLevel = level),
+    )
+
+    @Test
+    fun redactionLabelsDescriptionsAndLimitsAreAccurate() {
+        assertEquals(
+            listOf(LogRedactionLevel.NONE, LogRedactionLevel.PATHS, LogRedactionLevel.STRICT),
+            SecurityUi.REDACTION_LEVELS,
+        )
+        val none = SecurityUi.redactionLevelDescription(LogRedactionLevel.NONE)
+        assertTrue(none.contains("secrets"))
+        assertTrue(none.contains("File paths", ignoreCase = true))
+        assertTrue(none.contains("hosts", ignoreCase = true))
+        assertTrue(none.contains("usernames", ignoreCase = true))
+        val paths = SecurityUi.redactionLevelDescription(LogRedactionLevel.PATHS)
+        assertTrue(paths.contains("paths", ignoreCase = true))
+        assertTrue(paths.contains("file names", ignoreCase = true))
+        assertTrue(paths.contains("hosts", ignoreCase = true))
+        val strict = SecurityUi.redactionLevelDescription(LogRedactionLevel.STRICT)
+        assertTrue(strict.contains("URLs", ignoreCase = true))
+        assertTrue(strict.contains("rule", ignoreCase = true))
+        assertTrue(strict.contains("usernames", ignoreCase = true))
+        assertTrue(strict.contains("Wi-Fi", ignoreCase = true))
+        assertTrue(SecurityUi.redactionLevelLabel(LogRedactionLevel.NONE).contains("secrets"))
+        assertEquals("Paths", SecurityUi.redactionLevelLabel(LogRedactionLevel.PATHS))
+        assertEquals("Strict", SecurityUi.redactionLevelLabel(LogRedactionLevel.STRICT))
+        assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("search", ignoreCase = true))
+        assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("Paths"))
+        assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("not encryption", ignoreCase = true))
+    }
+
+    @Test
+    fun parseRedactionLevelIsSafeForLegacyAndCorruptValues() {
+        assertEquals("NONE", AppSettings().logRedactionLevel)
+        assertEquals(LogRedactionLevel.NONE, SecurityUi.parseRedactionLevel(null))
+        assertEquals(LogRedactionLevel.NONE, SecurityUi.parseRedactionLevel(""))
+        assertEquals(LogRedactionLevel.NONE, SecurityUi.parseRedactionLevel("   "))
+        assertEquals(LogRedactionLevel.NONE, SecurityUi.parseRedactionLevel("none"))
+        assertEquals(LogRedactionLevel.PATHS, SecurityUi.parseRedactionLevel(" Paths "))
+        assertEquals(LogRedactionLevel.STRICT, SecurityUi.parseRedactionLevel("STRICT"))
+        // Unknown/corrupt levels fail closed to PATHS (privacy) instead of crashing.
+        assertEquals(LogRedactionLevel.PATHS, SecurityUi.parseRedactionLevel("BOGUS"))
+        assertEquals(LogRedactionLevel.PATHS, SecurityUi.parseRedactionLevel("OFF"))
+        assertEquals("NONE", SecurityUi.redactionLevelName(AppSettings()))
+        assertEquals(
+            "STRICT",
+            SecurityUi.redactionLevelName(AppSettings(logRedactionLevel = "strict")),
+        )
+        assertEquals(
+            "PATHS",
+            SecurityUi.redactionLevelName(AppSettings(logRedactionLevel = "corrupt")),
+        )
+    }
+
+    @Test
+    fun exportedBundleRedactionIsNeverBelowPaths() {
+        assertEquals(
+            LogRedactionLevel.PATHS,
+            SecurityUi.effectiveBundleRedactionLevel(LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            LogRedactionLevel.PATHS,
+            SecurityUi.effectiveBundleRedactionLevel(LogRedactionLevel.PATHS),
+        )
+        assertEquals(
+            LogRedactionLevel.STRICT,
+            SecurityUi.effectiveBundleRedactionLevel(LogRedactionLevel.STRICT),
+        )
+    }
+
+    @Test
+    fun contextCollectsStateDerivedDictionariesWithoutDecryptingBlobs() {
+        val ctx = SecurityUi.redactionContext(state())
+        assertEquals(LogRedactionLevel.PATHS, ctx.level)
+        assertTrue(ctx.profileNames.contains("Home NAS"))
+        assertTrue(ctx.ruleNames.contains("Photos Backup"))
+        assertTrue(ctx.sensitiveValues.contains("alice_cloud"))
+        assertTrue(ctx.sensitiveValues.contains("proxyuser"))
+        assertTrue(ctx.sensitiveValues.contains("HomeWiFi"))
+        assertTrue(ctx.sensitiveValues.contains("dav.example.com"))
+        assertTrue(ctx.sensitiveValues.contains("proxy.internal"))
+        assertTrue(ctx.filePaths.contains("docs/Report.pdf"))
+        assertTrue(ctx.filePaths.contains("TaxReturn.pdf"))
+        assertTrue(ctx.filePaths.contains("content://doc/1"))
+        assertTrue(ctx.knownSecrets.contains("ENC_PASS_CIPHER"))
+        assertTrue(ctx.knownSecrets.contains("ENC_RULE_CIPHER"))
+        assertTrue(ctx.knownSecrets.contains("ENC_PROXY_CIPHER"))
+        // Plaintext is never derived/decrypted from the encrypted blob.
+        assertFalse(ctx.knownSecrets.any { it == "s3cretPass" || it == "hunter2" })
+    }
+
+    @Test
+    fun displayRedactionAtNoneOnlyRemovesSecrets() {
+        val redacted = SecurityUi.redactLogsForDisplay(state("NONE")).single()
+        val msg = redacted.message
+        // Secrets always gone, even at NONE.
+        for (secret in listOf(
+            "s3cretPass", "querySecret123", "abcdefghijklmnop1234567890", "hunter2",
+            "ENC_PASS_CIPHER", "MIIESecretBodyLine", "BEGIN PRIVATE KEY",
+        )) {
+            assertFalse("leaked $secret", msg.contains(secret))
+        }
+        // Paths/names/host/username/SSID/email stay visible at NONE.
+        assertTrue(msg.contains("Report.pdf"))
+        assertTrue(msg.contains("TaxReturn.pdf"))
+        assertTrue(msg.contains("alice_cloud"))
+        assertTrue(msg.contains("HomeWiFi"))
+        assertTrue(msg.contains("dav.example.com"))
+        assertTrue(msg.contains("alice@example.com"))
+        assertEquals("Sync: Photos Backup", redacted.title)
+        assertEquals("r1", redacted.ruleId)
+        assertEquals("docs/Report.pdf", redacted.conflicts.single().relativePath)
+    }
+
+    @Test
+    fun displayRedactionAtPathsHidesPathsButKeepsHostAndNames() {
+        val redacted = SecurityUi.redactLogsForDisplay(state("PATHS")).single()
+        val msg = redacted.message
+        for (secret in listOf(
+            "s3cretPass", "querySecret123", "abcdefghijklmnop1234567890", "hunter2",
+            "ENC_PASS_CIPHER", "MIIESecretBodyLine",
+        )) {
+            assertFalse("leaked $secret", msg.contains(secret))
+        }
+        assertFalse(msg.contains("Report.pdf"))
+        assertFalse(msg.contains("TaxReturn.pdf"))
+        assertTrue(msg.contains("<path:"))
+        // PATHS keeps host, rule name, username and SSID.
+        assertTrue(msg.contains("dav.example.com"))
+        assertTrue(msg.contains("alice_cloud"))
+        assertTrue(msg.contains("HomeWiFi"))
+        assertEquals("Sync: Photos Backup", redacted.title)
+        assertEquals("r1", redacted.ruleId)
+        assertTrue(redacted.conflicts.single().relativePath.startsWith("<path:"))
+    }
+
+    @Test
+    fun displayRedactionAtStrictHidesUrlsHostsNamesUsernamesAndEmails() {
+        val redacted = SecurityUi.redactLogsForDisplay(state("STRICT")).single()
+        val msg = redacted.message
+        val title = redacted.title
+        for (hidden in listOf(
+            "s3cretPass", "querySecret123", "abcdefghijklmnop1234567890", "hunter2",
+            "ENC_PASS_CIPHER", "MIIESecretBodyLine", "Report.pdf", "TaxReturn.pdf",
+            "Photos Backup", "Home NAS", "alice_cloud", "proxyuser", "HomeWiFi",
+            "dav.example.com", "alice@example.com",
+        )) {
+            assertFalse("leaked $hidden", msg.contains(hidden) || title.contains(hidden))
+        }
+        assertTrue(title.contains("<name:"))
+        assertTrue(msg.contains("<name:"))
+        assertTrue(msg.contains("<url:") || msg.contains("<host:"))
+        assertTrue(msg.contains("<user:"))
+        assertTrue(redacted.ruleId!!.startsWith("<id:"))
+        assertTrue(redacted.conflicts.single().relativePath.startsWith("<path:"))
+    }
+
+    @Test
+    fun displayHelpersAreIdempotentAndSyncPresentationDelegates() {
+        val state = state("STRICT")
+        val once = SecurityUi.redactLogsForDisplay(state)
+        val context = SecurityUi.redactionContext(state)
+        val twice = SecurityUi.redactLogsForDisplay(once, context)
+        // Title/message/conflicts are idempotent (rule ids are rehashed by
+        // LogRedaction at STRICT, so compare fields other than the rule id).
+        assertEquals(once.single().title, twice.single().title)
+        assertEquals(once.single().message, twice.single().message)
+        assertEquals(once.single().conflicts, twice.single().conflicts)
+        assertEquals(once, SyncPresentation.redactLogsForDisplay(state))
+        assertEquals(once.single(), SecurityUi.redactLogForDisplay(state.logs.single(), state))
+        assertEquals(once.single(), SyncPresentation.redactLogForDisplay(state.logs.single(), context))
+        val text = SecurityUi.redactTextForDisplay("secret password=hunter2 docs/Report.pdf", context)
+        assertFalse(text.contains("hunter2"))
+        assertFalse(text.contains("Report.pdf"))
+    }
+
+    @Test
+    fun logSearchMatchesRedactedDisplayTextNotHiddenPaths() {
+        val state = state("PATHS")
+        // A hidden path/secret must not be discoverable via search matches.
+        assertTrue(
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "Report.pdf",
+            ).isEmpty(),
+        )
+        assertTrue(
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "hunter2",
+            ).isEmpty(),
+        )
+        // Placeholder text and still-visible titles match.
+        assertEquals(
+            1,
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "path:",
+            ).size,
+        )
+        assertEquals(
+            1,
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "Photos",
+            ).size,
+        )
+        // Outcome/rule filters still use the original outcome/rule id.
+        assertEquals(
+            1,
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.CONFLICTS,
+                query = "",
+            ).size,
+        )
+    }
+}

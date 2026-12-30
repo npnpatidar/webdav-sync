@@ -1029,4 +1029,64 @@ class SyncPresentationTest {
         assertEquals("2026-12-25", utcGroups.single().key)
         assertEquals("Today", utcGroups.single().label)
     }
+
+    @Test
+    fun displayRedactionDefaultsToNoneAndSearchUsesRedactedText() {
+        val rawLog = SyncLogEntry(
+            id = "l1",
+            timestampEpochMs = 10L,
+            title = "Sync: Photos",
+            message = "Uploaded docs/Report.pdf password=hunter2 for alice@example.com",
+            success = true,
+            outcome = LogOutcome.SUCCESS,
+            ruleId = "r1",
+        )
+        val baseState = com.webdavsync.data.AppState(
+            profiles = listOf(
+                com.webdavsync.data.ServerProfile(
+                    "p1", "Home", "https://dav.example.com/dav", "alice", "ENC",
+                ),
+            ),
+            rules = listOf(rule("r1", "Photos")),
+            syncedFiles = listOf(
+                com.webdavsync.data.SyncedFileRecord(
+                    "content://doc/1", "r1", "docs/Report.pdf", 1L, "UPLOAD",
+                ),
+            ),
+            logs = listOf(rawLog),
+            settings = AppSettings(),
+        )
+        // Legacy/default NONE hides secrets but keeps paths/names visible.
+        val none = SyncPresentation.redactLogsForDisplay(baseState).single()
+        assertFalse(none.message.contains("hunter2"))
+        assertTrue(none.message.contains("Report.pdf"))
+        assertTrue(none.title.contains("Photos"))
+
+        // PATHS hides file paths in display and search cannot probe hidden paths.
+        val pathsState = baseState.copy(settings = AppSettings(logRedactionLevel = "PATHS"))
+        val paths = SyncPresentation.redactLogsForDisplay(pathsState).single()
+        assertFalse(paths.message.contains("Report.pdf"))
+        assertTrue(paths.message.contains("<path:"))
+        assertTrue(
+            SyncPresentation.filterLogsForDisplay(
+                pathsState,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "Report",
+            ).isEmpty(),
+        )
+        assertEquals(
+            1,
+            SyncPresentation.filterLogsForDisplay(
+                pathsState,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "path:",
+            ).size,
+        )
+        // STRICT hides the rule name and e-mail in the displayed title/message.
+        val strictState = baseState.copy(settings = AppSettings(logRedactionLevel = "STRICT"))
+        val strict = SyncPresentation.redactLogsForDisplay(strictState).single()
+        assertFalse(strict.title.contains("Photos"))
+        assertFalse(strict.message.contains("alice@example.com"))
+        assertTrue(strict.title.contains("<name:"))
+    }
 }

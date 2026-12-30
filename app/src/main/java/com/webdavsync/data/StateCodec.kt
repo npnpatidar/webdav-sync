@@ -77,8 +77,81 @@ object StateCodec {
     fun decodeRules(raw: String?): Decoded<List<FolderRule>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(FolderRule.serializer()), emptyList())
 
-    fun decodeSettings(raw: String?): Decoded<AppSettings> =
-        decode(raw, AppSettings.serializer(), AppSettings())
+    /**
+     * Decodes settings, tolerating and normalizing the SEC-04 String
+     * redaction level and SEC-01 app-lock flags. Unknown/non-string
+     * logRedactionLevel values become PATHS (privacy fail-closed, preserving
+     * every other setting) instead of failing the whole settings blob.
+     * Missing fields keep the legacy defaults (app lock off, redaction NONE).
+     */
+    fun decodeSettings(raw: String?): Decoded<AppSettings> {
+        if (raw == null) return Decoded(AppSettings(), ok = true)
+        return try {
+            val element = json.parseToJsonElement(raw)
+            val migrated = if (element is JsonObject) normalizeSettingsElement(element) else element
+            Decoded(json.decodeFromJsonElement(AppSettings.serializer(), migrated), ok = true)
+        } catch (_: Exception) {
+            Decoded(AppSettings(), ok = false)
+        }
+    }
+
+    private fun normalizeSettingsElement(element: JsonObject): JsonObject {
+        val copy = element.toMutableMap()
+        var changed = false
+
+        val redaction = copy["logRedactionLevel"]
+        if (redaction != null) {
+            val rawValue = (redaction as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+            val normalized = rawValue?.trim()?.uppercase(java.util.Locale.ROOT)
+            val valid = com.webdavsync.sync.LogRedactionLevel.entries.any { it.name == normalized }
+            val replacement = if (valid) normalized!! else com.webdavsync.sync.LogRedactionLevel.PATHS.name
+            if (rawValue != replacement) {
+                copy["logRedactionLevel"] = JsonPrimitive(replacement)
+                changed = true
+            }
+        }
+
+        // Corrupt non-boolean app-lock flags fail closed: enabled=true (valid
+        // default timeout/method so the device credential gate can still be
+        // satisfied and the user can fix settings) rather than silently
+        // disabling the lock. screen-off flag falls back to false.
+        val enabledKey = "appLockEnabled"
+        val enabledRaw = copy[enabledKey]
+        if (enabledRaw != null) {
+            val primitive = enabledRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[enabledKey] = JsonPrimitive(true)
+                changed = true
+            }
+        }
+        val timeoutKey = "appLockTimeoutSeconds"
+        val timeoutRaw = copy[timeoutKey]
+        if (timeoutRaw != null) {
+            val primitive = timeoutRaw as? JsonPrimitive
+            val parsed = primitive?.takeIf { !it.isString }?.content?.toIntOrNull()
+            if (parsed == null) {
+                copy[timeoutKey] = JsonPrimitive(60)
+                changed = true
+            }
+        }
+        val screenOffKey = "appLockOnScreenOff"
+        val screenOffRaw = copy[screenOffKey]
+        if (screenOffRaw != null) {
+            val primitive = screenOffRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[screenOffKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
+        return if (changed) JsonObject(copy) else element
+    }
 
     fun encodeLogs(value: List<SyncLogEntry>) =
         encode(value, kotlinx.serialization.builtins.ListSerializer(SyncLogEntry.serializer()))

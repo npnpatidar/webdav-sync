@@ -295,6 +295,25 @@ data class AppSettings(
     val pauseInPowerSave: Boolean = false,
     val pauseOnThermalStress: Boolean = false,
     val minNetworkSpeedKbps: Int = 0,
+    /**
+     * SEC-01 app lock. The device screen credential (PIN, pattern, password or
+     * biometric) is used via Android's system confirmation prompt; this app
+     * never stores an in-app PIN. Invalid persisted combinations (for example
+     * an enabled lock with a timeout outside [com.webdavsync.sync.AppLockPolicy.ALLOWED_TIMEOUT_SECONDS])
+     * fail closed locked in the pure policy.
+     */
+    val appLockEnabled: Boolean = false,
+    val appLockTimeoutSeconds: Int = 60,
+    val appLockOnScreenOff: Boolean = false,
+    /**
+     * SEC-04 displayed-log redaction level. Stored as a String rather than a
+     * serialized enum so an unknown/corrupt persisted value can never prevent
+     * AppSettings decoding; [com.webdavsync.ui.SecurityUi.parseRedactionLevel]
+     * maps it safely (blank/missing = NONE for legacy settings, unknown =
+     * PATHS as a privacy fail-closed fallback). StateCodec normalizes unknown
+     * values to PATHS on decode.
+     */
+    val logRedactionLevel: String = "NONE",
 )
 
 @Serializable

@@ -21,6 +21,7 @@ import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.WebDavUrl
+import com.webdavsync.ui.AppLockController
 import com.webdavsync.ui.FormPreservation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -643,5 +644,149 @@ class WebDavUrlAndCodecTest {
         assertEquals(500, savedRule.minNetworkSpeedKbps)
         // New rule (no existing) keeps its candidate defaults.
         assertEquals(editedCandidate, FormPreservation.preserveRuleSchedulingFields(editedCandidate, null))
+    }
+
+    @Test
+    fun securitySettingsRoundTripWithLegacyDefaultsAndSafeCorruptNormalization() {
+        val settings = AppSettings(
+            scheduleHours = 4,
+            themeMode = ThemeMode.DARK,
+            appLockEnabled = true,
+            appLockTimeoutSeconds = 15,
+            appLockOnScreenOff = true,
+            logRedactionLevel = "STRICT",
+        )
+        val roundTripped = StateCodec.decodeSettings(StateCodec.encodeSettings(settings))
+        assertTrue(roundTripped.ok)
+        assertEquals(settings, roundTripped.value)
+        assertEquals(15, roundTripped.value.appLockTimeoutSeconds)
+        assertTrue(roundTripped.value.appLockEnabled)
+        assertTrue(roundTripped.value.appLockOnScreenOff)
+        assertEquals("STRICT", roundTripped.value.logRedactionLevel)
+
+        // Legacy settings JSON without the Phase 3c fields keeps safe defaults.
+        val legacy = StateCodec.decodeSettings(
+            """{"scheduleHours":4,"networkMode":"ANY_NETWORK","chargingOnly":false,"minBatteryPercent":20}""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.appLockEnabled)
+        assertEquals(60, legacy.value.appLockTimeoutSeconds)
+        assertFalse(legacy.value.appLockOnScreenOff)
+        assertEquals("NONE", legacy.value.logRedactionLevel)
+
+        // Unknown/non-string redaction levels normalize fail-closed to PATHS
+        // without failing the whole settings blob or losing other fields.
+        val unknownLevel = StateCodec.decodeSettings(
+            """{"scheduleHours":6,"logRedactionLevel":"BOGUS","themeMode":"DARK"}""",
+        )
+        assertTrue(unknownLevel.ok)
+        assertEquals(6, unknownLevel.value.scheduleHours)
+        assertEquals(ThemeMode.DARK, unknownLevel.value.themeMode)
+        assertEquals("PATHS", unknownLevel.value.logRedactionLevel)
+        val nonStringLevel = StateCodec.decodeSettings(
+            """{"scheduleHours":3,"logRedactionLevel":42}""",
+        )
+        assertTrue(nonStringLevel.ok)
+        assertEquals(3, nonStringLevel.value.scheduleHours)
+        assertEquals("PATHS", nonStringLevel.value.logRedactionLevel)
+        val lowerCaseLevel = StateCodec.decodeSettings(
+            """{"logRedactionLevel":" strict "}""",
+        )
+        assertTrue(lowerCaseLevel.ok)
+        assertEquals("STRICT", lowerCaseLevel.value.logRedactionLevel)
+
+        // Corrupt non-boolean/non-number app-lock fields do not silently
+        // disable the lock: enabled fails closed (true) with a valid timeout.
+        val corruptFlags = StateCodec.decodeSettings(
+            """{"appLockEnabled":"yes","appLockTimeoutSeconds":"soon","appLockOnScreenOff":"maybe"}""",
+        )
+        assertTrue(corruptFlags.ok)
+        assertTrue(corruptFlags.value.appLockEnabled)
+        assertEquals(60, corruptFlags.value.appLockTimeoutSeconds)
+        assertFalse(corruptFlags.value.appLockOnScreenOff)
+
+        // An out-of-range persisted timeout stays raw so policy fails closed.
+        val invalidTimeout = StateCodec.decodeSettings(
+            """{"appLockEnabled":true,"appLockTimeoutSeconds":45}""",
+        )
+        assertTrue(invalidTimeout.ok)
+        assertEquals(45, invalidTimeout.value.appLockTimeoutSeconds)
+        assertTrue(AppLockController.fromAppSettings(invalidTimeout.value).requiresUnlock(0L))
+
+        // Still corrupt JSON falls back to defaults with ok=false.
+        val corrupt = StateCodec.decodeSettings("{not json")
+        assertFalse(corrupt.ok)
+        assertEquals(AppSettings(), corrupt.value)
+    }
+
+    @Test
+    fun formPreservationKeepsSecurityAndPrivacySettingsOnSave() {
+        val existing = AppSettings(
+            scheduleHours = 4,
+            themeMode = ThemeMode.DARK,
+            allowEthernet = false,
+            minNetworkSpeedKbps = 250,
+            appLockEnabled = true,
+            appLockTimeoutSeconds = 30,
+            appLockOnScreenOff = true,
+            logRedactionLevel = "STRICT",
+        )
+        // Legacy callers that omit the new fields preserve stored values.
+        val preserved = FormPreservation.preserveSettings(
+            existing = existing,
+            scheduleHours = 6,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+            minBatteryPercent = 10,
+            themeMode = ThemeMode.LIGHT,
+        )
+        assertEquals(6, preserved.scheduleHours)
+        assertEquals(ThemeMode.LIGHT, preserved.themeMode)
+        assertTrue(preserved.appLockEnabled)
+        assertEquals(30, preserved.appLockTimeoutSeconds)
+        assertTrue(preserved.appLockOnScreenOff)
+        assertEquals("STRICT", preserved.logRedactionLevel)
+        assertFalse(preserved.allowEthernet)
+        assertEquals(250, preserved.minNetworkSpeedKbps)
+
+        // Explicit edits update all security/privacy fields.
+        val edited = FormPreservation.preserveSettings(
+            existing = existing,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = false,
+            minBatteryPercent = 0,
+            themeMode = ThemeMode.DARK,
+            appLockEnabled = false,
+            appLockTimeoutSeconds = 120,
+            appLockOnScreenOff = false,
+            logRedactionLevel = "PATHS",
+        )
+        assertFalse(edited.appLockEnabled)
+        assertEquals(120, edited.appLockTimeoutSeconds)
+        assertFalse(edited.appLockOnScreenOff)
+        assertEquals("PATHS", edited.logRedactionLevel)
+
+        val canonical = FormPreservation.settingsFormState(edited)
+        assertFalse(FormPreservation.isSettingsFormDirty(canonical, edited))
+        val dirtyLock = canonical.copy(appLockEnabled = true)
+        assertTrue(FormPreservation.isSettingsFormDirty(dirtyLock, edited))
+        assertTrue(FormPreservation.isSettingsFormDirty(
+            canonical.copy(appLockTimeoutSeconds = 60),
+            edited,
+        ))
+        assertTrue(FormPreservation.isSettingsFormDirty(
+            canonical.copy(appLockOnScreenOff = true),
+            edited,
+        ))
+        assertTrue(FormPreservation.isSettingsFormDirty(
+            canonical.copy(logRedactionLevel = "STRICT"),
+            edited,
+        ))
+        // Canonical form state normalizes stored legacy/mixed-case level names.
+        val normalized = FormPreservation.settingsFormState(
+            edited.copy(logRedactionLevel = "strict"),
+        )
+        assertEquals("STRICT", normalized.logRedactionLevel)
     }
 }

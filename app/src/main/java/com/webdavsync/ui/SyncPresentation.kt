@@ -1,6 +1,7 @@
 package com.webdavsync.ui
 
 import com.webdavsync.data.AppSettings
+import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.ScheduleSpec
@@ -480,6 +481,46 @@ object SyncPresentation {
         message?.lineSequence()
             ?.map { it.trim() }
             ?.firstOrNull { it.isNotEmpty() }
+
+    // ---- SEC-04 log display redaction helpers -----------------------------
+
+    /**
+     * Redacts log entries for display using an already-built state-derived
+     * [SecurityUi.RedactionUiContext] (preferred in composables/lists so the
+     * dictionaries are built once). Placeholders are stable/idempotent.
+     */
+    fun redactLogsForDisplay(
+        logs: List<SyncLogEntry>,
+        context: SecurityUi.RedactionUiContext,
+    ): List<SyncLogEntry> = SecurityUi.redactLogsForDisplay(logs, context)
+
+    /** Builds the state-derived context and redacts [logs] for display. */
+    fun redactLogsForDisplay(
+        state: AppState,
+        logs: List<SyncLogEntry> = state.logs,
+    ): List<SyncLogEntry> = SecurityUi.redactLogsForDisplay(state, logs)
+
+    fun redactLogForDisplay(
+        log: SyncLogEntry,
+        context: SecurityUi.RedactionUiContext,
+    ): SyncLogEntry = SecurityUi.redactLogForDisplay(log, context)
+
+    fun redactLogForDisplay(log: SyncLogEntry, state: AppState): SyncLogEntry =
+        SecurityUi.redactLogForDisplay(log, state)
+
+    /**
+     * Log search/filter helper matching against the **redacted display text**
+     * (title/message), so a search query cannot be used to probe hidden
+     * paths/secrets that are no longer shown. Filtering on raw logs would leak
+     * presence of hidden values through match/no-match results.
+     */
+    fun filterLogsForDisplay(
+        state: AppState,
+        logs: List<SyncLogEntry> = state.logs,
+        filter: LogFilter,
+        query: String,
+    ): List<SyncLogEntry> =
+        filterLogs(redactLogsForDisplay(state, logs), filter, query)
 
     data class WhyNotRun(
         val message: String,

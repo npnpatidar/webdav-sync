@@ -84,10 +84,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resultMessage(): String {
-        val latest = runCatching { store.load().logs.lastOrNull() }.getOrNull()
+        val loaded = runCatching { store.load() }.getOrNull()
+        val latest = loaded?.logs?.lastOrNull()
         return if (latest != null && latest.timestampEpochMs >= runStartedAt) {
-            val firstLine = SyncPresentation.firstNonBlankLine(latest.message).orEmpty()
-            "${latest.title}: $firstLine"
+            val shown = loaded?.let { SecurityUi.redactLogForDisplay(latest, it) } ?: latest
+            val firstLine = SyncPresentation.firstNonBlankLine(shown.message).orEmpty()
+            "${shown.title}: $firstLine"
         } else {
             // No new log entry: either another sync was already running and
             // handled the work, or all rules were disabled.

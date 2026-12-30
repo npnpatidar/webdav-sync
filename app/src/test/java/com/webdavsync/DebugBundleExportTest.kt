@@ -1,0 +1,373 @@
+package com.webdavsync
+
+import com.webdavsync.data.AppSettings
+import com.webdavsync.data.AppState
+import com.webdavsync.data.ConflictInfo
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.DebugBundleInput
+import com.webdavsync.sync.DiagnosticsBundle
+import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.ui.SecurityUi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DebugBundleExportTest {
+
+    private val nowMs = 1_700_000_000_000L
+
+    private val device = SecurityUi.DeviceInfo(
+        androidVersion = "14",
+        deviceModel = "Google Pixel 8",
+        locale = "en-IN",
+        timezone = "Asia/Kolkata",
+    )
+
+    private val logMessage = """
+        Sync started for Home NAS profile "Home NAS" rule "Photos Backup"
+        Uploaded docs/Secret Report.pdf (local /storage/emulated/0/Documents/TaxReturn.pdf)
+        user alice_cloud on Wi-Fi HomeWiFi email alice@example.com
+        URL https://alice_cloud:hunter2@dav.example.com/remote.php/dav/files/alice_cloud/docs/Secret Report.pdf?token=querysecret123&x=1
+        Authorization: Bearer abcdefghijklmnop1234567890
+        ETag: "etag-secret-value"
+        password=hunter2
+        cipher=ENC_PASSWORD_CIPHER_B64==
+        -----BEGIN RSA PRIVATE KEY-----
+        MIIEowIBAAKCAQEAPemSecretBodyLine
+        -----END RSA PRIVATE KEY-----
+    """.trimIndent()
+
+    private fun realisticState(level: String = "PATHS"): AppState {
+        val profile = ServerProfile(
+            id = "p1",
+            name = "Home NAS",
+            baseUrl = "https://dav.example.com/remote.php/dav/files/alice_cloud",
+            username = "alice_cloud",
+            encryptedPassword = "ENC_PASSWORD_CIPHER_B64==",
+            encryptedClientP12 = "ENC_CLIENT_P12_B64==",
+            encryptedClientCertPassword = "ENC_CERT_PASS_B64==",
+            proxyType = "HTTP",
+            proxyHost = "proxy.internal",
+            proxyPort = 8080,
+            proxyUsername = "proxyuser",
+            encryptedProxyPassword = "ENC_PROXY_CIPHER_B64==",
+            pinnedCertSha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        val rule = FolderRule(
+            id = "r1",
+            profileId = "p1",
+            name = "Photos Backup",
+            localTreeUri = "content://tree/primary%3ADCIM",
+            localLabel = "DCIM",
+            remotePath = "photos/2026",
+            allowedWifiNames = listOf("HomeWiFi"),
+            encryptedPassphrase = "ENC_RULE_PASSPHRASE_B64==",
+        )
+        val records = listOf(
+            SyncedFileRecord(
+                localUri = "content://doc/1",
+                ruleId = "r1",
+                relativePath = "docs/Secret Report.pdf",
+                syncedAtEpochMs = nowMs - 1000L,
+                direction = "UPLOAD",
+                localSize = 1234L,
+                remoteSize = 2345L,
+                remoteEtag = "etag-record-secret",
+            ),
+            SyncedFileRecord(
+                localUri = "file:///storage/emulated/0/Documents/TaxReturn.pdf",
+                ruleId = "r1",
+                relativePath = "TaxReturn.pdf",
+                syncedAtEpochMs = nowMs - 2000L,
+                direction = "UPLOAD",
+                localSize = 100L,
+                remoteSize = 100L,
+                tombstone = true,
+            ),
+        )
+        val logs = listOf(
+            SyncLogEntry(
+                id = "log-1",
+                timestampEpochMs = nowMs - 1000L,
+                title = "Sync: Photos Backup",
+                message = logMessage,
+                success = false,
+                outcome = LogOutcome.CONFLICTS,
+                ruleId = "r1",
+                conflicts = listOf(ConflictInfo("docs/Secret Report.pdf", 1234L, 2345L)),
+            ),
+        )
+        return AppState(
+            profiles = listOf(profile),
+            rules = listOf(rule),
+            settings = AppSettings(
+                scheduleHours = 4,
+                networkMode = com.webdavsync.data.NetworkMode.ANY_NETWORK,
+                chargingOnly = true,
+                minBatteryPercent = 20,
+                themeMode = com.webdavsync.data.ThemeMode.DARK,
+                appLockEnabled = true,
+                appLockTimeoutSeconds = 30,
+                appLockOnScreenOff = true,
+                logRedactionLevel = level,
+            ),
+            syncedFiles = records,
+            logs = logs,
+        )
+    }
+
+    private fun inputFor(
+        state: AppState,
+        requestedLevel: LogRedactionLevel,
+        extraNotes: List<String> = emptyList(),
+        timestamp: Long = nowMs,
+    ): DebugBundleInput = SecurityUi.buildDebugBundleInput(
+        state = state,
+        appVersion = "0.7.0",
+        deviceInfo = device,
+        redactionLevel = requestedLevel,
+        nowMs = timestamp,
+        extraNotes = extraNotes,
+    )
+
+    private fun parse(bundle: String): JsonObject {
+        assertTrue(bundle.isNotBlank())
+        return Json.parseToJsonElement(bundle).jsonObject
+    }
+
+    private fun assertAbsent(bundle: String, values: List<String>) {
+        for (value in values) {
+            assertFalse("bundle leaked [$value]", bundle.contains(value))
+        }
+    }
+
+    @Test
+    fun exportNeverLeaksSecretsAndRespectsEffectiveLevel() {
+        val expectedLevels = mapOf(
+            LogRedactionLevel.NONE to "PATHS",
+            LogRedactionLevel.PATHS to "PATHS",
+            LogRedactionLevel.STRICT to "STRICT",
+        )
+        for ((requested, expectedName) in expectedLevels) {
+            val input = inputFor(realisticState(requested.name), requested)
+            val bundle = DiagnosticsBundle.build(input)
+            val root = parse(bundle)
+            assertEquals(expectedName, input.redactionLevel.name)
+            assertEquals(expectedName, root["redactionLevel"]!!.jsonPrimitive.content)
+
+            // Secrets/ciphertexts/headers/PEM/query tokens never appear at any level.
+            assertAbsent(
+                bundle,
+                listOf(
+                    "hunter2",
+                    "querysecret123",
+                    "abcdefghijklmnop1234567890",
+                    "MIIEowIBAAKCAQEAPemSecretBodyLine",
+                    "BEGIN RSA PRIVATE KEY",
+                    "etag-secret-value",
+                    "etag-record-secret",
+                    "ENC_PASSWORD_CIPHER_B64==",
+                    "ENC_RULE_PASSPHRASE_B64==",
+                    "ENC_PROXY_CIPHER_B64==",
+                    "ENC_CLIENT_P12_B64==",
+                    "ENC_CERT_PASS_B64==",
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                ),
+            )
+
+            // Exported bundles are always at least PATHS: file paths/names hidden.
+            assertAbsent(
+                bundle,
+                listOf(
+                    "Secret Report.pdf",
+                    "TaxReturn.pdf",
+                    "/storage/emulated/0/Documents",
+                    "photos/2026",
+                ),
+            )
+            val logs = root["logs"]!!.jsonArray
+            assertEquals(1, logs.size)
+            val logJson = logs[0].jsonObject
+            val logBlob = logJson.toString()
+            assertFalse(logBlob.contains("Secret Report.pdf"))
+
+            if (requested == LogRedactionLevel.STRICT) {
+                assertAbsent(
+                    bundle,
+                    listOf(
+                        "Home NAS",
+                        "Photos Backup",
+                        "alice_cloud",
+                        "proxyuser",
+                        "HomeWiFi",
+                        "dav.example.com",
+                        "proxy.internal",
+                        "alice@example.com",
+                    ),
+                )
+                val logText = logJson["message"]!!.jsonPrimitive.content +
+                    " " + logJson["title"]!!.jsonPrimitive.content
+                assertTrue(logText.contains("<name:") || logText.contains("<url:"))
+                assertTrue(logJson["ruleId"]!!.jsonPrimitive.content.startsWith("<id:"))
+            }
+        }
+    }
+
+    @Test
+    fun exportedBundleHasDeviceMetadataCountsSafeSettingsAndDeterministicJson() {
+        val state = realisticState("STRICT")
+        val input = inputFor(state, LogRedactionLevel.STRICT, timestamp = nowMs)
+        val bundle = DiagnosticsBundle.build(input)
+        val again = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.STRICT, timestamp = nowMs))
+        assertEquals(bundle, again)
+
+        val root = parse(bundle)
+        assertEquals(DiagnosticsBundle.FORMAT, root["format"]!!.jsonPrimitive.content)
+        assertEquals(DiagnosticsBundle.FORMAT_VERSION, root["formatVersion"]!!.jsonPrimitive.content.toInt())
+        assertEquals(nowMs, root["generatedAtEpochMs"]!!.jsonPrimitive.content.toLong())
+
+        val app = root["app"]!!.jsonObject
+        assertEquals("0.7.0", app["version"]!!.jsonPrimitive.content)
+        assertEquals("14", app["androidVersion"]!!.jsonPrimitive.content)
+        assertEquals("Google Pixel 8", app["deviceModel"]!!.jsonPrimitive.content)
+        assertEquals("en-IN", app["locale"]!!.jsonPrimitive.content)
+        assertEquals("Asia/Kolkata", app["timezone"]!!.jsonPrimitive.content)
+
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(1, counts["profiles"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1, counts["rules"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1, counts["logsTotal"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1, counts["logsIncluded"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, counts["logsOmitted"]!!.jsonPrimitive.content.toInt())
+
+        val settings = root["settings"]!!.jsonObject
+        for (key in settings.keys) {
+            assertTrue("unsafe exported setting key: $key", DiagnosticsBundle.isSafeSettingKey(key))
+        }
+        assertEquals("4", settings["scheduleHours"]!!.jsonPrimitive.content)
+        assertEquals("ANY_NETWORK", settings["networkMode"]!!.jsonPrimitive.content)
+        assertEquals("DARK", settings["themeMode"]!!.jsonPrimitive.content)
+        assertEquals("true", settings["appLockEnabled"]!!.jsonPrimitive.content)
+        assertEquals("30", settings["appLockTimeoutSeconds"]!!.jsonPrimitive.content)
+        assertEquals("true", settings["appLockOnScreenOff"]!!.jsonPrimitive.content)
+        assertEquals("STRICT", settings["logRedactionLevel"]!!.jsonPrimitive.content)
+        assertEquals("2", settings["syncedRecords"]!!.jsonPrimitive.content)
+        assertEquals("1", settings["tombstoneRecords"]!!.jsonPrimitive.content)
+        // Secret-looking setting names/values are never present.
+        for (key in settings.keys) {
+            val lower = key.lowercase()
+            assertFalse(lower.contains("password") || lower.contains("passphrase") ||
+                lower.contains("ssid") || lower.contains("username") || lower.contains("cert"))
+        }
+        // Safe settings summary helper itself emits only safe keys.
+        for (key in SecurityUi.safeSettingsSummary(state.settings).keys) {
+            assertTrue(DiagnosticsBundle.isSafeSettingKey(key))
+        }
+    }
+
+    @Test
+    fun extraNotesAreRedactedAtExportLevel() {
+        val state = realisticState("PATHS")
+        val notes = listOf(
+            "note docs/Secret Report.pdf password=hunter2 user alice_cloud",
+        )
+        val pathsBundle = DiagnosticsBundle.build(
+            inputFor(state, LogRedactionLevel.PATHS, extraNotes = notes),
+        )
+        assertAbsent(pathsBundle, listOf("Secret Report.pdf", "hunter2"))
+        val strictBundle = DiagnosticsBundle.build(
+            inputFor(realisticState("STRICT"), LogRedactionLevel.STRICT, extraNotes = notes),
+        )
+        assertAbsent(strictBundle, listOf("Secret Report.pdf", "hunter2", "alice_cloud"))
+    }
+
+    @Test
+    fun capsLogsConflictsAndBundleSizeWhileStayingValidJson() {
+        val base = realisticState("PATHS")
+        val manyLogs = base.copy(
+            logs = (1..250).map { index ->
+                SyncLogEntry(
+                    id = "bulk-$index",
+                    timestampEpochMs = index.toLong(),
+                    title = "Sync: Photos Backup",
+                    message = "Uploaded docs/Secret Report.pdf password=hunter2 " +
+                        "Authorization: Bearer abcdefghijklmnop1234567890 " +
+                        "x".repeat(1200),
+                    success = true,
+                    outcome = LogOutcome.SUCCESS,
+                    ruleId = "r1",
+                )
+            },
+        )
+        val bundle = DiagnosticsBundle.build(inputFor(manyLogs, LogRedactionLevel.PATHS))
+        assertTrue(bundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+        val root = parse(bundle)
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(250, counts["logsTotal"]!!.jsonPrimitive.content.toInt())
+        assertTrue(counts["logsIncluded"]!!.jsonPrimitive.content.toInt() <= DiagnosticsBundle.MAX_LOG_ENTRIES)
+        assertTrue(counts["logsOmitted"]!!.jsonPrimitive.content.toInt() >= 50)
+        val truncation = root["truncation"]!!.jsonObject
+        assertTrue(truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(root["logs"]!!.jsonArray.size <= DiagnosticsBundle.MAX_LOG_ENTRIES)
+        assertAbsent(bundle, listOf("hunter2", "abcdefghijklmnop1234567890", "Secret Report.pdf"))
+
+        // Conflict list cap is applied before redaction/JSON.
+        val conflictEntry = base.logs.single().copy(
+            id = "many-conflicts",
+            conflicts = (1..30).map { ConflictInfo("docs/Secret Report.pdf", it.toLong(), it.toLong()) },
+        )
+        val capped = DiagnosticsBundle.build(
+            inputFor(base.copy(logs = listOf(conflictEntry)), LogRedactionLevel.PATHS),
+        )
+        val cappedRoot = parse(capped)
+        val exportedConflicts = cappedRoot["logs"]!!.jsonArray
+            .single().jsonObject["conflicts"]!!.jsonArray
+        assertTrue(exportedConflicts.size <= DiagnosticsBundle.MAX_CONFLICTS_PER_LOG)
+        assertTrue(
+            cappedRoot["truncation"]!!.jsonObject["truncated"]!!.jsonPrimitive.content.toBoolean(),
+        )
+        assertAbsent(capped, listOf("Secret Report.pdf"))
+    }
+
+    @Test
+    fun bundleFileNamesAreSafeAndDeterministic() {
+        val name = DiagnosticsBundle.fileName(nowMs)
+        assertEquals("webdav-sync-debug-$nowMs.json", name)
+        assertTrue(Regex("""[A-Za-z0-9._-]+""").matches(name))
+        assertFalse(name.contains("/") || name.contains("\\"))
+        assertEquals("webdav-sync-debug-0.json", DiagnosticsBundle.fileName(-5L))
+        assertEquals(
+            DiagnosticsBundle.fileName(nowMs),
+            SecurityUi.buildDebugBundleInput(
+                state = AppState(),
+                appVersion = "0.7.0",
+                deviceInfo = device,
+                redactionLevel = LogRedactionLevel.PATHS,
+                nowMs = nowMs,
+            ).generatedAtEpochMs.let { DiagnosticsBundle.fileName(it) },
+        )
+    }
+
+    @Test
+    fun emptyStateStillBuildsValidSanitizedBundle() {
+        val bundle = DiagnosticsBundle.build(
+            inputFor(AppState(), LogRedactionLevel.NONE),
+        )
+        val root = parse(bundle)
+        assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
+        assertEquals(0, root["counts"]!!.jsonObject["profiles"]!!.jsonPrimitive.content.toInt())
+        assertTrue((root["logs"] as JsonArray).isEmpty())
+        assertTrue(root["settings"]!!.jsonObject.containsKey("logRedactionLevel"))
+    }
+}

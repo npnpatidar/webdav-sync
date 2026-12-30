@@ -3,12 +3,16 @@ package com.webdavsync.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.BackHandler
@@ -173,6 +177,7 @@ import com.webdavsync.data.WebDavAuth
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.sync.CertificateInfo
+import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.ExtensionFilter
 import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.PropfindEntry
@@ -240,6 +245,30 @@ private val FolderIcon: ImageVector by lazy {
 
 private data class StatusEvent(val id: Long, val message: String)
 
+private fun monotonicNowMs(): Long = SystemClock.elapsedRealtime()
+
+private fun isDeviceSecure(context: Context): Boolean {
+    val keyguard = runCatching {
+        context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    }.getOrNull() ?: return false
+    return runCatching { keyguard.isDeviceSecure }.getOrDefault(false)
+}
+
+@Suppress("DEPRECATION")
+@SuppressLint("Deprecated")
+private fun createDeviceCredentialIntent(keyguard: KeyguardManager?): Intent? =
+    keyguard?.createConfirmDeviceCredentialIntent(null, "Unlock WebDAV Sync")
+
+private fun currentDeviceInfo(): SecurityUi.DeviceInfo = SecurityUi.DeviceInfo(
+    androidVersion = Build.VERSION.RELEASE ?: "",
+    deviceModel = listOfNotNull(
+        Build.MANUFACTURER?.takeIf { it.isNotBlank() },
+        Build.MODEL?.takeIf { it.isNotBlank() },
+    ).distinct().joinToString(" ").ifBlank { "Android device" },
+    locale = Locale.getDefault().toLanguageTag(),
+    timezone = java.util.TimeZone.getDefault().id,
+)
+
 @Composable
 fun WebDavSyncApp() {
     val context = LocalContext.current
@@ -251,9 +280,245 @@ fun WebDavSyncApp() {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
     val reducedMotion = rememberReducedMotion()
+
+    // SEC-01 root app-lock gate: applies to every screen/intent path because
+    // the whole app shell (settings, logs, forms) renders only when unlocked.
+    val loadedSettings = state?.settings
+    val lockSettings = remember(loadedSettings) {
+        SecurityUi.toAppLockSettings(loadedSettings ?: AppSettings())
+    }
+    val latestLockSettings = rememberUpdatedState(lockSettings)
+    var controller by remember {
+        mutableStateOf(
+            AppLockController(
+                settings = SecurityUi.toAppLockSettings(AppSettings()),
+                deviceSecure = isDeviceSecure(context),
+            ),
+        )
+    }
+    var lockError by remember { mutableStateOf<String?>(null) }
+
+    fun syncedController(nowMs: Long = monotonicNowMs()): AppLockController =
+        controller.onSettingsChanged(latestLockSettings.value, nowMs)
+
+    val authLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val now = monotonicNowMs()
+        val secure = isDeviceSecure(context)
+        val base = syncedController(now).onDeviceSecureChanged(secure)
+        controller = if (result.resultCode == Activity.RESULT_OK) {
+            lockError = null
+            base.onAuthResult(true, now)
+        } else {
+            lockError = "Unlock was cancelled or failed. Try again."
+            base.onAuthResult(false, now)
+        }
+    }
+
+    LaunchedEffect(lockSettings) {
+        controller = controller.onSettingsChanged(lockSettings, monotonicNowMs())
+        if (!lockSettings.enabled) lockError = null
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            val now = monotonicNowMs()
+            when (event) {
+                Lifecycle.Event.ON_START ->
+                    controller = syncedController(now).onStart(now)
+                Lifecycle.Event.ON_STOP ->
+                    controller = syncedController(now).onStop(now)
+                Lifecycle.Event.ON_RESUME -> {
+                    val secure = isDeviceSecure(context)
+                    controller = syncedController(now).onDeviceSecureChanged(secure)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    val now = monotonicNowMs()
+                    controller = syncedController(now).onScreenOff(now)
+                }
+            }
+        }
+        val registered = runCatching {
+            ContextCompat.registerReceiver(
+                context.applicationContext,
+                receiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.isSuccess
+        onDispose {
+            if (registered) {
+                runCatching { context.applicationContext.unregisterReceiver(receiver) }
+            }
+        }
+    }
+
+    val gateNow = monotonicNowMs()
+    val gateController = controller.onSettingsChanged(lockSettings, gateNow)
+    val gateLocked = state != null && gateController.requiresUnlock(gateNow)
+
     CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
         WebDavSyncTheme(darkTheme = darkTheme) {
-            WebDavSyncAppContent()
+            when {
+                state == null -> AppLockLoadingScreen()
+                gateLocked -> AppLockScreen(
+                    controller = gateController,
+                    errorMessage = lockError,
+                    onUnlock = unlock@{
+                        val now = monotonicNowMs()
+                        val keyguard = runCatching {
+                            context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                        }.getOrNull()
+                        val secure = runCatching {
+                            keyguard?.isDeviceSecure == true
+                        }.getOrDefault(false)
+                        controller = syncedController(now).onDeviceSecureChanged(secure)
+                        if (!secure) {
+                            lockError = null
+                            return@unlock
+                        }
+                        val base = controller
+                        val activity = context.findActivity()
+                        val intent = runCatching {
+                            createDeviceCredentialIntent(keyguard)
+                        }.getOrNull()
+                        if (activity == null || intent == null) {
+                            lockError = "Device screen lock is not available right now. " +
+                                SecurityUi.DEVICE_INSECURE_GUIDANCE + "."
+                            controller = base.onAuthenticationFailed()
+                            return@unlock
+                        }
+                        val launched = runCatching { authLauncher.launch(intent) }.isSuccess
+                        if (!launched) {
+                            lockError = "Could not open the device unlock prompt. Try again."
+                            controller = base.onAuthenticationFailed()
+                        }
+                    },
+                )
+                else -> WebDavSyncAppContent()
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppLockLoadingScreen() {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text("Loading…")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppLockScreen(
+    controller: AppLockController,
+    errorMessage: String?,
+    onUnlock: () -> Unit,
+) {
+    // Consume back while locked so the gate cannot be dismissed/left open.
+    BackHandler(enabled = true) { }
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 480.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(56.dp),
+                )
+                Text(
+                    "App locked",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    "Unlock WebDAV Sync with your device screen lock.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!controller.deviceSecure) {
+                    Text(
+                        SecurityUi.DEVICE_INSECURE_GUIDANCE + ".",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                } else {
+                    Button(
+                        onClick = onUnlock,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Unlock")
+                    }
+                }
+                val shownError = errorMessage ?: if (controller.failedAttempts > 0) {
+                    "Unlock was cancelled or failed. Try again."
+                } else {
+                    null
+                }
+                if (shownError != null) {
+                    Text(
+                        shownError,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                Text(
+                    "Uses your device PIN, pattern, password or biometric. " +
+                        "This app does not store an in-app PIN.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -885,6 +1150,12 @@ private fun HomeScreen(
 ) {
     val enabledRules = state.rules.count { it.enabled }
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
+    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
+        SecurityUi.redactionContext(state)
+    }
+    val displayLogs = remember(state.logs, privacyContext) {
+        SecurityUi.redactLogsForDisplay(state.logs, privacyContext)
+    }
     val scheduleText = if (workerTickMinutes == null) {
         "Manual only · tap Sync now"
     } else {
@@ -1149,6 +1420,9 @@ private fun HomeScreen(
             items(state.rules.take(3), key = { "home-rule-${it.id}" }) { rule ->
                 val profileName = state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "?"
                 val lastRun = SyncPresentation.latestLogForRule(state.logs, rule.id)
+                val displayLastRun = lastRun?.let {
+                    SecurityUi.redactLogForDisplay(it, privacyContext)
+                }
                 val healthSummary = SyncPresentation.ruleHealthSummary(
                     rule = rule,
                     logs = state.logs,
@@ -1162,7 +1436,7 @@ private fun HomeScreen(
                     rule = rule,
                     profileName = profileName,
                     health = healthSummary.health,
-                    lastRun = lastRun,
+                    lastRun = displayLastRun,
                     healthSummary = healthSummary,
                     nowMs = nowMs,
                     onClick = { onOpenTab(Screen.FOLDERS) },
@@ -1189,7 +1463,7 @@ private fun HomeScreen(
                 )
             }
         } else {
-            items(SyncPresentation.latestLogs(state.logs, 3), key = { "home-log-${it.id}" }) { log ->
+            items(SyncPresentation.latestLogs(displayLogs, 3), key = { "home-log-${it.id}" }) { log ->
                 Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
@@ -3218,6 +3492,9 @@ private fun FoldersScreen(
 ) {
     val context = LocalContext.current
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
+    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
+        SecurityUi.redactionContext(state)
+    }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
     var inspectingId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -3347,6 +3624,9 @@ private fun FoldersScreen(
                         val profileName =
                             state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "(missing server)"
                         val lastRun = SyncPresentation.latestLogForRule(state.logs, rule.id)
+                        val displayLastRun = lastRun?.let {
+                            SecurityUi.redactLogForDisplay(it, privacyContext)
+                        }
                         val nowMs = System.currentTimeMillis()
                         val healthSummary = SyncPresentation.ruleHealthSummary(
                             rule = rule,
@@ -3362,7 +3642,7 @@ private fun FoldersScreen(
                             profileName = profileName,
                             modifier = Modifier.animateItem(),
                             health = healthSummary.health,
-                            lastRun = lastRun,
+                            lastRun = displayLastRun,
                             healthSummary = healthSummary,
                             nowMs = nowMs,
                             onClick = { inspectingId = rule.id },
@@ -3526,6 +3806,7 @@ private fun FoldersScreen(
             logs = state.logs,
             syncedFiles = state.syncedFiles,
             settings = state.settings,
+            privacyContext = privacyContext,
             workerTickMinutes = workerTickMinutes,
             busy = busy,
             onClose = { inspectingId = null },
@@ -3545,6 +3826,7 @@ private fun FolderInspectorSheet(
     logs: List<com.webdavsync.data.SyncLogEntry>,
     syncedFiles: List<SyncedFileRecord>,
     settings: AppSettings,
+    privacyContext: SecurityUi.RedactionUiContext,
     workerTickMinutes: Int?,
     busy: Boolean,
     onClose: () -> Unit,
@@ -3557,6 +3839,13 @@ private fun FolderInspectorSheet(
     ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState) {
         var tab by rememberSaveable(rule.id) { mutableStateOf(0) }
         val lastRun = SyncPresentation.latestLogForRule(logs, rule.id)
+        val displayLastRun = remember(lastRun, privacyContext) {
+            lastRun?.let { SecurityUi.redactLogForDisplay(it, privacyContext) }
+        }
+        val ruleLogs = remember(logs, rule.id, privacyContext) {
+            val rawRuleLogs = SyncPresentation.newestFirst(logs.filter { it.ruleId == rule.id }).take(10)
+            SecurityUi.redactLogsForDisplay(rawRuleLogs, privacyContext)
+        }
         val nowMs = System.currentTimeMillis()
         val healthSummary = SyncPresentation.ruleHealthSummary(
             rule = rule,
@@ -3611,7 +3900,7 @@ private fun FolderInspectorSheet(
                     0 -> InspectorOverview(
                         rule = rule,
                         profileName = profileName,
-                        lastRun = lastRun,
+                        lastRun = displayLastRun,
                         healthSummary = healthSummary,
                         nowMs = nowMs,
                         busy = busy,
@@ -3621,8 +3910,7 @@ private fun FolderInspectorSheet(
                         onDelete = onDelete,
                     )
                     1 -> InspectorActivity(
-                        SyncPresentation.newestFirst(logs.filter { it.ruleId == rule.id })
-                            .take(10),
+                        ruleLogs,
                         onOpenLogs,
                     )
                     else -> InspectorRules(rule, profileName, settings)
@@ -3965,6 +4253,10 @@ internal object FormPreservation {
         val themeMode: ThemeMode,
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
         val conditionDraft: ConditionFormUi.ConditionDraft,
+        val appLockEnabled: Boolean = false,
+        val appLockTimeoutSeconds: Int = 60,
+        val appLockOnScreenOff: Boolean = false,
+        val logRedactionLevel: String = "NONE",
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -3976,6 +4268,10 @@ internal object FormPreservation {
         themeMode = settings.themeMode,
         scheduleDraft = ScheduleFormUi.fromSpec(settings.scheduleSpec, 0),
         conditionDraft = ConditionFormUi.draftFromSettings(settings),
+        appLockEnabled = settings.appLockEnabled,
+        appLockTimeoutSeconds = settings.appLockTimeoutSeconds,
+        appLockOnScreenOff = settings.appLockOnScreenOff,
+        logRedactionLevel = SecurityUi.redactionLevelName(settings),
     )
 
     /** Dirty comparison against canonical saved settings only. */
@@ -3986,7 +4282,12 @@ internal object FormPreservation {
             state.minBatteryText.trim() != baseline.minBatteryPercent.toString() ||
             state.themeMode != baseline.themeMode ||
             state.scheduleDraft != ScheduleFormUi.fromSpec(baseline.scheduleSpec, 0) ||
-            state.conditionDraft != ConditionFormUi.draftFromSettings(baseline)
+            state.conditionDraft != ConditionFormUi.draftFromSettings(baseline) ||
+            state.appLockEnabled != baseline.appLockEnabled ||
+            state.appLockTimeoutSeconds != baseline.appLockTimeoutSeconds ||
+            state.appLockOnScreenOff != baseline.appLockOnScreenOff ||
+            SecurityUi.parseRedactionLevel(state.logRedactionLevel) !=
+            SecurityUi.parseRedactionLevel(baseline.logRedactionLevel)
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -4122,6 +4423,10 @@ internal object FormPreservation {
         pauseInPowerSave: Boolean = existing.pauseInPowerSave,
         pauseOnThermalStress: Boolean = existing.pauseOnThermalStress,
         minNetworkSpeedKbps: Int = existing.minNetworkSpeedKbps,
+        appLockEnabled: Boolean = existing.appLockEnabled,
+        appLockTimeoutSeconds: Int = existing.appLockTimeoutSeconds,
+        appLockOnScreenOff: Boolean = existing.appLockOnScreenOff,
+        logRedactionLevel: String = existing.logRedactionLevel,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -4135,6 +4440,10 @@ internal object FormPreservation {
         pauseInPowerSave = pauseInPowerSave,
         pauseOnThermalStress = pauseOnThermalStress,
         minNetworkSpeedKbps = minNetworkSpeedKbps,
+        appLockEnabled = appLockEnabled,
+        appLockTimeoutSeconds = appLockTimeoutSeconds,
+        appLockOnScreenOff = appLockOnScreenOff,
+        logRedactionLevel = logRedactionLevel,
     )
 
     /**
@@ -7062,6 +7371,21 @@ private fun SettingsScreen(
     var chargingOnly by rememberSaveable { mutableStateOf(settings.chargingOnly) }
     var minBatteryText by rememberSaveable { mutableStateOf(settings.minBatteryPercent.toString()) }
     var themeMode by rememberSaveable { mutableStateOf(settings.themeMode) }
+    var appLockEnabled by rememberSaveable { mutableStateOf(settings.appLockEnabled) }
+    var appLockTimeoutSeconds by rememberSaveable { mutableStateOf(settings.appLockTimeoutSeconds) }
+    var appLockOnScreenOff by rememberSaveable { mutableStateOf(settings.appLockOnScreenOff) }
+    var logRedactionLevelName by rememberSaveable {
+        mutableStateOf(SecurityUi.redactionLevelName(settings))
+    }
+    var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
+    val screenLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(screenLifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) deviceSecure = isDeviceSecure(context)
+        }
+        screenLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { screenLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Immediately rebase against the just-saved canonical settings before the
     // DataStore flow emission arrives, so normalized raw input is not dirty.
     var rebasedSettings by remember { mutableStateOf<AppSettings?>(null) }
@@ -7089,6 +7413,14 @@ private fun SettingsScreen(
     val conditionErrors = conditionBuild.errors
     val scheduleValid = scheduleErrors.isEmpty() && !schedulePending
     val conditionValid = conditionBuild.valid
+    val appLockErrors = SecurityUi.validateAppLock(
+        enabled = appLockEnabled,
+        timeoutSeconds = appLockTimeoutSeconds,
+        lockOnScreenOff = appLockOnScreenOff,
+        deviceSecure = deviceSecure,
+    )
+    val appLockValid = appLockErrors.isEmpty()
+    val redactionLevel = SecurityUi.parseRedactionLevel(logRedactionLevelName)
     val previewNowMs = rememberTimeBucketMs()
     val dirty = FormPreservation.isSettingsFormDirty(
         FormPreservation.SettingsFormState(
@@ -7099,10 +7431,14 @@ private fun SettingsScreen(
             themeMode = themeMode,
             scheduleDraft = scheduleDraft,
             conditionDraft = conditionDraft,
+            appLockEnabled = appLockEnabled,
+            appLockTimeoutSeconds = appLockTimeoutSeconds,
+            appLockOnScreenOff = appLockOnScreenOff,
+            logRedactionLevel = logRedactionLevelName,
         ),
         baselineSettings,
     )
-    val draft = if (batteryValid && scheduleValid && conditionValid) {
+    val draft = if (batteryValid && scheduleValid && conditionValid && appLockValid) {
         FormPreservation.preserveSettings(
             existing = settings,
             scheduleHours = scheduleHours,
@@ -7117,6 +7453,10 @@ private fun SettingsScreen(
             pauseInPowerSave = conditionBuild.pauseInPowerSave,
             pauseOnThermalStress = conditionBuild.pauseOnThermalStress,
             minNetworkSpeedKbps = conditionBuild.minNetworkSpeedKbps,
+            appLockEnabled = appLockEnabled,
+            appLockTimeoutSeconds = appLockTimeoutSeconds,
+            appLockOnScreenOff = appLockOnScreenOff,
+            logRedactionLevel = redactionLevel.name,
         )
     } else {
         null
@@ -7139,6 +7479,46 @@ private fun SettingsScreen(
             },
         )
     }
+    var bundleExporting by remember { mutableStateOf(false) }
+    var bundleMessage by remember { mutableStateOf<String?>(null) }
+    var pendingExport by remember {
+        mutableStateOf<Pair<com.webdavsync.sync.LogRedactionLevel, ByteArray>?>(null)
+    }
+    val createBundleDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        val prepared = pendingExport
+        pendingExport = null
+        if (uri == null || prepared == null) {
+            bundleExporting = false
+            val msg = "Debug bundle export cancelled."
+            bundleMessage = msg
+            setStatus(msg)
+        } else {
+            val (level, bytes) = prepared
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = context.contentResolver.openOutputStream(uri, "wt")
+                            ?: throw IOException("Could not open the selected file.")
+                        output.use { it.write(bytes) }
+                    }
+                    val msg = "Debug bundle exported with ${level.name} redaction."
+                    bundleMessage = msg
+                    setStatus(msg)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    val msg = "Could not save the debug bundle. Check the chosen location and try again."
+                    bundleMessage = msg
+                    setStatus(msg)
+                } finally {
+                    bundleExporting = false
+                }
+            }
+        }
+    }
+
     fun requestNotificationsIfNeeded(scheduleActive: Boolean) {
         if (scheduleActive && Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -7158,6 +7538,10 @@ private fun SettingsScreen(
         themeMode = canonical.themeMode
         scheduleDraft = canonical.scheduleDraft
         conditionDraft = canonical.conditionDraft
+        appLockEnabled = canonical.appLockEnabled
+        appLockTimeoutSeconds = canonical.appLockTimeoutSeconds
+        appLockOnScreenOff = canonical.appLockOnScreenOff
+        logRedactionLevelName = canonical.logRedactionLevel
     }
 
     fun resetDraft() {
@@ -7169,6 +7553,10 @@ private fun SettingsScreen(
         themeMode = base.themeMode
         scheduleDraft = baselineScheduleDraft
         conditionDraft = baselineConditionDraft
+        appLockEnabled = base.appLockEnabled
+        appLockTimeoutSeconds = base.appLockTimeoutSeconds
+        appLockOnScreenOff = base.appLockOnScreenOff
+        logRedactionLevelName = SecurityUi.redactionLevelName(base)
     }
 
     fun saveSettings(onComplete: () -> Unit = {}) {
@@ -7180,6 +7568,7 @@ private fun SettingsScreen(
                     schedulePending -> "Checking the cron schedule… try again in a moment."
                     scheduleErrors.isNotEmpty() -> "Fix the schedule errors: ${scheduleErrors.first()}"
                     conditionErrors.isNotEmpty() -> "Fix the condition errors: ${conditionErrors.first()}"
+                    appLockErrors.isNotEmpty() -> "Fix app lock settings: ${appLockErrors.first()}"
                     else -> "Fix the settings errors before saving."
                 },
             )
@@ -7256,6 +7645,225 @@ private fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // App lock (SEC-01) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "App lock",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SwitchRow(
+                        title = "Require device screen lock to open the app",
+                        subtitle = if (deviceSecure) {
+                            SecurityUi.DEVICE_CREDENTIAL_METHOD_LABEL
+                        } else {
+                            SecurityUi.DEVICE_INSECURE_GUIDANCE + "."
+                        },
+                        checked = appLockEnabled,
+                        enabled = !saving && (deviceSecure || appLockEnabled),
+                        onCheckedChange = { checked ->
+                            if (checked && !deviceSecure) {
+                                setStatus(SecurityUi.DEVICE_INSECURE_GUIDANCE + ".")
+                            } else {
+                                appLockEnabled = checked
+                            }
+                        },
+                    )
+                    if (!deviceSecure) {
+                        WarningCard(
+                            if (appLockEnabled) {
+                                "App lock is on but this device has no screen lock set up. " +
+                                    "The app stays locked until you set one up in system settings."
+                            } else {
+                                SecurityUi.DEVICE_INSECURE_GUIDANCE + "."
+                            },
+                            isError = false,
+                        )
+                        OutlinedButton(
+                            enabled = !saving,
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(AndroidSettings.ACTION_SECURITY_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }.onFailure {
+                                    setStatus("Could not open system security settings.")
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Open security settings") }
+                    } else {
+                        Text(
+                            "Device screen lock is set up.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        "Lock again after returning to the app",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Column(Modifier.selectableGroup()) {
+                        SecurityUi.appLockTimeoutOptions().forEach { (seconds, label) ->
+                            SelectableRow(
+                                title = label,
+                                subtitle = if (seconds == 0) {
+                                    "Always ask to unlock after leaving or turning the screen off"
+                                } else {
+                                    null
+                                },
+                                selected = appLockTimeoutSeconds == seconds,
+                                enabled = !saving,
+                                onClick = { appLockTimeoutSeconds = seconds },
+                            )
+                        }
+                    }
+                    SwitchRow(
+                        title = "Lock immediately when the screen turns off",
+                        subtitle = "When off, the screen-off timeout still starts the lock timer",
+                        checked = appLockOnScreenOff,
+                        enabled = !saving,
+                        onCheckedChange = { appLockOnScreenOff = it },
+                    )
+                    Text(
+                        SecurityUi.APP_LOCK_DESCRIPTION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (appLockErrors.isNotEmpty()) {
+                        WarningCard(appLockErrors.first())
+                    }
+                }
+            }
+
+            // Privacy & diagnostics (SEC-04 / UX-05) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Privacy & diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "Log redaction (applies to logs shown in the app)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Column(Modifier.selectableGroup()) {
+                        SecurityUi.REDACTION_LEVELS.forEach { level ->
+                            SelectableRow(
+                                title = SecurityUi.redactionLevelLabel(level),
+                                subtitle = SecurityUi.redactionLevelDescription(level),
+                                selected = redactionLevel == level,
+                                enabled = !saving,
+                                onClick = { logRedactionLevelName = level.name },
+                            )
+                        }
+                    }
+                    Text(
+                        SecurityUi.REDACTION_LIMITS_NOTE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text("Debug bundle", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Save a sanitized JSON file with app/device information, a safe settings summary, " +
+                            "counts and redacted logs. Passwords, tokens, certificates and other secrets " +
+                            "are always removed; export uses at least Paths redaction. Saved settings are " +
+                            "used for the export.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        enabled = !saving && !bundleExporting,
+                        onClick = {
+                            if (bundleExporting) return@Button
+                            bundleExporting = true
+                            bundleMessage = null
+                            val snapshot = state
+                            val nowMs = System.currentTimeMillis()
+                            val configuredLevel = SecurityUi.parseRedactionLevel(
+                                snapshot.settings.logRedactionLevel,
+                            )
+                            scope.launch {
+                                val prepared = runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val input = SecurityUi.buildDebugBundleInput(
+                                            state = snapshot,
+                                            appVersion = com.webdavsync.BuildConfig.VERSION_NAME,
+                                            deviceInfo = currentDeviceInfo(),
+                                            redactionLevel = configuredLevel,
+                                            nowMs = nowMs,
+                                        )
+                                        val bytes = DiagnosticsBundle.build(input)
+                                            .toByteArray(Charsets.UTF_8)
+                                        input.redactionLevel to bytes
+                                    }
+                                }
+                                prepared.onSuccess { result ->
+                                    pendingExport = result
+                                    val launched = runCatching {
+                                        createBundleDocument.launch(DiagnosticsBundle.fileName(nowMs))
+                                    }.isSuccess
+                                    if (!launched) {
+                                        pendingExport = null
+                                        bundleExporting = false
+                                        val msg = "Could not open the file picker for the debug bundle."
+                                        bundleMessage = msg
+                                        setStatus(msg)
+                                    }
+                                }.onFailure { error ->
+                                    if (error is CancellationException) throw error
+                                    bundleExporting = false
+                                    val msg = "Could not build the debug bundle."
+                                    bundleMessage = msg
+                                    setStatus(msg)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        if (bundleExporting) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Preparing debug bundle…")
+                        } else {
+                            Text("Export debug bundle")
+                        }
+                    }
+                    bundleMessage?.let { message ->
+                        Text(
+                            message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
                 }
             }
 
@@ -7608,7 +8216,8 @@ private fun SettingsScreen(
         }
         StickyActionBar(
             saveLabel = "Save settings",
-            saveEnabled = dirty && batteryValid && scheduleValid && conditionValid && !saving && !busy,
+            saveEnabled = dirty && batteryValid && scheduleValid && conditionValid &&
+                appLockValid && !saving && !busy,
             cancelEnabled = !saving,
             onCancel = {
                 if (dirty) showDiscardConfirm = true else resetDraft()
@@ -7624,6 +8233,8 @@ private fun SettingsScreen(
                     setStatus("Fix the schedule errors: ${scheduleErrors.first()}")
                 } else if (conditionErrors.isNotEmpty()) {
                     setStatus("Fix the condition errors: ${conditionErrors.first()}")
+                } else if (!appLockValid) {
+                    setStatus("Fix app lock settings: ${appLockErrors.first()}")
                 } else if (!saving && !busy) {
                     showApplyConfirm = true
                 }
@@ -7678,6 +8289,16 @@ private fun SettingsScreen(
                                 ThemeMode.DARK -> "Dark"
                             },
                         )
+                        SettingsSummaryRow(
+                            "App lock",
+                            SecurityUi.appLockSummary(c),
+                        )
+                        SettingsSummaryRow(
+                            "Log redaction",
+                            SecurityUi.redactionLevelLabel(
+                                SecurityUi.parseRedactionLevel(c.logRedactionLevel),
+                            ),
+                        )
                     }
                     Text(
                         "The next scheduled run uses these settings immediately. " +
@@ -7689,7 +8310,8 @@ private fun SettingsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = dirty && batteryValid && scheduleValid && conditionValid && !saving && !busy,
+                    enabled = dirty && batteryValid && scheduleValid && conditionValid &&
+                        appLockValid && !saving && !busy,
                     onClick = {
                         saveSettings { showApplyConfirm = false }
                     },
@@ -7725,7 +8347,12 @@ private fun SettingsScreen(
                 )
             },
             title = { Text("Discard settings changes?") },
-            text = { Text("Your edited schedule, conditions, network or battery settings have not been saved.") },
+            text = {
+                Text(
+                    "Your edited schedule, conditions, network, battery, app lock or privacy " +
+                        "settings have not been saved.",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardConfirm = false
@@ -7858,19 +8485,26 @@ private fun LogsScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
     var confirmClear by remember { mutableStateOf(false) }
-    val latestId = SyncPresentation.latestLog(state.logs)?.id
+    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
+        SecurityUi.redactionContext(state)
+    }
+    val displayLogs = remember(state.logs, privacyContext) {
+        SecurityUi.redactLogsForDisplay(state.logs, privacyContext)
+    }
+    val rawLogsById = remember(state.logs) { state.logs.associateBy { it.id } }
+    val latestId = SyncPresentation.latestLog(displayLogs)?.id
     LaunchedEffect(latestId) {
         if (latestId != null && latestId != state.lastSeenLogId) onSeen(latestId)
     }
     LaunchedEffect(filterName, query) { pageSize = LOG_PAGE_SIZE }
     val filter = SyncPresentation.LogFilter.entries.firstOrNull { it.name == filterName }
         ?: SyncPresentation.LogFilter.ALL
-    val counts = SyncPresentation.outcomeCounts(state.logs)
-    val shown = SyncPresentation.newestFirst(SyncPresentation.filterLogs(state.logs, filter, query))
+    val counts = SyncPresentation.outcomeCounts(displayLogs)
+    val shown = SyncPresentation.newestFirst(SyncPresentation.filterLogs(displayLogs, filter, query))
     val visible = shown.take(pageSize)
     val dayGroups = SyncPresentation.groupLogsByDay(visible, System.currentTimeMillis())
     val attention = if (filter == SyncPresentation.LogFilter.ALL && query.isBlank()) {
-        SyncPresentation.attentionLogs(state.logs)
+        SyncPresentation.attentionLogs(displayLogs)
     } else {
         emptyList()
     }
@@ -8006,7 +8640,7 @@ private fun LogsScreen(
                             log,
                             modifier = if (LocalReducedMotion.current) Modifier else Modifier.animateItem(),
                             onReviewConflicts = if (log.conflicts.isNotEmpty()) {
-                                { reviewLog = log }
+                                { rawLogsById[log.id]?.let { reviewLog = it } }
                             } else {
                                 null
                             },
@@ -8060,10 +8694,13 @@ private fun LogsScreen(
         )
     }
 
-    reviewLog?.let { log ->
+    reviewLog?.let { rawLog ->
+        val shownLog = remember(rawLog, privacyContext) {
+            SecurityUi.redactLogForDisplay(rawLog, privacyContext)
+        }
         ConflictReviewDialog(
-            log = log,
-            encrypted = log.ruleId?.let { id -> state.rules.firstOrNull { it.id == id }?.encryptionEnabled } == true,
+            log = shownLog,
+            encrypted = rawLog.ruleId?.let { id -> state.rules.firstOrNull { it.id == id }?.encryptionEnabled } == true,
             resolving = resolveBusy,
             error = resolveError,
             onClose = {
@@ -8077,7 +8714,7 @@ private fun LogsScreen(
                 onSyncNow()
             },
             onResolve = { choice ->
-                val ruleId = log.ruleId
+                val ruleId = rawLog.ruleId
                 if (ruleId == null) {
                     resolveError = "This log entry has no folder rule attached."
                 } else {
@@ -8086,7 +8723,7 @@ private fun LogsScreen(
                     scope.launch {
                         val result = SyncEngine(resolveContext, store).resolveConflicts(
                             ruleId = ruleId,
-                            relativePaths = log.conflicts.map { it.relativePath }.toSet(),
+                            relativePaths = rawLog.conflicts.map { it.relativePath }.toSet(),
                             choice = choice,
                         )
                         resolveBusy = false
@@ -8095,7 +8732,10 @@ private fun LogsScreen(
                             resolveError = null
                             onSyncNow()
                         }.onFailure { e ->
-                            resolveError = e.message ?: "Could not resolve conflicts."
+                            resolveError = SecurityUi.redactTextForDisplay(
+                                e.message ?: "Could not resolve conflicts.",
+                                privacyContext,
+                            )
                         }
                     }
                 }
