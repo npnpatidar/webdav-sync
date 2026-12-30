@@ -12,11 +12,17 @@ enum class TransferState { IDLE, RUNNING, PAUSED, CANCELLED }
 enum class TransferSource {
     PERIODIC,
     MANUAL,
-    RETRY;
+    RETRY,
+    AUTOMATION;
 
     companion object {
-        fun fromWorkerFlags(manual: Boolean, retry: Boolean): TransferSource = when {
+        fun fromWorkerFlags(
+            manual: Boolean,
+            retry: Boolean,
+            automation: Boolean = false,
+        ): TransferSource = when {
             retry -> RETRY
+            automation -> AUTOMATION
             manual -> MANUAL
             else -> PERIODIC
         }

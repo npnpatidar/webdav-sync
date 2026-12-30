@@ -333,6 +333,13 @@ data class AppSettings(
      */
     val hideNotificationContent: Boolean = false,
     /**
+     * AUTO-04 automation plugin opt-in (Locale/Tasker/MacroDroid FIRE_SETTING).
+     * Disabled by default; corrupt persisted values fail closed to false on
+     * decode. When enabled, configured plugin actions may be fired by installed
+     * apps (no caller authentication protocol) and are audited.
+     */
+    val automationPluginsEnabled: Boolean = false,
+    /**
      * SYNC-11 mass-delete/mass-change safety brake: maximum percentage of
      * known items a single rule run may delete/trash/replace (1..100,
      * default 25). Only evaluated once the planned destructive count reaches

@@ -24,6 +24,8 @@ object SyncScheduler {
     const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
     /** Unique immediate retry/resume worker enqueued by notification actions. */
     const val RETRY_WORK_NAME = "webdav-sync-retry"
+    /** Unique immediate automation worker (permission broadcasts / confirmed deep links). */
+    const val AUTOMATION_WORK_NAME = "webdav-sync-automation"
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
     /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
     const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
@@ -261,4 +263,44 @@ object SyncScheduler {
     fun cancelRetry(context: Context) {
         WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RETRY_WORK_NAME)
     }
+
+    /** Pure input map for automation workers (ruleId blank/null = all enabled rules). */
+    fun automationInputValues(
+        ruleId: String?,
+        bypassConditions: Boolean,
+    ): Map<String, Any> = mapOf(
+        SyncWorker.KEY_AUTOMATION to true,
+        SyncWorker.KEY_RULE_ID to (ruleId ?: ""),
+        SyncWorker.KEY_BYPASS_CONDITIONS to bypassConditions,
+    )
+
+    /**
+     * Enqueues a one-time automation SyncWorker (AUTO-04). It is NOT marked
+     * manual: the worker enforces RuleConditions unless bypassConditions is
+     * explicitly true, while disabled rules and sync safety always apply.
+     * Uses relaxed immediate constraints (any connected network, storage not
+     * low) like retry work and a unique KEEP work name so repeated triggers do
+     * not stack; concurrent runs are additionally serialized by SyncEngine's
+     * mutex. Returns false when WorkManager is unavailable.
+     */
+    fun enqueueAutomation(
+        context: Context,
+        ruleId: String?,
+        bypassConditions: Boolean,
+    ): Boolean = runCatching {
+        val workManager = WorkManager.getInstance(context.applicationContext)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresCharging(false)
+            .setRequiresStorageNotLow(true)
+            .build()
+        val values = automationInputValues(ruleId, bypassConditions)
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInputData(workDataOf(*values.entries.map { it.key to it.value }.toTypedArray()))
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
+            .build()
+        workManager.enqueueUniqueWork(AUTOMATION_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        true
+    }.getOrDefault(false)
 }

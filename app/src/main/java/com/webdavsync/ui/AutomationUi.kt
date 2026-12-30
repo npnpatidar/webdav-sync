@@ -1,0 +1,171 @@
+package com.webdavsync.ui
+
+import com.webdavsync.automation.AutomationAction
+import com.webdavsync.automation.AutomationRequest
+import com.webdavsync.automation.DeepLink
+import com.webdavsync.automation.DeepLinkAccessPolicy
+import com.webdavsync.automation.PluginAction
+
+/**
+ * Pure UI helpers for AUTO-04 deep-link navigation/confirmation and the
+ * automation settings/plugin surface. Android/Compose wiring lives in App.kt
+ * and AutomationPluginActivity.kt.
+ */
+object AutomationUi {
+    const val DEEP_LINK_INVALID_MESSAGE: String = "This WebDAV Sync link is not valid."
+    const val DEEP_LINK_RULE_NOT_FOUND_MESSAGE: String = "Folder rule not found."
+
+    const val SETTINGS_SECURITY_HELP: String =
+        "External broadcasts are protected by the signature permission " +
+            "com.webdavsync.permission.TRIGGER_AUTOMATION (same-signer callers only). " +
+            "Automation sync requests respect each rule's schedule and device conditions unless " +
+            "BYPASS_CONDITIONS is explicitly true; disabled rules and all sync safety checks " +
+            "always apply. Pause/Cancel only ask the active transfer to stop at a safe file " +
+            "boundary. Every trigger attempt is audited in Logs without secrets or raw extras. " +
+            "Deep links (webdavsync://) never sync automatically: sync links always require " +
+            "in-app confirmation after app lock. Tasker/MacroDroid/Locale plugin actions are " +
+            "disabled by default; when enabled, plugin hosts have no caller authentication, so " +
+            "any installed app can fire the actions you configured. Keep the toggle off if you " +
+            "do not use automation plugins."
+
+    const val PLUGIN_SETTING_SUBTITLE: String =
+        "Allow Locale/Tasker/MacroDroid-compatible plugins to run configured actions. " +
+            "Disabled by default; every plugin trigger is audited."
+
+    const val PLUGIN_ENABLE_WARNING: String =
+        "Security limits: plugin hosts are not authenticated by Android, so while this is on " +
+            "any app on this device could send a plugin fire request. Configured actions respect " +
+            "conditions unless you explicitly choose bypass in the plugin editor; disabled rules " +
+            "and safety brakes still apply. Audit entries are written to Logs."
+
+    const val PLUGIN_BYPASS_WARNING: String =
+        "Bypass conditions? This plugin action will skip the rule's schedule and device " +
+            "condition gates (Wi-Fi/network, battery, charging, power-save, thermal, speed). " +
+            "Disabled rules and sync safety checks still apply. Only enable this if you trust " +
+            "every automation that can edit or fire this plugin."
+
+    const val PLUGIN_EDITOR_TITLE: String = "WebDAV Sync action"
+    const val PLUGIN_EDITOR_SYNC_NOTE: String =
+        "Sync actions respect schedule and device conditions by default. Disabled rules and " +
+            "safety checks always apply."
+
+    enum class DeepLinkDestination {
+        SETTINGS,
+        LOGS,
+        TRANSFER,
+        RULE,
+        SYNC_CONFIRMATION,
+    }
+
+    data class DeepLinkNavigation(
+        val destination: DeepLinkDestination,
+        val ruleId: String? = null,
+        val bypassConditions: Boolean = false,
+        val requiresUserConfirmation: Boolean = false,
+    )
+
+    fun navigationFor(link: DeepLink): DeepLinkNavigation = when (link) {
+        DeepLink.Settings -> DeepLinkNavigation(DeepLinkDestination.SETTINGS)
+        DeepLink.Logs -> DeepLinkNavigation(DeepLinkDestination.LOGS)
+        DeepLink.Transfer -> DeepLinkNavigation(DeepLinkDestination.TRANSFER)
+        is DeepLink.Rule -> DeepLinkNavigation(DeepLinkDestination.RULE, ruleId = link.ruleId)
+        is DeepLink.SyncRule -> DeepLinkNavigation(
+            destination = DeepLinkDestination.SYNC_CONFIRMATION,
+            ruleId = link.ruleId,
+            bypassConditions = link.bypassConditions,
+            requiresUserConfirmation = DeepLinkAccessPolicy.requiresUserConfirmation(link),
+        )
+    }
+
+    data class SyncConfirmationModel(
+        val ruleId: String,
+        val bypassConditions: Boolean,
+        val title: String,
+        val message: String,
+        val details: List<String>,
+        val confirmLabel: String,
+        val cancelLabel: String,
+    )
+
+    fun syncConfirmation(ruleName: String?, link: DeepLink.SyncRule): SyncConfirmationModel {
+        val safeName = ruleName?.trim()?.takeIf { it.isNotEmpty() }
+        val target = safeName ?: link.ruleId
+        val message = if (link.bypassConditions) {
+            "Sync \"$target\" now? This link asks to bypass the rule's schedule and device " +
+                "conditions. Disabled rules, sync safety brakes, trash-before-delete and " +
+                "encryption checks still apply."
+        } else {
+            "Sync \"$target\" now? The rule's schedule and device conditions are checked " +
+                "first; if they are not met, nothing runs. Sync safety checks always apply."
+        }
+        val details = buildList {
+            add("Requested by an external webdavsync:// link.")
+            if (link.bypassConditions) {
+                add("Conditions bypass requested — confirm only if you trust this link.")
+            } else {
+                add("Condition gates remain enforced (default).")
+            }
+            add("Nothing runs until you confirm.")
+        }
+        return SyncConfirmationModel(
+            ruleId = link.ruleId,
+            bypassConditions = link.bypassConditions,
+            title = if (link.bypassConditions) "Confirm bypass sync?" else "Confirm sync?",
+            message = message,
+            details = details,
+            confirmLabel = if (link.bypassConditions) "Sync and bypass conditions" else "Sync now",
+            cancelLabel = "Cancel",
+        )
+    }
+
+    fun pluginActionLabel(action: PluginAction): String = when (action) {
+        PluginAction.SYNC_RULE -> "Sync one folder rule"
+        PluginAction.SYNC_ALL -> "Sync all enabled rules"
+        PluginAction.PAUSE_SYNC -> "Pause active sync"
+        PluginAction.CANCEL_SYNC -> "Cancel active sync"
+        PluginAction.OPEN_RULE -> "Open a folder rule"
+    }
+
+    fun pluginActionNeedsRule(action: PluginAction): Boolean =
+        action == PluginAction.SYNC_RULE || action == PluginAction.OPEN_RULE
+
+    fun pluginActionSupportsBypass(action: PluginAction): Boolean =
+        action == PluginAction.SYNC_RULE || action == PluginAction.SYNC_ALL
+
+    fun pluginActionToAutomationAction(action: PluginAction): AutomationAction = when (action) {
+        PluginAction.SYNC_RULE -> AutomationAction.SYNC_RULE
+        PluginAction.SYNC_ALL -> AutomationAction.SYNC_ALL
+        PluginAction.PAUSE_SYNC -> AutomationAction.PAUSE_SYNC
+        PluginAction.CANCEL_SYNC -> AutomationAction.CANCEL_SYNC
+        PluginAction.OPEN_RULE -> AutomationAction.OPEN_RULE
+    }
+
+    fun pluginRequestSummary(
+        action: PluginAction,
+        ruleName: String?,
+        bypassConditions: Boolean,
+    ): String = buildString {
+        append(pluginActionLabel(action))
+        if (ruleName != null && ruleName.isNotBlank()) append(": $ruleName")
+        if (pluginActionSupportsBypass(action) && bypassConditions) append(" (bypass conditions)")
+    }
+
+    /** Safe user-visible result message for a dispatched automation request. */
+    fun resultMessage(request: AutomationRequest, outcome: String): String = when (outcome) {
+        "TRIGGERED" -> if (request is AutomationRequest.SyncRule || request is AutomationRequest.SyncAll) {
+            "Sync requested."
+        } else {
+            "Automation request sent."
+        }
+        "NO_OP" -> "Automation request had nothing to do."
+        "NOT_FOUND" -> "Folder rule not found."
+        "FAILED" -> "Automation request failed."
+        else -> "Automation request processed."
+    }
+
+    fun settingsAutomationSummary(enabled: Boolean): String =
+        if (enabled) "Automation plugins enabled (audited)" else "Automation plugins disabled"
+
+    fun pluginEnabledStatus(enabled: Boolean): String =
+        if (enabled) "Enabled — any installed app can fire configured plugin actions" else "Disabled"
+}
