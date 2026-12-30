@@ -19,6 +19,7 @@ import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.ActiveTransfer
 import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
@@ -247,11 +248,32 @@ class SyncWorker(
 
         ensureChannels()
         val hideContent = settings.hideNotificationContent
+        val runStartedAtMs = System.currentTimeMillis()
         val control = TransferControl()
         val registered = AtomicBoolean(false)
         val foreground = AtomicBoolean(true)
         val postProgressUpdates = AtomicBoolean(true)
+        val runFinished = AtomicBoolean(false)
+        val pausedRetained = AtomicBoolean(false)
+        fun publishActive(snapshot: SyncProgressSnapshot) {
+            if (!registered.get() || runFinished.get()) return
+            if (control.isCancelled || snapshot.phase == SyncPhase.CANCELLED ||
+                snapshot.phase == SyncPhase.DONE
+            ) {
+                ActiveTransfer.clear()
+                return
+            }
+            ActiveTransfer.publish(
+                progress = snapshot,
+                source = source,
+                paused = control.isPaused || snapshot.phase == SyncPhase.PAUSED,
+                cancelled = false,
+                startedAtMs = runStartedAtMs,
+                control = control,
+            )
+        }
         val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() }) { snapshot ->
+            publishActive(snapshot)
             // Terminal phases are posted explicitly below (paused notification
             // stays after WorkManager stops the foreground; done/cancel rely on
             // the result notification / foreground removal). Cancel is terminal:
@@ -291,6 +313,26 @@ class SyncWorker(
                 }
             }
         }
+        val controlListener = TransferControl.Listener { snapshot ->
+            if (!registered.get() || runFinished.get()) return@Listener
+            if (snapshot.cancelled || control.isCancelled) {
+                ActiveTransfer.clear()
+                return@Listener
+            }
+            val latest = tracker.latest()
+            if (latest.phase == SyncPhase.DONE || latest.phase == SyncPhase.CANCELLED) {
+                ActiveTransfer.clear()
+                return@Listener
+            }
+            ActiveTransfer.publish(
+                progress = latest,
+                source = source,
+                paused = snapshot.paused || latest.phase == SyncPhase.PAUSED,
+                cancelled = false,
+                startedAtMs = runStartedAtMs,
+                control = control,
+            )
+        }
         val initialContent = NotificationContentBuilder.buildProgress(
             SyncProgressSnapshot(phase = SyncPhase.SCANNING),
             hideContent,
@@ -299,7 +341,25 @@ class SyncWorker(
         // Pause/Cancel actions can find the control immediately; beginRun only
         // promotes IDLE -> RUNNING, preserving an early cancel.
         registered.set(ActiveTransferControl.registerIfAbsent(control, source))
-        if (registered.get()) NotificationHelper.cancelPaused(applicationContext)
+        control.addListener(controlListener)
+        if (registered.get()) {
+            NotificationHelper.cancelPaused(applicationContext)
+            if (control.isCancelled) {
+                ActiveTransfer.clear()
+            } else {
+                ActiveTransfer.publish(
+                    progress = SyncProgressSnapshot(
+                        phase = SyncPhase.SCANNING,
+                        updatedAtMs = runStartedAtMs,
+                    ),
+                    source = source,
+                    paused = control.isPaused,
+                    cancelled = false,
+                    startedAtMs = runStartedAtMs,
+                    control = control,
+                )
+            }
+        }
         try {
             setForeground(createForegroundInfo(initialContent))
         } catch (e: IllegalStateException) {
@@ -333,7 +393,32 @@ class SyncWorker(
             // a Resume tap immediately enqueues a fresh worker instead of racing
             // a finished run.
             postProgressUpdates.set(false)
-            if (registered.get()) ActiveTransferControl.clear(control)
+            if (registered.get()) {
+                ActiveTransferControl.clear(control)
+                if (summary.paused) {
+                    // Keep a paused card for the in-app dashboard; the worker is
+                    // finished, so resume starts a fresh run (control = null).
+                    val pausedProgress = tracker.latest().copy(
+                        phase = SyncPhase.PAUSED,
+                        currentRelativePath = null,
+                        currentFileBytes = 0L,
+                        currentFileTotal = null,
+                        etaSeconds = null,
+                    )
+                    ActiveTransfer.publish(
+                        progress = pausedProgress,
+                        source = source,
+                        paused = true,
+                        cancelled = false,
+                        startedAtMs = runStartedAtMs,
+                        control = null,
+                    )
+                    pausedRetained.set(true)
+                } else {
+                    ActiveTransfer.clear()
+                }
+            }
+            runFinished.set(true)
             when {
                 summary.paused -> {
                     // Paused run returned cleanly; show a persistent paused
@@ -398,7 +483,11 @@ class SyncWorker(
             Result.failure()
         } finally {
             postProgressUpdates.set(false)
-            if (registered.get()) ActiveTransferControl.clear(control)
+            control.removeListener(controlListener)
+            if (registered.get()) {
+                ActiveTransferControl.clear(control)
+                if (!pausedRetained.get()) ActiveTransfer.clear()
+            }
         }
     }
 

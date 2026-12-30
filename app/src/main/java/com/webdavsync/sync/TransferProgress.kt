@@ -1,5 +1,8 @@
 package com.webdavsync.sync
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import kotlin.math.ceil
 
@@ -503,6 +506,78 @@ class TransferProgressTracker(
             }
             return if (index == 0) "${bytes} ${units[index]}"
             else String.format(Locale.US, "%.1f %s", value, units[index])
+        }
+    }
+}
+
+/**
+ * Process-local snapshot of the currently active transfer for in-app UI
+ * (XFER-02/03). Extends the tracker progress with the run source, pause/cancel
+ * state, start time and (while a worker still owns the run) the cooperative
+ * [TransferControl]. Kept pure JVM/thread-safe with no Android dependencies so
+ * it can be unit-tested and observed from Compose.
+ */
+data class ActiveTransferSnapshot(
+    val progress: SyncProgressSnapshot = SyncProgressSnapshot(),
+    val source: TransferSource = TransferSource.PERIODIC,
+    val paused: Boolean = false,
+    val cancelled: Boolean = false,
+    val startedAtMs: Long = 0L,
+    val control: TransferControl? = null,
+) {
+    /** True while the run should be surfaced in the in-app dashboard. */
+    val isActive: Boolean
+        get() = !cancelled && progress.phase != SyncPhase.IDLE &&
+            progress.phase != SyncPhase.DONE && progress.phase != SyncPhase.CANCELLED
+}
+
+/**
+ * Process-local observable hub for the active transfer dashboard. Workers (or
+ * any manual run using the engine hooks) publish throttled tracker snapshots
+ * here; terminal phases clear it so stale cards never linger. Paused runs may
+ * be retained after the worker returns with `control = null` so the UI can
+ * offer Resume (starting a fresh run) / dismiss, matching the paused
+ * notification behavior.
+ */
+object ActiveTransfer {
+    private val lock = Any()
+    private val _state = MutableStateFlow<ActiveTransferSnapshot?>(null)
+    val state: StateFlow<ActiveTransferSnapshot?> = _state.asStateFlow()
+
+    fun current(): ActiveTransferSnapshot? = synchronized(lock) { _state.value }
+
+    fun publish(snapshot: ActiveTransferSnapshot) {
+        synchronized(lock) { _state.value = snapshot }
+    }
+
+    fun publish(
+        progress: SyncProgressSnapshot,
+        source: TransferSource,
+        paused: Boolean = false,
+        cancelled: Boolean = false,
+        startedAtMs: Long = 0L,
+        control: TransferControl? = null,
+    ) {
+        publish(
+            ActiveTransferSnapshot(
+                progress = progress,
+                source = source,
+                paused = paused,
+                cancelled = cancelled,
+                startedAtMs = startedAtMs,
+                control = control,
+            ),
+        )
+    }
+
+    fun clear() {
+        synchronized(lock) { _state.value = null }
+    }
+
+    /** Clears only when the active snapshot is still owned by [control]. */
+    fun clearIfControl(control: TransferControl) {
+        synchronized(lock) {
+            if (_state.value?.control === control) _state.value = null
         }
     }
 }
