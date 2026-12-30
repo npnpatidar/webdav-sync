@@ -509,6 +509,34 @@ object LogRedaction {
     private fun isXmlNameChar(c: Char): Boolean =
         isHeaderNameChar(c) || c == ':'
 
+    /**
+     * True when [i] starts an XML tag name (opening or closing) whose tag
+     * delimiters arrive before any assignment operator. Plain `foo:Password:`
+     * and `user:password=` are deliberately *not* tag names: those are headers
+     * and assignments that must still be redacted. `<password=secret>` is an
+     * angle assignment rather than an XML tag, so it is not skipped either.
+     */
+    private fun isXmlTagNameStartAt(text: String, i: Int): Boolean {
+        val startsOpening = i > 0 && text[i - 1] == '<'
+        val startsClosing = i >= 2 && text[i - 2] == '<' && text[i - 1] == '/'
+        if (!startsOpening && !startsClosing) return false
+        var q = i
+        while (q < text.length && isXmlNameChar(text[q])) q++
+        if (q == i) return false
+        if (q >= text.length) return true
+        val c = text[q]
+        if (c == '=') return false
+        if (c == '>' || c == '/' || isRegexWhitespace(c)) {
+            if (isRegexWhitespace(c)) {
+                var r = q
+                while (r < text.length && isRegexWhitespace(text[r])) r++
+                if (r < text.length && text[r] == '=') return false
+            }
+            return true
+        }
+        return false
+    }
+
     // -- PEM ---------------------------------------------------------------
 
     private fun redactPemBlocks(text: String): String {
@@ -607,7 +635,11 @@ object LogRedaction {
         return if (FULL_PLACEHOLDER.matches(token)) token.length else 0
     }
 
-    private fun redactUrlsInText(text: String, level: LogRedactionLevel): String {
+    private fun redactUrlsInText(
+        text: String,
+        level: LogRedactionLevel,
+        depth: Int = 0,
+    ): String {
         if (!text.contains("//")) return text
         val out = StringBuilder(text.length)
         var cursor = 0
@@ -670,7 +702,7 @@ object LogRedaction {
             val core = text.substring(urlStart, coreEnd)
             val suffix = text.substring(coreEnd, bodyEnd)
             out.append(text, cursor, urlStart)
-            out.append(redactUrlCore(core, level))
+            out.append(redactUrlCore(core, level, depth))
             out.append(suffix)
             matched = true
             cursor = bodyEnd
@@ -762,6 +794,14 @@ object LogRedaction {
             while (j < text.length && text[j] != '\r' && text[j] != '\n') j++
             return j
         }
+        if (c == '{' || c == '[') {
+            val compositeEnd = findJsonCompositeEnd(text, start)
+            if (compositeEnd >= 0) return compositeEnd
+            // Unclosed/mismatched object or array fails closed to end of line.
+            var j = start
+            while (j < text.length && text[j] != '\r' && text[j] != '\n') j++
+            return j
+        }
         var j = start
         while (j < text.length) {
             val ch = text[j]
@@ -775,7 +815,111 @@ object LogRedaction {
         return j
     }
 
+    /**
+     * Returns the exclusive end of a balanced JSON object/array value, or -1
+     * when the value is unclosed/mismatched or contains an unterminated string
+     * at a line break. Linear in the value length with an explicit bracket
+     * stack (no recursion), respecting nested quoted strings and escapes.
+     */
+    private fun findJsonCompositeEnd(text: String, start: Int): Int {
+        val stack = StringBuilder()
+        var quote: Char? = null
+        var i = start
+        while (i < text.length) {
+            val c = text[i]
+            if (quote != null) {
+                if (c == '\\') {
+                    if (i + 1 < text.length && text[i + 1] != '\r' && text[i + 1] != '\n') {
+                        i += 2
+                        continue
+                    }
+                    i++
+                    continue
+                }
+                if (c == quote) {
+                    quote = null
+                    i++
+                    continue
+                }
+                if (c == '\r' || c == '\n') return -1
+                i++
+                continue
+            }
+            when (c) {
+                '"', '\'' -> {
+                    quote = c
+                    i++
+                }
+                '{' -> {
+                    stack.append('}')
+                    i++
+                }
+                '[' -> {
+                    stack.append(']')
+                    i++
+                }
+                '}', ']' -> {
+                    if (stack.isEmpty() || stack[stack.length - 1] != c) return -1
+                    stack.setLength(stack.length - 1)
+                    i++
+                    if (stack.isEmpty()) return i
+                }
+                else -> i++
+            }
+        }
+        return -1
+    }
+
     // -- XML ---------------------------------------------------------------
+
+    private class XmlTagScan(
+        val end: Int,
+        val selfClosing: Boolean,
+        val nestedAt: Int,
+    )
+
+    /**
+     * Scans the remainder of an opening tag after its name. Quotes are
+     * respected (`>` inside an attribute value does not close the tag), an
+     * existing replacement placeholder inside an attribute area is treated as
+     * atomic (keeps redaction idempotent), and an unquoted `<` stops the scan
+     * so a nested/malformed sensitive tag is still inspected (e.g.
+     * `<a <password>x</password>`).
+     */
+    private fun scanXmlTagEnd(text: String, from: Int): XmlTagScan {
+        var q = from
+        var quote: Char? = null
+        while (q < text.length) {
+            val ch = text[q]
+            if (quote != null) {
+                if (ch == quote) quote = null
+                q++
+                continue
+            }
+            when {
+                ch == '"' || ch == '\'' -> {
+                    quote = ch
+                    q++
+                }
+                ch == '>' -> {
+                    var r = q - 1
+                    while (r >= from && isRegexWhitespace(text[r])) r--
+                    val selfClosing = r >= from && text[r] == '/'
+                    return XmlTagScan(q, selfClosing, -1)
+                }
+                ch == '<' -> {
+                    val phLen = placeholderLengthAt(text, q)
+                    if (phLen > 0) {
+                        q += phLen
+                        continue
+                    }
+                    return XmlTagScan(-1, false, q)
+                }
+                else -> q++
+            }
+        }
+        return XmlTagScan(-1, false, -1)
+    }
 
     private fun redactXmlSecrets(text: String): String {
         if (!text.contains('<')) return text
@@ -809,52 +953,72 @@ object LogRedaction {
                 break
             }
             val afterName = text[p]
-            if (afterName != '>' && !isRegexWhitespace(afterName)) {
+            if (afterName != '>' && afterName != '/' && !isRegexWhitespace(afterName)) {
                 i = lt + 1
                 continue
             }
-            var tagEnd = -1
-            if (afterName == '>') {
-                tagEnd = p
-            } else {
-                var q = p + 1
-                var quote: Char? = null
-                while (q < text.length) {
-                    val ch = text[q]
-                    if (quote != null) {
-                        if (ch == quote) quote = null
-                    } else if (ch == '"' || ch == '\'') {
-                        quote = ch
-                    } else if (ch == '>') {
-                        tagEnd = q
-                        break
-                    }
-                    q++
-                }
-            }
-            if (tagEnd < 0) {
+            val scan = scanXmlTagEnd(text, p)
+            if (scan.nestedAt >= 0) {
                 if (sensitive) {
                     out.append(text, last, lt)
                     out.append(SECRET_PLACEHOLDER)
                     last = text.length
                     i = text.length
+                } else {
+                    // Resume at the nested `<` so sensitive tags inside a
+                    // malformed non-sensitive tag are still redacted, while
+                    // still advancing monotonically (linear time).
+                    i = scan.nestedAt
                 }
-                break
+                continue
             }
-            if (!sensitive) {
+            if (scan.end < 0) {
+                if (sensitive) {
+                    out.append(text, last, lt)
+                    out.append(SECRET_PLACEHOLDER)
+                    last = text.length
+                    i = text.length
+                    continue
+                }
+                // Malformed non-sensitive tag (e.g. unterminated quote):
+                // resume at the next `<` so a sensitive tag inside the
+                // malformed region is still found. Each malformed scan is
+                // bounded and this path still advances monotonically.
                 i = lt + 1
                 continue
             }
-            val opening = text.substring(lt, tagEnd + 1)
-            val close = findXmlClosing(text, name, tagEnd + 1)
+            if (!sensitive) {
+                // Advance past the whole non-sensitive tag; rescanning from
+                // `lt + 1` would rescan the tail for every benign tag and
+                // become quadratic on inputs like "<a <a <a ...>".
+                i = scan.end + 1
+                continue
+            }
+            var attrEnd = scan.end
+            if (scan.selfClosing) {
+                var r = scan.end - 1
+                while (r >= p && isRegexWhitespace(text[r])) r--
+                if (r >= p && text[r] == '/') attrEnd = r
+            }
+            val attrRaw = text.substring(p, attrEnd)
+            val hasAttrs = attrRaw.any { !it.isWhitespace() }
             out.append(text, last, lt)
+            out.append(text, lt, p)
+            if (hasAttrs) out.append(' ').append(SECRET_PLACEHOLDER)
+            if (scan.selfClosing) {
+                out.append("/>")
+                last = scan.end + 1
+                i = last
+                continue
+            }
+            out.append('>')
+            out.append(SECRET_PLACEHOLDER)
+            val close = findXmlClosing(text, name, scan.end + 1)
             if (close != null) {
-                out.append(opening).append(SECRET_PLACEHOLDER)
                 out.append(text, close.first, close.second)
                 last = close.second
                 i = close.second
             } else {
-                out.append(opening).append(SECRET_PLACEHOLDER)
                 last = text.length
                 i = text.length
             }
@@ -863,21 +1027,80 @@ object LogRedaction {
         return out.toString()
     }
 
+    /**
+     * Finds the matching closing tag for [name], tracking nested same-name
+     * elements and ignoring tag-like text inside CDATA sections and comments.
+     * Returns the closing tag's `[start, endExclusive)` range or null when no
+     * valid closing tag exists (callers fail closed).
+     */
     private fun findXmlClosing(text: String, name: String, from: Int): Pair<Int, Int>? {
-        var idx = text.indexOf("</", from)
-        while (idx >= 0) {
-            var p = idx + 2
+        var depth = 1
+        var i = from
+        while (i < text.length) {
+            val lt = text.indexOf('<', i)
+            if (lt < 0 || lt + 1 >= text.length) return null
+            if (text.regionMatches(lt, "<![CDATA[", 0, 9, ignoreCase = true)) {
+                val end = text.indexOf("]]>", lt + 9)
+                if (end < 0) return null
+                i = end + 3
+                continue
+            }
+            if (text.startsWith("<!--", lt)) {
+                val end = text.indexOf("-->", lt + 4)
+                if (end < 0) return null
+                i = end + 3
+                continue
+            }
+            val next = text[lt + 1]
+            if (next == '!' || next == '?') {
+                val gt = text.indexOf('>', lt + 2)
+                if (gt < 0) return null
+                i = gt + 1
+                continue
+            }
+            if (next == '/') {
+                var p = lt + 2
+                val nameStart = p
+                while (p < text.length && isXmlNameChar(text[p])) p++
+                if (p > nameStart &&
+                    p - nameStart == name.length &&
+                    text.regionMatches(nameStart, name, 0, name.length, ignoreCase = true)
+                ) {
+                    var q = p
+                    while (q < text.length && isRegexWhitespace(text[q])) q++
+                    if (q < text.length && text[q] == '>') {
+                        depth--
+                        if (depth == 0) return lt to (q + 1)
+                        i = q + 1
+                        continue
+                    }
+                }
+                i = lt + 1
+                continue
+            }
+            var p = lt + 1
             val nameStart = p
             while (p < text.length && isXmlNameChar(text[p])) p++
-            if (p > nameStart &&
-                text.regionMatches(nameStart, name, 0, name.length, ignoreCase = true) &&
-                p - nameStart == name.length
-            ) {
-                var q = p
-                while (q < text.length && isRegexWhitespace(text[q])) q++
-                if (q < text.length && text[q] == '>') return idx to q + 1
+            if (p == nameStart) {
+                i = lt + 1
+                continue
             }
-            idx = text.indexOf("</", idx + 2)
+            if (p >= text.length) return null
+            val afterName = text[p]
+            if (afterName != '>' && afterName != '/' && !isRegexWhitespace(afterName)) {
+                i = lt + 1
+                continue
+            }
+            val scan = scanXmlTagEnd(text, p)
+            if (scan.nestedAt >= 0) {
+                i = scan.nestedAt
+                continue
+            }
+            if (scan.end < 0) return null
+            val sameName = p - nameStart == name.length &&
+                text.regionMatches(nameStart, name, 0, name.length, ignoreCase = true)
+            if (sameName && !scan.selfClosing) depth++
+            i = scan.end + 1
         }
         return null
     }
@@ -899,9 +1122,7 @@ object LogRedaction {
                 i++
                 continue
             }
-            if (i > 0 && (text[i - 1] == '<' || text[i - 1] == ':' ||
-                    (i >= 2 && text[i - 2] == '<' && text[i - 1] == '/'))
-            ) {
+            if (isXmlTagNameStartAt(text, i)) {
                 i++
                 continue
             }
@@ -977,9 +1198,7 @@ object LogRedaction {
                 i++
                 continue
             }
-            if (i > 0 && (text[i - 1] == '<' || text[i - 1] == ':' ||
-                    (i >= 2 && text[i - 2] == '<' && text[i - 1] == '/'))
-            ) {
+            if (isXmlTagNameStartAt(text, i)) {
                 i++
                 continue
             }
@@ -1115,7 +1334,13 @@ object LogRedaction {
 
     // -- URL handling ------------------------------------------------------
 
-    private fun redactUrlCore(raw: String, level: LogRedactionLevel): String {
+    private const val MAX_NESTED_URL_DEPTH = 3
+
+    private fun redactUrlCore(
+        raw: String,
+        level: LogRedactionLevel,
+        depth: Int = 0,
+    ): String {
         if (level == LogRedactionLevel.STRICT) {
             if (URL_PLACEHOLDER.matches(raw)) return raw
             return "<url:${shortHash(raw)}>"
@@ -1126,32 +1351,48 @@ object LogRedaction {
         val afterScheme: String
         if (schemeIdx > 0) {
             val scheme = raw.substring(0, schemeIdx)
-            if (!isValidScheme(scheme)) {
-                return if (level == LogRedactionLevel.NONE) {
-                    redactStructuredSecrets(raw, includeHighEntropy = true)
-                } else {
-                    if (URL_PLACEHOLDER.matches(raw)) raw else "<url:${shortHash(raw)}>"
+            if (isValidScheme(scheme)) {
+                outputPrefix = "$scheme://"
+                afterScheme = raw.substring(schemeIdx + 3)
+            } else if (level == LogRedactionLevel.NONE) {
+                val slashPair = raw.indexOf("//")
+                if (slashPair < 0) {
+                    return redactStructuredSecrets(raw, includeHighEntropy = true)
                 }
+                outputPrefix = raw.substring(0, slashPair + 2)
+                afterScheme = raw.substring(slashPair + 2)
+            } else {
+                if (URL_PLACEHOLDER.matches(raw)) return raw
+                return "<url:${shortHash(raw)}>"
             }
-            outputPrefix = "$scheme://"
-            afterScheme = raw.substring(schemeIdx + 3)
         } else if (raw.startsWith("//")) {
             outputPrefix = "//"
             afterScheme = raw.substring(2)
         } else {
-            // No usable scheme: cannot split authority/path safely.
+            // No usable scheme: malformed URLs containing `//` still get the
+            // authority/userinfo stripped at NONE; plain non-URLs go through
+            // structured secret redaction.
+            val slashPair = raw.indexOf("//")
             if (level == LogRedactionLevel.NONE) {
-                return redactStructuredSecrets(raw, includeHighEntropy = true)
+                if (slashPair < 0) {
+                    return redactStructuredSecrets(raw, includeHighEntropy = true)
+                }
+                outputPrefix = raw.substring(0, slashPair + 2)
+                afterScheme = raw.substring(slashPair + 2)
+            } else {
+                if (URL_PLACEHOLDER.matches(raw)) return raw
+                return "<url:${shortHash(raw)}>"
             }
-            if (URL_PLACEHOLDER.matches(raw)) return raw
-            return "<url:${shortHash(raw)}>"
         }
 
         // Normal userinfo is an `@` before the first `/`, `?` or `#`. A
-        // malformed `?`/`#` before `@` followed by a `/` after `@`
-        // (`https://user:p?ss@host/path`) is treated as userinfo through the
-        // last `@` before the path slash, while a pure query `@`
-        // (`https://host?email=a@b.com`) stays in the query.
+        // malformed `?`/`#` inside userinfo is recognised only when the
+        // authority prefix before that delimiter looks like credentials (a
+        // non-port colon, e.g. `user:p?ss@host/path`); a pure query or
+        // fragment `@` (`https://host?token=abc@def/ghi`,
+        // `https://host?x=a@b/c`, `https://host#tok@x/y`) must stay in the
+        // query/fragment so the host is never corrupted and secrets in the
+        // suffix are still redacted.
         val firstDelim = indexOfFirstDelimiter(afterScheme)
         var userinfoAt = -1
         if (firstDelim > 0) {
@@ -1159,13 +1400,13 @@ object LogRedaction {
             if (atBefore >= 0) userinfoAt = atBefore
         }
         if (userinfoAt < 0 && firstDelim < afterScheme.length &&
-            (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#')
+            (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#') &&
+            looksLikeCredentialAuthority(afterScheme.substring(0, firstDelim))
         ) {
-            val slashAfter = afterScheme.indexOf('/', firstDelim + 1)
-            if (slashAfter > firstDelim) {
-                val atBeforeSlash = afterScheme.lastIndexOf('@', slashAfter - 1)
-                if (atBeforeSlash > firstDelim) userinfoAt = atBeforeSlash
-            }
+            val pathSlash = afterScheme.indexOf('/', firstDelim + 1)
+            val searchEnd = if (pathSlash >= 0) pathSlash else afterScheme.length
+            val atBeforeSlash = afterScheme.lastIndexOf('@', searchEnd - 1)
+            if (atBeforeSlash > firstDelim) userinfoAt = atBeforeSlash
         }
         var remainder = afterScheme
         val hadUserinfo = userinfoAt >= 0
@@ -1218,7 +1459,7 @@ object LogRedaction {
             level == LogRedactionLevel.PATHS || level == LogRedactionLevel.STRICT -> {
                 if (query.isEmpty()) "" else SECRET_PLACEHOLDER
             }
-            else -> redactQuerySecrets(query)
+            else -> redactQuerySecrets(query, level, depth)
         }
 
         val out = StringBuilder()
@@ -1254,7 +1495,34 @@ object LogRedaction {
         return text.length
     }
 
-    private fun redactQuerySecrets(query: String): String {
+    /**
+     * Authority-before-`?`/`#` heuristic for malformed userinfo: a colon that
+     * is not a numeric port indicates credentials (`user:p?ss@host/path`).
+     * Bracketed IPv6 literals are ignored, and `host:8080` stays a host/port
+     * so query `@` characters are not misclassified as userinfo.
+     */
+    private fun looksLikeCredentialAuthority(segment: String): Boolean {
+        if (segment.isEmpty()) return false
+        val searchStart = if (segment[0] == '[') {
+            val close = segment.indexOf(']')
+            if (close < 0) return false
+            close + 1
+        } else {
+            0
+        }
+        val colon = segment.lastIndexOf(':')
+        if (colon < searchStart || colon >= segment.length - 1) return false
+        for (i in colon + 1 until segment.length) {
+            if (segment[i] !in '0'..'9') return true
+        }
+        return false
+    }
+
+    private fun redactQuerySecrets(
+        query: String,
+        level: LogRedactionLevel,
+        depth: Int,
+    ): String {
         if (query.isEmpty()) return query
         val out = StringBuilder(query.length)
         var start = 0
@@ -1269,20 +1537,20 @@ object LogRedaction {
                 if (eq >= 0) {
                     val rawKey = part.substring(0, eq)
                     val rawValue = part.substring(eq + 1)
-                    val secretKey = isSecretQueryKey(urlDecodeTolerant(rawKey)) ||
+                    val secretKey = isSecretQueryKey(decodeQueryKeyForDetection(rawKey)) ||
                         containsMalformedEncodedSecret(part)
                     if (secretKey) {
                         out.append(rawKey).append('=').append(SECRET_PLACEHOLDER)
                     } else {
-                        val value = redactStructuredSecrets(rawValue, includeHighEntropy = false)
+                        val value = redactQueryValue(rawValue, level, depth)
                         out.append(rawKey).append('=').append(value)
                     }
                 } else {
-                    val secretKey = isSecretQueryKey(urlDecodeTolerant(part))
+                    val secretKey = isSecretQueryKey(decodeQueryKeyForDetection(part))
                     if (secretKey) {
                         out.append(part).append('=').append(SECRET_PLACEHOLDER)
                     } else {
-                        out.append(redactStructuredSecrets(part, false))
+                        out.append(redactQueryValue(part, level, depth))
                     }
                 }
             }
@@ -1296,6 +1564,98 @@ object LogRedaction {
         return out.toString()
     }
 
+    /**
+     * Redacts non-secret query values: structured secrets plus nested URLs
+     * (e.g. `redirect=https://user:pass@evil/x`) with bounded recursion.
+     * Once the nesting bound is reached a linear userinfo stripper runs as a
+     * fail-closed fallback instead of recursing further.
+     */
+    private fun redactQueryValue(
+        value: String,
+        level: LogRedactionLevel,
+        depth: Int,
+    ): String {
+        if (value.isEmpty()) return value
+        var s = value
+        s = redactEncodedQueryAssignments(s)
+        if (s.contains("//")) {
+            s = if (depth < MAX_NESTED_URL_DEPTH) {
+                redactUrlsInText(s, level, depth + 1)
+            } else {
+                stripUrlUserinfoFailClosed(s)
+            }
+            s = redactEncodedQueryAssignments(s)
+        }
+        return redactStructuredSecrets(s, includeHighEntropy = false)
+    }
+
+    /**
+     * Redacts `percent%XXencodedSecretKey=value` assignments embedded in a
+     * query value (e.g. `x=%2574oken=secret` or `x=%ZZtoken=secret`), keeping
+     * the original encoded key prefix and failing closed to the end of the
+     * value. Bounded iterative decoding; only percent-containing key segments
+     * are considered so ordinary values/URLs are not over-redacted.
+     */
+    private fun redactEncodedQueryAssignments(value: String): String {
+        if (!value.contains('%') || !value.contains('=')) return value
+        var segmentStart = 0
+        for (i in value.indices) {
+            if (value[i] != '=') continue
+            val key = value.substring(segmentStart, i)
+            if (key.contains('%') && isSecretQueryKey(decodeQueryKeyForDetection(key))) {
+                return value.substring(0, i + 1) + SECRET_PLACEHOLDER
+            }
+            segmentStart = i + 1
+        }
+        return value
+    }
+
+    private fun stripUrlUserinfoFailClosed(text: String): String {
+        if (!text.contains("//")) return text
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        var search = 0
+        while (search < text.length) {
+            val slashPair = text.indexOf("//", search)
+            if (slashPair < 0) break
+            val authorityStart = slashPair + 2
+            var authorityEnd = authorityStart
+            while (authorityEnd < text.length) {
+                val c = text[authorityEnd]
+                if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>' ||
+                    c == '/' || c == '?' || c == '#'
+                ) {
+                    break
+                }
+                authorityEnd++
+            }
+            val at = text.lastIndexOf('@', authorityEnd - 1)
+            if (at >= authorityStart) {
+                out.append(text, cursor, authorityStart)
+                out.append(SECRET_PLACEHOLDER)
+                cursor = at
+                search = authorityEnd.coerceAtLeast(at + 1)
+            } else {
+                search = if (authorityEnd > slashPair) authorityEnd else slashPair + 2
+            }
+        }
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    /** Iterative bounded percent-decoding for query key detection only. */
+    private fun decodeQueryKeyForDetection(rawKey: String): String {
+        var current = rawKey
+        var pass = 0
+        while (pass < 3) {
+            val next = urlDecodeTolerant(current)
+            if (next == current) break
+            current = next
+            pass++
+        }
+        return current
+    }
+
     private fun containsMalformedEncodedSecret(part: String): Boolean {
         if (!part.contains('%')) return false
         val segments = part.split('=')
@@ -1303,7 +1663,7 @@ object LogRedaction {
         for (i in 0 until segments.size - 1) {
             val segment = segments[i]
             if (!hasMalformedPercent(segment)) continue
-            if (isSecretQueryKey(urlDecodeTolerant(segment))) return true
+            if (isSecretQueryKey(decodeQueryKeyForDetection(segment))) return true
         }
         return false
     }
