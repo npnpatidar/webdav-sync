@@ -161,6 +161,21 @@ object StateCodec {
             }
         }
 
+        // Notification content privacy fails closed on corrupt non-boolean
+        // persisted values so a damaged settings blob cannot silently start
+        // leaking rule names/paths into notifications again.
+        val hideKey = "hideNotificationContent"
+        val hideRaw = copy[hideKey]
+        if (hideRaw != null) {
+            val primitive = hideRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[hideKey] = JsonPrimitive(true)
+                changed = true
+            }
+        }
+
         return if (changed) JsonObject(copy) else element
     }
 

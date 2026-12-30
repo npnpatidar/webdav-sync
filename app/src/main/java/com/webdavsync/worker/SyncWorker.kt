@@ -1,9 +1,6 @@
 package com.webdavsync.worker
 
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -14,22 +11,24 @@ import android.net.wifi.WifiInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
-import com.webdavsync.MainActivity
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.RuleConditions
-import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferControl
+import com.webdavsync.sync.TransferProgressTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -41,6 +40,10 @@ object WorkerDecision {
     enum class Outcome { SUCCESS, RETRY, FAILURE }
 
     fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
+        // Cooperative pause/cancel stops at a safe boundary: treat as success
+        // so the periodic schedule stays intact; Resume/Retry enqueues a fresh
+        // immediate one-time worker separately.
+        summary.paused || summary.cancelled -> Outcome.SUCCESS
         summary.skippedBusy -> if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.SUCCESS
         summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 ->
             if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
@@ -236,9 +239,29 @@ class SyncWorker(
         }
 
         ensureChannels()
+        val hideContent = settings.hideNotificationContent
+        val control = TransferControl()
+        var registered = false
         var foreground = true
+        val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() }) { snapshot ->
+            // Terminal phases are posted explicitly below (paused notification
+            // stays after WorkManager stops the foreground; done/cancel rely on
+            // the result notification / foreground removal).
+            val terminal = snapshot.phase == SyncPhase.PAUSED ||
+                snapshot.phase == SyncPhase.DONE || snapshot.phase == SyncPhase.CANCELLED
+            if (foreground && registered && !terminal) {
+                NotificationHelper.postProgress(
+                    applicationContext,
+                    NotificationContentBuilder.buildProgress(snapshot, hideContent),
+                )
+            }
+        }
+        val initialContent = NotificationContentBuilder.buildProgress(
+            SyncProgressSnapshot(phase = SyncPhase.SCANNING),
+            hideContent,
+        )
         try {
-            setForeground(createForegroundInfo())
+            setForeground(createForegroundInfo(initialContent))
         } catch (e: IllegalStateException) {
             // ForegroundServiceStartNotAllowedException / start restrictions:
             // keep syncing without foreground status (10-minute job limit).
@@ -262,10 +285,32 @@ class SyncWorker(
                 }
             }
         }
+        registered = ActiveTransferControl.registerIfAbsent(control)
+        if (registered) NotificationHelper.cancelPaused(applicationContext)
 
         return try {
-            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds, eligibleOrder)
-            if (!manual) notifyResult(store, summary)
+            val summary = SyncEngine(applicationContext, store, tracker, control)
+                .runRules(eligibleIds, eligibleOrder)
+            // Clear the active control before posting the paused notification so
+            // a Resume tap immediately enqueues a fresh worker instead of racing
+            // a finished run.
+            if (registered) ActiveTransferControl.clear(control)
+            when {
+                summary.paused -> {
+                    // Paused run returned cleanly; show a persistent paused
+                    // notification with Resume/Cancel actions. The worker result
+                    // is SUCCESS so periodic work stays scheduled.
+                    val pausedContent = NotificationContentBuilder.buildProgress(
+                        tracker.latest(),
+                        hideContent,
+                    )
+                    NotificationHelper.postProgress(applicationContext, pausedContent)
+                }
+                summary.cancelled -> {
+                    NotificationHelper.cancelProgress(applicationContext)
+                }
+                !manual -> notifyResult(store, summary)
+            }
             when (WorkerDecision.decide(summary, runAttemptCount)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success()
                 WorkerDecision.Outcome.RETRY -> Result.retry()
@@ -273,6 +318,7 @@ class SyncWorker(
             }
         } catch (e: CancellationException) {
             // System stopped the worker (timeout, quota, constraints lost).
+            NotificationHelper.cancelProgress(applicationContext)
             withContext(NonCancellable) {
                 runCatching {
                     store.addLog(
@@ -302,37 +348,17 @@ class SyncWorker(
                 }
             }
             Result.failure()
+        } finally {
+            if (registered) ActiveTransferControl.clear(control)
         }
     }
 
     private fun ensureChannels() {
-        val manager = applicationContext.getSystemService(NotificationManager::class.java) ?: return
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Background sync", NotificationManager.IMPORTANCE_LOW),
-        )
-        manager.createNotificationChannel(
-            NotificationChannel(STATUS_CHANNEL_ID, "Sync results", NotificationManager.IMPORTANCE_DEFAULT),
-        )
+        NotificationHelper.ensureChannels(applicationContext)
     }
 
-    private fun contentIntent(): PendingIntent {
-        val intent = Intent(applicationContext, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        return PendingIntent.getActivity(
-            applicationContext, 0, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-    }
-
-    private fun createForegroundInfo(): ForegroundInfo {
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("WebDAV Sync")
-            .setContentText("Syncing files in the background…")
-            .setContentIntent(contentIntent())
-            .setOngoing(true)
-            .setSilent(true)
-            .build()
+    private fun createForegroundInfo(content: NotificationContent): ForegroundInfo {
+        val notification = NotificationHelper.buildNotification(applicationContext, content)
         // Runtime FGS type is REQUIRED on Android 14+ (default 0 crashes);
         // the type parameter only exists from Android 10 (API 29).
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -348,35 +374,13 @@ class SyncWorker(
 
     private suspend fun notifyResult(store: Store, summary: RunSummary) {
         if (summary.skippedBusy) return
-        val rules = runCatching { store.load().rules }.getOrDefault(emptyList())
-            .filter { it.enabled }
-        val cleanRun = summary.errors == 0 && summary.conflicts == 0
-        val anyPerFolder = rules.any { it.perFolderConditions }
-        val allowNotification = !anyPerFolder || when {
-            !cleanRun -> rules.any { !it.perFolderConditions || it.notifyErrors }
-            summary.uploaded + summary.downloaded > 0 ->
-                rules.any { !it.perFolderConditions || it.notifySuccess || it.notifyChanges }
-            else -> rules.any { !it.perFolderConditions || it.notifySuccess }
-        }
-        if (!allowNotification) return
+        val loaded = runCatching { store.load() }.getOrNull()
+        val rules = loaded?.rules.orEmpty().filter { it.enabled }
+        if (!WorkerNotificationPolicy.shouldNotify(rules, summary)) return
+        val hideContent = loaded?.settings?.hideNotificationContent ?: false
         runCatching {
-            val text = "Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}" +
-                (if (summary.conflicts > 0) ", conflicts ${summary.conflicts}" else "") +
-                (if (summary.errors > 0) ", errors ${summary.errors}" else "") +
-                (if (summary.deletedExpired > 0) ", expired-deleted ${summary.deletedExpired}" else "")
-            val clean = summary.errors == 0 && summary.conflicts == 0
-            val notification = NotificationCompat.Builder(applicationContext, STATUS_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-                .setContentTitle(if (clean) "WebDAV Sync finished" else "WebDAV Sync needs attention")
-                .setContentText(text)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-                .setContentIntent(contentIntent())
-                .setAutoCancel(true)
-                .build()
-            val manager = NotificationManagerCompat.from(applicationContext)
-            if (manager.areNotificationsEnabled()) {
-                manager.notify(STATUS_NOTIFICATION_ID, notification)
-            }
+            val content = NotificationContentBuilder.buildResult(summary, hideContent)
+            NotificationHelper.postResult(applicationContext, content)
         }
     }
 
@@ -470,9 +474,8 @@ class SyncWorker(
 
     companion object {
         const val KEY_MANUAL = "manual"
-        const val CHANNEL_ID = "background_sync"
-        const val STATUS_CHANNEL_ID = "sync_status"
-        const val NOTIFICATION_ID = 1001
-        private const val STATUS_NOTIFICATION_ID = 1002
+        const val CHANNEL_ID = NotificationContentBuilder.PROGRESS_CHANNEL_ID
+        const val STATUS_CHANNEL_ID = NotificationContentBuilder.RESULT_CHANNEL_ID
+        const val NOTIFICATION_ID = NotificationContentBuilder.PROGRESS_NOTIFICATION_ID
     }
 }

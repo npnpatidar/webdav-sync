@@ -314,6 +314,13 @@ data class AppSettings(
      * values to PATHS on decode.
      */
     val logRedactionLevel: String = "NONE",
+    /**
+     * SEC-04 notification privacy. When true, ongoing and result notifications
+     * omit rule names, relative paths and any error text; only generic status
+     * and counts are shown. Stored as a boolean; corrupt persisted values fail
+     * closed to true on decode (see StateCodec).
+     */
+    val hideNotificationContent: Boolean = false,
 )
 
 @Serializable

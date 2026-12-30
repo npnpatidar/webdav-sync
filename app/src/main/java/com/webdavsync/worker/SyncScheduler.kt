@@ -21,6 +21,8 @@ object SyncScheduler {
     const val PERIODIC_WORK_NAME = "webdav-sync-periodic"
     /** One-time catch-up check enqueued by the boot/package/time/timezone receiver. */
     const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
+    /** Unique immediate retry/resume worker enqueued by notification actions. */
+    const val RETRY_WORK_NAME = "webdav-sync-retry"
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
     /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
     const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
@@ -195,5 +197,26 @@ object SyncScheduler {
             .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
             .build()
         workManager.enqueueUniqueWork(CATCH_UP_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Enqueues an immediate one-time worker for notification Retry/Resume
+     * actions (AUTO-07). Uses the same constraints/backoff policy as scheduled
+     * work, a unique retry work name (no conflict with catch-up/periodic/manual
+     * work) and ExistingWorkPolicy.KEEP so repeated taps do not stack jobs.
+     */
+    fun enqueueRetry(context: Context, settings: AppSettings, rules: List<FolderRule> = emptyList()) {
+        val workManager = WorkManager.getInstance(context.applicationContext)
+        val plan = plan(settings, rules)
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(constraintsFor(plan))
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
+            .build()
+        workManager.enqueueUniqueWork(RETRY_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Cancels a pending notification-triggered retry/resume job (Cancel action). */
+    fun cancelRetry(context: Context) {
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RETRY_WORK_NAME)
     }
 }

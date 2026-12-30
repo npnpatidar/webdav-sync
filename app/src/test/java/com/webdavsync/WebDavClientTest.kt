@@ -87,6 +87,76 @@ class WebDavClientTest {
         return e
     }
 
+    // ---- v0.7 Phase 4a byte progress callbacks -----------------------------
+
+    @Test
+    fun putWithProgressReportsCumulativeWrittenBytes() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(201))
+        val payload = ByteArray(20_000) { (it % 251).toByte() }
+        val progress = mutableListOf<Long>()
+        client.putWithProgress(
+            "upload.bin",
+            payload.toRequestBody("application/octet-stream".toMediaType()),
+        ) { progress += it }
+        assertTrue("progress callback expected", progress.isNotEmpty())
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue(progress.all { it in 0L..payload.size.toLong() })
+        assertTrue(progress.zipWithNext().all { (a, b) -> b >= a })
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertTrue(request.path!!.endsWith("/dav/upload.bin"))
+        assertEquals(payload.size.toLong(), request.bodySize)
+    }
+
+    @Test
+    fun openGetRangeWithProgressReportsCumulativeReadBytes() {
+        expectRequests(1)
+        val payload = ByteArray(30_000) { (it % 241).toByte() }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(okio.Buffer().write(payload)),
+        )
+        val progress = mutableListOf<Long>()
+        val result = client.openGetRangeWithProgress(
+            "download.bin", 0L, null, null, null,
+        ) { progress += it }
+        assertTrue(result is RangeGetResult.Full)
+        val read = (result as RangeGetResult.Full).body.byteStream().use { it.readBytes() }
+        assertTrue(payload.contentEquals(read))
+        assertTrue("download progress callback expected", progress.isNotEmpty())
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue(progress.all { it in 0L..payload.size.toLong() })
+        assertTrue(progress.zipWithNext().all { (a, b) -> b >= a })
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertTrue(request.path!!.endsWith("/dav/download.bin"))
+    }
+
+    @Test
+    fun partialRangeGetProgressCountsBodyBytesForResumedStreams() {
+        expectRequests(1)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes 2-4/5")
+                .setBody("cde"),
+        )
+        val progress = mutableListOf<Long>()
+        val result = client.openGetRangeWithProgress(
+            "download.bin", 2L, null, null, null,
+        ) { progress += it }
+        assertTrue(result is RangeGetResult.Partial)
+        val partial = result as RangeGetResult.Partial
+        assertEquals(2L, partial.start)
+        assertEquals(4L, partial.endInclusive)
+        assertEquals(5L, partial.total)
+        val read = partial.body.byteStream().use { it.readBytes() }
+        assertTrue("cde".toByteArray().contentEquals(read))
+        assertEquals(3L, progress.last())
+    }
+
     // ---- connection test & auth -------------------------------------------
 
     @Test

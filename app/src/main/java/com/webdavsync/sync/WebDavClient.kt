@@ -16,6 +16,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.Route
+import okio.Buffer
+import okio.BufferedSink
+import okio.BufferedSource
+import okio.Sink
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.MessageDigest
@@ -1383,11 +1390,88 @@ class WebDavClient(
     }
 }
 
+/**
+ * Wraps a request body so [onProgress] receives cumulative bytes written to
+ * the sink. Used by engine uploads and WebDavClient progress tests; creates no
+ * extra copy of the body and preserves content type/length/one-shot flags.
+ */
+internal fun RequestBody.withProgressCallback(onProgress: (Long) -> Unit): RequestBody {
+    val delegate = this
+    return object : RequestBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength(): Long = delegate.contentLength()
+        override fun isOneShot(): Boolean = delegate.isOneShot()
+        override fun isDuplex(): Boolean = delegate.isDuplex()
+        override fun writeTo(sink: BufferedSink) {
+            var total = 0L
+            val counting = object : Sink {
+                override fun write(source: Buffer, byteCount: Long) {
+                    sink.write(source, byteCount)
+                    total += byteCount
+                    onProgress(total)
+                }
+                override fun flush() = sink.flush()
+                override fun timeout(): Timeout = sink.timeout()
+                override fun close() {
+                    // The owning HTTP call closes the delegate sink; do not
+                    // close it early from the counting wrapper.
+                }
+            }
+            val buffered = counting.buffer()
+            delegate.writeTo(buffered)
+            buffered.flush()
+        }
+    }
+}
+
+/**
+ * Wraps a response body so [onProgress] receives cumulative bytes read by the
+ * consumer. Uses Okio's streaming source without buffering whole files.
+ */
+internal fun ResponseBody.withProgressCallback(onProgress: (Long) -> Unit): ResponseBody {
+    val delegate = this
+    return object : ResponseBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength(): Long = delegate.contentLength()
+        override fun source(): BufferedSource {
+            val raw = delegate.source()
+            val counting = object : Source {
+                private var total = 0L
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    val n = raw.read(sink, byteCount)
+                    if (n > 0L) {
+                        total += n
+                        onProgress(total)
+                    }
+                    return n
+                }
+                override fun timeout(): Timeout = raw.timeout()
+                override fun close() = raw.close()
+            }
+            return counting.buffer()
+        }
+    }
+}
+
+private fun RangeGetResult.withProgressCallback(onProgress: (Long) -> Unit): RangeGetResult =
+    when (this) {
+        is RangeGetResult.Full -> copy(body = body.withProgressCallback(onProgress))
+        is RangeGetResult.Partial -> copy(body = body.withProgressCallback(onProgress))
+        else -> this
+    }
+
 /** Interface implemented by [WebDavClient]; lets engine tests inject fakes. */
 interface RemoteApi {
     fun list(remoteRelativePath: String): List<PropfindEntry>
     fun ensureCollection(remoteRelativePath: String)
     fun put(remoteRelativePath: String, body: RequestBody)
+    /**
+     * PUT with cumulative byte-progress callback (XFER-03 foundation).
+     * Default wraps the body so existing fakes/implementations work unchanged.
+     */
+    fun putWithProgress(remoteRelativePath: String, body: RequestBody, onProgress: (Long) -> Unit) {
+        put(remoteRelativePath, body.withProgressCallback(onProgress))
+    }
     fun head(remoteRelativePath: String): HeadResult
     fun openGet(remoteRelativePath: String): ResponseBody
     /** GET with optional If-Match precondition; 412 throws (never replaces stale local data). */
@@ -1419,12 +1503,33 @@ interface RemoteApi {
         }
         return RangeGetResult.Full(body)
     }
+    /**
+     * Range GET with cumulative byte-progress callback for each HTTP response
+     * body. Default wraps returned bodies so existing fakes work unchanged.
+     */
+    fun openGetRangeWithProgress(
+        remoteRelativePath: String,
+        offset: Long,
+        ifMatchEtag: String?,
+        ifRangeEtag: String?,
+        expectedEtag: String?,
+        onProgress: (Long) -> Unit,
+    ): RangeGetResult = openGetRange(
+        remoteRelativePath, offset, ifMatchEtag, ifRangeEtag, expectedEtag,
+    ).withProgressCallback(onProgress)
     fun decodedServerPath(remoteRelativePath: String): String
     /** Explicit user-approved deletion of a remote file; returns true on success. */
     fun deleteRemote(remoteRelativePath: String): Boolean = false
     /** Conditional replace PUT; returns false on 412 precondition failure (never overwrites). */
     fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean =
         throw IOException("replace not supported by this remote implementation")
+    /** Conditional replace PUT with cumulative byte-progress callback. */
+    fun putReplaceWithProgress(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        onProgress: (Long) -> Unit,
+    ): Boolean = putReplace(remoteRelativePath, body.withProgressCallback(onProgress), ifMatchEtag)
     /** Conditional DELETE; returns false on 412 precondition failure. */
     fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean =
         deleteRemote(remoteRelativePath)

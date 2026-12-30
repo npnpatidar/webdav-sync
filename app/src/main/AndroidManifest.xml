@@ -40,6 +40,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Notification action receiver (AUTO-07): exported=false, explicit
+             PendingIntent broadcasts only; no sensitive extras/permissions. -->
+        <receiver
+            android:name=".worker.SyncNotificationActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
         <!-- Re-apply the periodic schedule after reboot, package update and
              clock/timezone changes (AUTO-08). Protected system broadcasts;
              exported=true is required for manifest receivers on Android 12+.

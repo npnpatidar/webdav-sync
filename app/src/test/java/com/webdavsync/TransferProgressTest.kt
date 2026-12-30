@@ -1,0 +1,296 @@
+package com.webdavsync
+
+import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferProgressTracker
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TransferProgressTest {
+
+    private class FakeClock(var now: Long = 0L)
+
+    @Test
+    fun throttlesListenerToAtMostOncePerSecondWhileLatestIsAlwaysFresh() {
+        val clock = FakeClock(10_000L)
+        val emitted = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { clock.now },
+            minUpdateIntervalMs = 1_000L,
+            listener = { emitted += it },
+        )
+        tracker.startRun(1)
+        assertEquals(1, emitted.size)
+        assertEquals(SyncPhase.SCANNING, emitted.single().phase)
+        tracker.startRule("r1", "Rule One", 1, 1, 0)
+        tracker.plan(1, 1_000L)
+        tracker.startFile(SyncPhase.UPLOADING, "a.bin", 1_000L)
+        tracker.updateCurrentFileBytes(100L)
+        assertEquals("throttled updates must not emit within the interval", 1, emitted.size)
+        assertEquals(100L, tracker.latest().currentFileBytes)
+        assertEquals(100L, tracker.latest().bytesTransferred)
+        assertEquals("a.bin", tracker.latest().currentRelativePath)
+
+        clock.now += 500L
+        tracker.updateCurrentFileBytes(200L)
+        assertEquals(1, emitted.size)
+
+        clock.now += 500L
+        tracker.updateCurrentFileBytes(300L)
+        assertEquals(2, emitted.size)
+        assertEquals(11_000L, emitted.last().updatedAtMs)
+        assertEquals(300L, emitted.last().bytesTransferred)
+        assertEquals(300L, emitted.last().speedBytesPerSec)
+
+        clock.now += 1_000L
+        tracker.updateCurrentFileBytes(1_000L)
+        assertEquals(3, emitted.size)
+        assertTrue(emitted.zipWithNext().all { (a, b) -> b.updatedAtMs - a.updatedAtMs >= 1_000L })
+        assertEquals(500L, emitted.last().speedBytesPerSec)
+    }
+
+    @Test
+    fun speedAndEtaMathUsesInjectedClockAndHandlesCompletionSummary() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, 2_000L)
+        tracker.startFile(SyncPhase.UPLOADING, "a.bin", 1_000L)
+        clock.now = 2_000L
+        tracker.updateCurrentFileBytes(1_000L)
+        val first = tracker.latest()
+        assertEquals(500L, first.speedBytesPerSec) // 1000 bytes / 2 s
+        assertEquals(2L, first.etaSeconds) // 1000 remaining / 500 B/s
+        assertNotNull(first.filesCompleted)
+        tracker.completeFile()
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(1_000L, tracker.latest().bytesTransferred)
+
+        tracker.startFile(SyncPhase.DOWNLOADING, "b.bin", 1_000L)
+        clock.now = 3_000L
+        tracker.updateCurrentFileBytes(500L)
+        val second = tracker.latest()
+        assertEquals(1_500L, second.bytesTransferred)
+        assertEquals(500L, second.speedBytesPerSec)
+        assertEquals(1L, second.etaSeconds)
+        tracker.completeFile()
+
+        tracker.markDone(uploaded = 1, downloaded = 1, conflicts = 0, deletedExpired = 0, errors = 0)
+        val done = tracker.latest()
+        assertEquals(SyncPhase.DONE, done.phase)
+        assertEquals(2_000L, done.bytesTransferred)
+        assertEquals(2, done.filesCompleted)
+        assertEquals(0L, done.etaSeconds)
+        assertEquals(0L, done.speedBytesPerSec)
+        assertEquals(1, done.uploaded)
+        assertEquals(1, done.downloaded)
+    }
+
+    @Test
+    fun unknownAndZeroTotalsNeverDivideByZeroOrShowMisleadingEta() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, null)
+        tracker.startFile(SyncPhase.DOWNLOADING, "unknown.bin", null)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(250L)
+        val unknown = tracker.latest()
+        assertNull(unknown.bytesTotal)
+        assertNull(unknown.etaSeconds)
+        assertEquals(250L, unknown.speedBytesPerSec)
+        tracker.completeFile(actualBytes = 500L)
+        assertEquals(500L, tracker.latest().bytesTransferred)
+
+        // Zero elapsed time and zero totals must not throw or produce negatives.
+        val zeroClock = FakeClock(5_000L)
+        val zero = TransferProgressTracker(clock = { zeroClock.now })
+        zero.startRun(1)
+        zero.startRule("r1", "Rule", 1, 1, 0)
+        zero.plan(0, 0L)
+        assertEquals(0L, zero.latest().bytesTotal)
+        assertEquals(0L, zero.latest().etaSeconds)
+        zero.startFile(SyncPhase.UPLOADING, "empty.bin", 0L)
+        zero.completeFile()
+        zero.markDone(errors = 0)
+        assertEquals(SyncPhase.DONE, zero.latest().phase)
+
+        // Same clock instant after a byte update: zero elapsed cannot divide by zero.
+        val instant = TransferProgressTracker(clock = { zeroClock.now })
+        instant.startRun(1)
+        instant.startRule("r1", "Rule", 1, 1, 0)
+        instant.plan(1, 100L)
+        instant.startFile(SyncPhase.UPLOADING, "a.bin", 100L)
+        instant.updateCurrentFileBytes(50L)
+        val noElapsed = instant.latest()
+        assertEquals(50L, noElapsed.bytesTransferred)
+        assertEquals(0L, noElapsed.speedBytesPerSec)
+        assertNull(noElapsed.etaSeconds)
+    }
+
+    @Test
+    fun currentFileUpdatesErrorsAndFilesCompletedProgress() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(3, null)
+        tracker.startFile(SyncPhase.UPLOADING, "ok.txt", 10L)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(10L)
+        tracker.completeFile()
+        tracker.startFile(SyncPhase.DOWNLOADING, "bad.txt", 20L)
+        clock.now = 2_000L
+        tracker.updateCurrentFileBytes(5L)
+        tracker.failFile()
+        tracker.startFile(null, "gone.txt", 0L)
+        tracker.completeFile(0L)
+        tracker.addError()
+        val snapshot = tracker.latest()
+        assertEquals(3, snapshot.filesCompleted)
+        assertEquals(3, snapshot.filesTotal)
+        assertEquals(15L, snapshot.bytesTransferred)
+        assertEquals(2, snapshot.errors)
+        assertNull(snapshot.currentRelativePath)
+        assertEquals(0L, snapshot.currentFileBytes)
+    }
+
+    @Test
+    fun pauseResumePreservesProgressAndExcludesPausedTimeFromSpeed() {
+        val clock = FakeClock(0L)
+        val emitted = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(clock = { clock.now }, listener = { emitted += it })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(1, 1_000L)
+        tracker.startFile(SyncPhase.UPLOADING, "a.bin", 1_000L)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(400L)
+        assertEquals(400L, tracker.latest().speedBytesPerSec)
+        assertEquals(2L, tracker.latest().etaSeconds)
+
+        tracker.markPaused()
+        val paused = tracker.latest()
+        assertEquals(SyncPhase.PAUSED, paused.phase)
+        assertEquals(400L, paused.bytesTransferred)
+        assertNull(paused.etaSeconds)
+        assertEquals(SyncPhase.PAUSED, emitted.last().phase)
+
+        // Paused for 4 seconds; speed time must exclude that interval.
+        clock.now = 5_000L
+        tracker.markResumed()
+        assertEquals(SyncPhase.UPLOADING, tracker.latest().phase)
+        assertEquals(400L, tracker.latest().bytesTransferred)
+        clock.now = 6_000L
+        tracker.updateCurrentFileBytes(600L)
+        val resumed = tracker.latest()
+        assertEquals(300L, resumed.speedBytesPerSec) // 600 bytes / 2 active seconds
+        assertEquals(2L, resumed.etaSeconds) // 400 remaining / 300 B/s -> ceil 2
+    }
+
+    @Test
+    fun cancellationClearsActiveEtaAndKeepsCompletedCounts() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, 2_000L)
+        tracker.startFile(SyncPhase.DOWNLOADING, "a.bin", 1_000L)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(500L)
+        tracker.completeFile()
+        tracker.startFile(SyncPhase.DOWNLOADING, "b.bin", 1_000L)
+        clock.now = 2_000L
+        tracker.updateCurrentFileBytes(100L)
+        tracker.markCancelled()
+        val cancelled = tracker.latest()
+        assertEquals(SyncPhase.CANCELLED, cancelled.phase)
+        assertNull(cancelled.etaSeconds)
+        assertEquals(0L, cancelled.speedBytesPerSec)
+        assertNull(cancelled.currentRelativePath)
+        assertEquals(1, cancelled.filesCompleted)
+        assertEquals(1_100L, cancelled.bytesTransferred)
+        // Resume after cancellation must not revive the run.
+        tracker.markResumed()
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun queueAndCurrentRuleFieldsTrackSequentialRules() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(3)
+        val started = tracker.latest()
+        assertEquals(3, started.rulesTotal)
+        assertEquals(3, started.queuedRules)
+        assertEquals(0, started.currentRuleIndex)
+        tracker.startRule("r1", "One", 1, 3, 2)
+        val first = tracker.latest()
+        assertEquals("r1", first.ruleId)
+        assertEquals("One", first.ruleName)
+        assertEquals(1, first.currentRuleIndex)
+        assertEquals(3, first.rulesTotal)
+        assertEquals(2, first.queuedRules)
+        tracker.startRule("r2", "Two", 2, 3, 1)
+        val second = tracker.latest()
+        assertEquals("r2", second.ruleId)
+        assertEquals(2, second.currentRuleIndex)
+        assertEquals(1, second.queuedRules)
+    }
+
+    @Test
+    fun privacyRedactionStripsRuleAndPathOnlyWhenHidden() {
+        val snapshot = SyncProgressSnapshot(
+            phase = SyncPhase.UPLOADING,
+            ruleId = "rule-id",
+            ruleName = "Private Rule",
+            currentRelativePath = "secret/folder/file.txt",
+            filesCompleted = 1,
+            filesTotal = 4,
+            bytesTransferred = 100L,
+            bytesTotal = 400L,
+            speedBytesPerSec = 50L,
+            etaSeconds = 6L,
+            errors = 1,
+        )
+        val visible = snapshot.forNotification(hideContent = false)
+        assertEquals(snapshot, visible)
+        val hidden = snapshot.forNotification(hideContent = true)
+        assertNull(hidden.ruleId)
+        assertNull(hidden.ruleName)
+        assertNull(hidden.currentRelativePath)
+        assertEquals(1, hidden.filesCompleted)
+        assertEquals(4, hidden.filesTotal)
+        assertEquals(100L, hidden.bytesTransferred)
+        assertEquals(400L, hidden.bytesTotal)
+        assertEquals(50L, hidden.speedBytesPerSec)
+        assertEquals(6L, hidden.etaSeconds)
+        assertEquals(1, hidden.errors)
+    }
+
+    @Test
+    fun resetClearsStateForNextRun() {
+        val clock = FakeClock(100L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(2)
+        tracker.startRule("r1", "One", 1, 2, 1)
+        tracker.plan(1, 10L)
+        tracker.startFile(SyncPhase.UPLOADING, "a", 10L)
+        clock.now = 1_100L
+        tracker.updateCurrentFileBytes(10L)
+        tracker.markDone(uploaded = 1)
+        tracker.reset()
+        val reset = tracker.latest()
+        assertEquals(SyncPhase.IDLE, reset.phase)
+        assertNull(reset.ruleId)
+        assertNull(reset.currentRelativePath)
+        assertNull(reset.bytesTotal)
+        assertEquals(0, reset.filesCompleted ?: 0)
+        assertEquals(0L, reset.bytesTransferred ?: 0L)
+    }
+}

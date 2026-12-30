@@ -17,11 +17,16 @@ import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.worker.NotificationAction
+import com.webdavsync.worker.NotificationContentBuilder
 import com.webdavsync.worker.ScheduleReschedule
 import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerDeferrals
 import com.webdavsync.worker.WorkerGate
+import com.webdavsync.worker.WorkerNotificationPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -972,5 +977,311 @@ class RulesAndWorkerTest {
         val longer = enabled.copy(scheduleHours = 3, scheduleSpec = null)
         assertEquals(60, SyncScheduler.plan(globalHourly, listOf(longer)).intervalMinutes)
         assertEquals(180, SyncScheduler.plan(manualOnly, listOf(longer)).intervalMinutes)
+    }
+
+    // ---- v0.7 Phase 4a notifications / pause-cancel worker policy ----------
+
+    @Test
+    fun workerDecisionTreatsPausedAndCancelledRunsAsSuccess() {
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(RunSummary(paused = true, errors = 2), runAttemptCount = 0),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(RunSummary(cancelled = true, errors = 2), runAttemptCount = 2),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(RunSummary(paused = true, uploaded = 0, errors = 0), runAttemptCount = 2),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(RunSummary(cancelled = true, uploaded = 1), runAttemptCount = 2),
+        )
+    }
+
+    @Test
+    fun notificationProgressShowsCountsSpeedEtaPathAndPauseCancelActions() {
+        val snapshot = SyncProgressSnapshot(
+            phase = SyncPhase.UPLOADING,
+            ruleId = "r1",
+            ruleName = "Private Rule",
+            currentRelativePath = "secret/folder/private.txt",
+            currentRuleIndex = 1,
+            rulesTotal = 2,
+            queuedRules = 1,
+            filesCompleted = 1,
+            filesTotal = 3,
+            bytesTransferred = 1_500L,
+            bytesTotal = 3_000L,
+            currentFileBytes = 500L,
+            currentFileTotal = 1_000L,
+            speedBytesPerSec = 1_024L,
+            etaSeconds = 2L,
+            errors = 1,
+        )
+        val content = NotificationContentBuilder.buildProgress(snapshot, hideContent = false)
+        assertEquals(NotificationContentBuilder.PROGRESS_CHANNEL_ID, content.channelId)
+        assertEquals(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID, content.notificationId)
+        assertTrue(content.title.contains("Uploading secret/folder/private.txt"))
+        assertTrue(content.text.contains("Rule 1/2"))
+        assertTrue(content.text.contains("1 queued"))
+        assertTrue(content.text.contains("1/3 files"))
+        assertTrue(content.text.contains("ETA 2s"))
+        assertTrue(content.text.contains("/s"))
+        assertTrue(content.text.contains("errors 1"))
+        assertTrue(content.showProgress)
+        assertFalse(content.indeterminate)
+        assertEquals(1_500L, content.progressCurrent)
+        assertEquals(3_000L, content.progressMax)
+        assertEquals(listOf(NotificationAction.PAUSE, NotificationAction.CANCEL), content.actions)
+        assertTrue(content.ongoing)
+        assertFalse(content.autoCancel)
+        assertTrue(content.groupKey.startsWith("com.webdavsync.sync.progress"))
+    }
+
+    @Test
+    fun notificationProgressPrivacyHidesRuleNamesPathsAndUsesGenericTitle() {
+        val snapshot = SyncProgressSnapshot(
+            phase = SyncPhase.DOWNLOADING,
+            ruleId = "secret-rule-id",
+            ruleName = "Confidential Project",
+            currentRelativePath = "Clients/Acme/merger.pdf",
+            currentRuleIndex = 1,
+            rulesTotal = 2,
+            queuedRules = 1,
+            filesCompleted = 2,
+            filesTotal = 5,
+            bytesTransferred = 200L,
+            bytesTotal = 500L,
+            speedBytesPerSec = 100L,
+            etaSeconds = 3L,
+            errors = 1,
+        )
+        val content = NotificationContentBuilder.buildProgress(snapshot, hideContent = true)
+        val allText = listOfNotNull(content.title, content.text, content.bigText).joinToString("\n")
+        assertFalse(allText.contains("Confidential"))
+        assertFalse(allText.contains("Clients"))
+        assertFalse(allText.contains("merger"))
+        assertFalse(allText.contains("secret-rule-id"))
+        assertTrue(content.title == "Downloading files…")
+        assertTrue(content.text.contains("2/5 files"))
+        assertTrue(content.text.contains("ETA 3s"))
+        assertTrue(content.groupKey == NotificationContentBuilder.progressGroupKey(null))
+        assertEquals(listOf(NotificationAction.PAUSE, NotificationAction.CANCEL), content.actions)
+        assertEquals(200L, content.progressCurrent)
+        assertEquals(500L, content.progressMax)
+    }
+
+    @Test
+    fun notificationProgressFallsBackToFilesThenIndeterminateWithoutDivideByZero() {
+        val scanning = SyncProgressSnapshot(phase = SyncPhase.SCANNING, ruleName = "Scan Me")
+        val indeterminate = NotificationContentBuilder.buildProgress(scanning, hideContent = false)
+        assertTrue(indeterminate.showProgress)
+        assertTrue(indeterminate.indeterminate)
+        assertEquals(0L, indeterminate.progressMax)
+        assertTrue(indeterminate.text.contains("Scanning"))
+        assertEquals(listOf(NotificationAction.PAUSE, NotificationAction.CANCEL), indeterminate.actions)
+
+        val filesOnly = SyncProgressSnapshot(
+            phase = SyncPhase.DOWNLOADING,
+            filesCompleted = 1,
+            filesTotal = 4,
+            bytesTransferred = 50L,
+            bytesTotal = null,
+        )
+        val fileBar = NotificationContentBuilder.buildProgress(filesOnly, hideContent = true)
+        assertFalse(fileBar.indeterminate)
+        assertEquals(1L, fileBar.progressCurrent)
+        assertEquals(4L, fileBar.progressMax)
+
+        val zero = SyncProgressSnapshot(
+            phase = SyncPhase.UPLOADING,
+            filesCompleted = 0,
+            filesTotal = 0,
+            bytesTransferred = 0L,
+            bytesTotal = 0L,
+        )
+        val zeroContent = NotificationContentBuilder.buildProgress(zero, hideContent = true)
+        assertTrue(zeroContent.showProgress)
+        assertTrue(zeroContent.indeterminate)
+        assertEquals(0L, zeroContent.progressMax)
+    }
+
+    @Test
+    fun notificationPausedAndCancelledContentOfferCorrectActionsAndIds() {
+        val pausedSnapshot = SyncProgressSnapshot(
+            phase = SyncPhase.PAUSED,
+            ruleId = "r1",
+            ruleName = "Rule One",
+            currentRelativePath = "a.txt",
+            filesCompleted = 1,
+            filesTotal = 2,
+            bytesTransferred = 10L,
+            bytesTotal = 20L,
+        )
+        val paused = NotificationContentBuilder.buildProgress(pausedSnapshot, hideContent = false)
+        assertEquals(SyncPhase.PAUSED, pausedSnapshot.phase)
+        assertEquals(NotificationContentBuilder.PAUSED_NOTIFICATION_ID, paused.notificationId)
+        assertEquals("Sync paused: Rule One", paused.title)
+        assertTrue(paused.text.contains("Paused"))
+        assertEquals(listOf(NotificationAction.RESUME, NotificationAction.CANCEL), paused.actions)
+        assertTrue(paused.ongoing)
+        assertFalse(paused.autoCancel)
+        assertTrue(paused.showProgress)
+        assertEquals(10L, paused.progressCurrent)
+        assertEquals(20L, paused.progressMax)
+
+        val hiddenPaused = NotificationContentBuilder.buildProgress(pausedSnapshot, hideContent = true)
+        assertFalse(hiddenPaused.title.contains("Rule One"))
+        assertFalse(hiddenPaused.text.contains("a.txt"))
+        assertEquals("Sync paused", hiddenPaused.title)
+
+        val cancelledSnapshot = pausedSnapshot.copy(phase = SyncPhase.CANCELLED, currentRelativePath = null)
+        val cancelled = NotificationContentBuilder.buildProgress(cancelledSnapshot, hideContent = false)
+        assertTrue(cancelled.actions.isEmpty())
+        assertFalse(cancelled.showProgress)
+        assertFalse(cancelled.ongoing)
+        assertTrue(cancelled.autoCancel)
+        assertEquals("Sync cancelled: Rule One", cancelled.title)
+        assertEquals(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID, cancelled.notificationId)
+    }
+
+    @Test
+    fun notificationResultSummaryPreservesCountsAndAddsReviewRetryHintsAndPrivacy() {
+        val clean = RunSummary(uploaded = 2, downloaded = 1)
+        val cleanContent = NotificationContentBuilder.buildResult(
+            clean, hideContent = false, ruleId = null, ruleName = "Secret Rule",
+        )
+        assertEquals(NotificationContentBuilder.RESULT_CHANNEL_ID, cleanContent.channelId)
+        assertEquals(NotificationContentBuilder.RESULT_SUMMARY_NOTIFICATION_ID, cleanContent.notificationId)
+        assertTrue(cleanContent.groupSummary)
+        assertTrue(cleanContent.title.contains("finished"))
+        assertTrue(cleanContent.title.contains("Secret Rule"))
+        assertTrue(cleanContent.text.contains("Uploaded 2, downloaded 1"))
+        assertTrue(cleanContent.actions.isEmpty())
+        assertFalse(cleanContent.silent)
+        assertTrue(cleanContent.autoCancel)
+
+        val problem = RunSummary(uploaded = 1, downloaded = 0, conflicts = 2, errors = 3, deletedExpired = 1)
+        val problemContent = NotificationContentBuilder.buildResult(
+            problem, hideContent = false, ruleId = "rule-a", ruleName = "Private Rule",
+        )
+        assertTrue(problemContent.title.contains("needs attention"))
+        assertTrue(problemContent.title.contains("Private Rule"))
+        assertTrue(problemContent.text.contains("conflicts 2"))
+        assertTrue(problemContent.text.contains("errors 3"))
+        assertTrue(problemContent.text.contains("expired-deleted 1"))
+        assertEquals(
+            listOf(NotificationAction.CONFLICT_REVIEW, NotificationAction.RETRY),
+            problemContent.actions,
+        )
+        assertTrue(problemContent.errorRemediationHint!!.contains("Logs"))
+        assertTrue(problemContent.bigText!!.contains(problemContent.text))
+        assertTrue(problemContent.bigText!!.contains(problemContent.errorRemediationHint!!))
+        assertEquals(NotificationContentBuilder.resultNotificationId("rule-a"), problemContent.notificationId)
+        assertFalse(problemContent.groupSummary)
+
+        val hidden = NotificationContentBuilder.buildResult(
+            problem, hideContent = true, ruleId = "rule-a", ruleName = "Private Rule",
+        )
+        val hiddenText = listOfNotNull(hidden.title, hidden.text, hidden.bigText).joinToString("\n")
+        assertFalse(hiddenText.contains("Private Rule"))
+        assertTrue(hidden.title == "WebDAV Sync needs attention")
+        assertTrue(hidden.text.contains("errors 3"))
+        assertEquals(
+            listOf(NotificationAction.CONFLICT_REVIEW, NotificationAction.RETRY),
+            hidden.actions,
+        )
+
+        val conflictOnly = NotificationContentBuilder.buildResult(RunSummary(conflicts = 1), hideContent = true)
+        assertEquals(listOf(NotificationAction.CONFLICT_REVIEW), conflictOnly.actions)
+        val errorOnly = NotificationContentBuilder.buildResult(RunSummary(errors = 1), hideContent = true)
+        assertEquals(listOf(NotificationAction.RETRY), errorOnly.actions)
+        assertTrue(errorOnly.bigText!!.contains("Logs"))
+    }
+
+    @Test
+    fun notificationIdsGroupsActionsAndWireValuesAreUniqueStableAndSafe() {
+        val idA = NotificationContentBuilder.resultNotificationId("rule-a")
+        val idB = NotificationContentBuilder.resultNotificationId("rule-b")
+        assertEquals(idA, NotificationContentBuilder.resultNotificationId("rule-a"))
+        assertTrue(idA != idB)
+        assertTrue(idA != NotificationContentBuilder.PROGRESS_NOTIFICATION_ID)
+        assertTrue(idA != NotificationContentBuilder.RESULT_SUMMARY_NOTIFICATION_ID)
+        assertEquals(
+            NotificationContentBuilder.RESULT_SUMMARY_NOTIFICATION_ID,
+            NotificationContentBuilder.resultNotificationId(null),
+        )
+        assertEquals(
+            NotificationContentBuilder.resultGroupKey("rule-a"),
+            NotificationContentBuilder.resultGroupKey("rule-a"),
+        )
+        assertTrue(
+            NotificationContentBuilder.resultGroupKey("rule-a") !=
+                NotificationContentBuilder.resultGroupKey("rule-b"),
+        )
+        assertTrue(NotificationContentBuilder.progressGroupKey("rule-a") !=
+            NotificationContentBuilder.progressGroupKey(null))
+
+        for (action in NotificationAction.entries) {
+            assertEquals(action, NotificationAction.fromWire(action.wireValue))
+            assertTrue(action.wireValue.startsWith("com.webdavsync.action."))
+            assertTrue(action.label.isNotBlank())
+        }
+        assertNull(NotificationAction.fromWire("com.webdavsync.action.UNKNOWN"))
+        assertNull(NotificationAction.fromWire(null))
+        assertEquals("com.webdavsync.action.SYNC_PAUSE", NotificationAction.PAUSE.wireValue)
+        assertEquals("com.webdavsync.action.SYNC_RESUME", NotificationAction.RESUME.wireValue)
+        assertEquals("com.webdavsync.action.SYNC_CANCEL", NotificationAction.CANCEL.wireValue)
+        assertEquals("com.webdavsync.action.SYNC_RETRY", NotificationAction.RETRY.wireValue)
+    }
+
+    @Test
+    fun workerNotificationPolicyPreservesPerRuleFlagsAndSuppressesStoppedRuns() {
+        val global = rule("global")
+        val perFolderOn = rule("on").copy(
+            perFolderConditions = true,
+            notifySuccess = true,
+            notifyChanges = true,
+            notifyErrors = true,
+        )
+        val perFolderOff = rule("off").copy(
+            perFolderConditions = true,
+            notifySuccess = false,
+            notifyChanges = false,
+            notifyErrors = false,
+        )
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(global), RunSummary(uploaded = 1)))
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(global), RunSummary(errors = 1)))
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(perFolderOff), RunSummary(uploaded = 1)))
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(perFolderOff), RunSummary(errors = 2)))
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(perFolderOn), RunSummary(errors = 1)))
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(perFolderOn), RunSummary(downloaded = 1)))
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(perFolderOn), RunSummary()))
+        // A global (non-per-folder) enabled rule still allows the app summary.
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(global, perFolderOff), RunSummary(errors = 1)))
+        // Paused/cancelled/overlapping-busy runs do not post completion summaries.
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(global), RunSummary(paused = true)))
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(global), RunSummary(cancelled = true)))
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(global), RunSummary(skippedBusy = true)))
+
+        val changesOnly = rule("changes").copy(
+            perFolderConditions = true,
+            notifySuccess = false,
+            notifyChanges = true,
+            notifyErrors = false,
+        )
+        assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(changesOnly), RunSummary(uploaded = 1)))
+        assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(changesOnly), RunSummary()))
+        assertNoticeRetryWorkNameIsDistinct()
+    }
+
+    private fun assertNoticeRetryWorkNameIsDistinct() {
+        assertTrue(SyncScheduler.RETRY_WORK_NAME.isNotBlank())
+        assertTrue(SyncScheduler.RETRY_WORK_NAME != SyncScheduler.CATCH_UP_WORK_NAME)
+        assertTrue(SyncScheduler.RETRY_WORK_NAME != SyncScheduler.PERIODIC_WORK_NAME)
+        assertEquals("webdav-sync-retry", SyncScheduler.RETRY_WORK_NAME)
     }
 }

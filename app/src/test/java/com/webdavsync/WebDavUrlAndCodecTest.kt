@@ -827,4 +827,53 @@ class WebDavUrlAndCodecTest {
         )
         assertEquals("STRICT", normalized.logRedactionLevel)
     }
+
+    @Test
+    fun hideNotificationContentRoundTripsLegacyAndCorruptValues() {
+        val on = AppSettings(hideNotificationContent = true)
+        val encodedOn = StateCodec.encodeSettings(on)
+        assertTrue(encodedOn.contains("hideNotificationContent"))
+        val decodedOn = StateCodec.decodeSettings(encodedOn)
+        assertTrue(decodedOn.ok)
+        assertTrue(decodedOn.value.hideNotificationContent)
+
+        val off = AppSettings(hideNotificationContent = false)
+        val decodedOff = StateCodec.decodeSettings(StateCodec.encodeSettings(off))
+        assertTrue(decodedOff.ok)
+        assertFalse(decodedOff.value.hideNotificationContent)
+
+        // Legacy settings JSON without the Phase 4a field keeps the safe default.
+        val legacy = StateCodec.decodeSettings(
+            """{"scheduleHours":4,"networkMode":"WIFI_ONLY","logRedactionLevel":"NONE"}""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.hideNotificationContent)
+        assertEquals(4, legacy.value.scheduleHours)
+
+        // Corrupt non-boolean persisted values fail closed to hidden content
+        // without dropping the rest of the settings blob.
+        val corruptString = StateCodec.decodeSettings(
+            """{"scheduleHours":6,"hideNotificationContent":"true"}""",
+        )
+        assertTrue(corruptString.ok)
+        assertTrue(corruptString.value.hideNotificationContent)
+        assertEquals(6, corruptString.value.scheduleHours)
+
+        val corruptNumber = StateCodec.decodeSettings(
+            """{"hideNotificationContent":1,"themeMode":"DARK"}""",
+        )
+        assertTrue(corruptNumber.ok)
+        assertTrue(corruptNumber.value.hideNotificationContent)
+        assertEquals(ThemeMode.DARK, corruptNumber.value.themeMode)
+
+        val corruptStringFalse = StateCodec.decodeSettings(
+            """{"hideNotificationContent":"false"}""",
+        )
+        assertTrue(corruptStringFalse.ok)
+        assertTrue(corruptStringFalse.value.hideNotificationContent)
+
+        val corruptJson = StateCodec.decodeSettings("{not json")
+        assertFalse(corruptJson.ok)
+        assertFalse(corruptJson.value.hideNotificationContent)
+    }
 }
