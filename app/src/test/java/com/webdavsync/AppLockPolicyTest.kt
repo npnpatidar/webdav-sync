@@ -183,19 +183,23 @@ class AppLockPolicyTest {
     }
 
     @Test
-    fun clockSkewAndNegativeElapsedClampToZero() {
+    fun clockRollbackFailsClosedLocked() {
         val unlocked = AppLockPolicy.onUnlocked(AppLockPolicy.initial(enabled), 1000L)
         val backgrounded = AppLockPolicy.onBackground(unlocked, 10000L, enabled)
 
-        // Clock moved backwards: elapsed clamps to 0, so a positive timeout stays unlocked.
-        assertFalse(AppLockPolicy.requiresUnlock(backgrounded, 5000L, enabled))
+        // Clock moved backwards: fail closed instead of extending the unlock window.
+        assertTrue(AppLockPolicy.requiresUnlock(backgrounded, 5000L, enabled))
         assertEquals(0L, AppLockPolicy.elapsedMs(10000L, 5000L))
         assertEquals(0L, AppLockPolicy.elapsedMs(10000L, 10000L))
         val skewed = AppLockPolicy.onAppForeground(backgrounded, 5000L, enabled)
-        assertEquals(LockDecision.UNLOCKED, skewed.decision)
-        assertFalse(skewed.state.locked)
+        assertEquals(LockDecision.LOCKED, skewed.decision)
+        assertTrue(skewed.state.locked)
+        assertNull(skewed.state.backgroundedAtMs)
+        assertEquals(LockDecision.LOCKED, AppLockPolicy.onAppForeground(5000L, 10000L, enabled))
+        // Equal timestamp is not rollback; positive timeout still applies.
+        assertEquals(LockDecision.UNLOCKED, AppLockPolicy.onAppForeground(10000L, 10000L, enabled))
 
-        // Immediate timeout still locks despite negative elapsed.
+        // Immediate timeout locks as usual.
         val immediate = enabled.copy(timeoutSeconds = 0)
         val immediateBg = AppLockPolicy.onBackground(
             AppLockPolicy.onUnlocked(AppLockPolicy.initial(immediate), 1000L),
@@ -211,10 +215,68 @@ class AppLockPolicyTest {
             LockDecision.LOCKED,
             AppLockPolicy.onAppForeground(extreme, Long.MAX_VALUE, enabled).decision,
         )
+    }
 
-        // Invalid negative timeout fails closed as immediate.
-        val negativeTimeout = enabled.copy(timeoutSeconds = -5)
-        assertTrue(AppLockPolicy.requiresUnlock(backgrounded, 10000L, negativeTimeout))
+    @Test
+    fun invalidEnabledTimeoutAndMethodFailClosedInAllTransitions() {
+        val invalidTimeout = enabled.copy(timeoutSeconds = 7)
+        assertFalse(invalidTimeout.validate().valid)
+        assertTrue(invalidTimeout.enabled)
+        val invalidCombos = listOf(
+            invalidTimeout,
+            AppLockSettings(enabled = true, method = LockMethod.NONE, timeoutSeconds = 60),
+            AppLockSettings(enabled = true, method = LockMethod.PIN, timeoutSeconds = -5),
+        )
+        val unlocked = AppLockPolicy.onUnlocked(AppLockState(locked = false, lastUnlockedAtMs = 1000L), 1000L)
+        for (invalid in invalidCombos) {
+            assertTrue(AppLockPolicy.initial(invalid).locked)
+            assertTrue(AppLockPolicy.requiresUnlock(unlocked, 2000L, invalid))
+            assertEquals(LockDecision.LOCKED, AppLockPolicy.onAppForeground(2000L, 1500L, invalid))
+            val resumed = AppLockPolicy.onAppForeground(unlocked, 2000L, invalid)
+            assertEquals(LockDecision.LOCKED, resumed.decision)
+            assertTrue(resumed.state.locked)
+            assertTrue(AppLockPolicy.onBackground(unlocked, 2000L, invalid).locked)
+            assertTrue(AppLockPolicy.onScreenOff(unlocked, 2000L, invalid).locked)
+        }
+    }
+
+    @Test
+    fun disabledFailedAuthAndScreenOffAttemptsBehaviorIsExplicit() {
+        val disabledState = AppLockPolicy.initial(disabled)
+        val failed = AppLockPolicy.onAuthenticationFailed(disabledState)
+        assertTrue(failed.locked)
+        assertEquals(1, failed.failedAttempts)
+        // Next disabled transition clears the locked/failure state.
+        val cleared = AppLockPolicy.onAppForeground(failed, 0L, disabled)
+        assertEquals(LockDecision.UNLOCKED, cleared.decision)
+        assertFalse(cleared.state.locked)
+        assertEquals(0, cleared.state.failedAttempts)
+        assertFalse(AppLockPolicy.onScreenOff(failed, 0L, disabled).locked)
+        assertFalse(AppLockPolicy.onBackground(failed, 0L, disabled).locked)
+
+        // Locked + screen off preserves failed attempts when lockOnScreenOff/fail-closed locks.
+        val lockedWithAttempts = AppLockState(locked = true, failedAttempts = 3)
+        val offLock = AppLockPolicy.onScreenOff(lockedWithAttempts, 2000L, enabled.copy(lockOnScreenOff = true))
+        assertTrue(offLock.locked)
+        assertEquals(3, offLock.failedAttempts)
+        val offNoLock = AppLockPolicy.onScreenOff(lockedWithAttempts, 2000L, enabled)
+        assertTrue(offNoLock.locked)
+        assertEquals(3, offNoLock.failedAttempts)
+        val offInvalid = AppLockPolicy.onScreenOff(
+            AppLockState(locked = false, failedAttempts = 4),
+            2000L,
+            enabled.copy(timeoutSeconds = 7),
+        )
+        assertTrue(offInvalid.locked)
+        assertEquals(0, offInvalid.failedAttempts)
+
+        // Attempt counter saturates from MAX-1 and at MAX.
+        val almost = AppLockState(locked = true, failedAttempts = Int.MAX_VALUE - 1)
+        assertEquals(Int.MAX_VALUE, AppLockPolicy.onAuthenticationFailed(almost).failedAttempts)
+        val maxed = AppLockState(locked = true, failedAttempts = Int.MAX_VALUE)
+        assertEquals(Int.MAX_VALUE, AppLockPolicy.onAuthenticationFailed(maxed).failedAttempts)
+        assertEquals(Int.MAX_VALUE, AppLockPolicy.onAuthenticationFailed(AppLockState(failedAttempts = Int.MAX_VALUE)).failedAttempts)
+        assertEquals(1, AppLockPolicy.onAuthenticationFailed(AppLockState()).failedAttempts)
     }
 
     @Test

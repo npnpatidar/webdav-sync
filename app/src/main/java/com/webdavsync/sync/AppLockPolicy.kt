@@ -63,17 +63,28 @@ data class AppLockTransition(
  *   and returns [LockDecision.LOCKED]).
  * - Resume within `timeoutSeconds` of going to background while unlocked stays
  *   unlocked; at/after the timeout (or with timeout `0`, immediate) it locks.
- *   Negative elapsed time (clock skew) is clamped to zero.
+ * - Clock rollback (`nowMs < backgroundedAtMs`) fails closed
+ *   ([LockDecision.LOCKED] / [requiresUnlock] true) instead of extending the
+ *   unlock window. Android integration should pass monotonic elapsed time
+ *   (e.g. `SystemClock.elapsedRealtime`) rather than wall-clock time.
  * - Screen off locks immediately only when `lockOnScreenOff` is true; either
  *   way it starts the resume timeout clock so leaving the screen off longer
- *   than the timeout also locks on return.
- * - Disabling the lock clears the locked flag and background timer in all
- *   transitions and makes [requiresUnlock] return false.
+ *   than the timeout also locks on return. If the state was already locked,
+ *   screen off preserves `failedAttempts`.
+ * - Disabling the lock clears the locked flag, background timer and attempts in
+ *   foreground/background/screen-off transitions and makes [requiresUnlock]
+ *   return false. [onAuthenticationFailed] has no settings parameter, so calling
+ *   it on a disabled state still marks that state locked and increments
+ *   `failedAttempts`; callers should ignore auth callbacks while disabled or
+ *   apply the next disabled transition to clear it.
  * - Authentication success unlocks until the next background/screen-off
  *   timeout; authentication failure keeps/puts the state locked and increments
- *   `failedAttempts` (no lockout policy here; UI may surface attempts).
- * - Enabled settings with method [LockMethod.NONE] are invalid and fail
- *   closed (foreground returns LOCKED / requiresUnlock true).
+ *   `failedAttempts` (no lockout policy here; UI may surface attempts;
+ *   the counter saturates at `Int.MAX_VALUE`).
+ * - Enabled settings with an unvalidated/invalid configuration (method
+ *   [LockMethod.NONE] or `timeoutSeconds` not in [ALLOWED_TIMEOUT_SECONDS])
+ *   fail closed: foreground/background/screen-off transitions lock the state
+ *   and [requiresUnlock] returns true.
  * - No intent/widget bypass is represented in policy: the host integration
  *   must call these transitions for every foreground entry and treat any state
  *   whose [requiresUnlock] is true as gated.
@@ -111,7 +122,7 @@ object AppLockPolicy {
         settings: AppLockSettings,
     ): LockDecision {
         if (!settings.enabled) return LockDecision.UNLOCKED
-        if (settings.method == LockMethod.NONE) return LockDecision.LOCKED // fail closed
+        if (!hasValidEnabledConfig(settings)) return LockDecision.LOCKED // fail closed
         if (backgroundedAtMs == null) return LockDecision.LOCKED
         return if (isTimeoutExpired(backgroundedAtMs, nowMs, settings.timeoutSeconds)) {
             LockDecision.LOCKED
@@ -146,8 +157,8 @@ object AppLockPolicy {
                 decision = LockDecision.LOCKED,
             )
         }
-        if (settings.method == LockMethod.NONE) {
-            // Invalid enabled configuration: fail closed.
+        if (!hasValidEnabledConfig(settings)) {
+            // Invalid enabled configuration (bad method or timeout): fail closed.
             return AppLockTransition(
                 state = state.copy(
                     locked = true,
@@ -181,8 +192,8 @@ object AppLockPolicy {
 
     /**
      * True when the UI must show the lock gate for [state] at [nowMs].
-     * Disabled settings never require unlocking; enabled invalid method
-     * fails closed.
+     * Disabled settings never require unlocking; enabled invalid settings
+     * (method [LockMethod.NONE] or disallowed timeout) fail closed.
      */
     fun requiresUnlock(
         state: AppLockState,
@@ -191,7 +202,7 @@ object AppLockPolicy {
     ): Boolean {
         if (!settings.enabled) return false
         if (state.locked) return true
-        if (settings.method == LockMethod.NONE) return true
+        if (!hasValidEnabledConfig(settings)) return true
         val backgroundedAt = state.backgroundedAtMs ?: return false
         return isTimeoutExpired(backgroundedAt, nowMs, settings.timeoutSeconds)
     }
@@ -209,6 +220,9 @@ object AppLockPolicy {
             return state.copy(locked = false, backgroundedAtMs = null, failedAttempts = 0)
         }
         val backgroundedAt = state.backgroundedAtMs ?: nowMs
+        if (!hasValidEnabledConfig(settings)) {
+            return state.copy(locked = true, backgroundedAtMs = backgroundedAt)
+        }
         return state.copy(backgroundedAtMs = backgroundedAt)
     }
 
@@ -225,7 +239,7 @@ object AppLockPolicy {
             return state.copy(locked = false, backgroundedAtMs = null, failedAttempts = 0)
         }
         val backgroundedAt = state.backgroundedAtMs ?: nowMs
-        if (settings.lockOnScreenOff) {
+        if (!hasValidEnabledConfig(settings) || settings.lockOnScreenOff) {
             val attempts = if (state.locked) state.failedAttempts else 0
             return state.copy(
                 locked = true,
@@ -274,18 +288,27 @@ object AppLockPolicy {
         )
     }
 
+    private fun hasValidEnabledConfig(settings: AppLockSettings): Boolean =
+        settings.method != LockMethod.NONE &&
+            settings.timeoutSeconds in ALLOWED_TIMEOUT_SECONDS
+
     private fun isTimeoutExpired(
         backgroundedAtMs: Long,
         nowMs: Long,
         timeoutSeconds: Int,
     ): Boolean {
-        val timeout = timeoutSeconds.coerceAtLeast(0)
-        if (timeout == 0) return true // immediate
+        if (timeoutSeconds !in ALLOWED_TIMEOUT_SECONDS) return true // fail closed
+        if (nowMs < backgroundedAtMs) return true // clock rollback fails closed
+        if (timeoutSeconds == 0) return true // immediate
         val elapsed = elapsedMs(backgroundedAtMs, nowMs)
-        return elapsed >= timeout.toLong() * 1000L
+        return elapsed >= timeoutSeconds.toLong() * 1000L
     }
 
-    /** Non-negative elapsed time with clock-skew/overflow clamping. */
+    /**
+     * Non-negative elapsed time with overflow clamping. Callers fail closed on
+     * clock rollback (`nowMs < fromMs`) before relying on this helper; Android
+     * integration should supply monotonic elapsed time.
+     */
     internal fun elapsedMs(fromMs: Long, nowMs: Long): Long {
         if (nowMs <= fromMs) return 0L
         val diff = nowMs - fromMs

@@ -38,6 +38,11 @@ data class DebugBundleInput(
     val filePaths: Collection<String> = emptyList(),
     val sensitiveValues: Collection<String> = emptyList(),
     val extraNotes: List<String> = emptyList(),
+    /**
+     * Generation timestamp in epoch milliseconds. Defaults to `0` and negative
+     * values (e.g. clock skew) are coerced to `0` in both the JSON bundle and
+     * [DiagnosticsBundle.fileName].
+     */
     val generatedAtEpochMs: Long = 0L,
 )
 
@@ -56,9 +61,15 @@ data class DebugBundleInput(
  *   high-entropy tokens are never emitted.
  * - Secret-looking setting keys are dropped before serialization.
  * - Log count is capped to the newest [MAX_LOG_ENTRIES] entries; per-field
- *   lengths are bounded; the final JSON is capped to [MAX_BUNDLE_CHARS] with
- *   `truncation.truncated` / `sizeLimited` / `logsOmitted` indicators.
+ *   lengths are bounded; the final JSON is capped to [MAX_BUNDLE_BYTES] UTF-8
+ *   bytes with `truncation.truncated` / `sizeLimited` / `logsOmitted`
+ *   indicators while always remaining valid JSON.
  * - JSON encoding escapes newlines/control characters safely.
+ * - Negative [DebugBundleInput.generatedAtEpochMs] values are coerced to `0`
+ *   consistently in JSON and exported filenames.
+ * - Duplicate settings keys after trimming are resolved deterministically
+ *   (the lexicographically smallest value wins), independent of map iteration
+ *   order.
  */
 object DiagnosticsBundle {
 
@@ -66,7 +77,13 @@ object DiagnosticsBundle {
     const val FORMAT_VERSION: Int = 1
 
     const val MAX_LOG_ENTRIES: Int = 200
-    const val MAX_BUNDLE_CHARS: Int = 128 * 1024
+
+    /** Maximum encoded bundle size in UTF-8 bytes. */
+    const val MAX_BUNDLE_BYTES: Int = 128 * 1024
+
+    /** Legacy alias for [MAX_BUNDLE_BYTES]; the limit is bytes, not chars. */
+    @Deprecated("Use MAX_BUNDLE_BYTES; the limit is measured in UTF-8 bytes.")
+    const val MAX_BUNDLE_CHARS: Int = MAX_BUNDLE_BYTES
     const val MAX_LOG_TITLE_CHARS: Int = 256
     const val MAX_LOG_MESSAGE_CHARS: Int = 4096
     const val MAX_ID_CHARS: Int = 128
@@ -84,9 +101,16 @@ object DiagnosticsBundle {
 
     private val SAFE_SETTING_KEY = Regex("""[A-Za-z][A-Za-z0-9_-]{0,63}""")
 
-    /** Keys matching any of these (case-insensitive) are never exported. */
+    /**
+     * Keys matching any of these (case-insensitive) are never exported.
+     * Includes credential/session/JWT/bearer/Salt/hash/login/password and WiFi
+     * network-name/SSID terms because those values can identify a person or
+     * network even when not strictly a password. `wifiName` is intentionally
+     * filtered (matching `wifi` + optional separator + `name`); ordinary
+     * non-secret keys such as `wifiOnly` remain allowed.
+     */
     private val SECRET_SETTING_KEY = Regex(
-        """(?i)(pass|pwd|secret|token|key|cert|p12|keystore|credential|auth|cookie|private|pin|signature|sig|otp|seed|recovery|user|email|ssid|host|url|uri|server|address|domain|path|folder)""",
+        """(?i)(pass|pwd|pw|secret|token|key|cert|p12|keystore|credential|auth|cookie|private|pin|signature|sig|otp|seed|recovery|user|email|ssid|wifi[-_]?name|host|url|uri|server|address|domain|path|folder|session|jwt|bearer|salt|hash|login)""",
     )
 
     /**
@@ -96,6 +120,7 @@ object DiagnosticsBundle {
      */
     fun build(input: DebugBundleInput): String {
         val level = input.redactionLevel
+        val generatedAt = input.generatedAtEpochMs.coerceAtLeast(0L)
         val secrets = input.knownSecrets
         val ruleNames = input.ruleNames
         val profileNames = input.profileNames
@@ -132,7 +157,9 @@ object DiagnosticsBundle {
         val timezone = redactCap(input.timezone, MAX_METADATA_CHARS)
 
         // Settings: only syntactically safe, non-secret-looking keys; sorted
-        // for deterministic output; values redacted + bounded.
+        // for deterministic output; values redacted + bounded. Duplicate keys
+        // after trimming are resolved by sorting values so HashMap iteration
+        // order can never affect the output.
         val settingsEntries = input.settingsSummary.entries
             .map { it.key.trim() to it.value }
             .filter { isSafeSettingKey(it.first) }
@@ -149,8 +176,9 @@ object DiagnosticsBundle {
                 )
                 sanitized == key
             }
-            .sortedBy { it.first }
-            .distinctBy { it.first }
+            .groupBy({ it.first }, { it.second })
+            .toSortedMap()
+            .map { (key, values) -> key to values.sorted().first() }
         val selectedSettings = settingsEntries.take(MAX_SETTING_ENTRIES)
         if (selectedSettings.size < settingsEntries.size) fieldsTruncated = true
         val settingsJson: List<Pair<String, String>> = selectedSettings.map { (key, value) ->
@@ -200,7 +228,7 @@ object DiagnosticsBundle {
             val root = buildJsonObject {
                 put("format", FORMAT)
                 put("formatVersion", FORMAT_VERSION)
-                put("generatedAtEpochMs", input.generatedAtEpochMs)
+                put("generatedAtEpochMs", generatedAt)
                 putJsonObject("app") {
                     put("version", appVersion)
                     put("androidVersion", androidVersion)
@@ -235,7 +263,7 @@ object DiagnosticsBundle {
                     put("fieldsTruncated", effectiveFieldsTruncated)
                     put("logsOmitted", omittedLogs)
                     put("maxLogEntries", MAX_LOG_ENTRIES)
-                    put("maxBundleChars", MAX_BUNDLE_CHARS)
+                    put("maxBundleBytes", MAX_BUNDLE_BYTES)
                 }
             }
             return JSON.encodeToString(JsonElement.serializer(), root)
@@ -248,7 +276,7 @@ object DiagnosticsBundle {
             sizeLimited = false,
             truncationFields = fieldsTruncated,
         )
-        if (full.length <= MAX_BUNDLE_CHARS) return full
+        if (utf8Size(full) <= MAX_BUNDLE_BYTES) return full
 
         // Size-limited: keep the newest prefix of prepared logs that fits.
         var low = 0
@@ -263,7 +291,7 @@ object DiagnosticsBundle {
                 sizeLimited = true,
                 truncationFields = fieldsTruncated,
             )
-            if (candidate.length <= MAX_BUNDLE_CHARS) {
+            if (utf8Size(candidate) <= MAX_BUNDLE_BYTES) {
                 best = mid
                 low = mid + 1
             } else {
@@ -290,7 +318,7 @@ object DiagnosticsBundle {
             sizeLimited = true,
             truncationFields = true,
         )
-        if (noLogs.length <= MAX_BUNDLE_CHARS) return noLogs
+        if (utf8Size(noLogs) <= MAX_BUNDLE_BYTES) return noLogs
         val noNotesNoSettings = encode(
             selectedLogs = emptyList(),
             includeSettings = false,
@@ -298,11 +326,14 @@ object DiagnosticsBundle {
             sizeLimited = true,
             truncationFields = true,
         )
-        if (noNotesNoSettings.length <= MAX_BUNDLE_CHARS) return noNotesNoSettings
+        if (utf8Size(noNotesNoSettings) <= MAX_BUNDLE_BYTES) return noNotesNoSettings
         return minimalFallback(input, totalProfileCount, totalRuleCount, totalLogs)
     }
 
-    /** Deterministic safe export filename (no user-controlled characters). */
+    /**
+     * Deterministic safe export filename (no user-controlled characters).
+     * Negative timestamps (clock skew) are coerced to `0`.
+     */
     fun fileName(timestampEpochMs: Long = 0L): String =
         "webdav-sync-debug-${timestampEpochMs.coerceAtLeast(0L)}.json"
 
@@ -336,13 +367,14 @@ object DiagnosticsBundle {
         }
     }
 
-    private fun minimalFallback(
+    internal fun minimalFallback(
         input: DebugBundleInput,
         profileCount: Int,
         ruleCount: Int,
         totalLogs: Int,
     ): String {
         val level = input.redactionLevel
+        val generatedAt = input.generatedAtEpochMs.coerceAtLeast(0L)
         fun safe(raw: String): String =
             truncate(
                 LogRedaction.redactText(
@@ -359,7 +391,7 @@ object DiagnosticsBundle {
         val root = buildJsonObject {
             put("format", FORMAT)
             put("formatVersion", FORMAT_VERSION)
-            put("generatedAtEpochMs", input.generatedAtEpochMs)
+            put("generatedAtEpochMs", generatedAt)
             putJsonObject("app") {
                 put("version", safe(input.appVersion))
                 put("androidVersion", safe(input.androidVersion))
@@ -384,11 +416,13 @@ object DiagnosticsBundle {
                 put("fieldsTruncated", true)
                 put("logsOmitted", totalLogs)
                 put("maxLogEntries", MAX_LOG_ENTRIES)
-                put("maxBundleChars", MAX_BUNDLE_CHARS)
+                put("maxBundleBytes", MAX_BUNDLE_BYTES)
             }
         }
         return JSON.encodeToString(JsonElement.serializer(), root)
     }
+
+    private fun utf8Size(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
     /** True when [key] is syntactically safe and does not look secret-bearing. */
     fun isSafeSettingKey(key: String): Boolean {
