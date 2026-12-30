@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.webdavsync.data.AppSettings
@@ -17,18 +19,23 @@ import java.util.concurrent.TimeUnit
 object SyncScheduler {
 
     const val PERIODIC_WORK_NAME = "webdav-sync-periodic"
+    /** One-time catch-up check enqueued by the boot/package/time/timezone receiver. */
+    const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
+    /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
+    const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
 
     /**
      * Pure scheduling plan (JVM-testable). WorkManager periodic work cannot
      * run more often than every 15 minutes, so every scheduled source is
-     * clamped to >= 15 min:
-     * - legacy scheduleHours N -> N*60 minutes;
-     * - scheduleSpec with cron -> 15 minutes (best-effort minute precision:
-     *   the worker tick may be late and catches up any occurrence <= now, but
-     *   WorkManager is not an exact alarm and cron runs can be delayed);
-     * - scheduleSpec with intervalMinutes -> that interval (minimum 15);
-     * - scheduleSpec with only weekdays/windows/skipIfRecent -> 15 minutes so
+     * clamped to >= 15 min and to [MAX_PERIODIC_INTERVAL_MINUTES]:
+     * - legacy scheduleHours N -> N*60 minutes (Long math, defensive clamp);
+     * - scheduleSpec with ANY calendar restriction (cron, weekdays, windows)
+     *   -> 15 minutes; a fixed long interval would otherwise run at a fixed
+     *   phase that can permanently miss narrow windows or allowed weekdays;
+     * - scheduleSpec with only intervalMinutes (no calendar restrictions) ->
+     *   that interval (minimum 15), so e.g. interval 60 ticks every 60 min;
+     * - scheduleSpec with only skipIfRecentMinutes/no fields -> 15 minutes so
      *   the worker can check eligibility on each periodic tick.
      *
      * A non-null scheduleSpec governs its scope instead of scheduleHours. An
@@ -100,12 +107,35 @@ object SyncScheduler {
 
     private fun sourceIntervalMinutes(scheduleHours: Int, spec: ScheduleSpec?): Int {
         if (spec == null) {
-            return (scheduleHours.coerceAtLeast(1) * 60)
+            // Long math prevents Int overflow for corrupt large scheduleHours
+            // values; clamp to WorkManager's valid periodic interval range.
+            val minutes = scheduleHours.coerceAtLeast(0).toLong() * 60L
+            return minutes.coerceIn(
+                MIN_PERIODIC_INTERVAL_MINUTES.toLong(),
+                MAX_PERIODIC_INTERVAL_MINUTES.toLong(),
+            ).toInt()
         }
-        if (!spec.cron.isNullOrBlank()) return MIN_PERIODIC_INTERVAL_MINUTES
-        spec.intervalMinutes?.let { return it.coerceAtLeast(MIN_PERIODIC_INTERVAL_MINUTES) }
+        // Any calendar restriction must be checked on a bounded cadence rather
+        // than the full interval (a 24h interval + 09:00-10:00 window would
+        // otherwise miss the window forever due to fixed periodic phase).
+        if (!spec.cron.isNullOrBlank() || spec.weekdays.isNotEmpty() || spec.windows.isNotEmpty()) {
+            return MIN_PERIODIC_INTERVAL_MINUTES
+        }
+        spec.intervalMinutes?.let {
+            return it.coerceIn(MIN_PERIODIC_INTERVAL_MINUTES, MAX_PERIODIC_INTERVAL_MINUTES)
+        }
         return MIN_PERIODIC_INTERVAL_MINUTES
     }
+
+    private fun constraintsFor(plan: Plan): Constraints =
+        Constraints.Builder()
+            .setRequiredNetworkType(
+                if (plan.requireNetworkConnected) NetworkType.CONNECTED else NetworkType.UNMETERED,
+            )
+            .setRequiresCharging(plan.requiresCharging)
+            // Don't start downloads/uploads when the device reports low storage.
+            .setRequiresStorageNotLow(true)
+            .build()
 
     /**
      * (Re)schedule periodic sync from [settings] and [rules]; no scheduled
@@ -123,14 +153,7 @@ object SyncScheduler {
         }
         // Relax WorkManager constraints only when an active scheduled source
         // allows it; stricter per-folder conditions are checked in SyncWorker.
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(
-                if (plan.requireNetworkConnected) NetworkType.CONNECTED else NetworkType.UNMETERED,
-            )
-            .setRequiresCharging(plan.requiresCharging)
-            // Don't start downloads/uploads when the device reports low storage.
-            .setRequiresStorageNotLow(true)
-            .build()
+        val constraints = constraintsFor(plan)
         val request = PeriodicWorkRequestBuilder<SyncWorker>(
             plan.intervalMinutes.toLong(), TimeUnit.MINUTES,
         )
@@ -144,5 +167,28 @@ object SyncScheduler {
             ExistingPeriodicWorkPolicy.UPDATE,
             request,
         )
+    }
+
+    /**
+     * Enqueues an immediate one-time catch-up check in addition to periodic
+     * rescheduling (boot/package/time/timezone changes). Uses a unique work
+     * name with ExistingWorkPolicy.KEEP so repeated broadcasts do not stack
+     * duplicate catch-up jobs; SyncEngine's mutex also prevents overlapping
+     * syncs with a running periodic/manual job (busy runs retry with backoff).
+     * Same constraints/backoff policy as periodic work; only enqueued when a
+     * valid scheduled source exists.
+     */
+    fun scheduleCatchUp(context: Context, settings: AppSettings, rules: List<FolderRule> = emptyList()) {
+        val workManager = WorkManager.getInstance(context.applicationContext)
+        val plan = plan(settings, rules)
+        if (!plan.scheduled) {
+            workManager.cancelUniqueWork(CATCH_UP_WORK_NAME)
+            return
+        }
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(constraintsFor(plan))
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
+            .build()
+        workManager.enqueueUniqueWork(CATCH_UP_WORK_NAME, ExistingWorkPolicy.KEEP, request)
     }
 }

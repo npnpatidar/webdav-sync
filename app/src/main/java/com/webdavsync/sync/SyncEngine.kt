@@ -133,9 +133,17 @@ class SyncEngine(private val deps: EngineDeps) {
 
     /**
      * Runs enabled rules, optionally restricted to [onlyRuleIds] (used by
-     * scheduled runs after per-folder condition filtering).
+     * scheduled runs after per-folder condition filtering). [orderedRuleIds]
+     * lets the worker pass [com.webdavsync.worker.WorkerGate.Decision.orderedEligibleRuleIds]
+     * so the scheduled execution order exactly matches the gate's decision.
+     * Otherwise rules run by clamped effective priority descending, ties
+     * preserving stored rule order (corrupt out-of-range priorities never
+     * destabilise ordering).
      */
-    suspend fun runRules(onlyRuleIds: Set<String>?): RunSummary = withContext(Dispatchers.IO) {
+    suspend fun runRules(
+        onlyRuleIds: Set<String>?,
+        orderedRuleIds: List<String>? = null,
+    ): RunSummary = withContext(Dispatchers.IO) {
         if (!runMutex.tryLock()) {
             return@withContext RunSummary(
                 skippedBusy = true,
@@ -146,16 +154,25 @@ class SyncEngine(private val deps: EngineDeps) {
             // Only rule ids are taken from the initial snapshot; each rule's
             // definition and the record list are re-loaded fresh when it runs.
             val initial = deps.store.load()
-            // Priority descending, ties preserving stored rule order. Manual
-            // and scheduled runs share this ordering; default priority 0
-            // preserves the historical store order.
-            val enabledIds = initial.rules.withIndex()
+            val candidates = initial.rules.withIndex()
                 .filter { it.value.enabled && (onlyRuleIds == null || it.value.id in onlyRuleIds) }
-                .sortedWith(
-                    compareByDescending<IndexedValue<FolderRule>> { it.value.priority }
-                        .thenBy { it.index },
-                )
-                .map { it.value.id }
+            val enabledIds = if (orderedRuleIds != null) {
+                val rank = orderedRuleIds.withIndex().associate { it.value to it.index }
+                candidates
+                    .sortedWith(
+                        compareBy<IndexedValue<FolderRule>> { rank[it.value.id] ?: Int.MAX_VALUE }
+                            .thenBy { it.index },
+                    )
+                    .map { it.value.id }
+            } else {
+                candidates
+                    .sortedWith(
+                        compareByDescending<IndexedValue<FolderRule>> {
+                            ScheduleEvaluator.effectivePriority(it.value.priority)
+                        }.thenBy { it.index },
+                    )
+                    .map { it.value.id }
+            }
             var total = RunSummary()
             for (ruleId in enabledIds) {
                 val fresh = deps.store.load()

@@ -114,8 +114,49 @@ class CronExpressionTest {
         assertTrue(leap.parsed!!.matchesDate(LocalDate.of(2028, 2, 29)))
         assertFalse(leap.parsed!!.matchesDate(LocalDate.of(2028, 2, 28)))
 
-        // With DOW also restricted, Vixie OR means Monday matches even though
-        // Feb 30 is impossible, so the expression is not rejected.
+        // With DOW also restricted explicitly (no star flag), Vixie OR means
+        // Monday matches even though Feb 30 is impossible, so it is valid.
         assertTrue(CronExpression.parse("0 0 30 2 1").ok)
+        // A star step (dow star flag) switches to AND, so Feb 30 is impossible.
+        assertFalse(CronExpression.parse("0 0 30 2 */1").ok)
+    }
+
+    @Test
+    fun vixieStarFlagMakesDomStepAndDowMatchTogether() {
+        // DOM starts with '*' (star flag), DOW does not -> AND semantics:
+        // odd day-of-month AND Monday.
+        val stepped = CronExpression.parse("0 9 */2 * 1")
+        assertTrue(stepped.ok)
+        val parsed = stepped.parsed!!
+        assertFalse("*/2 has the star flag, so it is not explicitly restricted", parsed.domRestricted)
+        assertTrue(parsed.dowRestricted)
+        // 2026-01-05 is Monday and odd -> matches.
+        assertTrue(parsed.matchesDate(LocalDate.of(2026, 1, 5)))
+        // 2026-01-12 is Monday but even -> does not match.
+        assertFalse(parsed.matchesDate(LocalDate.of(2026, 1, 12)))
+        // 2026-01-07 is odd but Wednesday -> does not match.
+        assertFalse(parsed.matchesDate(LocalDate.of(2026, 1, 7)))
+        // 2026-01-01 is odd Thursday -> does not match.
+        assertFalse(parsed.matchesDate(LocalDate.of(2026, 1, 1)))
+
+        // Both explicit (no star flag) stays OR.
+        val orSpec = CronExpression.parse("0 9 1 * 1").parsed!!
+        assertTrue(orSpec.domRestricted && orSpec.dowRestricted)
+        assertTrue(orSpec.matchesDate(LocalDate.of(2026, 1, 1))) // DOM 1
+        assertTrue(orSpec.matchesDate(LocalDate.of(2026, 1, 5))) // Monday
+    }
+
+    @Test
+    fun hasPossibleDateChecksGregorianWeekdayIntersections() {
+        val feb29 = CronExpression.parse("0 0 29 2 *").parsed!!
+        // Feb 29 falls on every weekday across the 400-year cycle.
+        assertTrue(CronExpression.hasPossibleDate(feb29, setOf(1)))
+        val mondays = CronExpression.parse("0 9 * * 1").parsed!!
+        assertFalse(CronExpression.hasPossibleDate(mondays, setOf(2)))
+        assertTrue(CronExpression.hasPossibleDate(mondays, setOf(1)))
+        // 30 Feb only matches Monday via OR; Tuesday is impossible.
+        val feb30OrMonday = CronExpression.parse("0 0 30 2 1").parsed!!
+        assertTrue(CronExpression.hasPossibleDate(feb30OrMonday, setOf(1)))
+        assertFalse(CronExpression.hasPossibleDate(feb30OrMonday, setOf(2)))
     }
 }

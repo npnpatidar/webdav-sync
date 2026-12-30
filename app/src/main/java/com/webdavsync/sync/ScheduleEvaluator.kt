@@ -49,11 +49,13 @@ object ScheduleEvaluator {
     private const val MS_PER_MINUTE = 60_000L
 
     /**
-     * Bounded search for next occurrences. 8 years comfortably covers Feb 29
-     * including non-leap century years while keeping impossible schedules
-     * cheap (date-level skipping).
+     * Bounded search for next occurrences: a full Gregorian 400-year cycle
+     * (146097 days) covers every possible month/day/weekday alignment,
+     * including Feb 29 + a specific weekday and century non-leap gaps (e.g.
+     * 2096 -> 2104). Date matching runs at day level before any ZonedDateTime
+     * construction, so impossible/rare schedules stay cheap.
      */
-    private const val MAX_SEARCH_DAYS = 366 * 8 + 2
+    private const val MAX_SEARCH_DAYS = 146_097
 
     enum class Block {
         INVALID,
@@ -97,12 +99,21 @@ object ScheduleEvaluator {
         spec.cron?.let { raw ->
             val parsed = CronExpression.parse(raw)
             addAll(parsed.errors)
-            if (parsed.ok && parsed.parsed != null && spec.windows.isNotEmpty()) {
-                val times = parsed.parsed.hours.flatMap { h -> parsed.parsed.minutes.map { m -> h * 60 + m } }
-                val anyInWindow = times.any { minute ->
-                    spec.windows.any { minute >= it.startMinute && minute < it.endMinute }
+            if (parsed.ok && parsed.parsed != null) {
+                val cron = parsed.parsed
+                val validWeekdays = spec.weekdays.all { it in 1..7 }
+                if (spec.weekdays.isNotEmpty() && validWeekdays &&
+                    !CronExpression.hasPossibleDate(cron, spec.weekdays)
+                ) {
+                    add("cron day-of-month/day-of-week never intersects configured weekdays")
                 }
-                if (!anyInWindow) add("cron time never falls inside the configured time windows")
+                if (spec.windows.isNotEmpty()) {
+                    val times = cron.hours.flatMap { h -> cron.minutes.map { m -> h * 60 + m } }
+                    val anyInWindow = times.any { minute ->
+                        spec.windows.any { minute >= it.startMinute && minute < it.endMinute }
+                    }
+                    if (!anyInWindow) add("cron time never falls inside the configured time windows")
+                }
             }
         }
     }
@@ -114,7 +125,14 @@ object ScheduleEvaluator {
             emptyList()
         }
 
-    /** Human-readable summary for diagnostics/UI preview. */
+    /**
+     * Clamps persisted/corrupt priority values into [PRIORITY_MIN]..[PRIORITY_MAX]
+     * for deterministic engine/worker ordering. Validation still reports the
+     * out-of-range value through [validatePriority] for form/UI diagnostics.
+     */
+    fun effectivePriority(priority: Int): Int = priority.coerceIn(PRIORITY_MIN, PRIORITY_MAX)
+
+    /** Human-readable summary for diagnostics/UI preview (never crashes on invalid raw values). */
     fun describe(spec: ScheduleSpec): String {
         val parts = mutableListOf<String>()
         when {
@@ -126,7 +144,10 @@ object ScheduleEvaluator {
                 parts += "every day"
             } else {
                 val names = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-                parts += "on " + spec.weekdays.sorted().joinToString(", ") { names[it - 1] }
+                val rendered = spec.weekdays.sorted().joinToString(", ") { day ->
+                    if (day in 1..7) names[day - 1] else "invalid($day)"
+                }
+                parts += "on $rendered"
             }
         }
         if (spec.windows.isNotEmpty()) {
@@ -135,18 +156,48 @@ object ScheduleEvaluator {
                 val m = minute % 60
                 return "%02d:%02d".format(h, m)
             }
-            parts += "during " + spec.windows.joinToString(", ") { "${fmt(it.startMinute)}-${fmt(it.endMinute)}" }
+            parts += "during " + spec.windows.joinToString(", ") { window ->
+                val startOk = window.startMinute in 0..1439
+                val endOk = window.endMinute in 1..1440
+                if (startOk && endOk) {
+                    "${fmt(window.startMinute)}-${fmt(window.endMinute)}"
+                } else {
+                    "invalid(window ${window.startMinute}-${window.endMinute})"
+                }
+            }
         }
         spec.skipIfRecentMinutes?.let { parts += "skip if ran within $it min" }
         return if (parts.isEmpty()) "always" else parts.joinToString(", ")
     }
 
+    /**
+     * Next scheduled instant strictly after [afterMs] when [lastActualRunMs] is
+     * null (existing behavior). When [lastActualRunMs] is supplied (UI preview
+     * use case), computes the next run time at or after [afterMs] given the
+     * last actual run: a future last-run timestamp (clock rollback/corrupt log)
+     * is ignored, an already-due schedule returns the earliest calendar-allowed
+     * instant at/after [afterMs] (typically [afterMs]), and otherwise the
+     * scheduled occurrence derived from [lastActualRunMs] is returned.
+     */
     fun nextRun(
         spec: ScheduleSpec,
         afterMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        lastActualRunMs: Long? = null,
     ): Long? {
         if (validate(spec).isNotEmpty()) return null
+        if (lastActualRunMs != null) {
+            val effectiveLast = lastActualRunMs.takeIf { it <= afterMs }
+            if (effectiveLast != null) {
+                val dueAt = nextAfter(spec, effectiveLast, zone) ?: return null
+                if (dueAt > afterMs) return dueAt
+                return nextCalendarAllowedAtOrAfter(afterMs, spec, zone)
+            }
+        }
+        return nextAfter(spec, afterMs, zone)
+    }
+
+    private fun nextAfter(spec: ScheduleSpec, afterMs: Long, zone: ZoneId): Long? {
         val cron = spec.cron?.let { CronExpression.parse(it).parsed }
         val gapMs = minGapMs(spec)
         if (cron != null) {
@@ -184,14 +235,18 @@ object ScheduleEvaluator {
             }
         }
         val cron = spec.cron?.let { CronExpression.parse(it).parsed }
+        // Clock rollback or a corrupt future log timestamp must not stall a
+        // schedule until wall-clock catches up: ignore future last-run values
+        // for due/skip checks (display can still show the raw log entry).
+        val effectiveLastRunMs = lastActualRunMs?.takeIf { it <= nowMs }
 
-        if (lastActualRunMs != null) {
-            val next = nextRun(spec, lastActualRunMs, zone)
+        if (effectiveLastRunMs != null) {
+            val next = nextRun(spec, effectiveLastRunMs, zone)
                 ?: return Evaluation(false, Block.IMPOSSIBLE, "schedule has no upcoming run")
             if (nowMs >= next) return Evaluation(true)
             val skipMs = spec.skipIfRecentMinutes?.let { it.toLong() * MS_PER_MINUTE }
-            if (skipMs != null && lastActualRunMs <= nowMs && nowMs - lastActualRunMs < skipMs) {
-                val elapsedMin = (nowMs - lastActualRunMs) / MS_PER_MINUTE
+            if (skipMs != null && nowMs - effectiveLastRunMs < skipMs) {
+                val elapsedMin = (nowMs - effectiveLastRunMs) / MS_PER_MINUTE
                 return Evaluation(
                     false,
                     Block.SKIP_RECENT,

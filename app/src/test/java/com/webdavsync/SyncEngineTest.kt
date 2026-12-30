@@ -1,6 +1,7 @@
 package com.webdavsync
 
 import com.webdavsync.crypto.FileCrypto
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
@@ -8,7 +9,9 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineDeps
 import com.webdavsync.sync.FileFilter
+import com.webdavsync.worker.WorkerGate
 import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.SyncEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -25,6 +28,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.time.ZoneOffset
 
 /**
  * End-to-end tests for SyncEngine's data path (uploads, downloads, expiry,
@@ -1805,5 +1809,63 @@ class SyncEngineTest {
         assertFalse(f.remote.files.containsKey("sync/c.txt"))
         assertTrue(f.remote.moveCalls.isNotEmpty())
         assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun priorityOrdersExecutionWithClampedValuesAndTieStabilityAndAcceptsWorkerOrder() {
+        val f = EngineFixture()
+        val t1 = f.tree("t1")
+        val t2 = f.tree("t2")
+        val t3 = f.tree("t3")
+        val t4 = f.tree("t4")
+        val rLow = f.rule(id = "r-low", name = "Low", treeId = "t1", remotePath = "low").copy(priority = -100)
+        val rHighA = f.rule(id = "r-high-a", name = "HighA", treeId = "t2", remotePath = "high-a").copy(priority = 100)
+        val rHighB = f.rule(id = "r-high-b", name = "HighB", treeId = "t3", remotePath = "high-b").copy(priority = 50)
+        val rMid = f.rule(id = "r-mid", name = "Mid", treeId = "t4", remotePath = "mid").copy(priority = 0)
+        f.fs.addFile(t1, "a.txt", "a".toByteArray(), modified = 500L)
+        f.fs.addFile(t2, "b.txt", "b".toByteArray(), modified = 500L)
+        f.fs.addFile(t3, "c.txt", "c".toByteArray(), modified = 500L)
+        f.fs.addFile(t4, "d.txt", "d".toByteArray(), modified = 500L)
+        val rules = listOf(rLow, rHighA, rHighB, rMid)
+        f.setState(rules)
+        val summary = sync(f.engine)
+        assertEquals(4, summary.uploaded)
+        val ids = rules.map { it.id }.toSet()
+        val order = f.store.state.logs
+            .filter { it.ruleId in ids && it.outcome == LogOutcome.SUCCESS }
+            .map { it.ruleId }
+        // 100 and 50 clamp to 10: ties preserve stored order; -100 clamps to -10.
+        assertEquals(listOf("r-high-a", "r-high-b", "r-mid", "r-low"), order)
+
+        // WorkerGate's orderedEligibleRuleIds matches and is honored by runRules.
+        val gate = WorkerGate.evaluate(
+            rules = f.store.state.rules,
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 1),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = 100_000_000_000L,
+            zone = ZoneOffset.UTC,
+        )
+        assertEquals(listOf("r-high-a", "r-high-b", "r-mid", "r-low"), gate.orderedEligibleRuleIds)
+        f.store.state = f.store.state.copy(logs = emptyList())
+        runBlocking {
+            f.engine.runRules(gate.eligibleRuleIds, gate.orderedEligibleRuleIds)
+        }
+        val ordered = f.store.state.logs
+            .filter { it.ruleId in ids && it.outcome == LogOutcome.SUCCESS }
+            .map { it.ruleId }
+        assertEquals(listOf("r-high-a", "r-high-b", "r-mid", "r-low"), ordered)
+
+        // Explicit order parameter is honored verbatim when supplied.
+        f.store.state = f.store.state.copy(logs = emptyList())
+        runBlocking {
+            f.engine.runRules(ids, listOf("r-mid", "r-low", "r-high-b", "r-high-a"))
+        }
+        val custom = f.store.state.logs
+            .filter { it.ruleId in ids && it.outcome == LogOutcome.SUCCESS }
+            .map { it.ruleId }
+        assertEquals(listOf("r-mid", "r-low", "r-high-b", "r-high-a"), custom)
     }
 }

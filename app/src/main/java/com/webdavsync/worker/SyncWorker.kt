@@ -26,6 +26,7 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.RuleConditions
+import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
@@ -77,7 +78,7 @@ object WorkerGate {
         nowMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
     ): Decision {
-        val lastRuns = RuleConditions.latestRunByRule(logs)
+        val lastRuns = RuleConditions.latestRunByRule(logs, nowMs)
         val evaluated = rules.filter { it.enabled }.map { rule ->
             rule to RuleConditions.status(
                 rule = rule,
@@ -94,11 +95,15 @@ object WorkerGate {
             .filter { it.value.second == RuleConditions.Status.ELIGIBLE }
             .sortedWith(
                 compareByDescending<IndexedValue<Pair<FolderRule, RuleConditions.Status>>> {
-                    it.value.first.priority
+                    ScheduleEvaluator.effectivePriority(it.value.first.priority)
                 }.thenBy { it.index },
             )
             .map { it.value.first.id }
         val eligible = orderedEligible.toSet()
+        // Only genuine transient deferrals (NETWORK/VPN/BATTERY/POWER_SAVE/
+        // THERMAL/SPEED) block/retry/log DEFERRED. Routine schedule states and
+        // INVALID_SCHEDULE are excluded by isDeferralStatus, so a tick with no
+        // eligible rules returns success with no log/backoff churn.
         val blocked = if (eligible.isEmpty()) {
             evaluated.filter { (_, status) -> RuleConditions.isDeferralStatus(status) }
         } else {
@@ -181,6 +186,7 @@ class SyncWorker(
         val manual = inputData.getBoolean(KEY_MANUAL, false)
 
         var eligibleIds: Set<String>? = null
+        var eligibleOrder: List<String>? = null
         if (!manual) {
             val battery = readBattery()
             val network = readNetworkSnapshot()
@@ -197,7 +203,11 @@ class SyncWorker(
             if (!gate.hasEligible) {
                 val blocked = gate.blocked
                 if (blocked.isEmpty()) {
-                    // Nothing due (per-folder not-yet-due or manual-only rules).
+                    // Nothing due: routine waiting states (NOT_DUE, windows,
+                    // weekdays, skip-recent), manual-only, or invalid schedule.
+                    // Return success without DEFERRED logs/backoff churn; an
+                    // invalid schedule stays diagnosable via RuleConditions
+                    // describeStatus/validation errors rather than log floods.
                     return Result.success()
                 }
                 val decision = WorkerDecision.decideDeferred(runAttemptCount)
@@ -222,6 +232,7 @@ class SyncWorker(
                 }
             }
             eligibleIds = gate.eligibleRuleIds
+            eligibleOrder = gate.orderedEligibleRuleIds
         }
 
         ensureChannels()
@@ -253,7 +264,7 @@ class SyncWorker(
         }
 
         return try {
-            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds)
+            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds, eligibleOrder)
             if (!manual) notifyResult(store, summary)
             when (WorkerDecision.decide(summary, runAttemptCount)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success()
@@ -418,6 +429,8 @@ class SyncWorker(
             } else {
                 null
             }
+            // metered mirrors !unmetered so WIFI_ONLY's conservative
+            // (unmetered && !metered) check is coherent with capabilities.
             RuleConditions.NetworkSnapshot(
                 connected = true,
                 unmetered = unmetered,

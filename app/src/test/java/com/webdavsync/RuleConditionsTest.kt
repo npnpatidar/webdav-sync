@@ -58,8 +58,28 @@ class RuleConditionsTest {
         assertEquals(RuleConditions.Status.ELIGIBLE, status(rule(scheduleHours = 4), null))
         assertEquals(RuleConditions.Status.NOT_DUE, status(rule(scheduleHours = 4), now - hour))
         assertEquals(RuleConditions.Status.ELIGIBLE, status(rule(scheduleHours = 4), now - 5 * hour))
-        // A global rule (no per-folder override) has no own interval check.
-        assertEquals(RuleConditions.Status.ELIGIBLE, status(rule(perFolder = false, scheduleHours = 0), now - hour))
+        // A global rule uses global settings.scheduleHours and is gated the
+        // same way (no more always-eligible global legacy behavior).
+        assertEquals(RuleConditions.Status.ELIGIBLE, status(rule(perFolder = false, scheduleHours = 0), null))
+        assertEquals(RuleConditions.Status.NOT_DUE, status(rule(perFolder = false, scheduleHours = 0), now - hour))
+        assertEquals(
+            RuleConditions.Status.MANUAL_ONLY,
+            RuleConditions.status(
+                rule(perFolder = false, scheduleHours = 4),
+                AppSettings(scheduleHours = 0),
+                null, now, 80, false, wifiNet,
+            ),
+        )
+        // Manual-only is reported even when offline (not NETWORK).
+        val offline = wifiNet.copy(connected = false)
+        assertEquals(
+            RuleConditions.Status.MANUAL_ONLY,
+            RuleConditions.status(rule(scheduleHours = 0), settings, null, now, 80, false, offline),
+        )
+        assertEquals(
+            RuleConditions.Status.NETWORK,
+            RuleConditions.status(rule(scheduleHours = 4), settings, null, now, 80, false, offline),
+        )
     }
 
     @Test
@@ -149,6 +169,9 @@ class RuleConditionsTest {
         assertEquals(200L, latest["r1"])
         assertEquals(50L, latest["r2"])
         assertEquals(2, latest.size)
+        // Future/corrupt timestamps are ignored when nowMs is supplied.
+        val future = logs + SyncLogEntry("z", 9999, "t", "m", true, LogOutcome.SUCCESS, "r1")
+        assertEquals(200L, RuleConditions.latestRunByRule(future, nowMs = 1000)["r1"])
     }
 
     @Test

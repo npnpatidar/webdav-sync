@@ -45,9 +45,12 @@ data class ScheduleSpec(
     /**
      * Optional 5-field cron expression: `minute hour day-of-month month day-of-week`
      * (`*`, lists, ranges, steps; numeric only; DOW 0/7 = Sunday, 1 = Monday).
-     * When both day-of-month and day-of-week are restricted (not literally `*`),
-     * Vixie semantics apply: a date matches if either field matches. The cron
-     * fields are additional local-time constraints combined with [weekdays] and
+     * Day-of-month/day-of-week follow Vixie cron star-flag semantics: a field
+     * has the star flag when its raw text starts with `*` (so both `*` and
+     * `star/2`). If neither field has the star flag (both explicit) a date matches
+     * when either matches (OR); if either has the star flag both must match
+     * (AND, e.g. `0 9 star/2 * 1` = odd day-of-month AND Monday). The cron fields
+     * are additional local-time constraints combined with [weekdays] and
      * [windows]; cron matching is at minute precision.
      */
     val cron: String? = null,
@@ -253,7 +256,8 @@ data class FolderRule(
     val scheduleSpec: ScheduleSpec? = null,
     /**
      * Scheduling priority, -10..10 (default 0; validated by
-     * ScheduleEvaluator.validatePriority). Eligible rules run in descending
+     * ScheduleEvaluator.validatePriority; engine/worker ordering clamps corrupt
+     * out-of-range values deterministically). Eligible rules run in descending
      * priority, ties preserving the stored rule order. Scheduling-only field:
      * it does not affect rule identity or synced records.
      */

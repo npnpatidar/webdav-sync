@@ -3837,6 +3837,43 @@ private fun releasePersistedGrant(context: android.content.Context, treeUri: Str
     }
 }
 
+/**
+ * Pure preservation helpers for UI saves (JVM unit-testable): settings/rule
+ * forms only edit their visible legacy fields, so scheduling/condition fields
+ * introduced by the flexible-schedule phase must be carried through via
+ * existing values (copy) instead of resetting to defaults.
+ */
+internal object FormPreservation {
+    fun preserveSettings(
+        existing: AppSettings,
+        scheduleHours: Int,
+        networkMode: NetworkMode,
+        chargingOnly: Boolean,
+        minBatteryPercent: Int,
+        themeMode: ThemeMode,
+    ): AppSettings = existing.copy(
+        scheduleHours = scheduleHours,
+        networkMode = networkMode,
+        chargingOnly = chargingOnly,
+        minBatteryPercent = minBatteryPercent,
+        themeMode = themeMode,
+    )
+
+    fun preserveRuleSchedulingFields(candidate: FolderRule, existing: FolderRule?): FolderRule {
+        if (existing == null) return candidate
+        return candidate.copy(
+            scheduleSpec = existing.scheduleSpec,
+            priority = existing.priority,
+            allowEthernet = existing.allowEthernet,
+            allowUsb = existing.allowUsb,
+            allowVpn = existing.allowVpn,
+            pauseInPowerSave = existing.pauseInPowerSave,
+            pauseOnThermalStress = existing.pauseOnThermalStress,
+            minNetworkSpeedKbps = existing.minNetworkSpeedKbps,
+        )
+    }
+}
+
 private data class FolderFormSnapshot(
     val name: String,
     val profileId: String,
@@ -4377,7 +4414,7 @@ private fun FolderForm(
             maxFileSizeBytes = filterV.maxFileSizeBytes,
             modifiedAfterEpochMs = filterV.modifiedAfterEpochMs,
             modifiedBeforeEpochMs = filterV.modifiedBeforeEpochMs,
-        )
+        ).let { FormPreservation.preserveRuleSchedulingFields(it, existing) }
         val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
         if (clashesUi.isNotEmpty()) {
             setStatus(
@@ -4437,13 +4474,18 @@ private fun FolderForm(
                         val updatedSynced = if (clearRecords) synced.filter { it.ruleId != toSave.id } else synced
                         updatedRules to updatedSynced
                     }
+                    val latest = store.load()
                     // Release the old folder grant if the folder changed and no
                     // surviving rule still references it.
                     if (existingRule != null && existingRule.localTreeUri != treeV) {
-                        val remaining = store.load().rules
-                        if (remaining.none { it.localTreeUri == existingRule.localTreeUri }) {
+                        if (latest.rules.none { it.localTreeUri == existingRule.localTreeUri }) {
                             releasePersistedGrant(context, existingRule.localTreeUri)
                         }
+                    }
+                    // Per-folder schedule/settings changes must reconfigure
+                    // WorkManager (interval/constraints), not wait for restart.
+                    if (clashMessage == null) {
+                        SyncScheduler.schedule(context, latest.settings, latest.rules)
                     }
                 }
                 if (clashMessage != null) {
@@ -6041,7 +6083,8 @@ private fun SettingsScreen(
         minBatteryText.trim() != settings.minBatteryPercent.toString() ||
         themeMode != settings.themeMode
     val draft = if (batteryValid) {
-        AppSettings(
+        FormPreservation.preserveSettings(
+            existing = settings,
             scheduleHours = scheduleHours,
             networkMode = networkMode,
             chargingOnly = chargingOnly,

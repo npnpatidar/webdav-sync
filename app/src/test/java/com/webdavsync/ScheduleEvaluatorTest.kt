@@ -362,4 +362,170 @@ class ScheduleEvaluatorTest {
         assertEquals("always", ScheduleEvaluator.describe(ScheduleSpec()))
         assertTrue(ScheduleEvaluator.describe(ScheduleSpec(weekdays = (1..7).toSet())).contains("every day"))
     }
+
+    @Test
+    fun cronAndWeekdayContradictionsAreRejectedWhileIntersectionsValidate() {
+        val impossible = ScheduleEvaluator.validate(
+            ScheduleSpec(weekdays = setOf(1), cron = "0 9 * * 2"),
+        )
+        assertTrue(impossible.any { it.contains("weekday") })
+        // Tuesday-only cron with Monday-only weekdays also impossible via OR
+        // expression whose DOM branch can only hit days outside weekdays.
+        val domContradiction = ScheduleEvaluator.validate(
+            ScheduleSpec(weekdays = setOf(2), cron = "0 9 1 2 *"),
+        )
+        // Feb 1 can fall on a Tuesday across the 400-year cycle, so this one
+        // is actually possible; keep a genuinely impossible Feb-30 case.
+        assertTrue(domContradiction.isEmpty())
+        val feb30Monday = ScheduleEvaluator.validate(
+            ScheduleSpec(weekdays = setOf(2), cron = "0 9 30 2 1"),
+        )
+        // 30 Feb never exists; OR Monday only matches Mondays, not Tuesdays.
+        assertTrue(feb30Monday.any { it.contains("weekday") })
+        assertTrue(
+            ScheduleEvaluator.validate(
+                ScheduleSpec(weekdays = setOf(1), cron = "0 9 * * 1"),
+            ).isEmpty(),
+        )
+        assertTrue(ScheduleEvaluator.validatePriority(11).any { it.contains("priority") })
+        assertEquals(10, ScheduleEvaluator.effectivePriority(999))
+        assertEquals(-10, ScheduleEvaluator.effectivePriority(-999))
+        assertEquals(3, ScheduleEvaluator.effectivePriority(3))
+    }
+
+    @Test
+    fun leapDayPlusWeekdaySearchesFullGregorianCycleAndIsFastEnough() {
+        // 2026 -> 2044 is 18 years: beyond the old 8-year bound.
+        val feb29Monday = ScheduleSpec(cron = "0 0 29 2 *", weekdays = setOf(1))
+        assertTrue(ScheduleEvaluator.validate(feb29Monday).isEmpty())
+        val from = ms(utc, 2026, 3, 1, 0, 0)
+        val started = System.nanoTime()
+        val next = ScheduleEvaluator.nextRun(feb29Monday, from, utc)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(ms(utc, 2044, 2, 29, 0, 0), next)
+        // Generous sanity bound (not wall-clock tight): day-level skipping keeps
+        // this well under a second on normal CI hardware.
+        assertTrue("nextRun took ${elapsedMs}ms", elapsedMs < 5_000)
+
+        // Century non-leap gap: 2100 is not a leap year -> next is 2104.
+        val leap = ScheduleSpec(cron = "0 0 29 2 *")
+        assertEquals(
+            ms(utc, 2104, 2, 29, 0, 0),
+            ScheduleEvaluator.nextRun(leap, ms(utc, 2097, 1, 1, 0, 0), utc),
+        )
+        // Next Feb-29 Monday after 2044 is 2072 (28-year gap within the cycle).
+        assertEquals(
+            ms(utc, 2072, 2, 29, 0, 0),
+            ScheduleEvaluator.nextRun(feb29Monday, ms(utc, 2044, 3, 1, 0, 0), utc),
+        )
+    }
+
+    @Test
+    fun futureLastRunIsIgnoredForDueChecksAndPreview() {
+        val t = ms(utc, 2026, 1, 5, 10, 0)
+        val future = t + 30 * 24 * 60 * minute
+        val interval = ScheduleSpec(intervalMinutes = 60)
+        assertTrue(ScheduleEvaluator.isDue(interval, t, future, utc))
+        assertEquals(
+            ScheduleEvaluator.nextRun(interval, t, utc),
+            ScheduleEvaluator.nextRun(interval, t, utc, lastActualRunMs = future),
+        )
+        // Future log cannot skip via skipIfRecent either.
+        val skip = ScheduleSpec(intervalMinutes = 15, skipIfRecentMinutes = 60)
+        assertTrue(ScheduleEvaluator.isDue(skip, t, future, utc))
+        // Cron catch-up still works when the future timestamp is discarded.
+        val daily = ScheduleSpec(cron = "0 12 * * *")
+        assertTrue(
+            ScheduleEvaluator.isDue(daily, ms(utc, 2026, 1, 5, 13, 0), future, utc),
+        )
+    }
+
+    @Test
+    fun nextRunPreviewAcceptsLastActualRunAndClampsFuture() {
+        val last = ms(utc, 2026, 1, 5, 10, 0)
+        val interval = ScheduleSpec(intervalMinutes = 60)
+        // From 10:30 with last at 10:00 -> next due 11:00.
+        assertEquals(
+            ms(utc, 2026, 1, 5, 11, 0),
+            ScheduleEvaluator.nextRun(interval, ms(utc, 2026, 1, 5, 10, 30), utc, lastActualRunMs = last),
+        )
+        // Already due at 11:30 -> earliest allowed instant is now (11:30).
+        assertEquals(
+            ms(utc, 2026, 1, 5, 11, 30),
+            ScheduleEvaluator.nextRun(interval, ms(utc, 2026, 1, 5, 11, 30), utc, lastActualRunMs = last),
+        )
+        // Cron preview from last occurrence.
+        val daily = ScheduleSpec(cron = "0 12 * * *")
+        val yesterdayNoon = ms(utc, 2026, 1, 4, 12, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 5, 12, 0),
+            ScheduleEvaluator.nextRun(daily, ms(utc, 2026, 1, 5, 11, 0), utc, lastActualRunMs = yesterdayNoon),
+        )
+        assertEquals(
+            ms(utc, 2026, 1, 5, 13, 0),
+            ScheduleEvaluator.nextRun(daily, ms(utc, 2026, 1, 5, 13, 0), utc, lastActualRunMs = yesterdayNoon),
+        )
+        // Outside a window an overdue schedule points at the next allowed window.
+        val windowed = ScheduleSpec(
+            intervalMinutes = 60,
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val lastNine = ms(utc, 2026, 1, 5, 9, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 0),
+            ScheduleEvaluator.nextRun(windowed, ms(utc, 2026, 1, 5, 12, 0), utc, lastActualRunMs = lastNine),
+        )
+    }
+
+    @Test
+    fun describeHandlesInvalidWeekdaysWindowsAndRangesWithoutCrashing() {
+        val weird = ScheduleSpec(
+            intervalMinutes = 0,
+            weekdays = setOf(0, 8, 1),
+            windows = listOf(TimeWindow(-5, 2000)),
+            skipIfRecentMinutes = 5,
+        )
+        val text = ScheduleEvaluator.describe(weird)
+        assertTrue(text.contains("invalid(0)"))
+        assertTrue(text.contains("invalid(8)"))
+        assertTrue(text.contains("Mon"))
+        assertTrue(text.contains("invalid(window -5-2000)"))
+        // Out-of-range windows alone do not throw either.
+        assertTrue(ScheduleEvaluator.describe(ScheduleSpec(windows = listOf(TimeWindow(0, 5000)))).contains("invalid(window"))
+    }
+
+    @Test
+    fun dstFallBackIntervalIsAbsoluteAndWindowFiresDeterministically() {
+        val ny = ZoneId.of("America/New_York")
+        // 2026-11-01 02:00 -> 01:00 local; 01:00 occurs twice.
+        val earlierOne = ms(ny, 2026, 11, 1, 1, 0, laterOffset = false)
+        val laterOne = ms(ny, 2026, 11, 1, 1, 0, laterOffset = true)
+        val interval = ScheduleSpec(intervalMinutes = 60)
+        assertEquals(60 * minute, laterOne - earlierOne)
+        // Elapsed time is absolute: 60 min after the earlier 01:00 is the
+        // repeated later 01:00, not a duplicate wall clock day jump.
+        assertEquals(laterOne, ScheduleEvaluator.nextRun(interval, earlierOne, ny))
+        assertTrue(ScheduleEvaluator.isDue(interval, laterOne, earlierOne, ny))
+
+        val windowed = ScheduleSpec(
+            intervalMinutes = 15,
+            windows = listOf(TimeWindow(1 * 60 + 30, 1 * 60 + 50)),
+        )
+        val beforeWindow = ms(ny, 2026, 11, 1, 1, 0, laterOffset = false)
+        val earlier0130 = ms(ny, 2026, 11, 1, 1, 30, laterOffset = false)
+        assertEquals(earlier0130, ScheduleEvaluator.nextRun(windowed, beforeWindow, ny))
+        // 15 absolute minutes later is earlier-offset 01:45 (still in window).
+        val earlier0145 = ms(ny, 2026, 11, 1, 1, 45, laterOffset = false)
+        assertEquals(earlier0145, ScheduleEvaluator.nextRun(windowed, earlier0130, ny))
+        // Ambiguous fall-back window occurrences fire once at the earlier
+        // offset: 15 min after earlier-offset 01:45 points at the next day's
+        // window (not a second run in the repeated later-offset window).
+        val later0145 = ms(ny, 2026, 11, 1, 1, 45, laterOffset = true)
+        assertEquals(
+            ms(ny, 2026, 11, 2, 1, 30),
+            ScheduleEvaluator.nextRun(windowed, earlier0145, ny),
+        )
+        assertFalse(ScheduleEvaluator.isDue(windowed, later0145, earlier0145, ny))
+        assertFalse(ScheduleEvaluator.isDue(windowed, later0145, later0145, ny))
+    }
 }
