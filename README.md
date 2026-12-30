@@ -10,124 +10,135 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
 merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
 
-**v0.7 Phase 4b is merged into local main** at **`198d28e`** (branch
-`feature/v1-webdav-sync`, 6 commits ahead of `origin/main` **`ffc8d1e`**):
-merge `eecc281` (`507eb3c` transfer dashboard/notification privacy/config
-backup UI + `82b4aaa` review fixes), merge `198d28e` (`507570e` automation
-contract core + `cf9f062` review fixes), linear on Phase 4 backend docs
-`ffc8d1e`. Docs are dirty pending commit/push/CI; version stays **`0.6.0`/9**
-and the **v0.7.0 release is pending owner**. **Main live-rclone verification on
-`198d28e` passed** (`/tmp/opencode/v07-phase4b-live.log`, `EXIT:0`): **1124
-total = 1123 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 56
-suites**. Non-live worktree equivalents: UI fix worktree **1092 total = 1087
-passed + 5 `LiveWebDavTest` skipped, 54 suites**; automation fix worktree
-**1086 total = 1081 passed + 5 skipped, 54 suites**. +70 tests/+4 suites vs
-Phase 4 backend baseline 1054/52 (new `TransferUiTest` 14,
-`ConfigArchiveUiTest` 21, `AutomationContractTest` 18,
-`AutomationLinksAndPluginTest` 14; changed `ConfigArchiveTest` 40→41,
-`RulesAndWorkerTest` 40→42). `lintDebug` + `lintRelease` clean (6 pre-existing
+**v0.7 Phase 5 is merged into local mainline** at **`436c9e4`** (branch
+`feature/v1-webdav-sync`, 5 commits ahead of `origin/main` **`92c9d3a`**):
+safety feature `5c3110f` + review fixes `5f53991`, DAV feature `a1126aa` +
+review fixes `36eea0f`, merge `436c9e4` (DAV merged onto `5f53991`; safety
+fast-forwarded first). Docs are dirty pending commit/push/CI; version stays
+**`0.6.0`/9** and the **v0.7.0 release is pending owner**. **Main live-rclone
+verification on `436c9e4` passed** (`/tmp/opencode/v07-phase5-live.log`,
+`EXIT:0`): **1208 total = 1207 passed + 1 rclone `LiveWebDavTest` skip, 0
+failures/errors, 61 suites**. Non-live worktree equivalents: safety fix
+worktree **1174 total = 1169 passed + 5 `LiveWebDavTest` skipped, 59
+suites**; DAV fix worktree **1158 total = 1153 passed + 5 skipped, 58
+suites**. +84 tests/+5 suites vs Phase 4b baseline 1124/56 (new `SafetyTest`
+19, `EngineSafetyTest` 20, `SafetyUiTest` 9, `DavConditionalTest` 5,
+`RetryBackoffTest` 7; changed `WebDavTransportAndStatusTest` 11→22,
+`ServerCapabilitiesTest` 10→16, `ServerSettingsUiHelpersTest` 9→12,
+`PropfindParserTest` 18→19, `WebDavUrlAndCodecTest` 22→23,
+`RulesAndWorkerTest` 42→44; `ConfigArchiveTest` 41 and `SyncEngineTest` 87
+unchanged in live XML). `lintDebug` + `lintRelease` clean (6 pre-existing
 hints); debug + androidTest APKs built.
-Phase 4b delivers:
-- **Transfer dashboard + notification privacy UI final** — process-local
-  `ActiveTransfer` StateFlow hub snapshot (`progress`, `source`, `paused`,
-  `cancelled`, `startedAtMs`, `control`) published by manual/scheduled/retry
-  runs via `SyncWorker`/`SyncViewModel`, initial SCANNING, terminal clears,
-  paused retained with `control=null`; owner-scoped `publishOwned`/
-  `publishRetainedPaused`/`clearIfControl`/`releaseIfOwner`;
-  `SyncViewModel.pauseActiveTransfer`/`resumeActiveTransfer`/
-  `cancelActiveTransfer`/`clearPausedTransfer`; Home dashboard/card via
-  `ui/TransferUi.kt` (phase/rule/queue/current path/files/bytes/percent/speed/
-  ETA/errors/expandable details, redaction-aware via SecurityUi context cache
-  preserving a ready context during log/synced rebuilds and dropping on
-  profile/rule/level changes; card hidden while context unavailable for
-  non-NONE, no raw paths/names when redacted), Pause/Resume/Cancel actions,
-  "Resume starts a new sync run" on retained pauses, FlowRow/48dp/live region/
-  large font; paused-card Cancel safely cancels pending retry and dismisses
-  the paused notification. Settings "Hide notification content" switch is
-  wired (persists/dirty/reset/FormPreservation); backend hides rule names/
-  paths/error text keeping counts/status; default false; corrupt field/whole
-  settings fallback fail-closed true with `ok=false`, missing/legacy false.
-  Limits: hub/pause state process-local no process-death recovery (paused card
-  lost, notification remains); pause/cancel cooperative file boundaries only;
-  rules sequential/no per-file pause; per-rule result notifications app-level
-  aggregate; Android receiver/worker/WorkManager integration pure-JVM tested
-  only; no Compose/device tests; UX-01 dashboard is active-transfer only (not
-  a full historical queue/done/retry-error view).
-- **SEC-02 configuration backup UI (Done-with-limits)** — Settings →
-  Configuration backup: export masked passphrase+confirm (NFC min 8/max 1024
-  raw+normalized), optional Include saved secrets default off (decrypts
-  `ProfileSecrets` + `rule:<id>:passphrase`, skips unreadable client-cert
-  password if p12 unreadable with secret-free warnings, handles missing
-  secrets), off-main PBKDF2 310k/encryption with cancellation checks before/
-  after (PBKDF2 non-abortable mid-call), SAF `CreateDocument("application/json")`
-  filename/IO write, passphrases cleared/references released, generation
-  tokens prevent stale jobs/cancel/errors clobbering new operations,
-  Activity-scoped `ConfigArchiveViewModel` pending state survives rotation/
-  lock gate (not process-death durable), safe errors with no secrets/logs/
-  snackbars. Import: SAF `OpenDocument("application/json")` bounded 16 MiB
-  stream, passphrase, default MERGE + Stop on conflict (FAIL), choose
-  Replace/Merge and FAIL/SKIP_EXISTING/REPLACE_EXISTING, explicit confirmations
-  for Replace and Merge+ReplaceExisting; `ConfigArchive.openArchive`/
-  `mergeArchive` split preserves `importArchive`; `Store.applyConfigImport`
-  reads fresh state inside one atomic DataStore edit (config keys only;
-  preserves logs/`lastSeenLogId`/`corruptKeys`/`storeReset`, concurrent record
-  updates not overwritten, corrupt backups preserved); pre-encrypted secrets
-  flow re-encrypts only fields in `ImportedSecrets` updating target ids,
-  untouched/skipped retained ciphertext preserved, added/replaced/failed
-  present fields blank/null with secret-free warnings never plaintext;
-  REPLACE/SKIP/REPLACE_EXISTING/account-mismatch engine semantics preserved;
-  APPLYING is non-cancellable (hides Stop/Cancel, shows Saving), cancel
-  honored before apply, summaries/errors generation-gated; active-sync guard
-  UI/VM/store (process-local ActiveTransfer/Control + busy, aborts safely
-  before writes, final guard process-local not cross-process — documented
-  caveat); scheduler rescheduled after success; Settings external-change
-  reconcile rebases drafts/baseline with notice; import read/apply errors
-  visible/saveable. Limits: no backup scheduling/separate encryption settings,
-  no interactive warning reconciliation, archive v1 only/no migration,
-  excludes physical trash folders/sidecars/logs, Kotlin String passphrase/
-  payload zeroization limitation, no process-death durability for pending SAF/
-  import state, Store single-transaction M3 caveat; P2 notes `REVIEW.md` §22.
-- **AUTO-04/SEC-08 automation contract core (Partial; pure contract only, not
-  wired)** — new `automation/AutomationContract.kt`, `AutomationDeepLink.kt`,
-  `AutomationPlugin.kt`, `AutomationSecurity.kt`: permission constant
-  `com.webdavsync.permission.TRIGGER_AUTOMATION` (protectionLevel deferred);
-  wire actions `com.webdavsync.automation.action.*` SYNC_RULE/SYNC_ALL/
-  PAUSE_SYNC/CANCEL_SYNC/OPEN_RULE/OPEN_SETTINGS, extras RULE_ID/
-  BYPASS_CONDITIONS with strict exact booleans true/false/1/0, strict
-  allowlists/caps (action/ruleId/key 128, value 256, 8 extras), ruleId charset
-  `[A-Za-z0-9][A-Za-z0-9._~-]{0,127}` (other stored ids not externally
-  addressable); bypass default false respects RuleConditions, skips condition
-  gates only never enabled/safety, disabled rules never run; pause/cancel
-  cooperative active-transfer only; deep links `webdavsync://settings|logs|
-  transfer|rule/<id>|rule/<id>/sync?action=sync&bypassConditions=false` strict
-  ASCII/2048/percent/traversal/encoded slash/backslash/null/duplicates/unknown
-  rejection, no destructive routes, optional query safe default false,
-  `requiresUserConfirmation`/`DeepLinkAccessPolicy` bypass is a request not
-  authorization; plugin Locale/Tasker/MacroDroid constants version 1 flat map/
-  JSON strict duplicate keys/allowlist/caps, PluginRequest subset (no
-  OPEN_SETTINGS), notices bounded blurb 160/description 320, setting/action
-  only not condition plugin; CallerIdentity same-app/permission/privileged-
-  system policy with generic denial (integration derives from Binder/
-  PackageManager not extras); audit `AuditRecord`/`auditLogEntry` always
-  `ruleId=null` so rule health/schedule/next-run ignore audit entries, target
-  id only in sanitized message, sanitized/bounded toString,
-  `sanitizeAuditDetail` STRICT redaction first then strips Unicode bidi/
-  format/control/lone surrogates/collapses whitespace/safe truncate ≤256
-  (input cap 2048, log message 512), LogOutcome SUCCESS/ERROR, shares
-  200-log cap, conservative sanitizer cannot detect arbitrary plain words.
-  Limits: no Manifest permission/receiver/plugin activity/intent filters/
-  deep-link UI handler/audit persistence/runtime wiring/confirmation
-  enforcement; protectionLevel/privileged allowlist binding pending; pure
-  contract only; `REVIEW.md` §23.
-- **Phase 4b reviews:** UI 3 specialist reviews found P0 merge-import secret
-  wipe + P1 job generation/stale snapshot non-atomic import/APPLYING cancel/
-  Settings stale rebase (plus P2s), fixed `82b4aaa`; delta complete no P0/P1
-  (P2: process-local active-sync guard caveat, no Compose/device tests).
-  Automation 3 specialist reviews found P1 audit entries hijacking rule
-  health/schedule (plus P2s), fixed `cf9f062`; delta complete no P0/P1/P2 on
-  contract; 1086/54 verified; merge integrity verified.
+Phase 5 delivers:
+- **SYNC-11 mass-delete / mass-change safety brakes (Done-with-limits)**:
+  counted destructive operations are local deletes/trash, remote deletes/
+  trash, local/remote replace ops, keep-both conflict replacements and
+  precomputed expiry deletions; trash-retention sweep excluded. Denominator
+  `max(localVisible, remoteVisible, tracked, 1)`; defaults
+  `massDeleteMaxPercent=25`, `massDeleteMaxCount=50`,
+  `massDeleteMinCountForPercent=5`; count blocks `> maxCount`, percent blocks
+  `>= floor && percent > maxPercent`; nullable per-rule overrides fall back to
+  normalized global on null/invalid; empty-side guard when one side is 0
+  while other/tracked non-empty (including both 0 + tracked). Bypass only via
+  per-rule `allowMassDeletes=true` or one-shot `SafetyApproval(ruleId,
+  fingerprint SHA-256, expiresAtEpochMs 5min TTL, nonce)` waiving
+  count/percent/empty-side only, never path/root; invalid/expired/mismatched/
+  replay blocked (`APPROVAL_REPLAY`); approval parse bounds; process-local
+  bounded replay registry (128 evict-oldest). Blocked run evaluated after
+  plan + expiry candidates and before any destructive mutation/remote root
+  create/temp cleanup/record pruning/expiry/trash sweep; temp cleanup and
+  MKCOL deferred until after safety. Blocked rule returns early with no
+  file/remote/record/baseline changes (earlier rules may have run); run stops
+  after first blocked rule with `safetyBlockedCount`; WorkerDecision
+  safety-blocked SUCCESS only if `errors==0` (mixed errors follow normal
+  retry/failure); blocked log/UI/notification wording precise and privacy-
+  aware; manual confirmation dialog shows counts/percent/reason/fingerprint/
+  rule and reruns one-shot approval with fresh nonce; scheduled worker
+  requires manual confirm or per-rule `allowMassDeletes`; Explainable blocked
+  state health/why-didn't-run safety branch ahead of ERROR. Limits:
+  trash-retention sweep and explicit per-path `resolveConflicts` not counted
+  (path/root guarded, user-confirmed per path); multi-rule first blocked plan
+  only and run stops; no mass-rename brake yet; no dry-run preview before
+  dialog (run then confirm); files from only first blocked rule dialog;
+  process-local replay registry; tiny/legal deletes unaffected; scope UI
+  help note.
+- **SYNC-15 rule-root & never-synced protection (Done-with-limits)**:
+  `SafetyPaths` rejects blank/root/`.`/`..`/leading-trailing-duplicate
+  separators/backslash/NUL/control; remote targets strictly below rule root;
+  local SAF resolved descendants never tree root; opaque SAF providers only
+  authority + distinct document-id fallback; legal names preserved
+  (leading/trailing spaces/dots, Unicode, colon, percent, internal spaces);
+  unsafe local/remote listing names become non-confirmable path safety blocks
+  (no retry/confirm advice); planner deletion propagation requires a
+  non-tombstone baseline (untracked/tombstones protected); engine refuses
+  deletes without baseline; delete record pruning deferred until safety
+  allows; expiry exact resolved child + root check; download replace backup
+  passes root; null display names resolve doc-id basename or fail closed;
+  `resolveConflicts` path/root guards; no cascade rule-root deletion/tree
+  root retained; 404/proxy empty-listing guard and root creation after
+  safety; StateCodec normalizes global safety fields, corrupt per-rule
+  evaluation falls back safe. Limits: opaque SAF provider cannot verify path
+  hierarchy; engine temp cleanup deferred on block documented.
+- **DAV-10 remaining protocol status (Partial/Done-with-limits; hooks
+  exposed, engine integration future)**: new `sync/DavConditional.kt` and
+  `sync/RetryBackoff.kt`. `If` header builder/validator (RFC 4918
+  tagged/untagged lists, case-insensitive `Not`, lock tokens any absolute URI
+  scheme Coded-URL, entity tags RFC etagc incl brackets with empty `""`
+  rejected intentionally strict, resource tags path-absolute/absolute-URI
+  rejecting `#` fragments, whitespace between tagged lists, injection/
+  overlength guards, Lock-Token formatting); `HttpDates.formatGmt`/
+  `requireFormatGmt` strict IMF-fixdate seconds truncated/out-of-range
+  rejected; client conditional overloads `putReplaceConditional`,
+  `deleteRemoteConditional` 4-arg, `moveRemoteConditional`, `copyRemote`/
+  `copy` supporting If/If-Match/If-Unmodified-Since (`If-Match` precedence;
+  validated before network; `If-Unmodified-Since` omitted when `If-Match`
+  present), COPY Destination built from base+encoded path preserving base
+  path/removing `..`/empty segments, `Overwrite` default `F` data-safe
+  optional `T`, COPY not auto-retried, status 201/204 true/412/409 false/207
+  strict multistatus all-2xx or failure capped detail 10/4096/mapped
+  423/424/507/others, `RemoteApi` default methods backward-compatible. Global
+  `RetryAfterTracker` per-client monotonic deadline (wall only for date
+  delta, rollback-safe) honoring seconds/HTTP-date cap default 60s
+  (`WebDavClientConfig.globalBackoffMaxSeconds` default 60, 0 disables;
+  `fromProfile` inherits default, no profile field yet) fallback 1s
+  missing/malformed, extend-only, 50ms cancellation-aware slices checking
+  OkHttp call cancel/thread interrupt/concurrent extension, applied outermost
+  to global + retry + probe/control waits (prompt cancel), existing 2s
+  per-request retry cap preserved. Limits: `If`/lock helpers and conditional
+  mutations/COPY/`If-Unmodified-Since` are exposed APIs/hooks not auto-wired
+  into `SyncEngine`/lock support DAV-07/rename/mirror (COPY not used by
+  engine yet); cooldown per-client/process memory no persistence/public reset
+  API; sync-collection advertised-only; tests adapted not weakened.
+- **DAV-01 deep probe/report share helpers (Partial updated)**: OPTIONS
+  methods/headers COPY/MOVE/LOCK/UNLOCK + PROPFIND root `supportedlock`/
+  quota/sync-collection/notes; `ServerCapabilities` fields
+  `unlockSupported`, `partialPutSupported` (null=unknown no unsafe trial),
+  `digestChecksumSupported` (null=unknown no unsafe trial), computed
+  `copyMoveSupported` (defaults/legacy JSON compat); supportedlock parsing
+  only 200 propstat/write scopes, malformed/negative quota→null; Depth0/
+  Depth1 fallback preserved; headers only successful/405; recommendations
+  extended; pure share/copy helpers `buildShareText`/
+  `capabilityReportClipboardText`/`capabilityReportShareText`/summary strict
+  allowlisted structured output with raw Server/MS-Author-Via reduced to
+  presence flags, notes/errors counts, non-standard methods/reports dropped,
+  STRICT redaction, Unicode bidi/format stripping (BMP; supplementary Cf tag
+  controls limitation), surrogate-safe truncation/caps, aliases same
+  pipeline, no credentials/URLs/usernames. Limits: share/copy button not
+  wired into `CapabilityReportDialog`/`App.kt` (App.kt unowned), report
+  dialog still lacks copy/share UI; partial PUT/digest unknown;
+  sync-collection advertised-only; no REPORT trial.
+- **Phase 5 reviews:** safety 3 specialist reviews found no P0; P1 expiry
+  brake/applyExpiry clock+snapshot divergence fixed `5f53991`; delta complete
+  no P0/P1 (P2: approval replay registry bounded 128 evict-oldest process-
+  local, parse/evaluate expiry boundary asymmetry; `REVIEW.md` §24). DAV 3
+  specialist reviews found no P0; P1 global 429 blocking/uncancellable +
+  wall-clock/extension and share-text URL/username leakage + Unicode/
+  surrogate truncation fixed `36eea0f`; delta complete no P0/P1 (P2:
+  supplementary Unicode Cf tag controls not stripped by share control
+  stripper, empty entity-tag strictness documented/intentional, share/copy
+  builders not wired App dialog; `REVIEW.md` §25). Merge integrity verified.
 
-**Historical Phase 4 backends** were merged at `5b1729a` (docs `ffc8d1e`;
+**Historical Phase 4b** was merged at `198d28e` (docs `ffc8d1e`; 1124 tests/56 suites; `REVIEW.md` §§22–23). **Historical Phase 4 backends** were merged at `5b1729a` (docs `ffc8d1e`;
 1054 tests/52 suites; `REVIEW.md` §§20–21): SEC-02 encrypted configuration
 archive export/import engine; XFER-02/03/ARCH-03 transfer progress/control
 backend; AUTO-07 rich notifications/actions and SEC-04 notification content
@@ -138,8 +149,8 @@ export. **Historical Phase 3** (`4f91d4c`, docs `e23e95e`; 892/46;
 `REVIEW.md` §§16–18): flexible schedules, expanded conditions, background
 reliability, pure security/privacy helpers, schedule/conditions UI.
 Historical Phase 2 (`64d5a2e`; 709/37; §15) and Phase 1 (`95416d5`; 631/34;
-§14). See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for Phase 4b (current)
-and Phase 4/3c/3/2/1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0,
+§14). See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for Phase 5 (current)
+and Phase 4b/4/3c/3/2/1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0,
 and `[0.5.1] - 2026-12-28` for prior history.
 
 ## Features
@@ -303,23 +314,89 @@ and `[0.5.1] - 2026-12-28` for prior history.
   with HEAD; `MOVE` is never retried. Limits: no keep-alive tuning, TLS version
   hints absent, ignored `Expect` may wait up to the read timeout, no automated
   certificate expiry warning/rotation.
-- **Server capability probe and health screen (v0.7 Phase 1, partial)**: uses
-  OPTIONS + root PROPFIND to report DAV classes, methods, Depth-0/1 support,
-  ETag presence/strength, `sync-collection`/LOCK/COPY/MOVE/MKCOL flags, quota,
+- **Mass-delete safety brakes (v0.7 Phase 5, SYNC-11 done-with-limits)**:
+  per-rule/global limits (`massDeleteMaxPercent=25`,
+  `massDeleteMaxCount=50`, `massDeleteMinCountForPercent=5`, nullable
+  per-rule overrides with normalized global fallback) plus empty-side guard
+  over counted destructive ops (local/remote deletes/trash/replaces,
+  keep-both replacements, precomputed expiry deletions; trash sweep excluded;
+  denominator max(localVisible, remoteVisible, tracked, 1)). Count blocks
+  `> maxCount`; percent blocks `>= floor && percent > maxPercent`. Bypass via
+  per-rule `allowMassDeletes=true` or one-shot SHA-256-fingerprint
+  `SafetyApproval` (5min TTL, nonce, bounded process-local replay registry
+  128) covering count/percent/empty-side only, never path/root. Blocked runs
+  are evaluated after plan+expiry candidates and before any destructive
+  mutation/root MKCOL/temp cleanup/record pruning/expiry/trash sweep; blocked
+  rule returns early with no changes, run stops after first blocked rule and
+  aggregates `safetyBlockedCount`; manual confirmation dialog (counts/percent/
+  reason/fingerprint/rule, fresh nonce), scheduled runs require manual
+  confirmation or allowMassDeletes; safety-blocked logs/UI/notifications are
+  precise/privacy-aware and Explainable health/why-didn't-run safety branch
+  precedes ERROR. Limits: trash-retention sweep and explicit per-path
+  resolveConflicts excluded; multi-rule first blocked plan only; no
+  mass-rename brake or dry-run preview; process-local replay registry; tiny/
+  legal deletes unaffected.
+- **Rule-root & never-synced protection (v0.7 Phase 5, SYNC-15
+  done-with-limits)**: `SafetyPaths` rejects blank/root/dot/dot-dot/
+  separator/backslash/NUL/control targets; remote strictly below rule root;
+  local SAF resolved descendants never tree root; opaque SAF authority +
+  distinct document-id fallback; legal names preserved (spaces/dots/Unicode/
+  colon/percent); unsafe listing names become non-confirmable path safety
+  blocks. Planner requires non-tombstone baseline for delete propagation
+  (untracked/tombstones protected); engine refuses deletes without baseline;
+  delete record pruning deferred until safety allows; expiry exact resolved
+  child+root check; download replace backup root check; null display names
+  fail closed; resolveConflicts path/root guards; no cascade rule-root
+  deletion; 404/proxy empty-listing guard and root creation after safety.
+  Limits: opaque SAF provider hierarchy unverifiable; engine temp cleanup
+  deferred on block documented; corrupt per-rule override fallback safe.
+- **Server capability probe and health screen (v0.7 Phase 1 + Phase 5,
+  partial)**: uses OPTIONS + root PROPFIND to report DAV classes, methods
+  (incl. COPY/MOVE/LOCK/UNLOCK), Depth-0/1 support, ETag presence/strength,
+  `sync-collection`/LOCK/COPY/MOVE/MKCOL flags, `supportedlock`, quota,
   server header, notes/errors, and actionable recommendations (e.g. enable
-  weak/missing ETag compatibility). The report is tied to the server config
-  fingerprint and persisted per profile only on a committed save; shown in the
-  server settings/health UI. Limits: no deep csync/checksum/partial-PUT probe;
-  capability copy/share absent; `sync-collection` is advertised-only.
-- **Protocol/status hardening (v0.7 Phase 1)**: strict 207 Multi-Status parsing
-  for MOVE/DELETE/PUT/putReplace/deleteRemoteConditional with per-resource
-  failure detail capped at 10 failures/4096 chars; HTTP-date `Retry-After`
-  (strict GMT/UTC/ISO-Z) with automatic retry sleep capped at 2 s; strict
-  status parsing; clear 413/423/424/507/417/429 messages; upload ambiguity
-  treats 207/507/all 4xx except 408 as explicit failure; locale-independent
-  percent encoding with exact-once path/Unicode/whitespace/traversal tests.
-  Remaining: `If` header/lock tokens, COPY 207, `If-Unmodified-Since`, global
-  429 backoff.
+  weak/missing ETag compatibility). New `ServerCapabilities` fields
+  `unlockSupported`, `partialPutSupported`/`digestChecksumSupported`
+  (null=unknown, no unsafe trial), computed `copyMoveSupported`; supportedlock
+  parsing only 200 propstat/write scopes, malformed/negative quota null;
+  headers only on success/405; Depth-0/1 fallback preserved. The report is
+  tied to the server config fingerprint and persisted per profile only on a
+  committed save; shown in the server settings/health UI. Pure strict
+  allowlisted share/copy helpers produce redacted text (raw Server/
+  MS-Author-Via reduced to presence flags, counts only, STRICT redaction,
+  Unicode bidi/format stripping BMP, surrogate-safe caps, no credentials/URLs/
+  usernames) but are not yet wired into the report dialog. Limits: partial
+  PUT/digest unknown (no unsafe trial); capability report copy/share UI still
+  absent (`CapabilityReportDialog`/App.kt not wired); `sync-collection` is
+  advertised-only; no REPORT trial.
+- **Protocol/status hardening (v0.7 Phase 1 + Phase 5)**: strict 207
+  Multi-Status parsing for MOVE/DELETE/PUT/putReplace/deleteRemoteConditional/
+  COPY with per-resource failure detail capped at 10 failures/4096 chars;
+  HTTP-date `Retry-After` (strict GMT/UTC/ISO-Z + strict IMF-fixdate GMT
+  formatter) with global per-client cancellable 429 backoff (monotonic
+  deadline, seconds/HTTP-date cap 60s configurable `globalBackoffMaxSeconds`,
+  0 disables, fallback 1s, extend-only, 50ms cancel-aware slices checking
+  OkHttp call cancel/interrupt/extension, outermost global+retry+probe/control
+  waits, 2s per-request retry cap preserved); strict status parsing; clear
+  413/423/424/507/417/429 messages; upload ambiguity treats 207/507/all 4xx
+  except 408 as explicit failure; locale-independent percent encoding with
+  exact-once path/Unicode/whitespace/traversal tests. `If` header builder/
+  validator (RFC 4918 tagged/untagged lists, case-insensitive Not, lock
+  tokens any absolute URI scheme, entity tags RFC etagc incl brackets with
+  empty `""` intentionally strict, resource tags path-absolute/absolute-URI
+  rejecting `#`, whitespace between tagged lists, injection/overlength
+  guards, Lock-Token formatting); client conditional overloads
+  `putReplaceConditional`, `deleteRemoteConditional` 4-arg,
+  `moveRemoteConditional`, `copyRemote`/`copy` supporting If/If-Match/
+  If-Unmodified-Since (`If-Match` precedence, validated before network,
+  `If-Unmodified-Since` omitted when `If-Match` present); COPY Destination
+  base+encoded path preserving base path/removing `..`/empty segments,
+  Overwrite default F (data-safe) optional T, never auto-retried, 201/204
+  true/412/409 false/207 strict all-2xx or failure capped/mapped. Limits:
+  these are exposed APIs/hooks, not auto-wired into `SyncEngine`/lock support
+  (DAV-07)/rename/mirror; COPY not used by engine yet; cooldown state
+  per-client/process memory only (no persistence/public reset API);
+  `sync-collection` advertised-only; no REPORT trial.
 - **File-type filter** per rule (include/exclude extensions), plus
   recursive on/off. Overlapping rules on one folder are rejected at save
   time unless their filters are disjoint; duplicate accounts for the same
@@ -849,13 +926,18 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   ignores `Expect: 100-continue`, OkHttp may wait up to the read timeout for a
   `100 Continue`; a `417` is retried once without `Expect`. Automatic retries
   use at most a 2 s sleep even for longer `Retry-After` values.
-- **Capability-probe limits (v0.7 Phase 1)**: the probe does not deep-test
-  csync, checksum properties or partial PUT; `sync-collection` support is only
-  what the server advertises; capability report copy/share is not implemented;
-  capability-aware behavior is limited to recommendations (no automatic
-  fallbacks/presets). The Trust-server-certificate fetch temporarily disables
-  trust and hostname checks only to display the fingerprint and sends no
-  server credentials.
+- **Capability-probe limits (v0.7 Phase 1 + Phase 5)**: the probe does not
+  deep-test csync, checksum properties or partial PUT (unknown fields remain
+  null, no unsafe trial); `sync-collection` support is only what the server
+  advertises; no REPORT trial. Pure share/copy helpers are strict allowlisted/
+  redacted (no credentials/URLs/usernames, STRICT redaction, Unicode bidi/
+  format stripping BMP) but are not wired into `CapabilityReportDialog`/
+  `App.kt`; report dialog has no copy/share button yet; supplementary Unicode
+  Cf tag controls are not stripped by the share control stripper; empty
+  entity-tag strictness is documented/intentional. Capability-aware behavior
+  is limited to recommendations (no automatic fallbacks/presets). The
+  Trust-server-certificate fetch temporarily disables trust and hostname
+  checks only to display the fingerprint and sends no server credentials.
 - **Schedule/condition/reliability limits (v0.7 Phase 3)**: schedule preview
   and periodic ticks are approximate (WorkManager/Doze may delay; min 15 min
   periodic interval; cron minute precision best-effort); no exact alarms or
@@ -898,7 +980,23 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   (existing Store 200-log cap), pending export state is in-memory only (not
   process-death durable), and `SyncViewModel.consumeMessage` has no direct
   unit test (UI wiring/clear helper tested).
-- **Phase 4b limits**: transfer/notification/dashboard UI — `ActiveTransfer`
+- **Phase 5 limits**: safety brakes — trash-retention sweep and explicit
+  per-path resolveConflicts are excluded; multi-rule runs stop at first
+  blocked rule and show only its files/reason; no mass-rename brake or
+  dry-run preview; approval replay registry process-local bounded 128
+  evict-oldest; tiny/legal deletes unaffected. Rule-root protection — opaque
+  SAF provider cannot verify path hierarchy; engine temp cleanup deferred on
+  block; corrupt per-rule overrides fail safe. DAV conditionals/COPY/429 —
+  exposed APIs/hooks not auto-wired into `SyncEngine`/locks (DAV-07)/rename/
+  mirror; COPY unused by engine; cooldown per-client/process memory no
+  persistence/reset API; sync-collection advertised-only; tests adapted not
+  weakened. DAV-01 — share/copy helpers pure only, report dialog not wired;
+  partial PUT/digest unknown; no REPORT trial; supplementary Unicode Cf tag
+  controls not stripped by share stripper. P2 notes `REVIEW.md` §§24–25.
+  Main live-rclone verification on `436c9e4` passed
+  (`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`): 1208 total = 1207 passed
+  + 1 rclone skip, 61 suites.
+- **Historical Phase 4b limits**: transfer/notification/dashboard UI — `ActiveTransfer`
   hub/pause state process-local with no process-death recovery (paused card is
   lost on process death; paused notification remains), pause/cancel
   cooperative at file boundaries only (in-flight file finishes; no
@@ -996,35 +1094,42 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**1124 tests on current Phase 4b main (`198d28e`)** — live-rclone verification
-on main passed (`/tmp/opencode/v07-phase4b-live.log`, `EXIT:0`): **1124 total =
-1123 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors across 56
-suites**. Non-live worktree equivalents: UI fix worktree
-`/tmp/opencode/wt/v07-phase4-ui-fix` = **1092 total = 1087 passed + 5 opt-in
-`LiveWebDavTest` skipped, 54 suites**; automation fix worktree
-`/tmp/opencode/wt/v07-automation-fix` = **1086 total = 1081 passed + 5
-skipped, 54 suites**. +70 tests/+4 suites vs Phase 4 backend baseline 1054/52
-(new `TransferUiTest` 14, `ConfigArchiveUiTest` 21, `AutomationContractTest`
-18, `AutomationLinksAndPluginTest` 14 = +67; changed `ConfigArchiveTest`
-40→41 (+1), `RulesAndWorkerTest` 40→42 (+2)). `lintDebug` + `lintRelease`
-clean (6 pre-existing hints); debug + androidTest APKs built. Phase 4b commits
-are linear on Phase 4 backend docs `ffc8d1e` on branch
-`feature/v1-webdav-sync` (6 ahead); **`origin/main` is `ffc8d1e`** (docs dirty
-pending commit/push/CI). Version stays `0.6.0`/9; **v0.7.0 release pending
-owner**. Review: UI 3 specialist reviews (P0 merge-import secret wipe + P1
-job generation/stale-snapshot non-atomic import/APPLYING cancel/Settings stale
-rebase fixed in `82b4aaa`; delta complete no P0/P1; P2 notes `REVIEW.md` §22);
-automation 3 specialist reviews (P1 audit entries hijacking rule health/
-schedule fixed in `cf9f062`; delta complete no P0/P1/P2 on contract; 1086/54
-verified; merge integrity verified; `REVIEW.md` §23). P2/test gaps:
-pure-JVM/helper tests only (no Compose/instrumented UI tests; `androidTest`
-compile only); active-transfer hub/pause process-local/no process-death
-durability; rules sequential; per-rule result notifications app-level
-aggregate; Android notification/WorkManager/receiver and config backup SAF
-wiring not device-tested; config backup no scheduling/separate encryption,
-v1 only, String zeroization limitation, active-sync guard process-local;
-automation contract not wired; historical Phase 4 P2 notes `REVIEW.md` §§20–21.
-
+**1208 tests on current Phase 5 mainline (`436c9e4`)** — live-rclone
+verification on main passed (`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`):
+**1208 total = 1207 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors
+across 61 suites**. Non-live worktree equivalents: safety fix worktree
+`/tmp/opencode/wt/v07-safety-fix` = **1174 total = 1169 passed + 5 opt-in
+`LiveWebDavTest` skipped, 59 suites**; DAV fix worktree
+`/tmp/opencode/wt/v07-dav-fix` = **1158 total = 1153 passed + 5 skipped, 58
+suites**. +84 tests/+5 suites vs Phase 4b baseline 1124/56 (new `SafetyTest`
+19, `EngineSafetyTest` 20, `SafetyUiTest` 9, `DavConditionalTest` 5,
+`RetryBackoffTest` 7 = +60; changed `WebDavTransportAndStatusTest` 11→22 (+11),
+`ServerCapabilitiesTest` 10→16 (+6), `ServerSettingsUiHelpersTest` 9→12 (+3),
+`PropfindParserTest` 18→19 (+1), `WebDavUrlAndCodecTest` 22→23 (+1),
+`RulesAndWorkerTest` 42→44 (+2); `ConfigArchiveTest` 41 and `SyncEngineTest`
+87 unchanged). `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug
++ androidTest APKs built. Phase 5 commits are linear on Phase 4b docs
+`92c9d3a` on branch `feature/v1-webdav-sync` (5 ahead); **`origin/main` is
+`92c9d3a`** (docs dirty pending commit/push/CI). Version stays `0.6.0`/9;
+**v0.7.0 release pending owner**. Review: safety 3 specialist reviews (no P0;
+P1 expiry brake/applyExpiry clock+snapshot divergence fixed `5f53991`; delta
+complete no P0/P1; P2 notes approval replay bounded 128 process-local, parse/
+evaluate expiry boundary asymmetry; `REVIEW.md` §24); DAV 3 specialist reviews
+(no P0; P1 global 429 blocking/uncancellable + wall-clock/extension and
+share-text URL/username leakage + Unicode/surrogate truncation fixed
+`36eea0f`; delta complete no P0/P1; P2 notes supplementary Unicode Cf tag
+controls not stripped, empty entity-tag strictness documented/intentional,
+share/copy builders not wired App dialog; `REVIEW.md` §25); merge integrity
+verified. P2/test gaps: pure-JVM/helper tests only (no Compose/instrumented UI
+tests; `androidTest` compile only); safety brakes exclude trash sweep and
+explicit per-path resolveConflicts, stop at first blocked rule, no
+mass-rename brake/dry-run preview, process-local replay registry; opaque SAF
+hierarchy unverifiable; DAV conditionals/COPY/429 hooks not engine-wired,
+cooldown memory-only; DAV-01 share/copy not wired and partial PUT/digest
+unknown.
+Historical Phase 4b (`198d28e`, docs `ffc8d1e`): **1124 total = 1123 passed
++ 1 rclone skip, 56 suites** (worktree UI fix 1092/54, automation fix
+1086/54); review deltas no P0/P1; `REVIEW.md` §§22–23.
 Historical Phase 4 backends (`5b1729a`, docs `ffc8d1e`): **1054 total = 1049
 passed + 5 live skipped, 52 suites** in worktree XML; main live-rclone passed
 1053 passed + 1 rclone skip, 52 suites; `REVIEW.md` §§20–21.
@@ -1058,13 +1163,14 @@ skipped, lint clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests
 `v0.5.0` at `a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone.
 Coverage includes pure-JVM logic, MockWebServer WebDAV client tests (72),
 config archive engine/UI (41+21), transfer progress/control/UI (15+8+14),
-automation contract/link/plugin (18+14), notification/worker helpers,
+automation contract/link/plugin (18+14), Phase 5 safety/engine/UI (19+20+9),
+DAV conditionals/backoff (5+7), notification/worker helpers,
 capability probe/UI helpers, TLS/CA/client-cert/proxy tests,
 transport/status hardening, parser/codec/presentation helpers, schedule/
 cron/condition evaluator+UI helpers, redaction/diagnostics bundle/app-lock
 policy + security UI/export tests, advanced filter engine/UI/template/health
 helpers (`FileFilterTest` 19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 8,
-`SyncPresentationTest` 29, `RulesAndWorkerTest` 42,
+`SyncPresentationTest` 29, `RulesAndWorkerTest` 44,
 `RuleConditionsTest` 7, `RuleOverlapTest` 7, `CronExpressionTest` 8,
 `ScheduleEvaluatorTest` 26, `ExpandedConditionsTest` 9, `LogRedactionTest`
 58, `DiagnosticsBundleTest` 22, `AppLockPolicyTest` 15, `AppLockUiTest` 16,
