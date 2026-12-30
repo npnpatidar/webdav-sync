@@ -19,7 +19,15 @@ data class CallerIdentity(
     val isSameApp: Boolean = false,
     val hasPermissionGranted: Boolean = false,
     val isPrivilegedSystem: Boolean = false,
-)
+) {
+    /** Defensive summary: malformed/raw caller strings never appear in logs. */
+    override fun toString(): String =
+        "CallerIdentity(" +
+            "packageName=${AutomationSecurity.sanitizeCallerPackage(packageName)}, " +
+            "uid=$uid, isSameApp=$isSameApp, " +
+            "hasPermissionGranted=$hasPermissionGranted, " +
+            "isPrivilegedSystem=$isPrivilegedSystem)"
+}
 
 sealed interface AutomationAuthorization {
     data object Allowed : AutomationAuthorization
@@ -64,7 +72,24 @@ data class AuditRecord(
     val targetRuleId: String?,
     val outcome: AuditOutcome,
     val detail: String? = null,
-)
+) {
+    /**
+     * Sanitized, bounded summary. Default data-class toString would dump raw
+     * caller/action/target/detail fields (which may contain secrets, paths or
+     * control characters), so detail is omitted and other fields are
+     * re-sanitized exactly like [AutomationSecurity.auditRecord].
+     */
+    override fun toString(): String {
+        val safePackage = AutomationSecurity.sanitizeCallerPackage(callerPackage)
+        val safeAction = AutomationSecurity.normalizeActionForAudit(action)
+        val safeRuleId = targetRuleId?.takeIf { AutomationValidation.isValidRuleId(it) }
+        val detailSummary = if (detail == null) "null" else "<${detail.length} chars>"
+        return "AuditRecord(" +
+            "timestampEpochMs=$timestampEpochMs, callerPackage=$safePackage, " +
+            "action=$safeAction, targetRuleId=$safeRuleId, " +
+            "outcome=$outcome, detail=$detailSummary)"
+    }
+}
 
 /**
  * Pure permission-protection and audit policy for the automation surface
@@ -133,48 +158,144 @@ object AutomationSecurity {
         outcome: AuditOutcome,
         targetRuleId: String? = null,
         detail: String? = null,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
     ): AuditRecord = AuditRecord(
         timestampEpochMs = timestampEpochMs.coerceAtLeast(0L),
         callerPackage = sanitizeCallerPackage(caller?.packageName),
         action = action?.name ?: UNKNOWN_ACTION,
         targetRuleId = targetRuleId?.takeIf { AutomationValidation.isValidRuleId(it) },
         outcome = outcome,
-        detail = sanitizeAuditDetail(detail),
+        detail = sanitizeAuditDetail(
+            detail,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            filePaths,
+            sensitiveValues,
+        ),
     )
 
     fun sanitizeCallerPackage(raw: String?): String =
         if (raw != null && isValidCallerPackage(raw)) raw else UNKNOWN_PACKAGE
 
     /**
-     * Strict, bounded detail sanitization. Control characters/newlines are
-     * collapsed, secrets/URLs/paths/structured credentials are redacted via
-     * [LogRedaction] at STRICT level, and output is capped to
-     * [MAX_AUDIT_DETAIL_CHARS].
+     * Strict, bounded detail sanitization. Input is redacted FIRST (at
+     * [LogRedactionLevel.STRICT] with optional caller-supplied context) before
+     * any truncation, so secrets straddling a length boundary cannot be cut
+     * below detection thresholds. Invisible Unicode format/bidi controls are
+     * stripped, C0/DEL/whitespace (including NBSP and line/paragraph
+     * separators) is collapsed, unpaired surrogates are replaced with U+FFFD,
+     * and a second redaction pass catches secrets that controls may have
+     * split. Output is safe-boundary truncated to [MAX_AUDIT_DETAIL_CHARS].
      */
-    fun sanitizeAuditDetail(raw: String?): String? {
+    fun sanitizeAuditDetail(
+        raw: String?,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): String? {
         if (raw == null) return null
-        val cleaned = StringBuilder()
-        val limit = minOf(raw.length, MAX_AUDIT_DETAIL_INPUT_CHARS)
-        var end = limit
-        if (end < raw.length && end > 0 && Character.isHighSurrogate(raw[end - 1])) end--
+        // LogRedaction bounds very large inputs safely (never cutting a known
+        // secret or partial URL/token) and removes secrets before we shorten.
+        val redacted = LogRedaction.redactText(
+            raw,
+            LogRedactionLevel.STRICT,
+            knownSecrets = knownSecrets,
+            ruleNames = ruleNames,
+            profileNames = profileNames,
+            filePaths = filePaths,
+            sensitiveValues = sensitiveValues,
+        )
+        val collapsed = stripUnsafeControls(redacted)
+        if (collapsed.isEmpty()) return null
+        // Strip first, redact again: invisible format controls inside a secret
+        // could otherwise evade the first pass and re-join afterwards.
+        val cleaned = LogRedaction.redactText(
+            collapsed,
+            LogRedactionLevel.STRICT,
+            knownSecrets = knownSecrets,
+            ruleNames = ruleNames,
+            profileNames = profileNames,
+            filePaths = filePaths,
+            sensitiveValues = sensitiveValues,
+        ).trim()
+        if (cleaned.isEmpty()) return null
+        return capSafe(cleaned, MAX_AUDIT_DETAIL_CHARS)
+    }
+
+    /**
+     * Removes Unicode format/bidi controls, collapses ASCII/C1 controls and
+     * Unicode whitespace (including NBSP), and replaces unpaired surrogate
+     * code units so the result is always well-formed UTF-16 without invisible
+     * direction overrides.
+     */
+    private fun stripUnsafeControls(text: String): String {
+        val out = StringBuilder(minOf(text.length, MAX_AUDIT_DETAIL_INPUT_CHARS * 4))
         var pendingSpace = false
-        for (i in 0 until end) {
-            val ch = raw[i]
-            if (ch.code < 0x20 || ch.code == 0x7F || ch.isWhitespace()) {
-                if (cleaned.isNotEmpty()) pendingSpace = true
-            } else {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                }
                 if (pendingSpace) {
-                    cleaned.append(' ')
+                    out.append(' ')
                     pendingSpace = false
                 }
-                cleaned.append(ch)
+                out.append('\uFFFD')
+                i++
+                continue
             }
+            if (Character.isLowSurrogate(ch)) {
+                if (pendingSpace) {
+                    out.append(' ')
+                    pendingSpace = false
+                }
+                out.append('\uFFFD')
+                i++
+                continue
+            }
+            when {
+                isAuditFormatControl(ch) -> Unit
+                isAuditWhitespaceOrControl(ch) -> {
+                    if (out.isNotEmpty()) pendingSpace = true
+                }
+                else -> {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                }
+            }
+            i++
         }
-        val collapsed = cleaned.toString().trim()
-        if (collapsed.isEmpty()) return null
-        val redacted = LogRedaction.redactText(collapsed, LogRedactionLevel.STRICT).trim()
-        if (redacted.isEmpty()) return null
-        return capSafe(redacted, MAX_AUDIT_DETAIL_CHARS)
+        return out.toString()
+    }
+
+    private fun isAuditFormatControl(ch: Char): Boolean =
+        Character.getType(ch) == Character.FORMAT.toInt() ||
+            ch == '\u061C' || // Arabic letter mark (bidi)
+            ch == '\u180E' // Mongolian vowel separator
+
+    private fun isAuditWhitespaceOrControl(ch: Char): Boolean {
+        val code = ch.code
+        return code < 0x20 || code == 0x7F || code in 0x80..0x9F ||
+            Character.isWhitespace(ch) || Character.isSpaceChar(ch)
     }
 
     /**
@@ -182,15 +303,35 @@ object AutomationSecurity {
      * any Android dependency. Fields are re-sanitized defensively. Audit
      * entries are ordinary log entries (so the existing 200-entry cap applies)
      * and never attach conflict paths.
+     *
+     * The log entry's `ruleId` is always `null`: consumers such as
+     * `RuleConditions.latestRunByRule` and `SyncPresentation.latestLogForRule`
+     * treat any attributed non-DEFERRED entry as an actual sync run. Audit
+     * entries (including ALLOWED/TRIGGERED/NO_OP and denied/open/pause
+     * attempts) are not sync runs and must never reset a schedule or change
+     * rule health. The validated target rule id is still recorded safely in
+     * the sanitized message text.
      */
     fun auditLogEntry(
         record: AuditRecord,
         id: String = UUID.randomUUID().toString(),
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
     ): SyncLogEntry {
         val safePackage = sanitizeCallerPackage(record.callerPackage)
         val safeAction = normalizeActionForAudit(record.action)
         val safeRuleId = record.targetRuleId?.takeIf { AutomationValidation.isValidRuleId(it) }
-        val safeDetail = sanitizeAuditDetail(record.detail)
+        val safeDetail = sanitizeAuditDetail(
+            record.detail,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            filePaths,
+            sensitiveValues,
+        )
         val safeId = id.takeIf { isValidLogId(it) } ?: UUID.randomUUID().toString()
         val title = "Automation: $safeAction"
         val message = buildString {
@@ -214,12 +355,12 @@ object AutomationSecurity {
             message = capSafe(message, MAX_AUDIT_LOG_MESSAGE_CHARS),
             success = record.outcome.logSuccess,
             outcome = record.outcome.logOutcome,
-            ruleId = safeRuleId,
+            ruleId = null,
             conflicts = emptyList(),
         )
     }
 
-    private fun normalizeActionForAudit(raw: String): String =
+    internal fun normalizeActionForAudit(raw: String): String =
         AutomationAction.entries.firstOrNull { it.name == raw }?.name
             ?: AutomationAction.fromWire(raw)?.name
             ?: UNKNOWN_ACTION

@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.automation.AutomationPlugin
 import com.webdavsync.automation.AutomationRequest
 import com.webdavsync.automation.DeepLink
+import com.webdavsync.automation.DeepLinkAccessPolicy
 import com.webdavsync.automation.DeepLinkBuilder
 import com.webdavsync.automation.DeepLinkErrorCode
 import com.webdavsync.automation.DeepLinkParseResult
@@ -111,6 +112,58 @@ class AutomationLinksAndPluginTest {
             "webdavsync://rule/r-1/sync?action=sync&action=sync",
             DeepLinkErrorCode.DUPLICATE_QUERY_KEY,
         )
+    }
+
+    @Test
+    fun deepLinkBypassIsOnlyARequestAndRequiresUserConfirmation() {
+        val bypass = link("webdavsync://rule/r-1/sync?action=sync&bypassConditions=true") as DeepLink.SyncRule
+        assertTrue(bypass.bypassConditions)
+        assertTrue(bypass.requestsSync)
+        assertTrue(bypass.bypassConditionsRequested)
+        assertTrue(bypass.requiresUserConfirmation)
+        assertTrue(DeepLinkAccessPolicy.bypassConditionsRequested(bypass))
+        assertTrue(DeepLinkAccessPolicy.requiresUserConfirmation(bypass))
+        assertFalse(DeepLinkAccessPolicy.allowsUnconfirmedSync(bypass))
+
+        val safeSync = link("webdavsync://rule/r-1/sync?bypassConditions=false") as DeepLink.SyncRule
+        assertFalse(safeSync.bypassConditions)
+        assertTrue(safeSync.requestsSync)
+        assertFalse(safeSync.bypassConditionsRequested)
+        assertTrue(safeSync.requiresUserConfirmation)
+        assertFalse(DeepLinkAccessPolicy.bypassConditionsRequested(safeSync))
+        assertTrue(DeepLinkAccessPolicy.requiresUserConfirmation(safeSync))
+        assertFalse(DeepLinkAccessPolicy.allowsUnconfirmedSync(safeSync))
+
+        for (nav in listOf(
+            link("webdavsync://settings"),
+            link("webdavsync://logs"),
+            link("webdavsync://transfer"),
+            link("webdavsync://rule/r-1"),
+        )) {
+            assertFalse(nav.requestsSync)
+            assertFalse(nav.bypassConditionsRequested)
+            assertFalse(nav.requiresUserConfirmation)
+            assertFalse(DeepLinkAccessPolicy.bypassConditionsRequested(nav))
+            assertFalse(DeepLinkAccessPolicy.requiresUserConfirmation(nav))
+            assertFalse(DeepLinkAccessPolicy.allowsUnconfirmedSync(nav))
+        }
+        // Even a link built in-app is still only a request.
+        val built = link(DeepLinkBuilder.ruleSync(validRuleId, bypassConditions = true)) as DeepLink.SyncRule
+        assertTrue(built.bypassConditionsRequested)
+        assertTrue(built.requiresUserConfirmation)
+        assertFalse(DeepLinkAccessPolicy.allowsUnconfirmedSync(built))
+    }
+
+    @Test
+    fun deepLinkLengthLimitBoundaryIsExclusive() {
+        val prefix = "webdavsync://rule/"
+        val atLimit = prefix + "a".repeat(DeepLinkParser.MAX_LINK_CHARS - prefix.length)
+        assertEquals(DeepLinkParser.MAX_LINK_CHARS, atLimit.length)
+        // Exact limit reaches content validation (not TOO_LONG); one over is rejected.
+        val result = parseLink(atLimit)
+        assertTrue(result is DeepLinkParseResult.Invalid)
+        assertEquals(DeepLinkErrorCode.INVALID_RULE_ID, (result as DeepLinkParseResult.Invalid).code)
+        assertLinkError(atLimit + "a", DeepLinkErrorCode.TOO_LONG)
     }
 
     @Test
@@ -366,6 +419,18 @@ class AutomationLinksAndPluginTest {
     }
 
     @Test
+    fun directPluginRequestConstructorsRejectInvalidRuleIds() {
+        for (bad in listOf("", "bad/id", "../secret", "r 1", "x".repeat(129))) {
+            assertThrows(IllegalArgumentException::class.java) { PluginRequest.SyncRule(bad) }
+            assertThrows(IllegalArgumentException::class.java) { PluginRequest.SyncRule(bad, true) }
+            assertThrows(IllegalArgumentException::class.java) { PluginRequest.OpenRule(bad) }
+        }
+        val max = "a".repeat(128)
+        assertEquals(max, PluginRequest.SyncRule(max).ruleId)
+        assertEquals(max, PluginRequest.OpenRule(max).ruleId)
+    }
+
+    @Test
     fun pluginBundleRejectsInvalidKeysValuesVersionsAndSecrets() {
         val base = mapOf(
             AutomationPlugin.VERSION_KEY to "1",
@@ -527,6 +592,21 @@ class AutomationLinksAndPluginTest {
         val escapedResult = PluginBundleCodec.decodeJson(escapedKeyJson)
         assertTrue(escapedResult is PluginDecodeResult.Success)
         assertEquals(PluginRequest.SyncAll(false), (escapedResult as PluginDecodeResult.Success).request)
+        // Valid JSON surrogate pairs decode to one supplementary code point and
+        // then fail rule-id validation (not INVALID_FORMAT).
+        assertEquals(PluginErrorCode.INVALID_RULE_ID, pluginJsonError(
+            "{\"com.webdavsync.plugin.VERSION\":\"1\",\"com.webdavsync.plugin.ACTION\":\"OPEN_RULE\"," +
+                "\"com.webdavsync.plugin.RULE_ID\":\"\\uD83D\\uDE00\"}",
+        ))
+        assertEquals(PluginErrorCode.INVALID_RULE_ID, pluginJsonError(
+            "{\"com.webdavsync.plugin.VERSION\":\"1\",\"com.webdavsync.plugin.ACTION\":\"OPEN_RULE\"," +
+                "\"com.webdavsync.plugin.RULE_ID\":\"\uD83D\uDE00\"}",
+        ))
+        // Valid surrogate pair in an escaped key also decodes normally.
+        assertEquals(PluginErrorCode.UNEXPECTED_KEY, pluginJsonError(
+            "{\"com.webdavsync.plugin.VERSION\":\"1\",\"com.webdavsync.plugin.ACTION\":\"PAUSE_SYNC\"," +
+                "\"\\uD83D\\uDE00\":\"v\"}",
+        ))
         // Valid JSON string escapes decode strictly and then fail validation generically.
         assertEquals(PluginErrorCode.INVALID_RULE_ID, pluginJsonError(
             "{\"com.webdavsync.plugin.VERSION\":\"1\",\"com.webdavsync.plugin.ACTION\":\"OPEN_RULE\"," +

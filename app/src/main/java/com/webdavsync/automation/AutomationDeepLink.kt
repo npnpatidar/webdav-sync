@@ -19,7 +19,12 @@ import java.util.Locale
  * Deep links never carry credentials, URLs, file paths or arbitrary query
  * options. Destructive operations (rule deletion, config import/reset) are not
  * part of the route set at all. A sync deep link defaults to respecting
- * conditions (`bypassConditions=false`); bypass must be explicit.
+ * conditions (`bypassConditions=false`); bypass must be explicit in the URI,
+ * but that query parameter is only a requested mode, never authorization.
+ * Integration must pass the parsed link through the app's normal lock gate and
+ * obtain explicit user confirmation before running a sync (see
+ * [DeepLinkAccessPolicy] and [DeepLink.requiresUserConfirmation]); an
+ * untrusted link must never silently auto-bypass conditions.
  * Deep links only navigate/open the app; they must not execute anything before
  * the app's normal lock gate and user-visible context are applied.
  */
@@ -34,6 +39,13 @@ sealed interface DeepLink {
         }
     }
 
+    /**
+     * Sync rule route. [bypassConditions] records an explicit request parsed
+     * from the query string; it is not proof of user authorization. Integration
+     * must require confirmation after the lock gate (see
+     * [requiresUserConfirmation]) and must never auto-run a bypass sync from an
+     * untrusted deep link.
+     */
     data class SyncRule(
         val ruleId: String,
         val bypassConditions: Boolean = false,
@@ -42,6 +54,34 @@ sealed interface DeepLink {
             require(AutomationValidation.isValidRuleId(ruleId)) { "Invalid rule id" }
         }
     }
+
+    /** True only for routes that request a sync action. */
+    val requestsSync: Boolean get() = this is SyncRule
+
+    /** True when a sync route requests bypassing condition gates; never authorization. */
+    val bypassConditionsRequested: Boolean get() = this is SyncRule && bypassConditions
+
+    /**
+     * True when integration must obtain explicit user confirmation (after the
+     * app's normal lock gate) before executing the route. Sync routes always
+     * require confirmation; `bypassConditions=true` is a request, not consent.
+     */
+    val requiresUserConfirmation: Boolean get() = requestsSync
+}
+
+/**
+ * Pure access metadata/helper for deep-link integration. The parser accepts
+ * `bypassConditions=true` only as a requested mode; this policy makes explicit
+ * that no deep link authorizes an unconfirmed sync, trusted source or not.
+ * Integration must check [requiresUserConfirmation] and show user-visible
+ * confirmation (after the lock gate) before executing a sync route.
+ */
+object DeepLinkAccessPolicy {
+    fun requiresUserConfirmation(link: DeepLink): Boolean = link.requiresUserConfirmation
+    fun bypassConditionsRequested(link: DeepLink): Boolean = link.bypassConditionsRequested
+
+    /** Deep links never authorize an unconfirmed sync, regardless of source. */
+    fun allowsUnconfirmedSync(link: DeepLink): Boolean = false
 }
 
 enum class DeepLinkErrorCode(val message: String) {
