@@ -178,16 +178,25 @@ object NotificationContentBuilder {
         ruleName: String? = null,
     ): NotificationContent {
         val safeName = if (hideContent) null else ruleName?.trim()?.takeIf { it.isNotEmpty() }
-        val clean = summary.errors == 0 && summary.conflicts == 0
+        val clean = summary.errors == 0 && summary.conflicts == 0 && !summary.safetyBlocked
         val baseTitle = if (clean) "WebDAV Sync finished" else "WebDAV Sync needs attention"
         val title = if (safeName != null) "$baseTitle: $safeName" else baseTitle
         val text = buildString {
-            append("Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}")
+            if (summary.safetyBlocked) {
+                val pct = com.webdavsync.sync.SafetyBrake.formatPercent(summary.safetyPercent)
+                append("Blocked by safety brake: ${summary.safetyDeleteCount} destructive operation(s) " +
+                    "($pct of ${summary.safetyTotalCount} items); nothing was changed")
+            } else {
+                append("Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}")
+            }
             if (summary.conflicts > 0) append(", conflicts ${summary.conflicts}")
             if (summary.errors > 0) append(", errors ${summary.errors}")
             if (summary.deletedExpired > 0) append(", expired-deleted ${summary.deletedExpired}")
         }
         val hint = when {
+            summary.safetyBlocked ->
+                "Open the app to review the blocked deletions. Nothing was deleted; " +
+                    "confirm the one-shot approval or change the rule if intended."
             summary.errors > 0 -> REMEDIATION_HINT
             summary.conflicts > 0 -> "Open the app to review and resolve conflicts."
             else -> null
@@ -315,7 +324,7 @@ object NotificationUpdatePolicy {
 object WorkerNotificationPolicy {
     fun shouldNotify(rules: List<FolderRule>, summary: RunSummary): Boolean {
         if (summary.skippedBusy || summary.paused || summary.cancelled) return false
-        val cleanRun = summary.errors == 0 && summary.conflicts == 0
+        val cleanRun = summary.errors == 0 && summary.conflicts == 0 && !summary.safetyBlocked
         val anyPerFolder = rules.any { it.perFolderConditions }
         return !anyPerFolder || when {
             !cleanRun -> rules.any { !it.perFolderConditions || it.notifyErrors }

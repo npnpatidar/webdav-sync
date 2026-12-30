@@ -14,6 +14,7 @@ import android.os.PowerManager
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
@@ -24,6 +25,7 @@ import com.webdavsync.sync.ActiveTransferSnapshot
 import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
@@ -44,6 +46,10 @@ object WorkerDecision {
     enum class Outcome { SUCCESS, RETRY, FAILURE }
 
     fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
+        // Safety-blocked runs already logged an actionable error and made no
+        // destructive changes; return success so WorkManager does not retry
+        // and flood logs/notifications for the same blocked plan.
+        summary.safetyBlocked -> Outcome.SUCCESS
         // Cooperative pause/cancel stops at a safe boundary: treat as success
         // so the periodic schedule stays intact; Resume/Retry enqueues a fresh
         // immediate one-time worker separately.
@@ -388,8 +394,9 @@ class SyncWorker(
         }
 
         return try {
+            val approval = readSafetyApproval()
             val summary = SyncEngine(applicationContext, store, tracker, control)
-                .runRules(eligibleIds, eligibleOrder)
+                .runRules(eligibleIds, eligibleOrder, approval)
             // Clear the active control before posting the paused notification so
             // a Resume tap immediately enqueues a fresh worker instead of racing
             // a finished run.
@@ -451,7 +458,7 @@ class SyncWorker(
                 !manual -> notifyResult(store, summary)
             }
             when (WorkerDecision.decide(summary, runAttemptCount)) {
-                WorkerDecision.Outcome.SUCCESS -> Result.success()
+                WorkerDecision.Outcome.SUCCESS -> Result.success(safetyOutputData(summary))
                 WorkerDecision.Outcome.RETRY -> Result.retry()
                 WorkerDecision.Outcome.FAILURE -> Result.failure()
             }
@@ -497,6 +504,29 @@ class SyncWorker(
                 if (!pausedRetained.get()) ActiveTransfer.clearIfControl(control)
             }
         }
+    }
+
+    private fun readSafetyApproval(): SafetyApproval? {
+        val ruleId = inputData.getString(KEY_SAFETY_RULE_ID)?.trim().orEmpty()
+        val fingerprint = inputData.getString(KEY_SAFETY_FINGERPRINT)?.trim().orEmpty()
+        val expiresAt = inputData.getLong(KEY_SAFETY_EXPIRES_AT, 0L)
+        if (ruleId.isEmpty() || fingerprint.isEmpty() || expiresAt <= 0L) return null
+        return SafetyApproval(ruleId = ruleId, fingerprint = fingerprint, expiresAtEpochMs = expiresAt)
+    }
+
+    private fun safetyOutputData(summary: RunSummary): androidx.work.Data {
+        if (!summary.safetyBlocked) return androidx.work.Data.EMPTY
+        return workDataOf(
+            OUTPUT_SAFETY_BLOCKED to true,
+            OUTPUT_SAFETY_RULE_ID to (summary.safetyRuleId ?: ""),
+            OUTPUT_SAFETY_RULE_NAME to (summary.safetyRuleName ?: ""),
+            OUTPUT_SAFETY_REASON to (summary.safetyReason ?: ""),
+            OUTPUT_SAFETY_DELETE_COUNT to summary.safetyDeleteCount,
+            OUTPUT_SAFETY_TOTAL_COUNT to summary.safetyTotalCount,
+            OUTPUT_SAFETY_PERCENT to summary.safetyPercent,
+            OUTPUT_SAFETY_FINGERPRINT to (summary.safetyFingerprint ?: ""),
+            OUTPUT_SAFETY_MESSAGE to (summary.safetyMessage ?: ""),
+        )
     }
 
     private fun ensureChannels() {
@@ -621,6 +651,18 @@ class SyncWorker(
     companion object {
         const val KEY_MANUAL = "manual"
         const val KEY_RETRY = "retry"
+        const val KEY_SAFETY_RULE_ID = "safety_approval_rule_id"
+        const val KEY_SAFETY_FINGERPRINT = "safety_approval_fingerprint"
+        const val KEY_SAFETY_EXPIRES_AT = "safety_approval_expires_at"
+        const val OUTPUT_SAFETY_BLOCKED = "safety_blocked"
+        const val OUTPUT_SAFETY_RULE_ID = "safety_rule_id"
+        const val OUTPUT_SAFETY_RULE_NAME = "safety_rule_name"
+        const val OUTPUT_SAFETY_REASON = "safety_reason"
+        const val OUTPUT_SAFETY_DELETE_COUNT = "safety_delete_count"
+        const val OUTPUT_SAFETY_TOTAL_COUNT = "safety_total_count"
+        const val OUTPUT_SAFETY_PERCENT = "safety_percent"
+        const val OUTPUT_SAFETY_FINGERPRINT = "safety_fingerprint"
+        const val OUTPUT_SAFETY_MESSAGE = "safety_message"
         const val CHANNEL_ID = NotificationContentBuilder.PROGRESS_CHANNEL_ID
         const val STATUS_CHANNEL_ID = NotificationContentBuilder.RESULT_CHANNEL_ID
         const val NOTIFICATION_ID = NotificationContentBuilder.PROGRESS_NOTIFICATION_ID

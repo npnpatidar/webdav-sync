@@ -61,7 +61,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone-remote.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec))
@@ -80,7 +80,7 @@ class TrashTest {
         val root = f.tree()
         f.now = fixedNow
         f.fs.renameSupported = false
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec))
@@ -100,7 +100,7 @@ class TrashTest {
         f.now = fixedNow
         f.fs.renameSupported = false
         f.fs.failOpenInputForNames += "gone.txt"
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec))
@@ -123,7 +123,7 @@ class TrashTest {
         f.now = fixedNow
         f.fs.renameSupported = false
         f.fs.deleteFailsForNames += "gone.txt"
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec))
@@ -143,7 +143,7 @@ class TrashTest {
         val existingName = ".wds-trash-${stamp(f.now)}-gone.txt"
         val blocker = f.fs.addFile(root, existingName, "existing".toByteArray(), modified = 500L)
         val blocker2 = f.fs.addFile(root, "$existingName-2", "second".toByteArray(), modified = 500L)
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
         f.setState(listOf(rule), listOf(rec))
@@ -167,7 +167,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         f.remote.etags["sync/gone.txt"] = "\"etag-del\""
@@ -192,7 +192,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
@@ -216,7 +216,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
@@ -239,7 +239,7 @@ class TrashTest {
         f.now = fixedNow
         val baseDest = "sync/.wds-trash/${stamp(f.now)}-gone.txt"
         f.remote.addFile(baseDest, "blocker".toByteArray())
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
@@ -588,7 +588,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = f.now - 40 * day)
         val rec = f.record(rule, node, relativePath = "gone.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
@@ -843,7 +843,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "NEW".toByteArray(), modified = 500L)
         f.remote.etags["sync/gone.txt"] = "\"e2\""
@@ -943,7 +943,7 @@ class TrashTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.etags["sync/gone.txt"] = "\"e1\""
@@ -998,7 +998,7 @@ class TrashTest {
         val rule = f.rule(
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, encryptFilenames = true, passphrase = pass,
-            propagateDeletions = true,
+            propagateDeletions = true, allowMassDeletes = true,
         )
         f.setState(listOf(rule))
         val node = f.fs.addFile(root, "secret.txt", "top secret".toByteArray(), modified = 500L)

@@ -106,8 +106,12 @@ class SafLocalFs(context: Context) : LocalFs {
     override fun createDirectory(parent: FsNode, name: String): FsNode? =
         runCatching { parent.doc().createDirectory(name) }.getOrNull()?.let(::SafNode)
 
-    override fun delete(node: FsNode): Boolean =
-        runCatching { node.doc().delete() }.getOrDefault(false)
+    override fun delete(node: FsNode): Boolean {
+        // SYNC-15: never delete a blank/unsafe name or the rule tree root
+        // itself, even if a corrupted record/URI reaches this layer.
+        if (!SafetyPaths.isSafeLocalDeleteUri(node.uri, node.name)) return false
+        return runCatching { node.doc().delete() }.getOrDefault(false)
+    }
 
     override fun rename(node: FsNode, newName: String): Boolean =
         runCatching { node.doc().renameTo(newName) }.getOrDefault(false)

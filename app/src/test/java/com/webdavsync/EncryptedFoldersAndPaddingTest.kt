@@ -766,7 +766,7 @@ class EncryptedFoldersAndPaddingTest {
         val rule = f.rule(
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, encryptFilenames = true, encryptFolderNames = true,
-            propagateDeletions = true, passphrase = pass,
+            propagateDeletions = true, allowMassDeletes = true, passphrase = pass,
         )
         f.setState(listOf(rule))
         val docs = f.fs.addDir(root, "docs")
@@ -803,7 +803,7 @@ class EncryptedFoldersAndPaddingTest {
         val rule = f.rule(
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, encryptFolderNames = true,
-            propagateDeletions = true, passphrase = pass,
+            propagateDeletions = true, allowMassDeletes = true, passphrase = pass,
         )
         f.setState(listOf(rule))
         val docs = f.fs.addDir(root, "docs")

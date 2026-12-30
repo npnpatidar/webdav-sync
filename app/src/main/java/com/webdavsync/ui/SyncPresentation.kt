@@ -558,6 +558,11 @@ object SyncPresentation {
                 scheduleOnly = false,
             )
         }
+        if (lastRun?.let { SafetyUi.isSafetyBlockedLog(it) } == true) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "last run was blocked before any destructive changes"
+            return WhyNotRun("blocked by safety brake: $detail", scheduleOnly = false)
+        }
         val status = healthSummary?.scheduleStatus ?: return null
         if (status == RuleConditions.Status.ELIGIBLE || status == RuleConditions.Status.NOT_DUE) {
             return null
@@ -594,6 +599,11 @@ object SyncPresentation {
             val detail = firstNonBlankLine(lastRun.message)
                 ?: "Last scheduled run was deferred (see Logs for the runtime reason)."
             return "Last scheduled run was deferred: $detail"
+        }
+        if (lastRun?.let { SafetyUi.isSafetyBlockedLog(it) } == true) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "Nothing was deleted; confirm in the app if intended."
+            return "Last run was blocked by the safety brake: $detail"
         }
         if (lastRun?.outcome == LogOutcome.ERROR || lastRun?.outcome == LogOutcome.CONFLICTS) {
             val detail = firstNonBlankLine(lastRun.message)

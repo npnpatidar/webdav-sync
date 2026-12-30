@@ -259,6 +259,36 @@ class RulesAndWorkerTest {
     }
 
     @Test
+    fun workerDecisionTreatsSafetyBlockedRunAsSuccessWithoutRetryOrFlood() {
+        val blocked = RunSummary(
+            safetyBlocked = true,
+            safetyReason = "MASS_DELETE_PERCENT",
+            safetyDeleteCount = 6,
+            safetyTotalCount = 10,
+            safetyPercent = 60.0,
+            safetyFingerprint = "fp",
+            safetyMessage = "Sync blocked by safety brake: 6 deletions (60% of 10 items)",
+            safetyRuleId = "r1",
+        )
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(blocked, 0))
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(blocked, 2))
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(blocked.copy(errors = 2), 0),
+        )
+        assertTrue(
+            WorkerNotificationPolicy.shouldNotify(
+                listOf(rule().copy(perFolderConditions = true, notifyErrors = true)),
+                blocked,
+            ),
+        )
+        val content = NotificationContentBuilder.buildResult(blocked, hideContent = false)
+        assertTrue(content.title.contains("needs attention"))
+        assertTrue(content.text.contains("Blocked by safety brake"))
+        assertTrue(content.actions.none { it.name == "RETRY" })
+    }
+
+    @Test
     fun ruleIdentityIncludesAllAdvancedFilterFieldsAndNormalizesGlobSets() {
         val base = rule()
         // Glob lists compare as order-insensitive sets after stripping leading '/' only;

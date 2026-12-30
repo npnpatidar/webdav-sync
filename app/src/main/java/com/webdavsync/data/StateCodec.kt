@@ -181,6 +181,33 @@ object StateCodec {
             }
         }
 
+        // SYNC-11 safety thresholds: corrupt/missing/out-of-range persisted
+        // values normalize to safe defaults instead of failing the whole blob.
+        fun normalizeSafetyInt(key: String, default: Int, valid: (Int?) -> Boolean) {
+            val raw = copy[key] ?: return
+            val primitive = raw as? JsonPrimitive
+            val parsed = primitive?.takeIf { !it.isString }?.content?.toIntOrNull()
+            if (!valid(parsed)) {
+                copy[key] = JsonPrimitive(default)
+                changed = true
+            }
+        }
+        normalizeSafetyInt(
+            "massDeleteMaxPercent",
+            com.webdavsync.sync.SafetyLimits.DEFAULT_MAX_PERCENT,
+            com.webdavsync.sync.SafetyLimits::isValidPercent,
+        )
+        normalizeSafetyInt(
+            "massDeleteMaxCount",
+            com.webdavsync.sync.SafetyLimits.DEFAULT_MAX_COUNT,
+            com.webdavsync.sync.SafetyLimits::isValidCount,
+        )
+        normalizeSafetyInt(
+            "massDeleteMinCountForPercent",
+            com.webdavsync.sync.SafetyLimits.DEFAULT_MIN_COUNT_FOR_PERCENT,
+            com.webdavsync.sync.SafetyLimits::isValidMinCount,
+        )
+
         return if (changed) JsonObject(copy) else element
     }
 

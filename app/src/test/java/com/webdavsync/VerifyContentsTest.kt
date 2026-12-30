@@ -781,7 +781,7 @@ class VerifyContentsTest {
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, passphrase = pass,
             encryptFilenames = encryptFilenames, encryptFolderNames = encryptFolderNames,
-            propagateDeletions = true, trashRetentionDays = 30,
+            propagateDeletions = true, allowMassDeletes = true, trashRetentionDays = 30,
         )
         f.setState(listOf(rule))
         val node = f.fs.addFile(root, "secret-report.txt", "top secret".toByteArray(), modified = 500L)
@@ -822,7 +822,7 @@ class VerifyContentsTest {
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, passphrase = pass,
             encryptFilenames = false,
-            propagateDeletions = true,
+            propagateDeletions = true, allowMassDeletes = true,
         )
         f.setState(listOf(rule))
         val node = f.fs.addFile(root, "secret.txt", "top secret".toByteArray(), modified = 500L)
@@ -855,7 +855,7 @@ class VerifyContentsTest {
         val rule = f.rule(
             mode = SyncMode.TWO_WAY, remotePath = "vault",
             encryption = true, encryptFilenames = true, passphrase = pass,
-            propagateDeletions = true,
+            propagateDeletions = true, allowMassDeletes = true,
         )
         f.setState(listOf(rule))
         val node = f.fs.addFile(root, "secret.txt", "top secret".toByteArray(), modified = 500L)
@@ -883,7 +883,7 @@ class VerifyContentsTest {
         val f = EngineFixture()
         val root = f.tree()
         f.now = fixedNow
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         f.setState(listOf(rule))
         val node = f.fs.addFile(root, "secret.txt", "top secret".toByteArray(), modified = 500L)
 

@@ -21,6 +21,7 @@ import com.webdavsync.sync.OpenedConfigArchive
 import com.webdavsync.sync.toConfigState
 import com.webdavsync.sync.ActiveTransfer
 import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.SyncWorker
@@ -62,6 +63,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
+    /** One-shot safety-blocked manual run awaiting explicit user confirmation. */
+    private val _pendingSafetyBlock = MutableStateFlow<SafetyUi.BlockedDialogModel?>(null)
+    val pendingSafetyBlock: StateFlow<SafetyUi.BlockedDialogModel?> = _pendingSafetyBlock.asStateFlow()
+
     private var sawRunning = false
     private var runStartedAt = 0L
 
@@ -80,10 +85,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 if (manualRunning) {
                     if (!sawRunning) {
                         sawRunning = true
+                        _pendingSafetyBlock.value = null
                         runStartedAt = System.currentTimeMillis()
                     }
                 } else if (sawRunning) {
                     sawRunning = false
+                    safetyBlockModel(info)?.let { _pendingSafetyBlock.value = it }
                     _message.value = resultMessage()
                 }
             }
@@ -91,12 +98,59 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Enqueues a manual run; ignored while a manual run is already queued/running. */
-    fun syncNow() {
+    fun syncNow(safetyApproval: SafetyApproval? = null) {
+        val input = if (safetyApproval == null) {
+            workDataOf(SyncWorker.KEY_MANUAL to true)
+        } else {
+            workDataOf(
+                SyncWorker.KEY_MANUAL to true,
+                SyncWorker.KEY_SAFETY_RULE_ID to safetyApproval.ruleId,
+                SyncWorker.KEY_SAFETY_FINGERPRINT to safetyApproval.fingerprint,
+                SyncWorker.KEY_SAFETY_EXPIRES_AT to safetyApproval.expiresAtEpochMs,
+            )
+        }
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInputData(workDataOf(SyncWorker.KEY_MANUAL to true))
+            .setInputData(input)
             .addTag(MANUAL_TAG)
             .build()
         workManager.enqueueUniqueWork(MANUAL_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * User confirmed "Delete and sync once" for [model]: builds a short-lived
+     * one-shot approval for that exact rule + plan fingerprint and enqueues a
+     * fresh manual run. Never persisted in app settings/state. Returns false
+     * when the model cannot be confirmed or a run is already active.
+     */
+    fun approveBlockedAndSync(
+        model: SafetyUi.BlockedDialogModel,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (_busy.value) return false
+        val approval = SafetyUi.confirmationApproval(model, nowMs) ?: return false
+        _pendingSafetyBlock.value = null
+        syncNow(approval)
+        return true
+    }
+
+    fun cancelPendingSafetyBlock() {
+        _pendingSafetyBlock.value = null
+    }
+
+    private fun safetyBlockModel(info: WorkInfo?): SafetyUi.BlockedDialogModel? {
+        if (info == null || info.state != WorkInfo.State.SUCCEEDED) return null
+        val data = info.outputData
+        if (!data.getBoolean(SyncWorker.OUTPUT_SAFETY_BLOCKED, false)) return null
+        return SafetyUi.blockedDialogModel(
+            ruleId = data.getString(SyncWorker.OUTPUT_SAFETY_RULE_ID).orEmpty(),
+            ruleName = data.getString(SyncWorker.OUTPUT_SAFETY_RULE_NAME).orEmpty(),
+            reason = data.getString(SyncWorker.OUTPUT_SAFETY_REASON),
+            deleteCount = data.getInt(SyncWorker.OUTPUT_SAFETY_DELETE_COUNT, 0),
+            totalCount = data.getInt(SyncWorker.OUTPUT_SAFETY_TOTAL_COUNT, 0),
+            percent = data.getDouble(SyncWorker.OUTPUT_SAFETY_PERCENT, 0.0),
+            fingerprint = data.getString(SyncWorker.OUTPUT_SAFETY_FINGERPRINT).orEmpty(),
+            message = data.getString(SyncWorker.OUTPUT_SAFETY_MESSAGE),
+        )
     }
 
     /** Called by the UI after showing [message] so it is not shown twice. */

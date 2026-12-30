@@ -272,7 +272,7 @@ class HashHardeningTest {
     fun deleteLocalsHashMismatchKeepsLocalRemovesRecordAndNextRunUploads() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "a.txt", "NEW".toByteArray(), modified = 500L)
         val rec = f.record(
             rule, node, relativePath = "a.txt", syncedAt = f.now - day,
@@ -299,7 +299,7 @@ class HashHardeningTest {
     fun deleteLocalsHashMismatchDownloadOnlyKeepsLocalWithoutRemoteMutation() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "a.txt", "NEW".toByteArray(), modified = 500L)
         val rec = f.record(
             rule, node, relativePath = "a.txt", syncedAt = f.now - day,
@@ -451,7 +451,7 @@ class HashHardeningTest {
         )) {
             val f = EngineFixture()
             val root = f.tree()
-            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
             val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
             f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
             f.remote.etags["sync/gone.txt"] = "W/\"e1\""
@@ -482,7 +482,7 @@ class HashHardeningTest {
         )) {
             val fn = EngineFixture()
             val rootN = fn.tree()
-            val ruleN = fn.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+            val ruleN = fn.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
             val nodeN = fn.fs.addFile(rootN, "gone.txt", "old".toByteArray(), modified = 500L)
             fn.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
             fn.setState(listOf(ruleN), listOf(
@@ -502,7 +502,7 @@ class HashHardeningTest {
 
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.etags["sync/gone.txt"] = "W/\"e1\""
@@ -822,7 +822,7 @@ class HashHardeningTest {
     fun legacyMigratedHashCatchesEditBeforeDeleteLocalsSameRun() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         f.fs.addFile(root, "a.txt", "new".toByteArray(), modified = 500L)
         val nodeB = f.fs.addFile(root, "b.txt", "old".toByteArray(), modified = 500L)
         val recB = f.record(
@@ -958,7 +958,7 @@ class HashHardeningTest {
     fun strongEtagPathsDoNotRequireStatProbe() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.etags["sync/gone.txt"] = "\"e1\""

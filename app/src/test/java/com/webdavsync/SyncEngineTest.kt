@@ -1133,7 +1133,7 @@ class SyncEngineTest {
     fun deletionPropagationIsOptInAndKeepsEditedSide() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone-local.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone-local.txt", "old".toByteArray())
         f.remote.addFile("sync/gone-remote.txt", "old".toByteArray())
@@ -1195,7 +1195,7 @@ class SyncEngineTest {
     fun deletionPropagationMovesRemoteToTrashConditionally() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         f.remote.etags["sync/gone.txt"] = "\"etag-del\""
@@ -1306,7 +1306,7 @@ class SyncEngineTest {
         val rule = f.rule(
             mode = SyncMode.TWO_WAY,
             remotePath = "sync",
-            propagateDeletions = true,
+            propagateDeletions = true, allowMassDeletes = true,
         ).copy(excludePatterns = listOf("excluded-*"))
         val localExcluded = f.fs.addFile(root, "excluded-local.txt", ByteArray(10), modified = 2_000L)
         f.remote.addFile("sync/excluded-remote.txt", ByteArray(10), modified = 2_000L)
@@ -2193,7 +2193,7 @@ class SyncEngineTest {
     fun cancelDuringDeleteLoopIsHonoredWithDeletingPhase() {
         val f = EngineFixture()
         val root = f.tree()
-        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true)
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
         f.remote.addFile("sync/gone.txt", "old".toByteArray())
         val rec = f.record(rule, node, relativePath = "gone.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)

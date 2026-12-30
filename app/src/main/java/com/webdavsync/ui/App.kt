@@ -608,6 +608,7 @@ private fun AppLockScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WebDavSyncAppContent(
     debugExportVm: DebugBundleExportViewModel,
@@ -621,6 +622,7 @@ private fun WebDavSyncAppContent(
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
     val syncVm: SyncViewModel = viewModel()
     val busy by syncVm.busy.collectAsStateWithLifecycle()
+    val pendingSafetyBlock by syncVm.pendingSafetyBlock.collectAsStateWithLifecycle()
     val activeTransfer by ActiveTransfer.state.collectAsStateWithLifecycle(
         initialValue = ActiveTransfer.current(),
     )
@@ -904,6 +906,95 @@ private fun WebDavSyncAppContent(
                 },
             ) { p -> screenContent(p) }
         }
+    }
+
+    pendingSafetyBlock?.let { model ->
+        AlertDialog(
+            onDismissRequest = { syncVm.cancelPendingSafetyBlock() },
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text(model.title) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        model.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                        ) {
+                            Text(
+                                model.reasonLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        ) {
+                            Text(
+                                "${model.deleteCount} / ${model.totalCount} items (${model.percentLabel})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    model.details.forEach { line ->
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    WarningCard(
+                        if (SafetyUi.canConfirm(model)) {
+                            "Nothing was deleted, moved or replaced and sync records are untouched. " +
+                                "Confirming applies only to this exact plan once; if files changed since, " +
+                                "the run is blocked again with new counts."
+                        } else {
+                            "This deletion target is blocked by path/root safety and cannot be confirmed. " +
+                                "Fix the local/remote files or rule filters instead."
+                        },
+                        isError = !SafetyUi.canConfirm(model),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !busy && SafetyUi.canConfirm(model),
+                    onClick = {
+                        if (!syncVm.approveBlockedAndSync(model)) {
+                            setStatus("Could not start the approved sync — try again from Sync now.")
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(model.confirmLabel) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { syncVm.cancelPendingSafetyBlock() },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(model.cancelLabel) }
+            },
+        )
     }
 
     pendingNav?.let { dest ->
@@ -2249,6 +2340,20 @@ private fun FolderCard(
                         text = "Deletion propagation",
                         containerColor = colors.secondaryContainer,
                         contentColor = colors.onSecondaryContainer,
+                    )
+                }
+                if (SafetyUi.isSafetyBlockedLog(lastRun)) {
+                    StatusChip(
+                        text = "Safety blocked",
+                        containerColor = colors.errorContainer,
+                        contentColor = colors.onErrorContainer,
+                    )
+                }
+                if (rule.allowMassDeletes) {
+                    StatusChip(
+                        text = "Mass deletes allowed",
+                        containerColor = colors.surfaceContainerHighest,
+                        contentColor = colors.onSurfaceVariant,
                     )
                 }
                 if (rule.allowWeakServerEtags) {
@@ -4367,6 +4472,13 @@ private fun InspectorOverview(
                         ?: "Last scheduled run was deferred (network or battery/charging conditions)",
                 )
             }
+            if (SafetyUi.isSafetyBlockedLog(lastRun)) {
+                InspectorInfoRow(
+                    "Safety brake",
+                    SyncPresentation.firstNonBlankLine(lastRun?.message)
+                        ?: "Last run was blocked before any destructive changes",
+                )
+            }
             InspectorInfoRow("Next run", healthSummary.nextRunLabel)
             InspectorInfoRow(
                 "Tracked files",
@@ -4562,6 +4674,13 @@ private fun InspectorRules(rule: FolderRule, profileName: String, settings: AppS
             add("Weak ETag compatibility" to "On (accepts weak/missing server ETags; trash fallback)")
         }
         add("Delete local after" to if (rule.deleteAfterDays > 0) "${rule.deleteAfterDays} days after a clean sync" else "Never")
+        add("Mass-delete safety" to SafetyUi.effectivePolicySummary(rule, settings))
+        add("Mass-delete opt-out" to if (rule.allowMassDeletes) "On (explicit bypass; logged)" else "Off")
+        val ruleOverrides = buildList {
+            rule.massDeleteMaxPercent?.let { add("max $it%") }
+            rule.massDeleteMaxCount?.let { add("max $it deletes") }
+        }
+        if (ruleOverrides.isNotEmpty()) add("Rule safety overrides" to ruleOverrides.joinToString(", "))
         add("Trash retention" to if (rule.trashRetentionDays > 0) "${rule.trashRetentionDays} days" else "Keep forever")
         add("Encryption" to if (rule.encryptionEnabled) buildString {
             append("On (.enc files, AES-256-GCM)")
@@ -4639,6 +4758,9 @@ internal object FormPreservation {
         val appLockOnScreenOff: Boolean = false,
         val logRedactionLevel: String = "NONE",
         val hideNotificationContent: Boolean = false,
+        val massDeleteMaxPercentText: String = "25",
+        val massDeleteMaxCountText: String = "50",
+        val massDeleteMinCountText: String = "5",
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -4655,6 +4777,9 @@ internal object FormPreservation {
         appLockOnScreenOff = settings.appLockOnScreenOff,
         logRedactionLevel = SecurityUi.redactionLevelName(settings),
         hideNotificationContent = settings.hideNotificationContent,
+        massDeleteMaxPercentText = settings.massDeleteMaxPercent.toString(),
+        massDeleteMaxCountText = settings.massDeleteMaxCount.toString(),
+        massDeleteMinCountText = settings.massDeleteMinCountForPercent.toString(),
     )
 
     /**
@@ -4695,7 +4820,10 @@ internal object FormPreservation {
             state.appLockOnScreenOff != baseline.appLockOnScreenOff ||
             SecurityUi.parseRedactionLevel(state.logRedactionLevel) !=
             SecurityUi.parseRedactionLevel(baseline.logRedactionLevel) ||
-            state.hideNotificationContent != baseline.hideNotificationContent
+            state.hideNotificationContent != baseline.hideNotificationContent ||
+            state.massDeleteMaxPercentText.trim() != baseline.massDeleteMaxPercent.toString() ||
+            state.massDeleteMaxCountText.trim() != baseline.massDeleteMaxCount.toString() ||
+            state.massDeleteMinCountText.trim() != baseline.massDeleteMinCountForPercent.toString()
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -4836,6 +4964,9 @@ internal object FormPreservation {
         appLockOnScreenOff: Boolean = existing.appLockOnScreenOff,
         logRedactionLevel: String = existing.logRedactionLevel,
         hideNotificationContent: Boolean = existing.hideNotificationContent,
+        massDeleteMaxPercent: Int = existing.massDeleteMaxPercent,
+        massDeleteMaxCount: Int = existing.massDeleteMaxCount,
+        massDeleteMinCountForPercent: Int = existing.massDeleteMinCountForPercent,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -4854,6 +4985,9 @@ internal object FormPreservation {
         appLockOnScreenOff = appLockOnScreenOff,
         logRedactionLevel = logRedactionLevel,
         hideNotificationContent = hideNotificationContent,
+        massDeleteMaxPercent = massDeleteMaxPercent,
+        massDeleteMaxCount = massDeleteMaxCount,
+        massDeleteMinCountForPercent = massDeleteMinCountForPercent,
     )
 
     /**
@@ -4878,6 +5012,9 @@ internal object FormPreservation {
             pauseInPowerSave = existing.pauseInPowerSave,
             pauseOnThermalStress = existing.pauseOnThermalStress,
             minNetworkSpeedKbps = existing.minNetworkSpeedKbps,
+            allowMassDeletes = existing.allowMassDeletes,
+            massDeleteMaxPercent = existing.massDeleteMaxPercent,
+            massDeleteMaxCount = existing.massDeleteMaxCount,
         )
     }
 }
@@ -4931,6 +5068,9 @@ private data class FolderFormSnapshot(
     val propagateDeletions: Boolean,
     val allowWeakServerEtags: Boolean,
     val keepBothConflictCopies: Boolean,
+    val allowMassDeletes: Boolean,
+    val massDeletePercentText: String,
+    val massDeleteCountText: String,
     val deleteDaysText: String,
     val trashDaysText: String,
     val encryption: Boolean,
@@ -5011,6 +5151,13 @@ private fun FolderForm(
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
     var allowWeakServerEtags by rememberSaveable { mutableStateOf(existing?.allowWeakServerEtags ?: false) }
     var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
+    var allowMassDeletes by rememberSaveable { mutableStateOf(existing?.allowMassDeletes ?: false) }
+    var massDeletePercentText by rememberSaveable {
+        mutableStateOf(existing?.massDeleteMaxPercent?.toString() ?: "")
+    }
+    var massDeleteCountText by rememberSaveable {
+        mutableStateOf(existing?.massDeleteMaxCount?.toString() ?: "")
+    }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var trashDaysText by rememberSaveable { mutableStateOf((existing?.trashRetentionDays ?: 30).toString()) }
     var encryption by rememberSaveable { mutableStateOf(existing?.encryptionEnabled ?: false) }
@@ -5193,6 +5340,7 @@ private fun FolderForm(
     val currentFilter = filterBuild.filter
     val deleteDays = deleteDaysText.trim().toIntOrNull()
     val trashDays = trashDaysText.trim().toIntOrNull()
+    val massDeleteValidation = SafetyUi.validateRuleOverrides(massDeletePercentText, massDeleteCountText)
     val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
     val ruleScheduleBuild = rememberScheduleBuild(ruleScheduleDraft)
     val ruleConditionBuild = remember(ruleConditionDraft) { ruleConditionDraft.build() }
@@ -5276,6 +5424,9 @@ private fun FolderForm(
             propagateDeletions = existing?.propagateDeletions ?: false,
             allowWeakServerEtags = existing?.allowWeakServerEtags ?: false,
             keepBothConflictCopies = existing?.keepBothConflictCopies ?: false,
+            allowMassDeletes = existing?.allowMassDeletes ?: false,
+            massDeletePercentText = existing?.massDeleteMaxPercent?.toString() ?: "",
+            massDeleteCountText = existing?.massDeleteMaxCount?.toString() ?: "",
             deleteDaysText = (existing?.deleteAfterDays ?: 0).toString(),
             trashDaysText = (existing?.trashRetentionDays ?: 30).toString(),
             encryption = existing?.encryptionEnabled ?: false,
@@ -5315,6 +5466,9 @@ private fun FolderForm(
         propagateDeletions = propagateDeletions,
         allowWeakServerEtags = allowWeakServerEtags,
         keepBothConflictCopies = keepBothConflictCopies,
+        allowMassDeletes = allowMassDeletes,
+        massDeletePercentText = massDeletePercentText,
+        massDeleteCountText = massDeleteCountText,
         deleteDaysText = deleteDaysText,
         trashDaysText = trashDaysText,
         encryption = encryption,
@@ -5400,6 +5554,10 @@ private fun FolderForm(
             setStatus("Trash retention days must be a number ≥ 0 (0 = keep forever).")
             return false
         }
+        if (!massDeleteValidation.valid) {
+            setStatus("Fix the safety override errors: ${massDeleteValidation.firstError}")
+            return false
+        }
         if (perFolderConditions && (ruleMinBattery == null || ruleMinBattery !in 0..100)) {
             setStatus("Per-folder minimum battery must be 0–100.")
             return false
@@ -5457,6 +5615,11 @@ private fun FolderForm(
         val propagateDeletionsV = propagateDeletions
         val allowWeakV = allowWeakServerEtags
         val keepBothV = keepBothConflictCopies && modeV == SyncMode.TWO_WAY
+        val allowMassV = allowMassDeletes
+        val massDeletePercentV = massDeleteValidation.maxPercent
+        val massDeleteCountV = massDeleteValidation.maxCount
+        val massDeleteValidV = massDeleteValidation.valid
+        val massDeleteErrorV = massDeleteValidation.firstError
         val daysV = deleteDays
         val trashDaysV = trashDays
         val encV = encryption
@@ -5518,6 +5681,10 @@ private fun FolderForm(
             setStatus("Trash retention days must be a number ≥ 0 (0 = keep forever).")
             return
         }
+        if (!massDeleteValidV) {
+            setStatus("Fix the safety override errors: $massDeleteErrorV")
+            return
+        }
         if (perFolderV && (minBatteryValueV == null || minBatteryValueV !in 0..100)) {
             setStatus("Per-folder minimum battery must be 0–100.")
             return
@@ -5569,6 +5736,9 @@ private fun FolderForm(
             propagateDeletions = propagateDeletionsV,
             allowWeakServerEtags = allowWeakV,
             keepBothConflictCopies = keepBothV,
+            allowMassDeletes = allowMassV,
+            massDeleteMaxPercent = massDeletePercentV,
+            massDeleteMaxCount = massDeleteCountV,
             deleteAfterDays = daysV,
             trashRetentionDays = trashDaysV,
             encryptionEnabled = encV,
@@ -5720,6 +5890,9 @@ private fun FolderForm(
         if (propagateEdits) append(" · edit propagation on")
         if (propagateEdits && verifyContents) append(" · content verification on")
         if (propagateDeletions) append(" · deletion propagation on")
+        if (allowMassDeletes) append(" · mass deletes allowed (opt-out)")
+        if (massDeleteValidation.maxPercent != null) append(" · max deletes ${massDeleteValidation.maxPercent}%")
+        if (massDeleteValidation.maxCount != null) append(" · max ${massDeleteValidation.maxCount} deletes")
         if (allowWeakServerEtags) append(" · weak ETag compatibility on")
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         append(" · ")
@@ -6381,6 +6554,35 @@ private fun FolderForm(
                 enabled = !busy && !saving,
                 onCheckedChange = { propagateDeletions = it },
             )
+            SwitchRow(
+                title = "Allow mass deletes for this rule (opt-out)",
+                subtitle = "Bypasses the mass-delete, mass-change and empty-side safety brakes for this rule only. " +
+                    "Every bypass is logged; path and root safety are never bypassed.",
+                checked = allowMassDeletes,
+                enabled = !busy && !saving,
+                onCheckedChange = { allowMassDeletes = it },
+            )
+            if (allowMassDeletes) {
+                WarningCard(SafetyUi.OPT_OUT_WARNING, isError = false)
+            }
+            Field(
+                "Rule max delete percent override (blank = use global)",
+                massDeletePercentText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = massDeleteValidation.percentError != null,
+                supportingText = massDeleteValidation.percentError
+                    ?: "1–${com.webdavsync.sync.SafetyLimits.MAX_PERCENT}; global is ${state.settings.massDeleteMaxPercent}%.",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) massDeletePercentText = it }
+            Field(
+                "Rule max delete count override (blank = use global)",
+                massDeleteCountText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = massDeleteValidation.countError != null,
+                supportingText = massDeleteValidation.countError
+                    ?: "1–${com.webdavsync.sync.SafetyLimits.MAX_COUNT}; global is ${state.settings.massDeleteMaxCount}.",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) massDeleteCountText = it }
             SwitchRow(
                 title = "Allow weak/missing ETag servers",
                 subtitle = "Compatibility for servers with weak/missing ETags or no Depth-0 PROPFIND stat. " +
@@ -7796,6 +7998,15 @@ private fun SettingsScreen(
     var hideNotificationContent by rememberSaveable {
         mutableStateOf(settings.hideNotificationContent)
     }
+    var massDeleteMaxPercentText by rememberSaveable {
+        mutableStateOf(settings.massDeleteMaxPercent.toString())
+    }
+    var massDeleteMaxCountText by rememberSaveable {
+        mutableStateOf(settings.massDeleteMaxCount.toString())
+    }
+    var massDeleteMinCountText by rememberSaveable {
+        mutableStateOf(settings.massDeleteMinCountForPercent.toString())
+    }
     var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
     val screenLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(screenLifecycleOwner, context) {
@@ -7840,6 +8051,11 @@ private fun SettingsScreen(
         deviceSecure = deviceSecure,
     )
     val appLockValid = appLockErrors.isEmpty()
+    val safetyValidation = SafetyUi.validateSettings(
+        massDeleteMaxPercentText,
+        massDeleteMaxCountText,
+        massDeleteMinCountText,
+    )
     val redactionLevel = SecurityUi.parseRedactionLevel(logRedactionLevelName)
     val previewNowMs = rememberTimeBucketMs()
     val dirty = FormPreservation.isSettingsFormDirty(
@@ -7856,10 +8072,13 @@ private fun SettingsScreen(
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = logRedactionLevelName,
             hideNotificationContent = hideNotificationContent,
+            massDeleteMaxPercentText = massDeleteMaxPercentText,
+            massDeleteMaxCountText = massDeleteMaxCountText,
+            massDeleteMinCountText = massDeleteMinCountText,
         ),
         baselineSettings,
     )
-    val draft = if (batteryValid && scheduleValid && conditionValid && appLockValid) {
+    val draft = if (batteryValid && scheduleValid && conditionValid && appLockValid && safetyValidation.valid) {
         FormPreservation.preserveSettings(
             existing = settings,
             scheduleHours = scheduleHours,
@@ -7879,6 +8098,10 @@ private fun SettingsScreen(
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = redactionLevel.name,
             hideNotificationContent = hideNotificationContent,
+            massDeleteMaxPercent = safetyValidation.maxPercent ?: settings.massDeleteMaxPercent,
+            massDeleteMaxCount = safetyValidation.maxCount ?: settings.massDeleteMaxCount,
+            massDeleteMinCountForPercent = safetyValidation.minCountForPercent
+                ?: settings.massDeleteMinCountForPercent,
         )
     } else {
         null
@@ -7984,6 +8207,9 @@ private fun SettingsScreen(
         appLockOnScreenOff = canonical.appLockOnScreenOff
         logRedactionLevelName = canonical.logRedactionLevel
         hideNotificationContent = canonical.hideNotificationContent
+        massDeleteMaxPercentText = canonical.massDeleteMaxPercentText
+        massDeleteMaxCountText = canonical.massDeleteMaxCountText
+        massDeleteMinCountText = canonical.massDeleteMinCountText
     }
 
     fun resetDraft() {
@@ -8001,6 +8227,9 @@ private fun SettingsScreen(
         appLockOnScreenOff = base.appLockOnScreenOff
         logRedactionLevelName = SecurityUi.redactionLevelName(base)
         hideNotificationContent = base.hideNotificationContent
+        massDeleteMaxPercentText = base.massDeleteMaxPercent.toString()
+        massDeleteMaxCountText = base.massDeleteMaxCount.toString()
+        massDeleteMinCountText = base.massDeleteMinCountForPercent.toString()
     }
 
     LaunchedEffect(settings) {
@@ -8036,6 +8265,7 @@ private fun SettingsScreen(
                     scheduleErrors.isNotEmpty() -> "Fix the schedule errors: ${scheduleErrors.first()}"
                     conditionErrors.isNotEmpty() -> "Fix the condition errors: ${conditionErrors.first()}"
                     appLockErrors.isNotEmpty() -> "Fix app lock settings: ${appLockErrors.first()}"
+                    !safetyValidation.valid -> "Fix safety settings: ${safetyValidation.firstError}"
                     else -> "Fix the settings errors before saving."
                 },
             )
@@ -8112,6 +8342,64 @@ private fun SettingsScreen(
                     }
                     Text(
                         "Choose Light, Dark or follow the system setting. Applied when you save.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Synced safety brake (SYNC-11) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Mass-delete safety brake",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "A sync run is blocked before any deletion, trash move or replacement when it would " +
+                            "exceed these limits, or when one side looks empty while files are tracked. " +
+                            "Blocked runs change nothing and pause until you confirm once or opt a rule in. " +
+                            "Path and root safety checks can never be bypassed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Field(
+                        "Max delete percent (1–${com.webdavsync.sync.SafetyLimits.MAX_PERCENT})",
+                        massDeleteMaxPercentText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = safetyValidation.percentError != null,
+                        supportingText = safetyValidation.percentError
+                            ?: "Percent of known files in a rule run (denominator: largest of local, remote, tracked).",
+                    ) { massDeleteMaxPercentText = it }
+                    Field(
+                        "Max delete count per run (1–${com.webdavsync.sync.SafetyLimits.MAX_COUNT})",
+                        massDeleteMaxCountText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = safetyValidation.countError != null,
+                        supportingText = safetyValidation.countError
+                            ?: "Hard limit including local/remote deletes, trash moves, replacements and expiry.",
+                    ) { massDeleteMaxCountText = it }
+                    Field(
+                        "Percent brake floor (1–${com.webdavsync.sync.SafetyLimits.MAX_MIN_COUNT})",
+                        massDeleteMinCountText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = safetyValidation.minCountError != null,
+                        supportingText = safetyValidation.minCountError
+                            ?: "Only apply the percent limit once at least this many destructive operations are planned.",
+                    ) { massDeleteMinCountText = it }
+                    Text(
+                        SafetyUi.effectivePolicySummary(null, settings),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

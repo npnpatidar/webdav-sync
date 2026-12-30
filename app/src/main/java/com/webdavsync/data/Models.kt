@@ -274,6 +274,17 @@ data class FolderRule(
     val pauseOnThermalStress: Boolean = false,
     /** Minimum downstream link speed in kbps (0 = off; unknown speed does not defer). */
     val minNetworkSpeedKbps: Int = 0,
+    /**
+     * SYNC-11 opt-out: allow this rule's mass deletions/deletions on an empty
+     * side to run without the safety brake (an explicit log note is written).
+     * Never bypasses path/root safety. Not part of RuleIdentity, so toggling
+     * it keeps synced records.
+     */
+    val allowMassDeletes: Boolean = false,
+    /** Per-rule override for [AppSettings.massDeleteMaxPercent] (1..100); null = global. */
+    val massDeleteMaxPercent: Int? = null,
+    /** Per-rule override for [AppSettings.massDeleteMaxCount] (1..10000); null = global. */
+    val massDeleteMaxCount: Int? = null,
 )
 
 @Serializable
@@ -321,6 +332,18 @@ data class AppSettings(
      * closed to true on decode (see StateCodec).
      */
     val hideNotificationContent: Boolean = false,
+    /**
+     * SYNC-11 mass-delete/mass-change safety brake: maximum percentage of
+     * known items a single rule run may delete/trash/replace (1..100,
+     * default 25). Only evaluated once the planned destructive count reaches
+     * [massDeleteMinCountForPercent] so tiny libraries are not blocked by the
+     * percentage floor; the absolute [massDeleteMaxCount] still applies.
+     */
+    val massDeleteMaxPercent: Int = 25,
+    /** Maximum destructive operations (deletes/trash moves/replacements/expiry) per rule run (1..10000, default 50). */
+    val massDeleteMaxCount: Int = 50,
+    /** Minimum destructive operations before the percentage brake applies (1..10000, default 5). */
+    val massDeleteMinCountForPercent: Int = 5,
 )
 
 @Serializable

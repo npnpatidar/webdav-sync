@@ -715,6 +715,7 @@ class EngineFixture(
         propagateDeletions: Boolean = false,
         allowWeakServerEtags: Boolean = false,
         keepBothConflictCopies: Boolean = false,
+        allowMassDeletes: Boolean = false,
         includeHidden: Boolean = false,
         passphrase: String = "",
         enabled: Boolean = true,
@@ -735,6 +736,7 @@ class EngineFixture(
         propagateDeletions = propagateDeletions,
         allowWeakServerEtags = allowWeakServerEtags,
         keepBothConflictCopies = keepBothConflictCopies,
+        allowMassDeletes = allowMassDeletes,
         encryptedPassphrase = passphrase, enabled = enabled,
     )
 

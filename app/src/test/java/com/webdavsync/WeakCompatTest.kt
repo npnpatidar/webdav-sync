@@ -52,7 +52,7 @@ class WeakCompatTest {
         val f = EngineFixture()
         val root = f.tree()
         val rule = f.rule(
-            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true,
             allowWeakServerEtags = allowWeak,
         )
         val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
@@ -233,7 +233,7 @@ class WeakCompatTest {
         val d = EngineFixture()
         val rootD = d.tree()
         val ruleD = d.rule(
-            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true,
             allowWeakServerEtags = true,
         )
         val nodeD = d.fs.addFile(rootD, "gone.txt", "old".toByteArray(), modified = 500L)
@@ -359,7 +359,7 @@ class WeakCompatTest {
             val d = EngineFixture()
             val rootD = d.tree()
             val ruleD = d.rule(
-                mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+                mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true,
                 allowWeakServerEtags = allowWeak,
             )
             val nodeD = d.fs.addFile(rootD, "gone.txt", "old".toByteArray(), modified = 500L)
@@ -953,7 +953,7 @@ class WeakCompatTest {
         val d = EngineFixture()
         val rootD = d.tree()
         val ruleD = d.rule(
-            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true,
         )
         d.setState(listOf(ruleD))
         val localD = d.fs.addFile(rootD, "cd.txt", "phone".toByteArray(), modified = 500L)
