@@ -9,6 +9,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.NetworkMode
@@ -21,6 +22,8 @@ object SyncScheduler {
     const val PERIODIC_WORK_NAME = "webdav-sync-periodic"
     /** One-time catch-up check enqueued by the boot/package/time/timezone receiver. */
     const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
+    /** Unique immediate retry/resume worker enqueued by notification actions. */
+    const val RETRY_WORK_NAME = "webdav-sync-retry"
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
     /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
     const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
@@ -195,5 +198,54 @@ object SyncScheduler {
             .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
             .build()
         workManager.enqueueUniqueWork(CATCH_UP_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /**
+     * Pure policy for notification Retry/Resume actions: user-initiated, so
+     * the worker runs with the manual flag (bypassing schedule/battery/network
+     * condition gates, including paused/manual-only/failed rules) and only
+     * relaxed immediate constraints (any connected network, storage not low;
+     * charging not required). Completed records remain persisted so the run
+     * resumes remaining work instead of re-transferring finished files.
+     */
+    data class RetryWorkPolicy(
+        val manualInput: Boolean = true,
+        val requireNetworkConnected: Boolean = true,
+        val requiresCharging: Boolean = false,
+        val requiresStorageNotLow: Boolean = true,
+    )
+
+    val RETRY_WORK_POLICY = RetryWorkPolicy()
+
+    /**
+     * Enqueues an immediate one-time worker for notification Retry/Resume
+     * actions (AUTO-07). Sets KEY_MANUAL=true so WorkerGate deferrals
+     * (NOT_DUE/MANUAL_ONLY/paused/error conditions) cannot block the user's
+     * explicit action; uses CONNECTED (not UNMETERED) + storage-not-low
+     * constraints so metered/manual-only configurations can run immediately.
+     * Unique retry work name (no conflict with catch-up/periodic/manual work)
+     * and ExistingWorkPolicy.KEEP so repeated taps do not stack jobs.
+     */
+    fun enqueueRetry(context: Context, settings: AppSettings, rules: List<FolderRule> = emptyList()) {
+        val workManager = WorkManager.getInstance(context.applicationContext)
+        val policy = RETRY_WORK_POLICY
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(
+                if (policy.requireNetworkConnected) NetworkType.CONNECTED else NetworkType.UNMETERED,
+            )
+            .setRequiresCharging(policy.requiresCharging)
+            .setRequiresStorageNotLow(policy.requiresStorageNotLow)
+            .build()
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInputData(workDataOf(SyncWorker.KEY_MANUAL to policy.manualInput))
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
+            .build()
+        workManager.enqueueUniqueWork(RETRY_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Cancels a pending notification-triggered retry/resume job (Cancel action). */
+    fun cancelRetry(context: Context) {
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RETRY_WORK_NAME)
     }
 }

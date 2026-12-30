@@ -47,6 +47,10 @@ data class RunSummary(
     val errors: Int = 0,
     /** True when a manual run overlapped a running one and was skipped. */
     val skippedBusy: Boolean = false,
+    /** True when pause was requested and the run stopped at a safe file boundary. */
+    val paused: Boolean = false,
+    /** True when cancel was requested and the run stopped at a safe file boundary. */
+    val cancelled: Boolean = false,
     val messages: List<String> = emptyList(),
 )
 
@@ -123,11 +127,52 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
     )
 }
 
-class SyncEngine(private val deps: EngineDeps) {
+class SyncEngine(
+    private val deps: EngineDeps,
+    private val progress: TransferProgressTracker? = null,
+    private val control: TransferControl? = null,
+) {
 
-    constructor(context: Context, store: Store) : this(productionDeps(context, store))
+    constructor(
+        context: Context,
+        store: Store,
+        progress: TransferProgressTracker? = null,
+        control: TransferControl? = null,
+    ) : this(productionDeps(context, store), progress, control)
+
+    /** Convenience overload with a plain progress listener (XFER-03 foundation). */
+    constructor(
+        deps: EngineDeps,
+        progressListener: (SyncProgressSnapshot) -> Unit,
+        control: TransferControl? = null,
+    ) : this(deps, TransferProgressTracker(listener = progressListener), control)
+
+    constructor(
+        context: Context,
+        store: Store,
+        progressListener: (SyncProgressSnapshot) -> Unit,
+        control: TransferControl? = null,
+    ) : this(productionDeps(context, store), progressListener, control)
 
     private val random = SecureRandom()
+
+    private enum class StopReason { PAUSED, CANCELLED }
+
+    private fun stopRequested(): StopReason? {
+        val c = control ?: return null
+        return when {
+            c.isCancelled -> StopReason.CANCELLED
+            c.isPaused -> StopReason.PAUSED
+            else -> null
+        }
+    }
+
+    private fun markProgressStopped(reason: StopReason) {
+        when (reason) {
+            StopReason.PAUSED -> if (progress?.latest()?.phase != SyncPhase.PAUSED) progress?.markPaused()
+            StopReason.CANCELLED -> if (progress?.latest()?.phase != SyncPhase.CANCELLED) progress?.markCancelled()
+        }
+    }
 
     suspend fun runAll(): RunSummary = runRules(null)
 
@@ -139,6 +184,14 @@ class SyncEngine(private val deps: EngineDeps) {
      * Otherwise rules run by clamped effective priority descending, ties
      * preserving stored rule order (corrupt out-of-range priorities never
      * destabilise ordering).
+     *
+     * Progress/pause/cancel (XFER-02/03 foundation): optional [progress]
+     * receives throttled snapshots and [control] is checked at safe file
+     * boundaries before each upload/download/delete/conflict. Pause/cancel
+     * never aborts an in-flight transfer mid-file; the run returns after the
+     * current file with completed records persisted, clear paused/cancelled
+     * log entries, and `RunSummary.paused` / `RunSummary.cancelled` set.
+     * Rules run sequentially (parallel transfers remain future XFER-01 work).
      */
     suspend fun runRules(
         onlyRuleIds: Set<String>?,
@@ -173,11 +226,57 @@ class SyncEngine(private val deps: EngineDeps) {
                     )
                     .map { it.value.id }
             }
+            val namesById = initial.rules.associate { it.id to it.name }
+            control?.beginRun()
+            progress?.startRun(enabledIds.size)
             var total = RunSummary()
-            for (ruleId in enabledIds) {
+            for ((index, ruleId) in enabledIds.withIndex()) {
+                val preStop = stopRequested()
+                if (preStop != null) {
+                    val nextName = namesById[ruleId] ?: ruleId
+                    val paused = preStop == StopReason.PAUSED
+                    // Replace the previous rule's snapshot with the next rule's
+                    // identity/zeroed progress so paused notifications never
+                    // show stale previous-rule name/progress.
+                    progress?.markStoppedBetweenRules(
+                        ruleId = ruleId,
+                        ruleName = nextName,
+                        currentRuleIndex = index + 1,
+                        rulesTotal = enabledIds.size,
+                        queuedRules = enabledIds.size - index - 1,
+                        cancelled = !paused,
+                    )
+                    val title = if (paused) "Sync paused" else "Sync cancelled"
+                    val msg = if (paused) {
+                        "Paused before starting $nextName. Completed files are saved; resume to continue."
+                    } else {
+                        "Cancelled before starting $nextName. Completed files are saved."
+                    }
+                    try {
+                        deps.store.appendLog(
+                            newLog(title, msg, success = true, outcome = LogOutcome.SUCCESS),
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Logging failure must not turn a stop into a crash.
+                    }
+                    total = total.plus(
+                        if (paused) RunSummary(paused = true, messages = listOf(msg))
+                        else RunSummary(cancelled = true, messages = listOf(msg)),
+                    )
+                    break
+                }
                 val fresh = deps.store.load()
                 val rule = fresh.rules.firstOrNull { it.id == ruleId } ?: continue
                 if (!rule.enabled) continue
+                progress?.startRule(
+                    ruleId = rule.id,
+                    ruleName = rule.name,
+                    currentRuleIndex = index + 1,
+                    rulesTotal = enabledIds.size,
+                    queuedRules = enabledIds.size - index - 1,
+                )
                 val result = try {
                     runRule(rule, fresh)
                 } catch (e: CancellationException) {
@@ -188,6 +287,18 @@ class SyncEngine(private val deps: EngineDeps) {
                     RunSummary(errors = 1, messages = listOf("${rule.name}: $msg"))
                 }
                 total = total.plus(result)
+                if (result.paused || result.cancelled) break
+            }
+            when {
+                total.paused -> markProgressStopped(StopReason.PAUSED)
+                total.cancelled -> markProgressStopped(StopReason.CANCELLED)
+                else -> progress?.markDone(
+                    uploaded = total.uploaded,
+                    downloaded = total.downloaded,
+                    conflicts = total.conflicts,
+                    deletedExpired = total.deletedExpired,
+                    errors = total.errors,
+                )
             }
             total
         } finally {
@@ -202,6 +313,8 @@ class SyncEngine(private val deps: EngineDeps) {
         deletedExpired = deletedExpired + other.deletedExpired,
         errors = errors + other.errors,
         skippedBusy = skippedBusy || other.skippedBusy,
+        paused = paused || other.paused,
+        cancelled = cancelled || other.cancelled,
         messages = messages + other.messages,
     )
 
@@ -490,6 +603,42 @@ class SyncEngine(private val deps: EngineDeps) {
         deps.store.appendLog(newLog(title, message, success = false, outcome = LogOutcome.ERROR, ruleId = ruleId))
     }
 
+    /** Clean stop requested during scanning/listing before any transfer action. */
+    private suspend fun earlyStoppedRuleSummary(
+        rule: FolderRule,
+        reason: StopReason,
+        messages: List<String>,
+    ): RunSummary {
+        val paused = reason == StopReason.PAUSED
+        val stopText = if (paused) {
+            "Paused at a safe file boundary; completed files were saved. "
+        } else {
+            "Cancelled at a safe file boundary; completed files were saved. "
+        }
+        val allMessages = messages + buildString {
+            append(stopText)
+            append("Uploaded 0, downloaded 0, conflicts 0, expired-deleted 0, errors 0")
+            val shown = messages.take(LOG_MESSAGE_LIMIT)
+            shown.forEach { append("\n• $it") }
+            if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")
+        }
+        val title = if (paused) "Sync paused: ${rule.name}" else "Sync cancelled: ${rule.name}"
+        deps.store.appendLog(
+            newLog(
+                title = title,
+                message = allMessages.last(),
+                success = true,
+                outcome = LogOutcome.SUCCESS,
+                ruleId = rule.id,
+            ),
+        )
+        return RunSummary(
+            paused = paused,
+            cancelled = !paused,
+            messages = allMessages,
+        )
+    }
+
     private fun newLog(
         title: String,
         message: String,
@@ -576,7 +725,19 @@ class SyncEngine(private val deps: EngineDeps) {
         }
 
         val messages = mutableListOf<String>()
+        var stopReason: StopReason? = null
+        fun shouldStopAtBoundary(): Boolean {
+            if (stopReason != null) return true
+            val reason = stopRequested() ?: return false
+            stopReason = reason
+            markProgressStopped(reason)
+            return true
+        }
+        // Honor pause/cancel requested during scanning/listing before any
+        // planning or destructive work starts.
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, messages)
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
 
         val client = deps.remotes.create(profile, password)
         val ensuredDirs = mutableSetOf<String>()
@@ -586,6 +747,7 @@ class SyncEngine(private val deps: EngineDeps) {
         }
 
         val listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey)
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         messages += listing.notes
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
@@ -638,12 +800,16 @@ class SyncEngine(private val deps: EngineDeps) {
                 for (local in locals) {
                     if (local.relativePath in filteredOutPaths) continue
                     currentCoroutineContext().ensureActive()
+                    if (shouldStopAtBoundary()) {
+                        return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+                    }
                     hashes[local.relativePath] = hashNode(local.node)
                 }
                 hashes
             } else {
                 emptyMap()
             }
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val plan = Planner.plan(
             mode = rule.mode,
             locals = locals.map {
@@ -761,15 +927,57 @@ class SyncEngine(private val deps: EngineDeps) {
             )
         }
         val unresolvedConflicts = mutableListOf<String>()
+        // Progress plan totals (XFER-03): uploads/replace uploads use known local
+        // sizes, downloads/replace downloads use known remote listing sizes,
+        // deletes count as zero-byte actions; conflict paths count too. If any
+        // planned size is unknown the overall bytes total stays null so UI/ETA
+        // never show a misleading percentage.
+        var plannedFiles = 0
+        var plannedBytes = 0L
+        var allPlannedSizesKnown = true
+        fun addPlanned(size: Long?) {
+            plannedFiles++
+            if (size == null || size < 0L) {
+                allPlannedSizesKnown = false
+            } else {
+                plannedBytes = if (size > Long.MAX_VALUE - plannedBytes) {
+                    Long.MAX_VALUE
+                } else {
+                    plannedBytes + size
+                }
+            }
+        }
+        for (path in plan.uploads) addPlanned(localByPath[path]?.size)
+        for (path in plan.replaceUploads) addPlanned(localByPath[path]?.size)
+        for (path in plan.downloads) addPlanned(remoteByPath[path])
+        for (path in plan.replaceDownloads) addPlanned(remoteByPath[path])
+        for (path in plan.deleteRemotes) addPlanned(0L)
+        for (path in plan.deleteLocals) addPlanned(0L)
+        if (rule.keepBothConflictCopies && rule.mode == SyncMode.TWO_WAY) {
+            for (path in plan.conflicts) {
+                addPlanned(localByPath[path]?.size)
+                addPlanned(remoteByPath[path])
+            }
+        } else {
+            for (path in plan.conflicts) addPlanned(0L)
+        }
+        progress?.plan(plannedFiles, if (allPlannedSizesKnown) plannedBytes else null)
+        val handledConflictPaths = mutableSetOf<String>()
+        // Honor a pause/cancel requested during scanning/planning before any
+        // transfer starts; loops also re-check before every file action.
+        shouldStopAtBoundary()
 
         try {
         for (relativePath in plan.uploads) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
             val local = localByPath[relativePath] ?: continue
+            progress?.startFile(SyncPhase.UPLOADING, local.relativePath, local.size.takeIf { it >= 0L })
             try {
                 val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, remoteDirCache, ensuredDirs,
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
                 )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri,
@@ -790,27 +998,36 @@ class SyncEngine(private val deps: EngineDeps) {
                         "(unknown or too large size); uploaded unpadded"
                 }
                 uploaded++
+                progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                progress?.failFile()
                 errors++
                 protectedPaths += relativePath
                 messages += "${rule.name}: upload $relativePath failed: ${e.message}"
             }
         }
+        if (shouldStopAtBoundary()) {
+            // Boundary check even when the last action completed the whole run.
+        }
 
         for (relativePath in plan.downloads) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
+            val expectedSize = remoteByPath[relativePath]
+            progress?.startFile(SyncPhase.DOWNLOADING, relativePath, expectedSize?.takeIf { it >= 0L })
             try {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
                     folderNameKey = folderNameKey,
                     listing = listing,
-                    expectedRemoteSize = remoteByPath[relativePath],
+                    expectedRemoteSize = expectedSize,
                     dirCache = dirCache,
                     remoteDirCache = remoteDirCache,
                     resumeEtag = strongEtagOrNull(remoteEtagByPath[relativePath]),
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri,
@@ -827,19 +1044,27 @@ class SyncEngine(private val deps: EngineDeps) {
                     localHash = result.localHash,
                 )
                 downloaded++
+                progress?.completeFile(expectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                progress?.failFile()
                 errors++
                 protectedPaths += relativePath
                 messages += "${rule.name}: download $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
 
         for (relativePath in plan.replaceUploads) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
+            val replaceLocal = localByPath[relativePath]
+            progress?.startFile(
+                SyncPhase.UPLOADING, relativePath, replaceLocal?.size?.takeIf { it >= 0L },
+            )
             try {
-                val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
+                val local = replaceLocal ?: throw IOException("local file disappeared")
                 val etag = strongEtagOrNull(remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath])
                 if (etag == null) {
                     // No strong ETag baseline available: safe fallback is to
@@ -865,6 +1090,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, remoteDirCache, ensuredDirs,
                     replaceEtag = etag,
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
                 )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
@@ -880,14 +1106,20 @@ class SyncEngine(private val deps: EngineDeps) {
                         "(unknown or too large size); uploaded unpadded"
                 }
                 uploaded++
+                progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
                 messages += "${rule.name}: edit propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
                 errors++; protectedPaths += relativePath
                 messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.replaceDownloads) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
+            val replaceExpectedSize = remoteByPath[relativePath]
+            progress?.startFile(SyncPhase.DOWNLOADING, relativePath, replaceExpectedSize?.takeIf { it >= 0L })
             try {
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
                 val existingRecord = recordByPath[relativePath]
@@ -896,6 +1128,7 @@ class SyncEngine(private val deps: EngineDeps) {
                 if (effectiveBaselineHash != null &&
                     (currentHash == null || currentHash != effectiveBaselineHash)
                 ) {
+                    progress?.completeFile(0L)
                     protectedPaths += relativePath
                     lateConflicts += relativePath
                     messages += "${rule.name}: local file $relativePath changed since sync"
@@ -917,6 +1150,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     expectedLocalModified = local.lastModified,
                     expectedLocalHash = currentHash,
                     messages = messages,
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -928,14 +1162,19 @@ class SyncEngine(private val deps: EngineDeps) {
                     localHash = result.localHash,
                 )
                 downloaded++
+                progress?.completeFile(replaceExpectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
                 messages += "${rule.name}: remote edit propagated to phone $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
                 errors++; protectedPaths += relativePath
                 messages += "${rule.name}: propagate download $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.deleteRemotes) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
             try {
                 val rel = remotePathFor(
                     rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
@@ -959,20 +1198,30 @@ class SyncEngine(private val deps: EngineDeps) {
                 )
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
+                progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
                 errors++; protectedPaths += relativePath
                 messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.deleteLocals) {
+            if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
             try {
-                val local = localByPath[relativePath] ?: continue
+                val local = localByPath[relativePath]
+                if (local == null) {
+                    progress?.completeFile(0L)
+                    continue
+                }
                 val record = recordByPath[relativePath]
                 val effectiveBaselineHash = record?.localHash ?: migratedLocalHashes[relativePath]
                 if (effectiveBaselineHash != null) {
                     val currentHash = hashNode(local.node)
                     if (currentHash == null || currentHash != effectiveBaselineHash) {
+                        progress?.completeFile(0L)
                         removedRelativePaths += relativePath
                         protectedPaths += relativePath
                         messages += "${rule.name}: local file content changed since sync; " +
@@ -985,15 +1234,26 @@ class SyncEngine(private val deps: EngineDeps) {
                 moveLocalToTrash(parent, local.node, relativePath.substringAfterLast('/'), now)
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: remote deletion propagated to phone $relativePath"
+                progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
                 errors++; protectedPaths += relativePath
                 messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
 
         val conflictPaths = (plan.conflicts + lateConflicts).distinct().sorted()
+        if (conflictPaths.isNotEmpty()) progress?.enterPhase(SyncPhase.CONFLICT)
         for (relativePath in conflictPaths) {
+            if (shouldStopAtBoundary()) break
+            val plannedConflict = relativePath in plan.conflicts
+            handledConflictPaths += relativePath
             if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
+                if (plannedConflict) {
+                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
+                    progress?.completeFile(0L)
+                }
                 unresolvedConflicts += relativePath
                 continue
             }
@@ -1044,9 +1304,15 @@ class SyncEngine(private val deps: EngineDeps) {
                         output.use { out -> inp.copyTo(out) }
                     }
                     val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified, parent)
+                    if (plannedConflict) {
+                        progress?.startFile(SyncPhase.UPLOADING, copyRel, copyLocal.size.takeIf { it >= 0L })
+                    }
                     val outcome = uploadFile(
                         client, rule, copyLocal, passphrase, fileNameKey, folderNameKey,
                         listing, remoteDirCache, ensuredDirs,
+                        onProgress = if (plannedConflict) {
+                            { progress?.updateCurrentFileBytes(it) }
+                        } else null,
                     )
                     newRecords += SyncedFileRecord(
                         localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
@@ -1062,6 +1328,9 @@ class SyncEngine(private val deps: EngineDeps) {
                             "(unknown or too large size); uploaded unpadded"
                     }
                     uploaded++
+                    if (plannedConflict) {
+                        progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
+                    }
                 } catch (e: CancellationException) {
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
@@ -1069,10 +1338,22 @@ class SyncEngine(private val deps: EngineDeps) {
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
                 }
+                // Safe boundary between uploading the conflict copy and
+                // restoring the canonical remote version locally.
+                if (shouldStopAtBoundary()) {
+                    unresolvedConflicts += relativePath
+                    messages += "${rule.name}: conflict copy saved; restoring server version deferred for $relativePath"
+                    continue
+                }
                 // Restore remote canonical at the original path, keeping the phone
                 // edit in the conflict copy and backing up the old local file
                 // until the replacement is verified.
                 val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
+                if (plannedConflict) {
+                    progress?.startFile(
+                        SyncPhase.DOWNLOADING, relativePath, remoteByPath[relativePath]?.takeIf { it >= 0L },
+                    )
+                }
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
@@ -1088,6 +1369,9 @@ class SyncEngine(private val deps: EngineDeps) {
                     expectedLocalModified = local.lastModified,
                     expectedLocalHash = conflictLocalHash,
                     messages = messages,
+                    onProgress = if (plannedConflict) {
+                        { progress?.updateCurrentFileBytes(it) }
+                    } else null,
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -1099,15 +1383,22 @@ class SyncEngine(private val deps: EngineDeps) {
                     localHash = result.localHash,
                 )
                 downloaded++
+                if (plannedConflict) {
+                    progress?.completeFile(
+                        remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
+                    )
+                }
                 messages += "${rule.name}: conflict kept both — phone copy saved as $copyRel"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (plannedConflict) progress?.failFile()
                 errors++
                 messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
                 unresolvedConflicts += relativePath
             }
         }
+        shouldStopAtBoundary()
         } catch (e: CancellationException) {
             // Persist completed transfers/removals once on cancellation so
             // bookkeeping is not lost and delete-after-sync timers stay accurate.
@@ -1122,6 +1413,16 @@ class SyncEngine(private val deps: EngineDeps) {
             }
             throw e
         }
+        var stopped = stopReason != null
+        if (stopped) {
+            // Any conflict path not reached before the pause/cancel boundary
+            // remains protected/unresolved and is counted in the log summary.
+            for (path in (plan.conflicts + lateConflicts).distinct().sorted()) {
+                if (path !in handledConflictPaths && path !in unresolvedConflicts) {
+                    unresolvedConflicts += path
+                }
+            }
+        }
         for (relativePath in unresolvedConflicts) {
             messages += "${rule.name}: conflict (kept both sides) $relativePath"
         }
@@ -1133,11 +1434,25 @@ class SyncEngine(private val deps: EngineDeps) {
             .map { recordKey(it) }
             .toSet()
 
-        val expiry = applyExpiry(
-            rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
-            removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
-            filteredOutPaths,
-        )
+        // Pause/cancel returns at a safe file boundary: completed records are
+        // persisted below, but destructive expiry/sweep work waits for a later
+        // complete run. Protect every planned path from baseline refresh so a
+        // skipped replace/delete cannot look already-reconciled next run.
+        if (stopped) protectedPaths += plannedPaths
+        val expiry = if (stopped) {
+            ExpiryOutcome(0, emptySet(), emptySet())
+        } else {
+            applyExpiry(
+                rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
+                removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
+                filteredOutPaths,
+                shouldStop = { shouldStopAtBoundary() },
+            )
+        }
+        if (stopReason != null) {
+            stopped = true
+            protectedPaths += plannedPaths
+        }
 
         // Persist BEFORE sweep: completed records must survive cancellation
         // that happens during retention cleanup.
@@ -1153,12 +1468,17 @@ class SyncEngine(private val deps: EngineDeps) {
 
         // Opt-in trash retention cleanup after persistence: never let a sweep
         // failure fail the sync, and propagate cancellation only after merge.
-        try {
-            sweepTrash(rule, profile, client, root, now)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Ignore sweep failures.
+        if (!stopped) {
+            try {
+                sweepTrash(
+                    rule, profile, client, root, now,
+                    shouldStop = { shouldStopAtBoundary() },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Ignore sweep failures.
+            }
         }
         currentCoroutineContext().ensureActive()
 
@@ -1168,6 +1488,8 @@ class SyncEngine(private val deps: EngineDeps) {
             conflicts = unresolvedConflicts.size,
             deletedExpired = expiry.deleted,
             errors = errors,
+            paused = stopReason == StopReason.PAUSED,
+            cancelled = stopReason == StopReason.CANCELLED,
             messages = messages,
         )
         val outcome = when {
@@ -1183,15 +1505,25 @@ class SyncEngine(private val deps: EngineDeps) {
             )
         }
         val message = buildString {
+            when (stopReason) {
+                StopReason.PAUSED -> append("Paused at a safe file boundary; completed files were saved. ")
+                StopReason.CANCELLED -> append("Cancelled at a safe file boundary; completed files were saved. ")
+                null -> Unit
+            }
             append("Uploaded $uploaded, downloaded $downloaded, ")
             append("conflicts ${unresolvedConflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
             val shown = messages.take(LOG_MESSAGE_LIMIT)
             shown.forEach { append("\n• $it") }
             if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")
         }
+        val title = when (stopReason) {
+            StopReason.PAUSED -> "Sync paused: ${rule.name}"
+            StopReason.CANCELLED -> "Sync cancelled: ${rule.name}"
+            null -> if (outcome == LogOutcome.CONFLICTS) "Needs attention: ${rule.name}" else "Sync: ${rule.name}"
+        }
         deps.store.appendLog(
             newLog(
-                title = if (outcome == LogOutcome.CONFLICTS) "Needs attention: ${rule.name}" else "Sync: ${rule.name}",
+                title = title,
                 message = message,
                 success = outcome == LogOutcome.SUCCESS,
                 outcome = outcome,
@@ -1603,9 +1935,14 @@ class SyncEngine(private val deps: EngineDeps) {
         expectedRemoteSize: Long,
         baseName: String,
         uploadedHash: () -> String?,
+        onProgress: ((Long) -> Unit)? = null,
     ) {
         try {
-            client.put(remotePath, body)
+            if (onProgress != null) {
+                client.putWithProgress(remotePath, body, onProgress)
+            } else {
+                client.put(remotePath, body)
+            }
         } catch (e: Exception) {
             if (!isAmbiguousUploadFailure(e)) throw e
             val head = runCatching { client.head(remotePath) }.getOrNull()
@@ -1653,6 +1990,7 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteDirCache: MutableMap<String, String>,
         ensuredDirs: MutableSet<String>,
         replaceEtag: String? = null,
+        onProgress: ((Long) -> Unit)? = null,
     ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
         val baseName = local.relativePath.substringAfterLast('/')
@@ -1698,12 +2036,38 @@ class SyncEngine(private val deps: EngineDeps) {
                 uploadedHash = ContentHash.hex(digest.digest())
                 expectedRemoteSize = tmp.length()
                 val tmpBody = tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull())
+                // Progress totals use plaintext sizes. Encrypted uploads send a
+                // larger ciphertext stream; map wire bytes proportionally onto
+                // the plaintext total so progress never over-reports or reaches
+                // 100% prematurely.
+                val progressSink: ((Long) -> Unit)? = onProgress?.let { callback ->
+                    val plainTotal = if (rule.encryptionEnabled) local.size.takeIf { it >= 0L } else null
+                    if (plainTotal != null && expectedRemoteSize > 0L) {
+                        { wireBytes ->
+                            val clampedWire = wireBytes.coerceIn(0L, expectedRemoteSize)
+                            val mapped = ((clampedWire.toDouble() / expectedRemoteSize.toDouble()) *
+                                plainTotal.toDouble()).toLong().coerceIn(0L, plainTotal)
+                            callback(mapped)
+                        }
+                    } else {
+                        callback
+                    }
+                }
                 if (strongReplaceEtag != null) {
-                    if (!client.putReplace(remotePath, tmpBody, strongReplaceEtag)) {
+                    val ok = if (progressSink != null) {
+                        client.putReplaceWithProgress(remotePath, tmpBody, strongReplaceEtag, progressSink)
+                    } else {
+                        client.putReplace(remotePath, tmpBody, strongReplaceEtag)
+                    }
+                    if (!ok) {
                         throw IOException("remote file changed since listing (412) — upload not replaced")
                     }
                 } else {
-                    putWithRecovery(client, remotePath, tmpBody, expectedRemoteSize, baseName) { uploadedHash }
+                    putWithRecovery(
+                        client, remotePath, tmpBody, expectedRemoteSize, baseName,
+                        uploadedHash = { uploadedHash },
+                        onProgress = progressSink,
+                    )
                 }
             } finally {
                 tmp.delete()
@@ -1727,11 +2091,20 @@ class SyncEngine(private val deps: EngineDeps) {
                 }
             }
             if (strongReplaceEtag != null) {
-                if (!client.putReplace(remotePath, body, strongReplaceEtag)) {
+                val ok = if (onProgress != null) {
+                    client.putReplaceWithProgress(remotePath, body, strongReplaceEtag, onProgress)
+                } else {
+                    client.putReplace(remotePath, body, strongReplaceEtag)
+                }
+                if (!ok) {
                     throw IOException("remote file changed since listing (412) — upload not replaced")
                 }
             } else {
-                putWithRecovery(client, remotePath, body, expectedRemoteSize, baseName) { bodyHash }
+                putWithRecovery(
+                    client, remotePath, body, expectedRemoteSize, baseName,
+                    uploadedHash = { bodyHash },
+                    onProgress = onProgress,
+                )
             }
             uploadedHash = bodyHash
         }
@@ -2095,6 +2468,7 @@ class SyncEngine(private val deps: EngineDeps) {
         expectedLocalModified: Long? = null,
         expectedLocalHash: String? = null,
         messages: MutableList<String>? = null,
+        onProgress: ((Long) -> Unit)? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -2632,14 +3006,29 @@ class SyncEngine(private val deps: EngineDeps) {
             suspend fun attemptOnce(): Boolean {
                 if (offset > 0 && !canRangeResume) resetToZero()
                 val requestOffset = offset
+                var responseBase = requestOffset
+                val progressCallback: ((Long) -> Unit)? = onProgress?.let { callback ->
+                    { bytesRead -> callback(responseBase + bytesRead) }
+                }
                 val result: RangeGetResult = try {
-                    client.openGetRange(
-                        remotePath,
-                        requestOffset,
-                        strongIfMatch,
-                        if (requestOffset > 0 && useIfRange) strongResumeEtag else null,
-                        expectedResponseEtag,
-                    )
+                    if (progressCallback != null) {
+                        client.openGetRangeWithProgress(
+                            remotePath,
+                            requestOffset,
+                            strongIfMatch,
+                            if (requestOffset > 0 && useIfRange) strongResumeEtag else null,
+                            expectedResponseEtag,
+                            progressCallback,
+                        )
+                    } else {
+                        client.openGetRange(
+                            remotePath,
+                            requestOffset,
+                            strongIfMatch,
+                            if (requestOffset > 0 && useIfRange) strongResumeEtag else null,
+                            expectedResponseEtag,
+                        )
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: InvalidResponseException) {
@@ -2678,6 +3067,7 @@ class SyncEngine(private val deps: EngineDeps) {
                         try {
                             val currentSize = temp.size
                             if (offset > 0 || currentSize > 0L) resetToZero()
+                            responseBase = 0L
                             val limited = SizeLimitedInputStream(body.byteStream(), capTotal, baseName)
                             val w = writeRaw(limited, 0L, capTotal)
                             if (!verifyTempSize(w.written, 0L)) return false
@@ -2749,6 +3139,7 @@ class SyncEngine(private val deps: EngineDeps) {
                             // advertised Content-Range length.
                             val limited = SizeLimitedInputStream(body.byteStream(), remaining, baseName)
                             val startOffset = offset
+                            responseBase = startOffset
                             val w = writeRaw(limited, startOffset, rangeLen)
                             val newOffset = startOffset + w.written
                             if (!verifyTempSize(newOffset, startOffset)) {
@@ -3332,7 +3723,9 @@ class SyncEngine(private val deps: EngineDeps) {
         client: RemoteApi,
         root: FsNode,
         nowMs: Long,
+        shouldStop: () -> Boolean,
     ) {
+        if (shouldStop()) return
         val freshState = try {
             deps.store.load()
         } catch (e: CancellationException) {
@@ -3340,6 +3733,7 @@ class SyncEngine(private val deps: EngineDeps) {
         } catch (_: Exception) {
             return
         }
+        if (shouldStop()) return
         val fresh = freshState.rules.firstOrNull { it.id == rule.id } ?: return
         if (!fresh.enabled || !RuleIdentity.sameIdentity(fresh, rule)) return
         val freshProfile = freshState.profiles.firstOrNull { it.id == profile.id } ?: return
@@ -3352,13 +3746,14 @@ class SyncEngine(private val deps: EngineDeps) {
         )
         if (localDays != null) {
             try {
-                sweepLocalTrash(root, localDays, nowMs)
+                sweepLocalTrash(root, localDays, nowMs, shouldStop)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // Never fail the sync because a trash sweep failed.
             }
         }
+        if (shouldStop()) return
         if (fresh.mode == SyncMode.DOWNLOAD_ONLY) return
         val freshRemote = WebDavPaths.normalizeRemotePath(fresh.remotePath)
         val remoteDays = sharedRetentionDays(
@@ -3372,7 +3767,7 @@ class SyncEngine(private val deps: EngineDeps) {
         )
         if (remoteDays != null) {
             try {
-                sweepRemoteTrash(fresh, client, remoteDays, nowMs)
+                sweepRemoteTrash(fresh, client, remoteDays, nowMs, shouldStop)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -3381,15 +3776,22 @@ class SyncEngine(private val deps: EngineDeps) {
         }
     }
 
-    private fun sweepLocalTrash(root: FsNode, retentionDays: Int, nowMs: Long) {
+    private fun sweepLocalTrash(
+        root: FsNode,
+        retentionDays: Int,
+        nowMs: Long,
+        shouldStop: () -> Boolean,
+    ) {
         val queue = ArrayDeque<Pair<FsNode, Int>>()
         queue.add(root to 0)
         var visited = 0
         var deletedCandidates = 0
         while (queue.isNotEmpty()) {
+            if (shouldStop()) return
             val (dir, depth) = queue.removeFirst()
             val children = runCatching { deps.fs.children(dir) }.getOrDefault(emptyList())
             for (child in children) {
+                if (shouldStop()) return
                 if (visited >= MAX_TRASH_SWEEP_LOCAL_VISITS) return
                 visited++
                 val name = child.name ?: continue
@@ -3400,6 +3802,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     val stamp = parseLocalTrashStamp(name)?.takeIf { it > 0L } ?: continue
                     if (!SyncConstraints.isExpired(stamp, retentionDays, nowMs)) continue
                     if (deletedCandidates >= MAX_TRASH_SWEEP_LOCAL_ENTRIES) return
+                    if (shouldStop()) return
                     deletedCandidates++
                     runCatching { deps.fs.delete(child) }
                     continue
@@ -3411,7 +3814,14 @@ class SyncEngine(private val deps: EngineDeps) {
         }
     }
 
-    private fun sweepRemoteTrash(rule: FolderRule, client: RemoteApi, retentionDays: Int, nowMs: Long) {
+    private fun sweepRemoteTrash(
+        rule: FolderRule,
+        client: RemoteApi,
+        retentionDays: Int,
+        nowMs: Long,
+        shouldStop: () -> Boolean,
+    ) {
+        if (shouldStop()) return
         val trashDir = WebDavPaths.joinRelativePath(
             WebDavPaths.normalizeRemotePath(rule.remotePath), REMOTE_TRASH_DIR,
         )
@@ -3425,6 +3835,7 @@ class SyncEngine(private val deps: EngineDeps) {
         val selfPath = runCatching { client.decodedServerPath(trashDir).trimEnd('/') }.getOrNull()
         var deletedCandidates = 0
         for (entry in entries) {
+            if (shouldStop()) return
             if (entry.isCollection) continue
             val entryPath = entry.decodedPath.trimEnd('/')
             if (selfPath != null && entryPath == selfPath) continue
@@ -3440,6 +3851,7 @@ class SyncEngine(private val deps: EngineDeps) {
             val stamp = parseTrashStamp(rawName)?.takeIf { it > 0L } ?: continue
             if (!SyncConstraints.isExpired(stamp, retentionDays, nowMs)) continue
             if (deletedCandidates >= MAX_TRASH_SWEEP_REMOTE) break
+            if (shouldStop()) return
             deletedCandidates++
             val target = WebDavPaths.joinRelativePath(trashDir, rawName)
             if (!target.startsWith("$trashDir/")) continue
@@ -3550,6 +3962,7 @@ class SyncEngine(private val deps: EngineDeps) {
         remoteEtags: Map<String, String?> = emptyMap(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
         filteredOutPaths: Set<String> = emptySet(),
+        shouldStop: () -> Boolean = { false },
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
@@ -3574,6 +3987,7 @@ class SyncEngine(private val deps: EngineDeps) {
 
         try {
         for (record in records) {
+            if (shouldStop()) break
             // Excluded by the rule's filters: leave the record untouched/inert
             // and never delete a file hidden by a filter.
             if (record.relativePath in filteredOutPaths) continue
@@ -3630,6 +4044,7 @@ class SyncEngine(private val deps: EngineDeps) {
                     removedKeys += recordKey(record)
                 }
                 ExpiryDecision.DELETE -> {
+                    if (shouldStop()) break
                     val effectiveBaselineHash =
                         record.localHash ?: migratedLocalHashes[record.relativePath]
                     val hashConfirmed = effectiveBaselineHash?.let { expected ->
@@ -3639,6 +4054,8 @@ class SyncEngine(private val deps: EngineDeps) {
                     if (!hashConfirmed) {
                         messages += "${rule.name}: kept ${record.relativePath} (content changed since sync)"
                         // Keep the record untouched (no tombstone/removal).
+                    } else if (shouldStop()) {
+                        break
                     } else if (deps.fs.delete(doc)) {
                         deleted++
                         tombstoneKeys += recordKey(record)

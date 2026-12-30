@@ -5,6 +5,9 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.TransferControl
+import com.webdavsync.sync.TransferProgressTracker
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1015,5 +1018,67 @@ class TrashTest {
         assertArrayEquals(cipher, f.remote.files[dest])
         assertNull(f.remote.files[remoteKey])
         assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun cancelDuringLocalTrashSweepStopsRemainingDeletes() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 7)
+        f.setState(listOf(rule))
+        val oldStamp = stamp(f.now - 40 * day)
+        val oldA = f.fs.addFile(root, ".wds-trash-$oldStamp-a.txt", "a".toByteArray(), modified = f.now - 40 * day)
+        val oldB = f.fs.addFile(root, ".wds-trash-$oldStamp-b.txt", "b".toByteArray(), modified = f.now - 40 * day)
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        var fired = false
+        f.fs.beforeDelete = { node ->
+            if (!fired && node.name == oldA.name) {
+                fired = true
+                control.requestCancel()
+            }
+        }
+        val s = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(fired)
+        assertTrue(s.cancelled)
+        assertEquals(0, s.errors)
+        assertFalse(oldA.exists())
+        assertTrue("remaining local trash entry must survive deferred sweep", oldB.exists())
+        assertTrue(f.store.state.logs.any { it.title == "Sync cancelled: Rule" })
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringRemoteTrashSweepStopsRemainingDeletesAndPreservesRecords() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = fixedNow
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 7)
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "a".toByteArray(), modified = 500L)
+        val oldStamp = stamp(f.now - 40 * day)
+        val oldA = "sync/.wds-trash/$oldStamp-a.txt"
+        val oldB = "sync/.wds-trash/$oldStamp-b.txt"
+        f.remote.addFile(oldA, "a".toByteArray(), modified = f.now - 40 * day)
+        f.remote.addFile(oldB, "b".toByteArray(), modified = f.now - 40 * day)
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        var fired = false
+        f.remote.beforeDeleteRemote = { path ->
+            if (!fired && path == oldA) {
+                fired = true
+                control.requestCancel()
+            }
+        }
+        val s = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(fired)
+        assertTrue(s.cancelled)
+        assertEquals(1, s.uploaded)
+        assertNull(f.remote.files[oldA])
+        assertNotNull("remaining remote trash entry must survive deferred sweep", f.remote.files[oldB])
+        assertEquals("a.txt", f.store.state.syncedFiles.single().relativePath)
+        assertTrue(f.store.state.logs.any { it.title == "Sync cancelled: Rule" })
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
     }
 }

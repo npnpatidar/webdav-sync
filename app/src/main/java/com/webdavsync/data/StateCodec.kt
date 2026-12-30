@@ -82,13 +82,18 @@ object StateCodec {
      * redaction level and SEC-01 app-lock flags. Unknown/non-string
      * logRedactionLevel values become PATHS (privacy fail-closed, preserving
      * every other setting) instead of failing the whole settings blob.
-     * Missing fields keep the legacy defaults (app lock off, redaction NONE).
+     * Missing fields keep the legacy defaults (app lock off, redaction NONE,
+     * notification content visible).
      *
      * Persisted app-lock timeout values that are non-numeric/overflow or not in
      * [com.webdavsync.sync.AppLockPolicy.ALLOWED_TIMEOUT_SECONDS] are normalized
      * to the safe default 60 on decode so a corrupt/legacy value cannot lock
      * the user out permanently; programmatic invalid values still fail closed
      * in the pure policy until validated/re-saved.
+     *
+     * If the whole settings JSON is corrupt/unparseable, the fallback keeps
+     * notification content hidden (privacy fail-closed) while reporting
+     * ok=false so callers can warn and preserve the raw blob.
      */
     fun decodeSettings(raw: String?): Decoded<AppSettings> {
         if (raw == null) return Decoded(AppSettings(), ok = true)
@@ -97,7 +102,7 @@ object StateCodec {
             val migrated = if (element is JsonObject) normalizeSettingsElement(element) else element
             Decoded(json.decodeFromJsonElement(AppSettings.serializer(), migrated), ok = true)
         } catch (_: Exception) {
-            Decoded(AppSettings(), ok = false)
+            Decoded(AppSettings(hideNotificationContent = true), ok = false)
         }
     }
 
@@ -157,6 +162,21 @@ object StateCodec {
                 (primitive.content == "true" || primitive.content == "false")
             if (!isBoolean) {
                 copy[screenOffKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
+        // Notification content privacy fails closed on corrupt non-boolean
+        // persisted values so a damaged settings blob cannot silently start
+        // leaking rule names/paths into notifications again.
+        val hideKey = "hideNotificationContent"
+        val hideRaw = copy[hideKey]
+        if (hideRaw != null) {
+            val primitive = hideRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[hideKey] = JsonPrimitive(true)
                 changed = true
             }
         }

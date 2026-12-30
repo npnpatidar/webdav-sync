@@ -141,7 +141,8 @@ class WebDavUrlAndCodecTest {
 
         val corruptSettings = StateCodec.decodeSettings("{")
         assertFalse(corruptSettings.ok)
-        assertEquals(AppSettings(), corruptSettings.value)
+        // Whole-blob corruption fails closed for notification privacy.
+        assertEquals(AppSettings(hideNotificationContent = true), corruptSettings.value)
 
         // Unknown keys are tolerated (forward compatibility).
         val unknown = StateCodec.decodeSettings("""{"scheduleHours":6,"futureField":true}""")
@@ -751,10 +752,11 @@ class WebDavUrlAndCodecTest {
             ).requiresUnlock(0L),
         )
 
-        // Still corrupt JSON falls back to defaults with ok=false.
+        // Still corrupt JSON falls back to defaults with ok=false, keeping
+        // notification content hidden as a privacy fail-closed default.
         val corrupt = StateCodec.decodeSettings("{not json")
         assertFalse(corrupt.ok)
-        assertEquals(AppSettings(), corrupt.value)
+        assertEquals(AppSettings(hideNotificationContent = true), corrupt.value)
     }
 
     @Test
@@ -826,5 +828,59 @@ class WebDavUrlAndCodecTest {
             edited.copy(logRedactionLevel = "strict"),
         )
         assertEquals("STRICT", normalized.logRedactionLevel)
+    }
+
+    @Test
+    fun hideNotificationContentRoundTripsLegacyAndCorruptValues() {
+        val on = AppSettings(hideNotificationContent = true)
+        val encodedOn = StateCodec.encodeSettings(on)
+        assertTrue(encodedOn.contains("hideNotificationContent"))
+        val decodedOn = StateCodec.decodeSettings(encodedOn)
+        assertTrue(decodedOn.ok)
+        assertTrue(decodedOn.value.hideNotificationContent)
+
+        val off = AppSettings(hideNotificationContent = false)
+        val decodedOff = StateCodec.decodeSettings(StateCodec.encodeSettings(off))
+        assertTrue(decodedOff.ok)
+        assertFalse(decodedOff.value.hideNotificationContent)
+
+        // Legacy settings JSON without the Phase 4a field keeps the safe default.
+        val legacy = StateCodec.decodeSettings(
+            """{"scheduleHours":4,"networkMode":"WIFI_ONLY","logRedactionLevel":"NONE"}""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.hideNotificationContent)
+        assertEquals(4, legacy.value.scheduleHours)
+
+        // Corrupt non-boolean persisted values fail closed to hidden content
+        // without dropping the rest of the settings blob.
+        val corruptString = StateCodec.decodeSettings(
+            """{"scheduleHours":6,"hideNotificationContent":"true"}""",
+        )
+        assertTrue(corruptString.ok)
+        assertTrue(corruptString.value.hideNotificationContent)
+        assertEquals(6, corruptString.value.scheduleHours)
+
+        val corruptNumber = StateCodec.decodeSettings(
+            """{"hideNotificationContent":1,"themeMode":"DARK"}""",
+        )
+        assertTrue(corruptNumber.ok)
+        assertTrue(corruptNumber.value.hideNotificationContent)
+        assertEquals(ThemeMode.DARK, corruptNumber.value.themeMode)
+
+        val corruptStringFalse = StateCodec.decodeSettings(
+            """{"hideNotificationContent":"false"}""",
+        )
+        assertTrue(corruptStringFalse.ok)
+        assertTrue(corruptStringFalse.value.hideNotificationContent)
+
+        val corruptJson = StateCodec.decodeSettings("{not json")
+        assertFalse(corruptJson.ok)
+        // A corrupt whole settings blob is privacy-fail-closed (hide content);
+        // only missing legacy fields/settings keep the visible default false.
+        assertTrue(corruptJson.value.hideNotificationContent)
+        val missingRaw = StateCodec.decodeSettings(null)
+        assertTrue(missingRaw.ok)
+        assertFalse(missingRaw.value.hideNotificationContent)
     }
 }

@@ -113,6 +113,8 @@ class FakeLocalFs : LocalFs {
     var openOutputPredicate: ((Node, String) -> Boolean)? = null
     /** Optional hook invoked after opening an input stream for [node]. */
     var onOpenInput: ((Node) -> Unit)? = null
+    /** Optional hook invoked just before a local node delete (expiry/sweep tests). */
+    var beforeDelete: ((Node) -> Unit)? = null
     /** Optional hook: return true to fail opening an input stream for [node]. */
     var openInputPredicate: ((Node) -> Boolean)? = null
     /** Simulates a provider that renames every newly created file to this non-temp prefix. */
@@ -285,6 +287,7 @@ class FakeLocalFs : LocalFs {
 
     override fun delete(node: FsNode): Boolean {
         val n = node as? Node ?: return false
+        beforeDelete?.invoke(n)
         if (n.name in deleteFailsForNames) return false
         n.existsFlag = false
         return true
@@ -383,6 +386,8 @@ class FakeRemote : RemoteApi {
     var onList: ((String) -> Unit)? = null
     var onEnsure: ((String) -> Unit)? = null
     var onMove: ((String, String) -> Unit)? = null
+    /** Optional hook invoked just before a remote delete (trash sweep tests). */
+    var beforeDeleteRemote: ((String) -> Unit)? = null
     var failMove: ((String, String) -> Exception?)? = null
     var moveResultOverride: Boolean? = null
 
@@ -540,6 +545,7 @@ class FakeRemote : RemoteApi {
 
     override fun deleteRemote(remoteRelativePath: String): Boolean {
         val path = norm(remoteRelativePath)
+        beforeDeleteRemote?.invoke(path)
         return files.remove(path) != null
     }
 
@@ -588,6 +594,8 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
     var state: AppState = initial
     var loadCount = 0
     var onLoad: ((Int) -> Unit)? = null
+    /** Optional hook invoked just after a log entry is appended. */
+    var onAppendLog: ((SyncLogEntry) -> Unit)? = null
 
     override suspend fun load(): AppState {
         loadCount++
@@ -616,6 +624,7 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
 
     override suspend fun appendLog(entry: SyncLogEntry) {
         state = state.copy(logs = state.logs + entry)
+        onAppendLog?.invoke(entry)
     }
 
     fun setRules(rules: List<FolderRule>) {
