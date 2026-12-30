@@ -282,11 +282,15 @@ object LogRedaction {
      * Redacts a single URL. Always removes userinfo, secret query values and
      * fragments. At [PATHS] the path is hashed and the query is hidden; at
      * [STRICT] the whole URL becomes `<url:hash>`. Scheme-relative URLs
-     * (`//user:pass@host/path`) are handled like absolute URLs; malformed
-     * `?`/`#` characters inside userinfo are stripped as userinfo up to the
-     * first `/` after the scheme. Malformed/non-URL input is secret-redacted
-     * at [NONE] and hashed as a URL at [PATHS]/[STRICT]. Output is bounded by
-     * [MAX_OUTPUT_CHARS].
+     * (`//user:pass@host/path`) are handled like absolute URLs. A malformed
+     * `?`/`#` inside userinfo is stripped through the following `@` when the
+     * authority before it contains a colon and there is no `=` between the
+     * delimiter and that `@` (e.g. `user:p?ss@host/path`,
+     * `user:12345?ss@host/path`, `user:p#ss@host/path`); when an `=` appears
+     * (`host?token=abc@def`, `host:abc?x=a@b`) it is parsed as query/fragment
+     * so the host is kept and secrets are redacted. Malformed/non-URL input is
+     * secret-redacted at [NONE] and hashed as a URL at [PATHS]/[STRICT].
+     * Output is bounded by [MAX_OUTPUT_CHARS].
      */
     fun redactUrl(
         url: String,
@@ -627,12 +631,38 @@ object LogRedaction {
     private fun isSchemeChar(c: Char): Boolean =
         c.isAsciiLetter() || c in '0'..'9' || c == '+' || c == '-' || c == '.'
 
+    /**
+     * Returns the length of a complete placeholder token starting at [pos], or
+     * 0. Checks the fixed token shapes directly (anchored, O(1)); never scans
+     * forward for a closing `>` so repeated `<` characters stay linear.
+     */
     private fun placeholderLengthAt(text: String, pos: Int): Int {
-        if (pos < 0 || pos >= text.length || text[pos] != '<') return 0
-        val end = text.indexOf('>', pos + 1)
-        if (end < 0 || end - pos > 40) return 0
-        val token = text.substring(pos, end + 1)
-        return if (FULL_PLACEHOLDER.matches(token)) token.length else 0
+        if (pos < 0 || pos + 2 > text.length || text[pos] != '<') return 0
+        if (pos + 10 <= text.length && text.regionMatches(pos, "<redacted>", 0, 10)) {
+            return 10
+        }
+        var nameEnd = pos + 1
+        val maxNameEnd = minOf(text.length, pos + 6)
+        while (nameEnd < maxNameEnd && text[nameEnd] != ':') nameEnd++
+        if (nameEnd >= text.length || text[nameEnd] != ':') return 0
+        val prefixLen = nameEnd - (pos + 1)
+        val expectedLength = when {
+            prefixLen == 4 && text.regionMatches(pos + 1, "path", 0, 4) -> 19
+            prefixLen == 4 && text.regionMatches(pos + 1, "name", 0, 4) -> 19
+            prefixLen == 4 && text.regionMatches(pos + 1, "host", 0, 4) -> 19
+            prefixLen == 4 && text.regionMatches(pos + 1, "user", 0, 4) -> 19
+            prefixLen == 3 && text.regionMatches(pos + 1, "url", 0, 3) -> 18
+            prefixLen == 2 && text.regionMatches(pos + 1, "id", 0, 2) -> 17
+            else -> return 0
+        }
+        if (pos + expectedLength > text.length) return 0
+        val hexStart = nameEnd + 1
+        for (i in hexStart until hexStart + 12) {
+            val c = text[i]
+            if (!(c in '0'..'9' || c in 'a'..'f')) return 0
+        }
+        if (text[hexStart + 12] != '>') return 0
+        return expectedLength
     }
 
     private fun redactUrlsInText(
@@ -957,41 +987,28 @@ object LogRedaction {
                 i = lt + 1
                 continue
             }
+            if (!sensitive) {
+                // Non-sensitive tags need no tag-end scan: continue from just
+                // after the name and inspect every nested `<` linearly, so a
+                // sensitive tag inside a quoted attribute value
+                // (`<div title="<password>secret</password>">`) is still
+                // redacted without rescanning the tag tail.
+                i = p
+                continue
+            }
             val scan = scanXmlTagEnd(text, p)
             if (scan.nestedAt >= 0) {
-                if (sensitive) {
-                    out.append(text, last, lt)
-                    out.append(SECRET_PLACEHOLDER)
-                    last = text.length
-                    i = text.length
-                } else {
-                    // Resume at the nested `<` so sensitive tags inside a
-                    // malformed non-sensitive tag are still redacted, while
-                    // still advancing monotonically (linear time).
-                    i = scan.nestedAt
-                }
+                out.append(text, last, lt)
+                out.append(SECRET_PLACEHOLDER)
+                last = text.length
+                i = text.length
                 continue
             }
             if (scan.end < 0) {
-                if (sensitive) {
-                    out.append(text, last, lt)
-                    out.append(SECRET_PLACEHOLDER)
-                    last = text.length
-                    i = text.length
-                    continue
-                }
-                // Malformed non-sensitive tag (e.g. unterminated quote):
-                // resume at the next `<` so a sensitive tag inside the
-                // malformed region is still found. Each malformed scan is
-                // bounded and this path still advances monotonically.
-                i = lt + 1
-                continue
-            }
-            if (!sensitive) {
-                // Advance past the whole non-sensitive tag; rescanning from
-                // `lt + 1` would rescan the tail for every benign tag and
-                // become quadratic on inputs like "<a <a <a ...>".
-                i = scan.end + 1
+                out.append(text, last, lt)
+                out.append(SECRET_PLACEHOLDER)
+                last = text.length
+                i = text.length
                 continue
             }
             var attrEnd = scan.end
@@ -1386,13 +1403,13 @@ object LogRedaction {
         }
 
         // Normal userinfo is an `@` before the first `/`, `?` or `#`. A
-        // malformed `?`/`#` inside userinfo is recognised only when the
-        // authority prefix before that delimiter looks like credentials (a
-        // non-port colon, e.g. `user:p?ss@host/path`); a pure query or
-        // fragment `@` (`https://host?token=abc@def/ghi`,
-        // `https://host?x=a@b/c`, `https://host#tok@x/y`) must stay in the
-        // query/fragment so the host is never corrupted and secrets in the
-        // suffix are still redacted.
+        // malformed `?`/`#` inside userinfo is recognised when the authority
+        // prefix has a colon (even a digits-only password such as
+        // `user:12345?ss@host/path`) and no `=` appears between that
+        // delimiter and the following `@`; a query/fragment assignment like
+        // `host?token=abc@def/ghi`, `host:abc?token=abc@def/ghi`,
+        // `host?x=a@b/c` or a fragment `host#token=...@x` stays in the
+        // query/fragment so the host is preserved and secrets are redacted.
         val firstDelim = indexOfFirstDelimiter(afterScheme)
         var userinfoAt = -1
         if (firstDelim > 0) {
@@ -1400,13 +1417,17 @@ object LogRedaction {
             if (atBefore >= 0) userinfoAt = atBefore
         }
         if (userinfoAt < 0 && firstDelim < afterScheme.length &&
-            (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#') &&
-            looksLikeCredentialAuthority(afterScheme.substring(0, firstDelim))
+            (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#')
         ) {
             val pathSlash = afterScheme.indexOf('/', firstDelim + 1)
             val searchEnd = if (pathSlash >= 0) pathSlash else afterScheme.length
-            val atBeforeSlash = afterScheme.lastIndexOf('@', searchEnd - 1)
-            if (atBeforeSlash > firstDelim) userinfoAt = atBeforeSlash
+            val atAfterDelim = findMalformedUserinfoAt(
+                afterScheme,
+                authorityStart = 0,
+                delimiter = firstDelim,
+                searchEnd = searchEnd,
+            )
+            if (atAfterDelim > firstDelim) userinfoAt = atAfterDelim
         }
         var remainder = afterScheme
         val hadUserinfo = userinfoAt >= 0
@@ -1428,7 +1449,7 @@ object LogRedaction {
 
         var fragment: String? = null
         val hashIdx = tail.indexOf('#')
-        if (hashIdx >= 0) {
+        if (hashIdx >= 0 && !isMalformedUserinfoHashInsideQuery(tail, hashIdx)) {
             fragment = tail.substring(hashIdx + 1)
             tail = tail.substring(0, hashIdx)
         }
@@ -1495,27 +1516,70 @@ object LogRedaction {
         return text.length
     }
 
-    /**
-     * Authority-before-`?`/`#` heuristic for malformed userinfo: a colon that
-     * is not a numeric port indicates credentials (`user:p?ss@host/path`).
-     * Bracketed IPv6 literals are ignored, and `host:8080` stays a host/port
-     * so query `@` characters are not misclassified as userinfo.
-     */
-    private fun looksLikeCredentialAuthority(segment: String): Boolean {
+    private fun hasAuthorityColon(segment: String): Boolean {
         if (segment.isEmpty()) return false
-        val searchStart = if (segment[0] == '[') {
+        if (segment[0] == '[') {
             val close = segment.indexOf(']')
             if (close < 0) return false
-            close + 1
-        } else {
-            0
+            return segment.indexOf(':', close + 1) >= 0
         }
-        val colon = segment.lastIndexOf(':')
-        if (colon < searchStart || colon >= segment.length - 1) return false
-        for (i in colon + 1 until segment.length) {
-            if (segment[i] !in '0'..'9') return true
+        return segment.indexOf(':') >= 0
+    }
+
+    /**
+     * Recognises a malformed `?`/`#` inside userinfo: the authority before
+     * [delimiter] must contain a colon (whether the suffix after the last
+     * colon is letters or digits, e.g. `user:p?ss@host` or
+     * `user:12345?ss@host`), an `@` must follow before [searchEnd], and there
+     * must be no `=` between the delimiter and that `@`. A query/fragment
+     * assignment (`host?token=abc@def`, `host:abc?x=a@b`) returns -1 so it is
+     * parsed as query/fragment instead. Returns the `@` index or -1.
+     */
+    private fun findMalformedUserinfoAt(
+        text: String,
+        authorityStart: Int,
+        delimiter: Int,
+        searchEnd: Int,
+    ): Int {
+        if (delimiter <= authorityStart || delimiter >= text.length) return -1
+        val delimChar = text[delimiter]
+        if (delimChar != '?' && delimChar != '#') return -1
+        if (searchEnd <= delimiter) return -1
+        if (!hasAuthorityColon(text.substring(authorityStart, delimiter))) return -1
+        val at = text.lastIndexOf('@', searchEnd - 1)
+        if (at <= delimiter) return -1
+        for (i in delimiter + 1 until at) {
+            if (text[i] == '=') return -1
         }
-        return false
+        return at
+    }
+
+    /**
+     * True when a `#` inside a query value is actually the malformed userinfo
+     * delimiter of an unencoded nested URL (`?redirect=https://user:p#ss@x/y`).
+     * In that case the fragment must stay in the query so the nested URL
+     * heuristic can strip the userinfo instead of leaving `user:p` visible.
+     */
+    private fun isMalformedUserinfoHashInsideQuery(tail: String, hashIdx: Int): Boolean {
+        val queryIdx = tail.lastIndexOf('?', hashIdx - 1)
+        if (queryIdx < 0) return false
+        val slashPair = tail.lastIndexOf("//", hashIdx - 2)
+        if (slashPair < queryIdx) return false
+        val authorityStart = slashPair + 2
+        if (authorityStart >= hashIdx) return false
+        for (i in authorityStart until hashIdx) {
+            val c = tail[i]
+            if (c == '/' || c == '?' || c == '#' || isRegexWhitespace(c)) return false
+        }
+        var searchEnd = hashIdx + 1
+        while (searchEnd < tail.length) {
+            val c = tail[searchEnd]
+            if (c == '/' || c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>') {
+                break
+            }
+            searchEnd++
+        }
+        return findMalformedUserinfoAt(tail, authorityStart, hashIdx, searchEnd) >= 0
     }
 
     private fun redactQuerySecrets(
@@ -1567,8 +1631,9 @@ object LogRedaction {
     /**
      * Redacts non-secret query values: structured secrets plus nested URLs
      * (e.g. `redirect=https://user:pass@evil/x`) with bounded recursion.
-     * Once the nesting bound is reached a linear userinfo stripper runs as a
-     * fail-closed fallback instead of recursing further.
+     * Once the nesting bound is reached a linear, non-recursive fail-closed
+     * userinfo stripper runs (including the malformed `?`/`#`-in-userinfo
+     * heuristic) instead of recursing further.
      */
     private fun redactQueryValue(
         value: String,
@@ -1619,24 +1684,44 @@ object LogRedaction {
             val slashPair = text.indexOf("//", search)
             if (slashPair < 0) break
             val authorityStart = slashPair + 2
-            var authorityEnd = authorityStart
-            while (authorityEnd < text.length) {
-                val c = text[authorityEnd]
+            var delim = authorityStart
+            while (delim < text.length) {
+                val c = text[delim]
                 if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>' ||
                     c == '/' || c == '?' || c == '#'
                 ) {
                     break
                 }
-                authorityEnd++
+                delim++
             }
-            val at = text.lastIndexOf('@', authorityEnd - 1)
+            var at = -1
+            if (delim < text.length && (text[delim] == '?' || text[delim] == '#')) {
+                var searchEnd = delim + 1
+                while (searchEnd < text.length) {
+                    val c = text[searchEnd]
+                    if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>' ||
+                        c == '/'
+                    ) {
+                        break
+                    }
+                    searchEnd++
+                }
+                at = findMalformedUserinfoAt(text, authorityStart, delim, searchEnd)
+                if (at < 0) {
+                    val authorityAt = text.lastIndexOf('@', delim - 1)
+                    if (authorityAt >= authorityStart) at = authorityAt
+                }
+            } else {
+                val authorityAt = text.lastIndexOf('@', delim - 1)
+                if (authorityAt >= authorityStart) at = authorityAt
+            }
             if (at >= authorityStart) {
                 out.append(text, cursor, authorityStart)
                 out.append(SECRET_PLACEHOLDER)
                 cursor = at
-                search = authorityEnd.coerceAtLeast(at + 1)
+                search = at + 1
             } else {
-                search = if (authorityEnd > slashPair) authorityEnd else slashPair + 2
+                search = if (delim > slashPair) delim else slashPair + 2
             }
         }
         out.append(text, cursor, text.length)
