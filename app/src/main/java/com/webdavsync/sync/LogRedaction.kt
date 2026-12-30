@@ -283,19 +283,33 @@ object LogRedaction {
      * fragments. At [PATHS] the path is hashed and the query is hidden; at
      * [STRICT] the whole URL becomes `<url:hash>`. Scheme-relative URLs
      * (`//user:pass@host/path`) are handled like absolute URLs. For a
-     * malformed `?`/`#` inside userinfo, the first `@` after that delimiter is
-     * used (never a later query assignment's `@`). When there is no `=` before
-     * that first `@` and the authority has a colon, an invalid colon authority
-     * (`user:p?ss@host`) or a hostname/IPv4 + numeric-port authority followed
-     * by a path slash (`user:12345?ss@host/path`, `user:12345#ss@host?x=a@b`)
-     * is stripped through that `@`; valid host[:port] authorities without a
-     * following path slash (`host:8080?foo@bar`, `host:8080#foo@bar`), and
-     * bracketed IPv6 literals whose colons are inside `[...]` (e.g.
-     * `[::1]:8080#foo@bar`), keep the host and parse `?`/`#` as
-     * query/fragment. When an `=` appears before the first `@`
-     * (`host?token=abc@def`, `host:abc?x=a@b`) it is parsed as
-     * query/fragment so the host is kept and secrets are redacted. Malformed/
-     * non-URL input is secret-redacted at [NONE] and hashed as a URL at
+     * malformed `?`/`#` inside userinfo, the malformed-userinfo region ends at
+     * the next `/`, `?`, `#` or whitespace/quote/angle. If the authority before
+     * the delimiter has a colon:
+     * - Bracketed IPv6 literals (`[::1]`, `[::1]:8080`) and valid
+     *   hostname/IPv4 + numeric-port authorities keep the host and parse
+     *   `?`/`#` as query/fragment when the first `@` in the region has no
+     *   further `/`, `?` or `#` after it (`host:8080?foo@bar`,
+     *   `[::1]:8080#foo@bar`, `127.0.0.1:8080?foo@bar`). If a further
+     *   delimiter exists after that `@` (`user:12345?ss@host?x=a@b`,
+     *   `user:12345#ss@host/path`) the ambiguous authority is treated as
+     *   malformed userinfo.
+     * - Colon-bearing malformed userinfo forms (`user:p?ss@host/path`,
+     *   `user:12345?ss@host/path`, `user:12345#ss@host?x=a@b`) are stripped
+     *   through the LAST `@` in the region (chains like
+     *   `user:p?secret@part@host/path` strip through `@host`), preserving any
+     *   following `?query`/`#fragment` for normal redaction.
+     * - With `=` before the first `@`, valid host[:port] authorities and
+     *   declared host-ish secret-key queries (`host:abc?token=abc@def/ghi`)
+     *   are parsed as query/fragment with the host kept; credential-looking
+     *   colon authorities (`user:pass?x=1@host/path`,
+     *   `user:pass#x=1@host/path`) fail closed through the last `@`.
+     * Fragments are always redacted; trailing punctuation/quotes after the
+     * secret stay outside the `<redacted>` placeholder for stable
+     * idempotency (e.g. `#Secret)` -> `#<redacted>)`). Truly ambiguous
+     * `name:digits` without `=` or a further delimiter is treated as a valid
+     * host:port query/fragment (documented limitation). Malformed/non-URL
+     * input is secret-redacted at [NONE] and hashed as a URL at
      * [PATHS]/[STRICT]. Output is bounded by [MAX_OUTPUT_CHARS].
      */
     fun redactUrl(
@@ -1409,15 +1423,16 @@ object LogRedaction {
         }
 
         // Normal userinfo is an `@` before the first `/`, `?` or `#`. A
-        // malformed `?`/`#` inside userinfo is decided from the first `@`
-        // after that delimiter: no `=` before it plus a colon authority
-        // (`user:p?ss@host/path`, `user:12345?ss@host/path`,
-        // `user:12345#ss@host?x=a@b`) strips through that first `@`. Query or
-        // fragment assignments (`host?token=abc@def/ghi`,
-        // `host:abc?token=abc@def/ghi`, `host?x=a@b/c`) and valid
-        // host[:port]/bracketed-IPv6 authorities without a trailing path slash
-        // (`host:8080?foo@bar`, `[::1]:8080#foo@bar`) keep the host and parse
-        // query/fragment normally.
+        // malformed `?`/`#` inside userinfo is decided from the region's first
+        // `@` and stripped through the LAST `@` before the next region
+        // delimiter (`/`, `?`, `#`, whitespace): chains like
+        // `user:p?secret@part@host/path` become `<redacted>@host/path`.
+        // Query/fragment assignments (`host?token=abc@def/ghi`,
+        // `host:abc?token=abc@def/ghi`, `host?x=a@b/c`), valid
+        // host[:port]/bracketed-IPv6 authorities without a further delimiter
+        // (`host:8080?foo@bar`, `[::1]:8080#foo@bar`) keep the host, while
+        // ambiguous numeric-port forms followed by another `/`/`?`/`#`
+        // (`user:12345?ss@host?x=a@b`) fail closed as malformed userinfo.
         val firstDelim = indexOfFirstDelimiter(afterScheme)
         var userinfoAt = -1
         if (firstDelim > 0) {
@@ -1427,13 +1442,10 @@ object LogRedaction {
         if (userinfoAt < 0 && firstDelim < afterScheme.length &&
             (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#')
         ) {
-            val pathSlash = afterScheme.indexOf('/', firstDelim + 1)
-            val searchEnd = if (pathSlash >= 0) pathSlash else afterScheme.length
             val atAfterDelim = findMalformedUserinfoAt(
                 afterScheme,
                 authorityStart = 0,
                 delimiter = firstDelim,
-                searchEnd = searchEnd,
             )
             if (atAfterDelim > firstDelim) userinfoAt = atAfterDelim
         }
@@ -1497,7 +1509,7 @@ object LogRedaction {
             out.append('?').append(redactedQuery)
         }
         if (fragment != null) {
-            out.append('#').append(SECRET_PLACEHOLDER)
+            out.append('#').append(redactFragmentToken(fragment))
         }
         return out.toString()
     }
@@ -1585,54 +1597,84 @@ object LogRedaction {
         return isValidHostname(segment.substring(0, colon))
     }
 
+    private fun isMalformedUserinfoRegionBoundary(c: Char): Boolean =
+        c == '/' || c == '?' || c == '#' || c.isWhitespace() ||
+            c == '"' || c == '\'' || c == '<' || c == '>'
+
+    private fun lastAtBefore(text: String, from: Int, endExclusive: Int): Int {
+        var i = endExclusive - 1
+        while (i >= from) {
+            if (text[i] == '@') return i
+            i--
+        }
+        return -1
+    }
+
     /**
-     * Recognises a malformed `?`/`#` inside userinfo. Uses the FIRST `@`
-     * after the delimiter (never a later query assignment's `@`), requires no
-     * `=` between the delimiter and that first `@`, and requires a colon in
-     * the authority before the delimiter. A syntactically valid host[:port]
-     * authority (hostname/IPv4 + numeric port, or bracketed IPv6) is only
-     * treated as malformed userinfo when a path `/` follows that first `@`
-     * (e.g. `user:12345?ss@host/path`), so valid `host:8080?foo@bar` and
-     * `[::1]:8080#foo@bar` remain query/fragment with the host preserved.
-     * Invalid colon authorities (`user:p?ss@...`) always fail closed through
-     * the first `@`. Returns the first `@` index or -1.
+     * Recognises a malformed `?`/`#` inside userinfo and returns the LAST `@`
+     * of the malformed userinfo chain before the next region boundary
+     * (`/`, `?`, `#`, whitespace/quote/angle), or -1 when query/fragment
+     * parsing should apply instead.
+     *
+     * Rules:
+     * - No colon in the authority before the delimiter: query/fragment.
+     * - Bracketed IPv6 hosts (`[::1]`, `[::1]:8080`) are always hosts.
+     * - The first `@` in the region after the delimiter is the credential
+     *   signal; a chain like `user:p?secret@part@host` strips through the
+     *   last `@` before the region boundary (`host` is preserved).
+     * - If `=` appears between the delimiter and the first `@`:
+     *   valid host[:port] authorities are preserved; invalid colon
+     *   authorities fail closed through the last `@` unless the query key
+     *   before `=` is a recognised secret key and the authority does not look
+     *   like credential components (`host:abc?token=abc@def/ghi` keeps
+     *   `host:abc` and redacts `token`; `user:pass?x=1@host/path` and
+     *   `user:pass#x=1@host/path` strip the credential authority).
+     * - Without `=`: invalid/non-port colon authorities fail closed; valid
+     *   hostname/IPv4/numeric-port authorities keep host and query/fragment
+     *   only when the first `@` is the last content in its region. If a
+     *   further `/`, `?` or `#` delimiter exists after that `@`
+     *   (`user:12345?ss@host?x=a@b`, `user:12345#ss@host/path`) the ambiguous
+     *   authority is treated as malformed userinfo and stripped through the
+     *   last `@` in the region.
      */
     private fun findMalformedUserinfoAt(
         text: String,
         authorityStart: Int,
         delimiter: Int,
-        searchEnd: Int,
     ): Int {
         if (delimiter <= authorityStart || delimiter >= text.length) return -1
         val delimChar = text[delimiter]
         if (delimChar != '?' && delimChar != '#') return -1
-        if (searchEnd <= delimiter) return -1
-        val at = text.indexOf('@', delimiter + 1)
-        if (at < 0 || at >= searchEnd) return -1
-        for (i in delimiter + 1 until at) {
-            if (text[i] == '=') return -1
+        val regionStart = delimiter + 1
+        if (regionStart >= text.length) return -1
+        var regionEnd = regionStart
+        while (regionEnd < text.length && !isMalformedUserinfoRegionBoundary(text[regionEnd])) {
+            regionEnd++
         }
+        if (regionEnd <= regionStart) return -1
+        val firstAt = text.indexOf('@', regionStart)
+        if (firstAt < 0 || firstAt >= regionEnd) return -1
         val authority = text.substring(authorityStart, delimiter)
         if (authority.indexOf(':') < 0) return -1
-        if (authority.startsWith("[")) {
-            return if (isValidBracketedIpv6HostPort(authority)) -1 else at
-        }
-        if (isValidHostPortAuthority(authority)) {
-            // Ambiguous `name:digits` can be a numeric password or a port;
-            // a following path slash identifies the malformed-userinfo form
-            // (`user:12345?ss@host/path`). Without a slash keep the valid
-            // host:port and parse `?`/`#` as query/fragment.
-            val slashAfter = text.indexOf('/', at + 1)
-            if (slashAfter < 0) return -1
-            for (i in at + 1 until slashAfter) {
-                val c = text[i]
-                if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>') {
-                    return -1
-                }
+        val bracketed = authority.startsWith("[")
+        if (bracketed && isValidBracketedIpv6HostPort(authority)) return -1
+        val validHostPort = isValidHostPortAuthority(authority)
+        val firstEq = text.indexOf('=', regionStart)
+        if (firstEq >= 0 && firstEq < firstAt) {
+            if (validHostPort) return -1
+            if (isSensitiveKeyName(authority, allowColon = true)) {
+                return lastAtBefore(text, firstAt, regionEnd)
             }
-            return at
+            val rawKey = text.substring(regionStart, firstEq)
+            if (isSecretQueryKey(decodeQueryKeyForDetection(rawKey))) return -1
+            return lastAtBefore(text, firstAt, regionEnd)
         }
-        return at
+        if (validHostPort) {
+            val hasFurtherDelimiter = regionEnd > firstAt && regionEnd < text.length &&
+                (text[regionEnd] == '/' || text[regionEnd] == '?' || text[regionEnd] == '#')
+            if (!hasFurtherDelimiter) return -1
+        }
+        return lastAtBefore(text, firstAt, regionEnd)
     }
 
     /**
@@ -1652,16 +1694,30 @@ object LogRedaction {
             val c = tail[i]
             if (c == '/' || c == '?' || c == '#' || isRegexWhitespace(c)) return false
         }
-        var searchEnd = hashIdx + 1
-        while (searchEnd < tail.length) {
-            val c = tail[searchEnd]
-            if (c == '/' || c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>') {
-                break
-            }
-            searchEnd++
-        }
-        return findMalformedUserinfoAt(tail, authorityStart, hashIdx, searchEnd) >= 0
+        return findMalformedUserinfoAt(tail, authorityStart, hashIdx) >= 0
     }
+
+    /**
+     * Redacts a fragment while preserving any trailing punctuation/quote run
+     * outside the placeholder (`TopSecret)` -> `<redacted>)`), and preserves
+     * an exactly `<redacted>` fragment with its suffix so repeated passes are
+     * stable.
+     */
+    private fun redactFragmentToken(fragment: String): String {
+        var end = fragment.length
+        while (end > 0 && isFragmentTrailingDelimiter(fragment[end - 1])) end--
+        val suffix = fragment.substring(end)
+        val content = fragment.substring(0, end)
+        return if (content == SECRET_PLACEHOLDER) {
+            content + suffix
+        } else {
+            SECRET_PLACEHOLDER + suffix
+        }
+    }
+
+    private fun isFragmentTrailingDelimiter(c: Char): Boolean =
+        c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' ||
+            c == ')' || c == ']' || c == '}' || c == '"' || c == '\''
 
     private fun redactQuerySecrets(
         query: String,
@@ -1777,17 +1833,7 @@ object LogRedaction {
             }
             var at = -1
             if (delim < text.length && (text[delim] == '?' || text[delim] == '#')) {
-                var searchEnd = delim + 1
-                while (searchEnd < text.length) {
-                    val c = text[searchEnd]
-                    if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>' ||
-                        c == '/'
-                    ) {
-                        break
-                    }
-                    searchEnd++
-                }
-                at = findMalformedUserinfoAt(text, authorityStart, delim, searchEnd)
+                at = findMalformedUserinfoAt(text, authorityStart, delim)
                 if (at < 0) {
                     val authorityAt = text.lastIndexOf('@', delim - 1)
                     if (authorityAt >= authorityStart) at = authorityAt
@@ -1839,8 +1885,7 @@ object LogRedaction {
             }
             val content = text.substring(hash + 1, end)
             out.append(text, last, hash)
-            out.append('#')
-            out.append(if (content == SECRET_PLACEHOLDER) content else SECRET_PLACEHOLDER)
+            out.append('#').append(redactFragmentToken(content))
             last = end
             i = if (end > hash + 1) end else hash + 1
         }

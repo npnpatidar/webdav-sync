@@ -1444,11 +1444,13 @@ class LogRedactionTest {
             "https://[::1]:8080#foo@bar" to "https://[::1]:8080#<redacted>",
             "https://[::1]#foo@bar" to "https://[::1]#<redacted>",
             "https://host#foo@bar" to "https://host#<redacted>",
+            "https://127.0.0.1:8080#foo@bar" to "https://127.0.0.1:8080#<redacted>",
         )
         val queryCases = listOf(
             "https://host:8080?foo@bar" to "https://host:8080?foo@bar",
             "https://host?foo@bar" to "https://host?foo@bar",
             "https://[::1]:8080?foo@bar" to "https://[::1]:8080?foo@bar",
+            "https://127.0.0.1:8080?foo@bar" to "https://127.0.0.1:8080?foo@bar",
         )
         for (level in LogRedactionLevel.values()) {
             for ((url, expectedNone) in fragmentCases) {
@@ -1545,6 +1547,118 @@ class LogRedactionTest {
             "https://<redacted>@host/path",
             redactUrl("https://user:12345?ss@host/path", LogRedactionLevel.NONE),
         )
+    }
+
+    @Test
+    fun malformedUserinfoChainsNoSlashEqualsAndFragmentPunctuationAreRedacted() {
+        val chainCases = listOf(
+            "https://user:p?secret@part@host/path" to "https://<redacted>@host/path",
+            "https://user:p#secret@part@host/path" to "https://<redacted>@host/path",
+            "https://user:12345?secret@part@host/path" to "https://<redacted>@host/path",
+            "https://user:12345#secret@part@host/path" to "https://<redacted>@host/path",
+            "https://user:p?secret@part@host?x=a@b/c" to "https://<redacted>@host?x=a@b/c",
+            "https://user:12345?secret@part@host?x=a@b/c" to "https://<redacted>@host?x=a@b/c",
+            "https://user:p?secret@part@host" to "https://<redacted>@host",
+            "https://user:12345#ss@host?x=a@b" to "https://<redacted>@host?x=a@b",
+            "https://user:12345?ss@host?x=a@b" to "https://<redacted>@host?x=a@b",
+            "https://user:pass?x=1@host/path" to "https://<redacted>@host/path",
+            "https://user:pass#x=1@host/path" to "https://<redacted>@host/path",
+            "https://user:pass?x=1@part@host/path" to "https://<redacted>@host/path",
+        )
+        for ((url, expectedNone) in chainCases) {
+            for (level in LogRedactionLevel.values()) {
+                val out = redactUrl(url, level)
+                for (forbidden in listOf("part", "secret@", "ss@", "user:", "pass", "x=1")) {
+                    assertFalse("$level leaked $forbidden for $url: $out", out.contains(forbidden))
+                }
+                when (level) {
+                    LogRedactionLevel.NONE -> assertEquals(expectedNone, out)
+                    LogRedactionLevel.PATHS ->
+                        assertTrue("$level unexpected: $out", out.startsWith("https://<redacted>@host"))
+                    LogRedactionLevel.STRICT -> assertTrue(urlPlaceholder.matches(out))
+                }
+                assertEquals("not idempotent at $level for $url", out, redactUrl(out, level))
+
+                val embedded = redactText("GET $url end", level)
+                for (forbidden in listOf("part", "secret@", "ss@", "user:", "pass", "x=1")) {
+                    assertFalse("$level embedded leaked $forbidden: $embedded", embedded.contains(forbidden))
+                }
+                assertTrue(embedded.contains("end"))
+                if (level == LogRedactionLevel.NONE) {
+                    assertEquals("GET $expectedNone end", embedded)
+                }
+                assertEquals(embedded, redactText(embedded, level))
+            }
+        }
+        // Declared host-ish query/fragment cases keep the host while redacting secrets.
+        assertEquals(
+            "https://host:abc?token=<redacted>",
+            redactUrl("https://host:abc?token=abc@def/ghi", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://host:8080?x=a@b/c",
+            redactUrl("https://host:8080?x=a@b/c", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://host?x=a@b/c",
+            redactUrl("https://host?x=a@b/c", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://host?token=<redacted>",
+            redactUrl("https://host?token=abc@def/ghi", LogRedactionLevel.NONE),
+        )
+
+        val fragmentCases = listOf(
+            "https://host/path#TopSecretFragment)" to "https://host/path#<redacted>)",
+            "https://host/path#TopSecretFragment]" to "https://host/path#<redacted>]",
+            "https://host/path#TopSecretFragment\"" to "https://host/path#<redacted>\"",
+            "https://host/path#TopSecretFragment'" to "https://host/path#<redacted>'",
+            "https://host/path#TopSecretFragment!" to "https://host/path#<redacted>!",
+        )
+        for ((url, expectedNone) in fragmentCases) {
+            val suffix = expectedNone.substringAfter("#<redacted>")
+            for (level in LogRedactionLevel.values()) {
+                val out = redactUrl(url, level)
+                assertFalse("$level leaked fragment for $url: $out", out.contains("TopSecretFragment"))
+                when (level) {
+                    LogRedactionLevel.NONE -> assertEquals(expectedNone, out)
+                    LogRedactionLevel.PATHS -> {
+                        assertTrue("$level unexpected: $out", out.startsWith("https://host/<path:"))
+                        assertTrue("$level lost trailing suffix: $out", out.endsWith("#<redacted>$suffix"))
+                    }
+                    LogRedactionLevel.STRICT -> assertTrue(urlPlaceholder.matches(out))
+                }
+                assertEquals("not idempotent at $level for $url", out, redactUrl(out, level))
+
+                val embedded = redactText("GET $url end", level)
+                assertFalse("$level embedded leaked fragment: $embedded", embedded.contains("TopSecretFragment"))
+                assertTrue(embedded.contains("end"))
+                if (level == LogRedactionLevel.NONE) {
+                    assertEquals("GET $expectedNone end", embedded)
+                }
+                assertEquals(embedded, redactText(embedded, level))
+            }
+        }
+        assertEquals(
+            "https://host/path#<redacted>)",
+            redactUrl("https://host/path#<redacted>)", LogRedactionLevel.NONE),
+        )
+        val deepPunct = "https://host?x=".repeat(4) +
+            "https://user:12345#ss@evil/x#TopSecretFragment)"
+        val expectedDeepPunct = "https://host?x=".repeat(4) +
+            "https://<redacted>@evil/x#<redacted>)"
+        for (level in LogRedactionLevel.values()) {
+            val out = redactUrl(deepPunct, level)
+            assertFalse(out.contains("TopSecretFragment"))
+            assertFalse(out.contains("ss@"))
+            assertFalse(out.contains("user"))
+            if (level == LogRedactionLevel.NONE) assertEquals(expectedDeepPunct, out)
+            assertEquals(out, redactUrl(out, level))
+            val embedded = redactText("GET $deepPunct end", level)
+            assertFalse(embedded.contains("TopSecretFragment"))
+            assertTrue(embedded.contains("end"))
+            assertEquals(embedded, redactText(embedded, level))
+        }
     }
 
     @Test
