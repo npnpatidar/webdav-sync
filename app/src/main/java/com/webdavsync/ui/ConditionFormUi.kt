@@ -81,6 +81,25 @@ object ConditionFormUi {
         minNetworkSpeedKbpsText = settings.minNetworkSpeedKbps.toString(),
     )
 
+    /** Saveable-state encoder for [ConditionDraft] (raw text preserved). */
+    fun encodeDraft(draft: ConditionDraft): List<Any> = listOf(
+        draft.allowEthernet,
+        draft.allowUsb,
+        draft.allowVpn,
+        draft.pauseInPowerSave,
+        draft.pauseOnThermalStress,
+        draft.minNetworkSpeedKbpsText,
+    )
+
+    fun decodeDraft(saved: List<Any>): ConditionDraft = ConditionDraft(
+        allowEthernet = saved.getOrElse(0) { true } as? Boolean ?: true,
+        allowUsb = saved.getOrElse(1) { true } as? Boolean ?: true,
+        allowVpn = saved.getOrElse(2) { true } as? Boolean ?: true,
+        pauseInPowerSave = saved.getOrElse(3) { false } as? Boolean ?: false,
+        pauseOnThermalStress = saved.getOrElse(4) { false } as? Boolean ?: false,
+        minNetworkSpeedKbpsText = saved.getOrElse(5) { "0" } as? String ?: "0",
+    )
+
     /** Non-default status chips for cards/summaries (empty when all defaults). */
     fun activeChips(
         allowEthernet: Boolean,

@@ -292,9 +292,11 @@ private fun WebDavSyncAppContent() {
     val startupNotificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { }
-    LaunchedEffect(state?.settings?.scheduleHours) {
-        val hours = state?.settings?.scheduleHours ?: 0
-        if (!askedNotificationPermission && hours > 0 && Build.VERSION.SDK_INT >= 33 &&
+    LaunchedEffect(state?.settings?.scheduleHours, state?.settings?.scheduleSpec) {
+        val settings = state?.settings ?: return@LaunchedEffect
+        if (!askedNotificationPermission &&
+            DiagnosticsUi.hasScheduledBackgroundWork(settings) &&
+            Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -1622,13 +1624,7 @@ private fun FolderCard(
                     )
                 }
             }
-            val whyNotRun = when {
-                !rule.enabled -> "rule is disabled"
-                healthSummary?.scheduleReason != null -> healthSummary.scheduleReason
-                lastRun?.outcome == LogOutcome.DEFERRED ->
-                    lastRun.message.lineSequence().firstOrNull() ?: "last scheduled run was deferred"
-                else -> null
-            }
+            val whyNotRun = SyncPresentation.whyDidntRun(rule, healthSummary, lastRun)
             if (whyNotRun != null) {
                 TextButton(
                     onClick = { onClick?.invoke() },
@@ -1638,7 +1634,7 @@ private fun FolderCard(
                 ) {
                     Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Why didn't it run? $whyNotRun")
+                    Text("Why didn't it run? ${whyNotRun.message}")
                 }
             }
         }
@@ -3698,7 +3694,7 @@ private fun InspectorOverview(
             if (healthSummary.lastOutcome == LogOutcome.DEFERRED) {
                 InspectorInfoRow(
                     "Deferred",
-                    lastRun?.message?.lineSequence()?.firstOrNull()
+                    SyncPresentation.firstNonBlankLine(lastRun?.message)
                         ?: "Last scheduled run was deferred (network or battery/charging conditions)",
                 )
             }
@@ -3717,14 +3713,8 @@ private fun InspectorOverview(
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Schedule & diagnostics", style = MaterialTheme.typography.titleSmall)
             InspectorInfoRow("Schedule", healthSummary.scheduleSummary)
-            val scheduleCheck = when {
-                !rule.enabled -> "Rule is disabled — enable it to run on its schedule."
-                healthSummary.scheduleError != null -> "Invalid schedule: ${healthSummary.scheduleError}"
-                healthSummary.scheduleStatus == com.webdavsync.sync.RuleConditions.Status.ELIGIBLE ->
-                    "Eligible at the next background check (network, battery and device conditions may still defer it)."
-                else -> healthSummary.scheduleReason ?: "Waiting for the next allowed schedule check."
-            }
-            InspectorInfoRow("Why didn't it run?", scheduleCheck)
+            val scheduleCheck = SyncPresentation.inspectorScheduleCheck(rule, healthSummary, lastRun)
+            InspectorInfoRow(SyncPresentation.inspectorWhyNotRunLabel(lastRun), scheduleCheck)
             if (healthSummary.scheduleError != null) {
                 Text(
                     "Fix the schedule in Edit rule before the next scheduled run can succeed.",
@@ -3962,6 +3952,96 @@ private fun releasePersistedGrant(context: android.content.Context, treeUri: Str
  * existing values (copy) instead of resetting to defaults.
  */
 internal object FormPreservation {
+
+    /** Canonical editable Settings form values derived from persisted settings. */
+    data class SettingsFormState(
+        val scheduleHours: Int,
+        val networkMode: NetworkMode,
+        val chargingOnly: Boolean,
+        val minBatteryText: String,
+        val themeMode: ThemeMode,
+        val scheduleDraft: ScheduleFormUi.ScheduleDraft,
+        val conditionDraft: ConditionFormUi.ConditionDraft,
+    )
+
+    /** Canonical form state after a save (normalizes raw draft input). */
+    fun settingsFormState(settings: AppSettings): SettingsFormState = SettingsFormState(
+        scheduleHours = settings.scheduleHours,
+        networkMode = settings.networkMode,
+        chargingOnly = settings.chargingOnly,
+        minBatteryText = settings.minBatteryPercent.toString(),
+        themeMode = settings.themeMode,
+        scheduleDraft = ScheduleFormUi.fromSpec(settings.scheduleSpec, 0),
+        conditionDraft = ConditionFormUi.draftFromSettings(settings),
+    )
+
+    /** Dirty comparison against canonical saved settings only. */
+    fun isSettingsFormDirty(state: SettingsFormState, baseline: AppSettings): Boolean =
+        state.scheduleHours != baseline.scheduleHours ||
+            state.networkMode != baseline.networkMode ||
+            state.chargingOnly != baseline.chargingOnly ||
+            state.minBatteryText.trim() != baseline.minBatteryPercent.toString() ||
+            state.themeMode != baseline.themeMode ||
+            state.scheduleDraft != ScheduleFormUi.fromSpec(baseline.scheduleSpec, 0) ||
+            state.conditionDraft != ConditionFormUi.draftFromSettings(baseline)
+
+    data class PerFolderDraftReset(
+        val scheduleDraft: ScheduleFormUi.ScheduleDraft,
+        val conditionDraft: ConditionFormUi.ConditionDraft,
+        val discardedSchedule: Boolean,
+        val discardedConditions: Boolean,
+    )
+
+    /**
+     * When per-folder conditions are toggled off, hidden schedule/condition
+     * drafts are rebased to the saved baseline (priority stays visible and is
+     * preserved) and report whether edits were discarded so the UI can warn
+     * instead of silently losing or saving-without-applying them.
+     */
+    fun reconcilePerFolderDrafts(
+        perFolderConditions: Boolean,
+        scheduleDraft: ScheduleFormUi.ScheduleDraft,
+        conditionDraft: ConditionFormUi.ConditionDraft,
+        baselineScheduleDraft: ScheduleFormUi.ScheduleDraft,
+        baselineConditionDraft: ConditionFormUi.ConditionDraft,
+    ): PerFolderDraftReset {
+        if (perFolderConditions) {
+            return PerFolderDraftReset(scheduleDraft, conditionDraft, false, false)
+        }
+        val hiddenScheduleChanged =
+            scheduleDraft.copy(priorityText = baselineScheduleDraft.priorityText) != baselineScheduleDraft
+        val conditionsChanged = conditionDraft != baselineConditionDraft
+        return PerFolderDraftReset(
+            scheduleDraft = if (hiddenScheduleChanged) {
+                baselineScheduleDraft.copy(priorityText = scheduleDraft.priorityText)
+            } else {
+                scheduleDraft
+            },
+            conditionDraft = if (conditionsChanged) baselineConditionDraft else conditionDraft,
+            discardedSchedule = hiddenScheduleChanged,
+            discardedConditions = conditionsChanged,
+        )
+    }
+
+    /** Snapshot schedule draft for dirty checks (hidden fields ignored while off). */
+    fun scheduleDraftForDirty(
+        scheduleDraft: ScheduleFormUi.ScheduleDraft,
+        baselineScheduleDraft: ScheduleFormUi.ScheduleDraft,
+        perFolderConditions: Boolean,
+    ): ScheduleFormUi.ScheduleDraft = if (perFolderConditions) {
+        scheduleDraft
+    } else {
+        baselineScheduleDraft.copy(priorityText = scheduleDraft.priorityText)
+    }
+
+    /** Snapshot condition draft for dirty checks (ignored while per-folder off). */
+    fun conditionDraftForDirty(
+        conditionDraft: ConditionFormUi.ConditionDraft,
+        baselineConditionDraft: ConditionFormUi.ConditionDraft,
+        perFolderConditions: Boolean,
+    ): ConditionFormUi.ConditionDraft =
+        if (perFolderConditions) conditionDraft else baselineConditionDraft
+
     fun preserveSettings(
         existing: AppSettings,
         scheduleHours: Int,
@@ -4017,56 +4097,14 @@ internal object FormPreservation {
     }
 }
 
-private val ScheduleDraftSaver = listSaver<ScheduleFormUi.ScheduleDraft, Any>(
-    save = { draft ->
-        listOf(
-            draft.enabled,
-            draft.intervalText,
-            draft.weekdays.sorted().joinToString(","),
-            draft.windows.joinToString("\u001f") { "${it.startText}\u001e${it.endText}" },
-            draft.cronText,
-            draft.skipRecentText,
-            draft.priorityText,
-        )
-    },
-    restore = { saved ->
-        val windowsRaw = saved[3] as String
-        ScheduleFormUi.ScheduleDraft(
-            enabled = saved[0] as Boolean,
-            intervalText = saved[1] as String,
-            weekdays = (saved[2] as String).split(',').mapNotNull { it.toIntOrNull() }.toSet(),
-            windows = if (windowsRaw.isEmpty()) emptyList() else windowsRaw.split('\u001f').map { row ->
-                val parts = row.split('\u001e')
-                ScheduleFormUi.TimeWindowDraft(parts.getOrElse(0) { "" }, parts.getOrElse(1) { "" })
-            },
-            cronText = saved[4] as String,
-            skipRecentText = saved[5] as String,
-            priorityText = saved[6] as String,
-        )
-    },
+internal val ScheduleDraftSaver = listSaver<ScheduleFormUi.ScheduleDraft, Any>(
+    save = { draft -> ScheduleFormUi.encodeDraft(draft) },
+    restore = { saved -> ScheduleFormUi.decodeDraft(saved) },
 )
 
-private val ConditionDraftSaver = listSaver<ConditionFormUi.ConditionDraft, Any>(
-    save = { draft ->
-        listOf(
-            draft.allowEthernet,
-            draft.allowUsb,
-            draft.allowVpn,
-            draft.pauseInPowerSave,
-            draft.pauseOnThermalStress,
-            draft.minNetworkSpeedKbpsText,
-        )
-    },
-    restore = { saved ->
-        ConditionFormUi.ConditionDraft(
-            allowEthernet = saved[0] as Boolean,
-            allowUsb = saved[1] as Boolean,
-            allowVpn = saved[2] as Boolean,
-            pauseInPowerSave = saved[3] as Boolean,
-            pauseOnThermalStress = saved[4] as Boolean,
-            minNetworkSpeedKbpsText = saved[5] as String,
-        )
-    },
+internal val ConditionDraftSaver = listSaver<ConditionFormUi.ConditionDraft, Any>(
+    save = { draft -> ConditionFormUi.encodeDraft(draft) },
+    restore = { saved -> ConditionFormUi.decodeDraft(saved) },
 )
 
 private data class FolderFormSnapshot(
@@ -4173,8 +4211,14 @@ private fun FolderForm(
     var encryptFolderNames by rememberSaveable { mutableStateOf(existing?.encryptFolderNames ?: false) }
     var perFolderConditions by rememberSaveable { mutableStateOf(existing?.perFolderConditions ?: false) }
     var ruleScheduleHours by rememberSaveable { mutableStateOf(existing?.scheduleHours ?: 0) }
+    val baselineRuleScheduleDraft = remember(existing?.id) {
+        ScheduleFormUi.fromSpec(existing?.scheduleSpec, existing?.priority ?: 0)
+    }
+    val baselineRuleConditionDraft = remember(existing?.id) {
+        ConditionFormUi.draftFromRule(existing)
+    }
     var ruleScheduleDraft by rememberSaveable(stateSaver = ScheduleDraftSaver) {
-        mutableStateOf(ScheduleFormUi.fromSpec(existing?.scheduleSpec, existing?.priority ?: 0))
+        mutableStateOf(baselineRuleScheduleDraft)
     }
     var ruleNetworkMode by rememberSaveable {
         mutableStateOf(existing?.networkMode ?: NetworkMode.WIFI_ONLY)
@@ -4188,7 +4232,7 @@ private fun FolderForm(
         mutableStateOf((existing?.minBatteryPercent ?: 0).toString())
     }
     var ruleConditionDraft by rememberSaveable(stateSaver = ConditionDraftSaver) {
-        mutableStateOf(ConditionFormUi.draftFromRule(existing))
+        mutableStateOf(baselineRuleConditionDraft)
     }
     var notifySuccess by rememberSaveable { mutableStateOf(existing?.notifySuccess ?: true) }
     var notifyChanges by rememberSaveable { mutableStateOf(existing?.notifyChanges ?: true) }
@@ -4327,17 +4371,19 @@ private fun FolderForm(
     val deleteDays = deleteDaysText.trim().toIntOrNull()
     val trashDays = trashDaysText.trim().toIntOrNull()
     val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
-    val ruleScheduleBuild = ruleScheduleDraft.build()
-    val ruleConditionBuild = ruleConditionDraft.build()
+    val ruleScheduleBuild = remember(ruleScheduleDraft) { ruleScheduleDraft.build() }
+    val ruleConditionBuild = remember(ruleConditionDraft) { ruleConditionDraft.build() }
     val ruleScheduleErrors = if (perFolderConditions) {
         ruleScheduleBuild.errors
     } else {
         listOfNotNull(ruleScheduleBuild.priorityError)
     }
     val ruleConditionErrors = if (perFolderConditions) ruleConditionBuild.errors else emptyList()
-    val previewNowMs = System.currentTimeMillis()
-    val previewLastActualRunMs = existing?.let { existingRule ->
-        SyncPresentation.latestActualRunForRule(state.logs, existingRule.id, previewNowMs)?.timestampEpochMs
+    val previewNowMs = rememberTimeBucketMs()
+    val previewLastActualRunMs = remember(state.logs, existing?.id, previewNowMs) {
+        existing?.let { existingRule ->
+            SyncPresentation.latestActualRunForRule(state.logs, existingRule.id, previewNowMs)?.timestampEpochMs
+        }
     }
     val draftScheduleSummary = when {
         !perFolderConditions -> {
@@ -4404,8 +4450,8 @@ private fun FolderForm(
             notifyErrors = existing?.notifyErrors ?: true,
             enabled = existing?.enabled ?: true,
             filterDraft = baseFilter,
-            scheduleDraft = ScheduleFormUi.fromSpec(existing?.scheduleSpec, existing?.priority ?: 0),
-            conditionDraft = ConditionFormUi.draftFromRule(existing),
+            scheduleDraft = baselineRuleScheduleDraft,
+            conditionDraft = baselineRuleConditionDraft,
         )
     }
     val currentSnapshot = FolderFormSnapshot(
@@ -4443,8 +4489,12 @@ private fun FolderForm(
         notifyErrors = notifyErrors,
         enabled = enabled,
         filterDraft = filterDraft,
-        scheduleDraft = ruleScheduleDraft,
-        conditionDraft = ruleConditionDraft,
+        scheduleDraft = FormPreservation.scheduleDraftForDirty(
+            ruleScheduleDraft, baselineRuleScheduleDraft, perFolderConditions,
+        ),
+        conditionDraft = FormPreservation.conditionDraftForDirty(
+            ruleConditionDraft, baselineRuleConditionDraft, perFolderConditions,
+        ),
     )
     val dirty = currentSnapshot != baselineSnapshot || passphrase.isNotEmpty() || passphraseConfirm.isNotEmpty()
     LaunchedEffect(dirty) { onDirtyChange(dirty) }
@@ -5694,17 +5744,33 @@ private fun FolderForm(
                 subtitle = "Off = use the app-wide schedule, network, battery and notification settings",
                 checked = perFolderConditions,
                 enabled = !busy && !saving,
-                onCheckedChange = { perFolderConditions = it },
+                onCheckedChange = { next ->
+                    perFolderConditions = next
+                    if (!next) {
+                        val reconciled = FormPreservation.reconcilePerFolderDrafts(
+                            perFolderConditions = false,
+                            scheduleDraft = ruleScheduleDraft,
+                            conditionDraft = ruleConditionDraft,
+                            baselineScheduleDraft = baselineRuleScheduleDraft,
+                            baselineConditionDraft = baselineRuleConditionDraft,
+                        )
+                        ruleScheduleDraft = reconciled.scheduleDraft
+                        ruleConditionDraft = reconciled.conditionDraft
+                        if (reconciled.discardedSchedule || reconciled.discardedConditions) {
+                            setStatus(
+                                "Folder-specific schedule/condition edits were discarded because " +
+                                    "folder-specific conditions are off; the saved folder values are kept.",
+                            )
+                        }
+                    }
+                },
             )
             if (!perFolderConditions) {
-                Field(
-                    "Scheduling priority (-10 to 10, higher runs first)",
-                    ruleScheduleDraft.priorityText,
-                    keyboardType = KeyboardType.Number,
+                PriorityField(
+                    value = ruleScheduleDraft.priorityText,
+                    error = ruleScheduleBuild.priorityError,
                     enabled = !busy && !saving,
-                    isError = ruleScheduleBuild.priorityError != null,
-                    supportingText = ruleScheduleBuild.priorityError
-                        ?: "0 = normal priority; applies to all rules regardless of schedule scope",
+                    supportingText = "0 = normal priority; applies to all rules regardless of schedule scope",
                 ) { ruleScheduleDraft = ruleScheduleDraft.copy(priorityText = it) }
             }
             if (perFolderConditions) {
@@ -5720,7 +5786,7 @@ private fun FolderForm(
                             FilterChip(
                                 selected = selected,
                                 onClick = { ruleScheduleHours = hours },
-                                enabled = !busy && !saving,
+                                enabled = !busy && !saving && ScheduleFormUi.legacyControlsEnabled(ruleScheduleDraft.enabled),
                                 label = { Text(label) },
                                 leadingIcon = if (selected) {
                                     { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
@@ -5729,6 +5795,16 @@ private fun FolderForm(
                                 },
                             )
                         }
+                }
+                ScheduleFormUi.legacyOverrideNote(
+                    advancedEnabled = ruleScheduleDraft.enabled,
+                    legacyLabel = ScheduleFormUi.legacySummary(ruleScheduleHours),
+                )?.let { note ->
+                    Text(
+                        note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 ScheduleSpecEditor(
@@ -6409,6 +6485,81 @@ private fun RemoteFolderPickerDialog(
     )
 }
 
+private const val PREVIEW_BUCKET_MS = 60_000L
+
+/**
+ * Stable wall-clock bucket that refreshes once per minute, keeping preview
+ * calculations out of per-recomposition remember keys.
+ */
+@Composable
+private fun rememberTimeBucketMs(bucketMs: Long = PREVIEW_BUCKET_MS): Long {
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(bucketMs) {
+        while (true) {
+            val current = System.currentTimeMillis()
+            val untilNext = bucketMs - (current % bucketMs)
+            delay(untilNext.coerceAtLeast(1L))
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    return nowMs
+}
+
+/**
+ * Priority input that permits leading minus (KeyboardType.Number hides "-")
+ * plus accessible -/+ steppers that wrap at large font scales.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PriorityField(
+    value: String,
+    error: String?,
+    enabled: Boolean,
+    supportingText: String,
+    onValueChange: (String) -> Unit,
+) {
+    Field(
+        "Priority (-10 to 10, higher runs first)",
+        value,
+        keyboardType = KeyboardType.Text,
+        enabled = enabled,
+        isError = error != null,
+        supportingText = error ?: supportingText,
+        onValueChange = onValueChange,
+    )
+    val current = value.trim().toIntOrNull()
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp),
+    ) {
+        OutlinedButton(
+            onClick = {
+                if (current != null) {
+                    onValueChange((current - 1).coerceAtLeast(ScheduleFormUi.PRIORITY_MIN).toString())
+                }
+            },
+            enabled = enabled && current != null && current > ScheduleFormUi.PRIORITY_MIN,
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .semantics { contentDescription = "Decrease priority by 1" },
+        ) { Text("−1 priority") }
+        OutlinedButton(
+            onClick = {
+                if (current != null) {
+                    onValueChange((current + 1).coerceAtMost(ScheduleFormUi.PRIORITY_MAX).toString())
+                }
+            },
+            enabled = enabled && current != null && current < ScheduleFormUi.PRIORITY_MAX,
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .semantics { contentDescription = "Increase priority by 1" },
+        ) { Text("+1 priority") }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScheduleSpecEditor(
@@ -6422,21 +6573,28 @@ private fun ScheduleSpecEditor(
     showPriority: Boolean,
     legacyLabel: String,
 ) {
-    val previewLabels = remember(build.spec, nowMs, zone, lastActualRunMs) {
-        build.spec?.let {
-            ScheduleFormUi.previewRunLabels(
-                spec = it,
-                nowMs = nowMs,
-                zone = zone,
-                lastActualRunMs = lastActualRunMs,
-                count = 3,
-            )
-        }.orEmpty()
+    val previewBucket = nowMs / PREVIEW_BUCKET_MS
+    val cronDescription = remember(draft.cronText) {
+        if (draft.cronText.isNotBlank()) ScheduleFormUi.cronDescription(draft.cronText) else null
     }
-    val cronDescription = if (draft.cronText.isNotBlank()) {
-        ScheduleFormUi.cronDescription(draft.cronText)
-    } else {
-        null
+    var previewLabels by remember(build.spec, zone, lastActualRunMs) {
+        mutableStateOf<List<String>?>(if (build.spec == null) emptyList() else null)
+    }
+    LaunchedEffect(build.spec, zone, lastActualRunMs, previewBucket) {
+        val spec = build.spec
+        previewLabels = if (spec == null) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                ScheduleFormUi.previewRunLabels(
+                    spec = spec,
+                    nowMs = nowMs,
+                    zone = zone,
+                    lastActualRunMs = lastActualRunMs,
+                    count = 3,
+                )
+            }
+        }
     }
     val summary = when {
         !draft.enabled -> legacyLabel
@@ -6458,13 +6616,11 @@ private fun ScheduleSpecEditor(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (showPriority) {
-                Field(
-                    "Priority (-10 to 10, higher runs first)",
-                    draft.priorityText,
-                    keyboardType = KeyboardType.Number,
+                PriorityField(
+                    value = draft.priorityText,
+                    error = build.priorityError,
                     enabled = enabled,
-                    isError = build.priorityError != null,
-                    supportingText = build.priorityError ?: "0 = normal priority; ties keep stored rule order",
+                    supportingText = "0 = normal priority; ties keep stored rule order",
                 ) { onDraftChange(draft.copy(priorityText = it)) }
             }
         } else {
@@ -6644,13 +6800,11 @@ private fun ScheduleSpecEditor(
                     ?: "Skip a scheduled run when an actual run happened within this many minutes",
             ) { onDraftChange(draft.copy(skipRecentText = it)) }
             if (showPriority) {
-                Field(
-                    "Priority (-10 to 10, higher runs first)",
-                    draft.priorityText,
-                    keyboardType = KeyboardType.Number,
+                PriorityField(
+                    value = draft.priorityText,
+                    error = build.priorityError,
                     enabled = enabled,
-                    isError = build.priorityError != null,
-                    supportingText = build.priorityError ?: "0 = normal priority; ties keep stored rule order",
+                    supportingText = "0 = normal priority; ties keep stored rule order",
                 ) { onDraftChange(draft.copy(priorityText = it)) }
             }
             Text(
@@ -6660,13 +6814,20 @@ private fun ScheduleSpecEditor(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
             if (build.spec != null) {
-                if (previewLabels.isNotEmpty()) {
+                val labels = previewLabels
+                if (labels == null) {
+                    Text(
+                        "Calculating next runs (preview, approximate)…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (labels.isNotEmpty()) {
                     Text(
                         "Next runs (preview, approximate):",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    previewLabels.forEach { label ->
+                    labels.forEach { label ->
                         Text("• $label", style = MaterialTheme.typography.bodySmall)
                     }
                     if (lastActualRunMs != null && lastActualRunMs <= nowMs) {
@@ -6714,8 +6875,15 @@ private fun SettingsScreen(
     var chargingOnly by rememberSaveable { mutableStateOf(settings.chargingOnly) }
     var minBatteryText by rememberSaveable { mutableStateOf(settings.minBatteryPercent.toString()) }
     var themeMode by rememberSaveable { mutableStateOf(settings.themeMode) }
-    val baselineScheduleDraft = remember(settings) { ScheduleFormUi.fromSpec(settings.scheduleSpec, 0) }
-    val baselineConditionDraft = remember(settings) { ConditionFormUi.draftFromSettings(settings) }
+    // Immediately rebase against the just-saved canonical settings before the
+    // DataStore flow emission arrives, so normalized raw input is not dirty.
+    var rebasedSettings by remember { mutableStateOf<AppSettings?>(null) }
+    LaunchedEffect(settings) {
+        if (rebasedSettings == settings) rebasedSettings = null
+    }
+    val baselineSettings = rebasedSettings ?: settings
+    val baselineScheduleDraft = remember(baselineSettings) { ScheduleFormUi.fromSpec(baselineSettings.scheduleSpec, 0) }
+    val baselineConditionDraft = remember(baselineSettings) { ConditionFormUi.draftFromSettings(baselineSettings) }
     var scheduleDraft by rememberSaveable(stateSaver = ScheduleDraftSaver) {
         mutableStateOf(baselineScheduleDraft)
     }
@@ -6727,19 +6895,25 @@ private fun SettingsScreen(
     var showDiscardConfirm by remember { mutableStateOf(false) }
     val minBattery = minBatteryText.trim().toIntOrNull()
     val batteryValid = minBattery != null && minBattery in 0..100
-    val scheduleBuild = scheduleDraft.build()
-    val conditionBuild = conditionDraft.build()
+    val scheduleBuild = remember(scheduleDraft) { scheduleDraft.build() }
+    val conditionBuild = remember(conditionDraft) { conditionDraft.build() }
     val scheduleErrors = scheduleBuild.errors
     val conditionErrors = conditionBuild.errors
     val scheduleValid = scheduleErrors.isEmpty()
     val conditionValid = conditionBuild.valid
-    val dirty = scheduleHours != settings.scheduleHours ||
-        networkMode != settings.networkMode ||
-        chargingOnly != settings.chargingOnly ||
-        minBatteryText.trim() != settings.minBatteryPercent.toString() ||
-        themeMode != settings.themeMode ||
-        scheduleDraft != baselineScheduleDraft ||
-        conditionDraft != baselineConditionDraft
+    val previewNowMs = rememberTimeBucketMs()
+    val dirty = FormPreservation.isSettingsFormDirty(
+        FormPreservation.SettingsFormState(
+            scheduleHours = scheduleHours,
+            networkMode = networkMode,
+            chargingOnly = chargingOnly,
+            minBatteryText = minBatteryText,
+            themeMode = themeMode,
+            scheduleDraft = scheduleDraft,
+            conditionDraft = conditionDraft,
+        ),
+        baselineSettings,
+    )
     val draft = if (batteryValid && scheduleValid && conditionValid) {
         FormPreservation.preserveSettings(
             existing = settings,
@@ -6786,12 +6960,25 @@ private fun SettingsScreen(
         }
     }
 
+    fun applyCanonicalFormState(target: AppSettings) {
+        val canonical = FormPreservation.settingsFormState(target)
+        rebasedSettings = target
+        scheduleHours = canonical.scheduleHours
+        networkMode = canonical.networkMode
+        chargingOnly = canonical.chargingOnly
+        minBatteryText = canonical.minBatteryText
+        themeMode = canonical.themeMode
+        scheduleDraft = canonical.scheduleDraft
+        conditionDraft = canonical.conditionDraft
+    }
+
     fun resetDraft() {
-        scheduleHours = settings.scheduleHours
-        networkMode = settings.networkMode
-        chargingOnly = settings.chargingOnly
-        minBatteryText = settings.minBatteryPercent.toString()
-        themeMode = settings.themeMode
+        val base = baselineSettings
+        scheduleHours = base.scheduleHours
+        networkMode = base.networkMode
+        chargingOnly = base.chargingOnly
+        minBatteryText = base.minBatteryPercent.toString()
+        themeMode = base.themeMode
         scheduleDraft = baselineScheduleDraft
         conditionDraft = baselineConditionDraft
     }
@@ -6815,9 +7002,10 @@ private fun SettingsScreen(
         scope.launch {
             try {
                 store.saveSettings(newSettings)
+                applyCanonicalFormState(newSettings)
                 SyncScheduler.schedule(context, newSettings, state.rules)
                 setStatus("Settings saved and schedule applied.")
-                requestNotificationsIfNeeded(newSettings.scheduleSpec != null || newSettings.scheduleHours > 0)
+                requestNotificationsIfNeeded(DiagnosticsUi.hasScheduledBackgroundWork(newSettings))
                 onChanged()
             } catch (e: CancellationException) {
                 throw e
@@ -6936,17 +7124,27 @@ private fun SettingsScreen(
                                 title = label,
                                 subtitle = if (hours == 0) "Use the Sync now button" else null,
                                 selected = scheduleHours == hours,
-                                enabled = !saving,
+                                enabled = !saving && ScheduleFormUi.legacyControlsEnabled(scheduleDraft.enabled),
                                 onClick = { scheduleHours = hours },
                             )
                         }
+                    }
+                    ScheduleFormUi.legacyOverrideNote(
+                        advancedEnabled = scheduleDraft.enabled,
+                        legacyLabel = ScheduleFormUi.legacySummary(scheduleHours),
+                    )?.let { note ->
+                        Text(
+                            note,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
                     ScheduleSpecEditor(
                         draft = scheduleDraft,
                         onDraftChange = { scheduleDraft = it },
                         build = scheduleBuild,
-                        nowMs = System.currentTimeMillis(),
+                        nowMs = previewNowMs,
                         zone = ZoneId.systemDefault(),
                         lastActualRunMs = null,
                         enabled = !saving,
@@ -6955,9 +7153,11 @@ private fun SettingsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        DiagnosticsUi.workerTickDescription(
-                            ScheduleFormUi.workerTickMinutes(settings, state.rules),
-                        ),
+                        DiagnosticsUi.settingsWorkerTickPreview(
+                            draft = draft,
+                            saved = baselineSettings,
+                            rules = state.rules,
+                        ).text,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

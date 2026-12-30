@@ -2,13 +2,21 @@ package com.webdavsync
 
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.TimeWindow
+import com.webdavsync.ui.ConditionDraftSaver
+import com.webdavsync.ui.ConditionFormUi
+import com.webdavsync.ui.ConditionFormUi.ConditionDraft
 import com.webdavsync.ui.FormPreservation
+import com.webdavsync.ui.ScheduleDraftSaver
 import com.webdavsync.ui.ScheduleFormUi
 import com.webdavsync.ui.ScheduleFormUi.ScheduleDraft
 import com.webdavsync.ui.ScheduleFormUi.TimeWindowDraft
+import com.webdavsync.worker.SyncScheduler
+import androidx.compose.runtime.saveable.SaverScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -331,6 +339,118 @@ class ScheduleFormUiTest {
     }
 
     @Test
+    fun previewCalendarOnlyEmptyAndCronPlusWindowAreDistinctAndMeaningful() {
+        // Empty/calendar-only specs return a single next allowed instant instead
+        // of duplicate millisecond-spaced labels at the same wall-clock minute.
+        val now = ms(utc, 2026, 1, 5, 10, 7)
+        val emptyLabels = ScheduleFormUi.previewRunLabels(ScheduleSpec(), now, utc, count = 3, locale = locale)
+        assertEquals(1, emptyLabels.size)
+        assertEquals("Mon 5 Jan 2026, 10:07", emptyLabels.single())
+        assertEquals(
+            listOf(now + 1L),
+            ScheduleFormUi.previewRuns(ScheduleSpec(), now, utc, count = 3),
+        )
+
+        // Calendar-only windowed spec before the window previews its opening once.
+        val windowSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60)))
+        val beforeWindow = ms(utc, 2026, 1, 5, 8, 0)
+        assertEquals(
+            listOf(ms(utc, 2026, 1, 5, 9, 0)),
+            ScheduleFormUi.previewRuns(windowSpec, beforeWindow, utc, count = 3),
+        )
+        // Past today's window previews the next day's window start once.
+        val afterWindow = ms(utc, 2026, 1, 5, 12, 0)
+        assertEquals(
+            listOf(ms(utc, 2026, 1, 6, 9, 0)),
+            ScheduleFormUi.previewRuns(windowSpec, afterWindow, utc, count = 3),
+        )
+        // Thursday with Monday-only weekdays -> next Monday 00:00 once.
+        val weekdayOnly = ScheduleSpec(weekdays = setOf(1))
+        assertEquals(
+            listOf(ms(utc, 2026, 1, 12, 0, 0)),
+            ScheduleFormUi.previewRuns(weekdayOnly, ms(utc, 2026, 1, 8, 10, 0), utc, count = 3),
+        )
+
+        // Cron + window after a missed occurrence previews the next cron
+        // occurrence inside the window (09:30), not the window start (09:00).
+        val cronWindow = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 4, 9, 30)
+        val afterMiss = ms(utc, 2026, 1, 5, 10, 30)
+        assertEquals(
+            listOf(
+                ms(utc, 2026, 1, 6, 9, 30),
+                ms(utc, 2026, 1, 7, 9, 30),
+                ms(utc, 2026, 1, 8, 9, 30),
+            ),
+            ScheduleFormUi.previewRuns(cronWindow, afterMiss, utc, lastActualRunMs = last, count = 3),
+        )
+        // When the missed occurrence is still inside the window, the first
+        // preview is due-now followed by strictly increasing occurrences.
+        val insideDue = ms(utc, 2026, 1, 5, 9, 45)
+        assertEquals(
+            listOf(
+                insideDue,
+                ms(utc, 2026, 1, 6, 9, 30),
+                ms(utc, 2026, 1, 7, 9, 30),
+            ),
+            ScheduleFormUi.previewRuns(cronWindow, insideDue, utc, lastActualRunMs = last, count = 3),
+        )
+        // Interval + cron previews strictly increasing cron occurrences at the interval cadence.
+        val cronInterval = ScheduleSpec(cron = "*/15 * * * *", intervalMinutes = 60)
+        val ten = ms(utc, 2026, 1, 5, 10, 0)
+        assertEquals(
+            listOf(
+                ms(utc, 2026, 1, 5, 11, 0),
+                ms(utc, 2026, 1, 5, 12, 0),
+                ms(utc, 2026, 1, 5, 13, 0),
+            ),
+            ScheduleFormUi.previewRuns(cronInterval, ten + 7 * 60_000L, utc, lastActualRunMs = ten, count = 3),
+        )
+    }
+
+    @Test
+    fun corruptPersistedSpecsFlowThroughFromSpecSummaryAndPreviewSafely() {
+        val corrupt = ScheduleSpec(
+            intervalMinutes = 5,
+            weekdays = setOf(0, 8, 1),
+            windows = listOf(TimeWindow(-5, 2000)),
+            cron = "not a cron",
+            skipIfRecentMinutes = 0,
+        )
+        val draft = ScheduleFormUi.fromSpec(corrupt, priority = 99)
+        assertTrue(draft.enabled)
+        assertEquals("5", draft.intervalText)
+        assertEquals(setOf(0, 8, 1), draft.weekdays)
+        assertEquals(listOf(TimeWindowDraft("00:-5", "33:20")), draft.windows)
+        assertEquals("not a cron", draft.cronText)
+        assertEquals("0", draft.skipRecentText)
+        assertEquals("99", draft.priorityText)
+        val build = draft.build()
+        assertNull(build.spec)
+        assertTrue(build.errors.isNotEmpty())
+        assertTrue(build.cronError != null)
+        assertTrue(build.priorityError != null)
+
+        val summary = ScheduleFormUi.describeSpec(corrupt)
+        assertTrue(summary.contains("Cron not a cron"))
+        assertTrue(summary.contains("interval ≥ 5 min"))
+        assertTrue(summary.contains("invalid(window -5-2000)"))
+        assertTrue(summary.contains("Skip if run within 0 min"))
+        assertEquals(summary, ScheduleFormUi.effectiveScheduleSummary(
+            rule(perFolder = true, scheduleSpec = corrupt),
+            AppSettings(),
+        ))
+        assertTrue(ScheduleFormUi.previewRuns(corrupt, ms(utc, 2026, 1, 5, 10, 0), utc).isEmpty())
+        assertTrue(ScheduleFormUi.previewRunLabels(corrupt, ms(utc, 2026, 1, 5, 10, 0), utc).isEmpty())
+        // Invalid priority is clamped elsewhere, but draft/summary must not crash.
+        assertEquals("Cron not a cron · interval ≥ 5 min · Mon · invalid(window -5-2000) · Skip if run within 0 min",
+            ScheduleFormUi.describeSpec(corrupt))
+    }
+
+    @Test
     fun summariesCoverLegacySpecCalendarCronPriorityAndScope() {
         assertEquals("Manual only", ScheduleFormUi.legacySummary(0))
         assertEquals("Every 6 h", ScheduleFormUi.legacySummary(6))
@@ -362,6 +482,29 @@ class ScheduleFormUiTest {
         assertEquals(
             "Cron 0 9 * * 1-5",
             ScheduleFormUi.describeSpec(ScheduleSpec(cron = " 0 9 * * 1-5 ")),
+        )
+        assertEquals(
+            "Cron 0 9 * * * · interval ≥ 90 min",
+            ScheduleFormUi.describeSpec(ScheduleSpec(cron = "0 9 * * *", intervalMinutes = 90)),
+        )
+        assertEquals(
+            "Cron 0 9 * * * · interval ≥ 2 h",
+            ScheduleFormUi.describeSpec(ScheduleSpec(cron = "0 9 * * *", intervalMinutes = 120)),
+        )
+        assertEquals(
+            "Cron 0 9 * * * · interval ≥ 30 min · Mon · 09:00–17:00",
+            ScheduleFormUi.effectiveScheduleSummary(
+                rule(
+                    perFolder = true,
+                    scheduleSpec = ScheduleSpec(
+                        cron = "0 9 * * *",
+                        intervalMinutes = 30,
+                        weekdays = setOf(1),
+                        windows = listOf(TimeWindow(9 * 60, 17 * 60)),
+                    ),
+                ),
+                AppSettings(),
+            ),
         )
         assertEquals(
             "Every 30 min · Mon · 09:00–12:00, 14:00–17:00 · Skip if run within 15 min",
@@ -607,5 +750,269 @@ class ScheduleFormUiTest {
         assertEquals("1 h", ScheduleFormUi.formatTick(60))
         assertEquals("1 h 30 min", ScheduleFormUi.formatTick(90))
         assertEquals("15 min", ScheduleFormUi.formatTick(15))
+    }
+
+    @Test
+    fun workerTickMinutesMatchesSyncSchedulerPlanIncludingOverflowAndLegacyClamp() {
+        fun assertMatches(settings: AppSettings, rules: List<FolderRule>) {
+            val plan = SyncScheduler.plan(settings, rules)
+            val expected = if (plan.scheduled) plan.intervalMinutes else null
+            val actual = ScheduleFormUi.workerTickMinutes(settings, rules)
+            assertEquals("settings=$settings rules=$rules", expected, actual)
+        }
+        val cases = listOf(
+            AppSettings(scheduleHours = 0) to emptyList(),
+            AppSettings(scheduleHours = 1) to emptyList(),
+            AppSettings(scheduleHours = 12) to listOf(rule("p", perFolder = true, scheduleHours = 2)),
+            AppSettings(scheduleSpec = ScheduleSpec(cron = "0 9 * * *")) to emptyList(),
+            AppSettings(scheduleSpec = ScheduleSpec(intervalMinutes = 30)) to emptyList(),
+            AppSettings(scheduleSpec = ScheduleSpec(intervalMinutes = 5)) to emptyList(),
+            AppSettings(scheduleSpec = ScheduleSpec(weekdays = setOf(1))) to emptyList(),
+            AppSettings() to listOf(
+                rule("bad", perFolder = true, scheduleSpec = ScheduleSpec(intervalMinutes = 5)),
+                rule("ok", perFolder = true, scheduleSpec = ScheduleSpec(intervalMinutes = 45)),
+                rule("off", perFolder = true, scheduleHours = 1).copy(enabled = false),
+            ),
+        )
+        cases.forEach { (settings, rules) -> assertMatches(settings, rules) }
+
+        // Int overflow / corrupt legacy hours clamp safely to the 1-year max.
+        val huge = AppSettings(scheduleHours = Int.MAX_VALUE)
+        assertEquals(525_600, ScheduleFormUi.workerTickMinutes(huge, emptyList()))
+        assertMatches(huge, emptyList())
+        val hugeRule = rule("huge", perFolder = true, scheduleHours = Int.MAX_VALUE)
+        assertEquals(525_600, ScheduleFormUi.workerTickMinutes(AppSettings(), listOf(hugeRule)))
+        assertMatches(AppSettings(), listOf(hugeRule))
+        val negative = AppSettings(scheduleHours = Int.MIN_VALUE)
+        assertNull(ScheduleFormUi.workerTickMinutes(negative, emptyList()))
+        assertMatches(negative, emptyList())
+        val negativeRule = rule("neg", perFolder = true, scheduleHours = Int.MIN_VALUE)
+        assertNull(ScheduleFormUi.workerTickMinutes(AppSettings(), listOf(negativeRule)))
+        assertMatches(AppSettings(), listOf(negativeRule))
+        // Legacy hours below 15 minutes clamp to the 15-minute periodic minimum.
+        val tooShort = AppSettings(scheduleHours = 1)
+        assertMatches(tooShort, emptyList())
+    }
+
+    @Test
+    fun scheduleAndConditionDraftSaversRoundTripIncludingDelimiterCharacters() {
+        val scheduleDraft = ScheduleDraft(
+            enabled = true,
+            intervalText = " 30 ",
+            weekdays = setOf(7, 1, 3),
+            windows = listOf(
+                TimeWindowDraft("09:00", "12:00"),
+                TimeWindowDraft("a\u001fb\u001ec\\d", "x\u001f\u001ey\\"),
+            ),
+            cronText = " 0 9 * * 1-5 ",
+            skipRecentText = " 15 ",
+            priorityText = "-4",
+        )
+        val scheduleSaverScope = object : SaverScope {
+            override fun canBeSaved(value: Any): Boolean = true
+        }
+        val savedSchedule = with(ScheduleDraftSaver) { scheduleSaverScope.save(scheduleDraft) }
+        assertNotNull(savedSchedule)
+        val restoredSchedule = ScheduleDraftSaver.restore(savedSchedule!!)
+        assertEquals(scheduleDraft, restoredSchedule)
+
+        // Empty windows/flags also round-trip through the saver delegates.
+        val emptyDraft = ScheduleDraft(enabled = false, priorityText = "0")
+        val savedEmpty = with(ScheduleDraftSaver) { scheduleSaverScope.save(emptyDraft) }!!
+        assertEquals(emptyDraft, ScheduleDraftSaver.restore(savedEmpty))
+
+        val conditionDraft = ConditionDraft(
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbpsText = " 750 ",
+        )
+        val savedCondition = with(ConditionDraftSaver) { scheduleSaverScope.save(conditionDraft) }
+        assertNotNull(savedCondition)
+        assertEquals(conditionDraft, ConditionDraftSaver.restore(savedCondition!!))
+        // Pure codec directly round-trips default and delimiter-heavy values.
+        assertEquals(
+            ConditionDraft(minNetworkSpeedKbpsText = "a\u001fb\u001ec"),
+            ConditionFormUi.decodeDraft(
+                ConditionFormUi.encodeDraft(ConditionDraft(minNetworkSpeedKbpsText = "a\u001fb\u001ec")),
+            ),
+        )
+        assertEquals(scheduleDraft, ScheduleFormUi.decodeDraft(ScheduleFormUi.encodeDraft(scheduleDraft)))
+    }
+
+    @Test
+    fun canonicalSavedSettingsClearDirtyAfterRawInputNormalization() {
+        val saved = AppSettings(
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+            minBatteryPercent = 30,
+            themeMode = ThemeMode.DARK,
+            scheduleSpec = ScheduleSpec(
+                cron = "0 9 * * *",
+                intervalMinutes = 30,
+                windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+            ),
+            allowEthernet = false,
+            minNetworkSpeedKbps = 100,
+        )
+        val canonical = FormPreservation.settingsFormState(saved)
+        // Raw user input with whitespace/non-canonical formatting.
+        val raw = FormPreservation.SettingsFormState(
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+            minBatteryText = " 30 ",
+            themeMode = ThemeMode.DARK,
+            scheduleDraft = ScheduleDraft(
+                enabled = true,
+                intervalText = " 30 ",
+                windows = listOf(TimeWindowDraft("9:00", "10:00")),
+                cronText = " 0 9 * * * ",
+                priorityText = "0",
+            ),
+            conditionDraft = ConditionDraft(
+                allowEthernet = false,
+                minNetworkSpeedKbpsText = " 100 ",
+            ),
+        )
+        // Before save the normalized raw input is dirty vs the old baseline.
+        assertTrue(FormPreservation.isSettingsFormDirty(raw, AppSettings(scheduleHours = 4)))
+        // Build the canonical saved settings from the raw form exactly like saveSettings.
+        val builtSchedule = raw.scheduleDraft.build()
+        assertTrue(builtSchedule.errors.toString(), builtSchedule.errors.isEmpty())
+        val builtCondition = raw.conditionDraft.build()
+        assertTrue(builtCondition.errors.toString(), builtCondition.errors.isEmpty())
+        val newSettings = FormPreservation.preserveSettings(
+            existing = AppSettings(scheduleHours = 4),
+            scheduleHours = raw.scheduleHours,
+            networkMode = raw.networkMode,
+            chargingOnly = raw.chargingOnly,
+            minBatteryPercent = raw.minBatteryText.trim().toInt(),
+            themeMode = raw.themeMode,
+            scheduleSpec = builtSchedule.spec,
+            allowEthernet = builtCondition.allowEthernet,
+            allowUsb = builtCondition.allowUsb,
+            allowVpn = builtCondition.allowVpn,
+            pauseInPowerSave = builtCondition.pauseInPowerSave,
+            pauseOnThermalStress = builtCondition.pauseOnThermalStress,
+            minNetworkSpeedKbps = builtCondition.minNetworkSpeedKbps,
+        )
+        assertEquals(saved, newSettings)
+        val rebased = FormPreservation.settingsFormState(newSettings)
+        assertFalse(FormPreservation.isSettingsFormDirty(rebased, newSettings))
+        assertEquals("30", rebased.minBatteryText)
+        assertEquals(" 0 9 * * * ".trim(), rebased.scheduleDraft.cronText)
+        assertEquals(listOf(TimeWindowDraft("09:00", "10:00")), rebased.scheduleDraft.windows)
+        assertEquals("100", rebased.conditionDraft.minNetworkSpeedKbpsText)
+        // The old raw form is still dirty vs saved baseline, proving rebase mattered.
+        assertTrue(FormPreservation.isSettingsFormDirty(raw, newSettings))
+    }
+
+    @Test
+    fun hiddenPerFolderDraftsRebaseOnToggleOffAndDoNotStayDirty() {
+        val baselineSchedule = ScheduleFormUi.fromSpec(
+            ScheduleSpec(cron = "0 9 * * *"),
+            priority = 2,
+        )
+        val baselineCondition = ConditionFormUi.draftFromRule(
+            rule(perFolder = true).copy(allowVpn = true, minNetworkSpeedKbps = 0),
+        )
+        val editedSchedule = baselineSchedule.copy(
+            cronText = " 30 10 * * * ",
+            priorityText = "7",
+        )
+        val editedCondition = baselineCondition.copy(minNetworkSpeedKbpsText = " 500 ")
+
+        // Toggling on leaves drafts untouched.
+        val on = FormPreservation.reconcilePerFolderDrafts(
+            perFolderConditions = true,
+            scheduleDraft = editedSchedule,
+            conditionDraft = editedCondition,
+            baselineScheduleDraft = baselineSchedule,
+            baselineConditionDraft = baselineCondition,
+        )
+        assertEquals(editedSchedule, on.scheduleDraft)
+        assertEquals(editedCondition, on.conditionDraft)
+        assertFalse(on.discardedSchedule)
+        assertFalse(on.discardedConditions)
+
+        // Toggling off rebases hidden fields to saved baseline, keeps visible priority,
+        // and reports that edits were discarded (no silent loss).
+        val off = FormPreservation.reconcilePerFolderDrafts(
+            perFolderConditions = false,
+            scheduleDraft = editedSchedule,
+            conditionDraft = editedCondition,
+            baselineScheduleDraft = baselineSchedule,
+            baselineConditionDraft = baselineCondition,
+        )
+        assertTrue(off.discardedSchedule)
+        assertTrue(off.discardedConditions)
+        assertEquals("0 9 * * *", off.scheduleDraft.cronText)
+        assertEquals("7", off.scheduleDraft.priorityText)
+        assertEquals(baselineCondition, off.conditionDraft)
+
+        // Only priority edits while off do not count as discarded hidden schedule edits.
+        val priorityOnly = FormPreservation.reconcilePerFolderDrafts(
+            perFolderConditions = false,
+            scheduleDraft = baselineSchedule.copy(priorityText = "8"),
+            conditionDraft = baselineCondition,
+            baselineScheduleDraft = baselineSchedule,
+            baselineConditionDraft = baselineCondition,
+        )
+        assertFalse(priorityOnly.discardedSchedule)
+        assertFalse(priorityOnly.discardedConditions)
+        assertEquals("8", priorityOnly.scheduleDraft.priorityText)
+
+        // Dirty snapshots ignore hidden drafts while off but keep priority edits.
+        assertEquals(
+            baselineSchedule.copy(priorityText = "7"),
+            FormPreservation.scheduleDraftForDirty(editedSchedule, baselineSchedule, perFolderConditions = false),
+        )
+        assertEquals(
+            baselineCondition,
+            FormPreservation.conditionDraftForDirty(editedCondition, baselineCondition, perFolderConditions = false),
+        )
+        assertEquals(
+            editedSchedule,
+            FormPreservation.scheduleDraftForDirty(editedSchedule, baselineSchedule, perFolderConditions = true),
+        )
+    }
+
+    @Test
+    fun legacyControlsDisableAndAdvancedScheduleOverridesSummaryWhilePreservingLegacyValue() {
+        assertTrue(ScheduleFormUi.legacyControlsEnabled(advancedEnabled = false))
+        assertFalse(ScheduleFormUi.legacyControlsEnabled(advancedEnabled = true))
+        assertNull(ScheduleFormUi.legacyOverrideNote(advancedEnabled = false, legacyLabel = "Every 6 h"))
+        val note = ScheduleFormUi.legacyOverrideNote(advancedEnabled = true, legacyLabel = "Every 6 h")!!
+        assertTrue(note.contains("Advanced schedule overrides"))
+        assertTrue(note.contains("Every 6 h"))
+
+        val advanced = ScheduleSpec(cron = "0 9 * * *")
+        assertEquals("Cron 0 9 * * *", ScheduleFormUi.summary(advanced, legacyHours = 12))
+        assertEquals(
+            "App schedule: Cron 0 9 * * *",
+            ScheduleFormUi.effectiveScheduleSummary(
+                rule(perFolder = false),
+                AppSettings(scheduleHours = 12, scheduleSpec = advanced),
+            ),
+        )
+        // Saved legacy value is preserved alongside an active advanced spec.
+        val saved = FormPreservation.preserveSettings(
+            existing = AppSettings(scheduleHours = 12),
+            scheduleHours = 12,
+            networkMode = NetworkMode.WIFI_ONLY,
+            chargingOnly = false,
+            minBatteryPercent = 0,
+            themeMode = ThemeMode.SYSTEM,
+            scheduleSpec = advanced,
+        )
+        assertEquals(12, saved.scheduleHours)
+        assertEquals(advanced, saved.scheduleSpec)
+        // Turning advanced off falls back to the preserved legacy value.
+        val disabled = saved.copy(scheduleSpec = null)
+        assertEquals("Every 12 h", ScheduleFormUi.globalScheduleSummary(disabled))
     }
 }

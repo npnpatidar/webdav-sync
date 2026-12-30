@@ -334,6 +334,9 @@ object ScheduleFormUi {
      * Deterministic next-run preview starting at [nowMs] in [zone]. Uses
      * [ScheduleEvaluator.nextRun] with the last actual run so cadence matches
      * the evaluator; returns at most [count] strictly increasing instants.
+     * Calendar-only specs (no cron/interval/skip) allow any instant inside
+     * their weekday/window constraints, so they preview a single next allowed
+     * instant instead of synthesizing duplicate millisecond-spaced entries.
      */
     fun previewRuns(
         spec: ScheduleSpec,
@@ -343,6 +346,11 @@ object ScheduleFormUi {
         count: Int = 3,
     ): List<Long> {
         if (count <= 0 || ScheduleEvaluator.validate(spec).isNotEmpty()) return emptyList()
+        val cronBlank = spec.cron.isNullOrBlank()
+        if (cronBlank && spec.intervalMinutes == null && spec.skipIfRecentMinutes == null) {
+            val next = ScheduleEvaluator.nextRun(spec, nowMs, zone) ?: return emptyList()
+            return listOf(next)
+        }
         val result = mutableListOf<Long>()
         var after = nowMs
         var last = lastActualRunMs
@@ -411,22 +419,29 @@ object ScheduleFormUi {
 
     fun formatWindows(windows: List<TimeWindow>): String =
         windows.sortedWith(compareBy<TimeWindow> { it.startMinute }.thenBy { it.endMinute })
-            .joinToString(", ") { "${formatTime(it.startMinute)}–${formatTime(it.endMinute)}" }
+            .joinToString(", ") { window ->
+                if (window.startMinute !in 0..1439 || window.endMinute !in 1..1440) {
+                    "invalid(window ${window.startMinute}-${window.endMinute})"
+                } else {
+                    "${formatTime(window.startMinute)}–${formatTime(window.endMinute)}"
+                }
+            }
 
     fun formatPriority(priority: Int): String = if (priority == 0) "" else "Priority $priority"
+
+    private fun intervalAmount(minutes: Int): String =
+        if (minutes > 0 && minutes % 60 == 0) "${minutes / 60} h" else "$minutes min"
 
     /** Concise schedule summary for a non-null spec. */
     fun describeSpec(spec: ScheduleSpec): String {
         val parts = mutableListOf<String>()
         val cron = spec.cron?.trim()
-        when {
-            !cron.isNullOrEmpty() -> parts += "Cron $cron"
-            spec.intervalMinutes != null -> {
-                val minutes = spec.intervalMinutes
-                parts += when {
-                    minutes > 0 && minutes % 60 == 0 -> "Every ${minutes / 60} h"
-                    else -> "Every $minutes min"
-                }
+        if (!cron.isNullOrEmpty()) parts += "Cron $cron"
+        spec.intervalMinutes?.let { minutes ->
+            parts += if (!cron.isNullOrEmpty()) {
+                "interval ≥ ${intervalAmount(minutes)}"
+            } else {
+                "Every ${intervalAmount(minutes)}"
             }
         }
         val calendarParts = mutableListOf<String>()
@@ -548,6 +563,103 @@ object ScheduleFormUi {
             return it.coerceIn(MIN_PERIODIC_INTERVAL_MINUTES, MAX_PERIODIC_INTERVAL_MINUTES)
         }
         return MIN_PERIODIC_INTERVAL_MINUTES
+    }
+
+    // ---- legacy/advanced precedence + saveable draft codec -----------------
+
+    /** Legacy simple schedule chips/rows are editable only when advanced is off. */
+    fun legacyControlsEnabled(advancedEnabled: Boolean): Boolean = !advancedEnabled
+
+    /** Inline note shown while the advanced schedule overrides the simple one. */
+    fun legacyOverrideNote(advancedEnabled: Boolean, legacyLabel: String): String? =
+        if (!advancedEnabled) {
+            null
+        } else {
+            "Advanced schedule overrides the simple schedule. " +
+                "The simple selection ($legacyLabel) is kept if you turn advanced off."
+        }
+
+    private const val DRAFT_WINDOW_ROW_SEP = '\u001f'
+    private const val DRAFT_WINDOW_FIELD_SEP = '\u001e'
+
+    private fun escapeDraftField(text: String): String = buildString {
+        for (ch in text) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                DRAFT_WINDOW_ROW_SEP -> append("\\f")
+                DRAFT_WINDOW_FIELD_SEP -> append("\\e")
+                else -> append(ch)
+            }
+        }
+    }
+
+    private fun unescapeDraftField(text: String): String = buildString {
+        var index = 0
+        while (index < text.length) {
+            val ch = text[index]
+            if (ch == '\\' && index + 1 < text.length) {
+                when (text[index + 1]) {
+                    '\\' -> append('\\')
+                    'f' -> append(DRAFT_WINDOW_ROW_SEP)
+                    'e' -> append(DRAFT_WINDOW_FIELD_SEP)
+                    else -> {
+                        append(ch)
+                        append(text[index + 1])
+                    }
+                }
+                index += 2
+            } else {
+                append(ch)
+                index++
+            }
+        }
+    }
+
+    /**
+     * Saveable-state encoder for [ScheduleDraft]. Window fields are escaped so
+     * delimiter characters typed into a window field round-trip losslessly.
+     */
+    fun encodeDraft(draft: ScheduleDraft): List<Any> = listOf(
+        draft.enabled,
+        draft.intervalText,
+        draft.weekdays.sorted().joinToString(","),
+        draft.windows.joinToString(DRAFT_WINDOW_ROW_SEP.toString()) { window ->
+            escapeDraftField(window.startText) + DRAFT_WINDOW_FIELD_SEP +
+                escapeDraftField(window.endText)
+        },
+        draft.cronText,
+        draft.skipRecentText,
+        draft.priorityText,
+    )
+
+    fun decodeDraft(saved: List<Any>): ScheduleDraft {
+        val windowsRaw = saved.getOrElse(3) { "" } as? String ?: ""
+        return ScheduleDraft(
+            enabled = saved.getOrElse(0) { false } as? Boolean ?: false,
+            intervalText = saved.getOrElse(1) { "" } as? String ?: "",
+            weekdays = ((saved.getOrElse(2) { "" } as? String) ?: "")
+                .split(',')
+                .mapNotNull { it.trim().toIntOrNull() }
+                .toSet(),
+            windows = if (windowsRaw.isEmpty()) {
+                emptyList()
+            } else {
+                windowsRaw.split(DRAFT_WINDOW_ROW_SEP).map { row ->
+                    val separator = row.indexOf(DRAFT_WINDOW_FIELD_SEP)
+                    if (separator < 0) {
+                        TimeWindowDraft(unescapeDraftField(row), "")
+                    } else {
+                        TimeWindowDraft(
+                            unescapeDraftField(row.substring(0, separator)),
+                            unescapeDraftField(row.substring(separator + 1)),
+                        )
+                    }
+                }
+            },
+            cronText = saved.getOrElse(4) { "" } as? String ?: "",
+            skipRecentText = saved.getOrElse(5) { "" } as? String ?: "",
+            priorityText = saved.getOrElse(6) { "0" } as? String ?: "0",
+        )
     }
 
     private val TIME_PATTERN = Regex("""^(\d{1,2}):(\d{2})$""")

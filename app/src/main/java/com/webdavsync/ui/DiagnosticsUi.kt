@@ -1,5 +1,9 @@
 package com.webdavsync.ui
 
+import com.webdavsync.data.AppSettings
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.ScheduleSpec
+
 /**
  * Pure presentation helpers for AUTO-08 background reliability/diagnostics
  * onboarding and help snippets (no Android imports; testable on the JVM).
@@ -66,6 +70,45 @@ object DiagnosticsUi {
             "WorkManager periodic check: every ${ScheduleFormUi.formatTick(tickMinutes)} " +
                 "(minimum 15 min; best-effort, may be delayed by Doze)."
         }
+
+    /**
+     * Shared startup/save notification-permission gate: advanced-only global
+     * schedules (non-null [ScheduleSpec]) are scheduled just like legacy hours.
+     */
+    fun hasScheduledBackgroundWork(scheduleSpec: ScheduleSpec?, scheduleHours: Int): Boolean =
+        scheduleSpec != null || scheduleHours > 0
+
+    fun hasScheduledBackgroundWork(settings: AppSettings): Boolean =
+        hasScheduledBackgroundWork(settings.scheduleSpec, settings.scheduleHours)
+
+    data class WorkerTickPreview(
+        val text: String,
+        val fromDraft: Boolean,
+    )
+
+    /**
+     * Settings card tick description derived from the valid edited draft when
+     * available (updates live while editing), or clearly labelled as the
+     * currently saved plan while the draft has validation errors.
+     */
+    fun settingsWorkerTickPreview(
+        draft: AppSettings?,
+        saved: AppSettings,
+        rules: List<FolderRule>,
+    ): WorkerTickPreview {
+        if (draft != null) {
+            val tick = ScheduleFormUi.workerTickMinutes(draft, rules)
+            return WorkerTickPreview(
+                text = "With these edits, if saved: ${workerTickDescription(tick)}",
+                fromDraft = true,
+            )
+        }
+        val tick = ScheduleFormUi.workerTickMinutes(saved, rules)
+        return WorkerTickPreview(
+            text = "Currently saved plan (fix errors above to preview edits): ${workerTickDescription(tick)}",
+            fromDraft = false,
+        )
+    }
 
     fun deferralExplanation(): String = RELIABILITY_HELP
 }

@@ -400,8 +400,10 @@ object SyncPresentation {
      * - Legacy [scheduleHours] applies to both per-folder and global scope from
      *   the last actual non-DEFERRED run; no log means eligible now (never a
      *   stale "after first run" claim).
-     * - Labels include approximate wording because WorkManager/Doze may delay
-     *   background execution; date/time is formatted in [locale]/[zone].
+     * - Labels are minute-precision estimates because WorkManager/Doze may
+     *   delay execution until the next periodic check; callers display the
+     *   separate `workerTickMinutes` plan for that check cadence.
+     * - Date/time is formatted in [locale]/[zone].
      */
     fun nextRunExpectation(
         nowMs: Long,
@@ -409,7 +411,6 @@ object SyncPresentation {
         scheduleHours: Int,
         enabled: Boolean,
         scheduleSpec: ScheduleSpec? = null,
-        workerTickMinutes: Int? = null,
         zone: ZoneId = ZoneId.systemDefault(),
         locale: Locale = Locale.getDefault(),
     ): Pair<String, Long?> {
@@ -474,6 +475,105 @@ object SyncPresentation {
         }
     }
 
+    /** First non-blank trimmed line of a log message (null when absent/blank). */
+    fun firstNonBlankLine(message: String?): String? =
+        message?.lineSequence()
+            ?.map { it.trim() }
+            ?.firstOrNull { it.isNotEmpty() }
+
+    data class WhyNotRun(
+        val message: String,
+        /** True when derived from the neutral schedule-only snapshot, not runtime state. */
+        val scheduleOnly: Boolean,
+    )
+
+    /**
+     * Pure "Why didn't it run?" card helper. Healthy rules that are merely
+     * waiting for the next scheduled occurrence (NOT_DUE/ELIGIBLE) return null
+     * to avoid noisy call-to-action text; disabled/invalid schedules, runtime
+     * deferred/error logs, and schedule-constrained waiting states are shown.
+     * Schedule-only reasons are explicitly labelled because real device
+     * network/battery conditions are not evaluated here.
+     */
+    fun whyDidntRun(
+        rule: FolderRule,
+        healthSummary: RuleHealthSummary?,
+        lastRun: SyncLogEntry?,
+    ): WhyNotRun? {
+        if (!rule.enabled) return WhyNotRun("rule is disabled", scheduleOnly = false)
+        healthSummary?.scheduleError?.let { error ->
+            return WhyNotRun("invalid schedule: $error", scheduleOnly = false)
+        }
+        if (lastRun?.outcome == LogOutcome.DEFERRED) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "last scheduled run was deferred (see Logs for the runtime reason)"
+            return WhyNotRun(detail, scheduleOnly = false)
+        }
+        if (lastRun?.outcome == LogOutcome.ERROR || lastRun?.outcome == LogOutcome.CONFLICTS) {
+            val detail = firstNonBlankLine(lastRun.message)
+            val label = if (lastRun.outcome == LogOutcome.ERROR) "last run failed" else "last run had conflicts"
+            return WhyNotRun(
+                if (detail != null) "$label: $detail" else label,
+                scheduleOnly = false,
+            )
+        }
+        val status = healthSummary?.scheduleStatus ?: return null
+        if (status == RuleConditions.Status.ELIGIBLE || status == RuleConditions.Status.NOT_DUE) {
+            return null
+        }
+        val reason = healthSummary.scheduleReason ?: return null
+        if (status == RuleConditions.Status.INVALID_SCHEDULE) {
+            return WhyNotRun("invalid schedule: $reason", scheduleOnly = false)
+        }
+        return WhyNotRun(
+            "schedule only: $reason (device conditions not evaluated)",
+            scheduleOnly = true,
+        )
+    }
+
+    /**
+     * Inspector schedule-check text. Runtime deferred/error logs take
+     * precedence; otherwise the reason comes from the neutral schedule-only
+     * snapshot and is labelled as such.
+     */
+    fun inspectorScheduleCheck(
+        rule: FolderRule,
+        healthSummary: RuleHealthSummary,
+        lastRun: SyncLogEntry?,
+    ): String {
+        if (!rule.enabled) return "Rule is disabled — enable it to run on its schedule."
+        healthSummary.scheduleError?.let { return "Invalid schedule: $it" }
+        if (lastRun?.outcome == LogOutcome.DEFERRED) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "Last scheduled run was deferred (see Logs for the runtime reason)."
+            return "Last scheduled run was deferred: $detail"
+        }
+        if (lastRun?.outcome == LogOutcome.ERROR || lastRun?.outcome == LogOutcome.CONFLICTS) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "See Logs for details."
+            return "Last run ${if (lastRun.outcome == LogOutcome.ERROR) "failed" else "had conflicts"}: $detail"
+        }
+        return when (healthSummary.scheduleStatus) {
+            RuleConditions.Status.ELIGIBLE ->
+                "Schedule-eligible now (schedule-only check; network, battery and device conditions may still defer it)."
+            RuleConditions.Status.INVALID_SCHEDULE ->
+                "Invalid schedule: ${healthSummary.scheduleError ?: healthSummary.scheduleReason ?: "schedule cannot run"}"
+            else ->
+                "Schedule-only check: ${healthSummary.scheduleReason ?: "waiting for the next allowed schedule check"} " +
+                    "(runtime network/battery conditions not evaluated)."
+        }
+    }
+
+    /** Label clarifies schedule-only when there is no runtime deferral/failure log. */
+    fun inspectorWhyNotRunLabel(lastRun: SyncLogEntry?): String {
+        val hasRuntimeSnapshot = lastRun != null && (
+            lastRun.outcome == LogOutcome.DEFERRED ||
+                lastRun.outcome == LogOutcome.ERROR ||
+                lastRun.outcome == LogOutcome.CONFLICTS
+            )
+        return if (hasRuntimeSnapshot) "Why didn't it run?" else "Why didn't it run? (schedule only)"
+    }
+
     /**
      * Per-rule health summary for cards and the inspector overview. Uses the
      * effective scope precedence from [RuleConditions.effective]: per-folder
@@ -503,7 +603,6 @@ object SyncPresentation {
             scheduleHours = effective.scheduleHours,
             enabled = rule.enabled,
             scheduleSpec = effective.scheduleSpec,
-            workerTickMinutes = workerTickMinutes,
             zone = zone,
             locale = locale,
         )

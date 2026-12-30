@@ -175,9 +175,11 @@ object ScheduleEvaluator {
      * null (existing behavior). When [lastActualRunMs] is supplied (UI preview
      * use case), computes the next run time at or after [afterMs] given the
      * last actual run: a future last-run timestamp (clock rollback/corrupt log)
-     * is ignored, an already-due schedule returns the earliest calendar-allowed
-     * instant at/after [afterMs] (typically [afterMs]), and otherwise the
-     * scheduled occurrence derived from [lastActualRunMs] is returned.
+     * is ignored; an already-due schedule returns [afterMs] when the current
+     * local weekday/window allows it, otherwise the next actual scheduled
+     * occurrence satisfying the weekday/window constraints (for cron+calendar
+     * this is the next matching cron occurrence, not merely the window start);
+     * and an occurrence still in the future is returned directly.
      */
     fun nextRun(
         spec: ScheduleSpec,
@@ -191,6 +193,14 @@ object ScheduleEvaluator {
             if (effectiveLast != null) {
                 val dueAt = nextAfter(spec, effectiveLast, zone) ?: return null
                 if (dueAt > afterMs) return dueAt
+                if (instantAllowedByCalendar(spec, afterMs, zone)) return afterMs
+                val cron = spec.cron?.let { CronExpression.parse(it).parsed }
+                if (cron != null) {
+                    // Missed cron+window/weekday occurrence: preview the next
+                    // actual cron occurrence that satisfies the calendar
+                    // constraints rather than the next window opening time.
+                    return nextCronOccurrence(cron, spec, afterMs, zone, inclusive = false)
+                }
                 return nextCalendarAllowedAtOrAfter(afterMs, spec, zone)
             }
         }
