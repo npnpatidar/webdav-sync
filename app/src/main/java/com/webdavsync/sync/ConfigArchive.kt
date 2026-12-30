@@ -13,12 +13,14 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.SecureRandom
+import java.text.Normalizer
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import javax.security.auth.Destroyable
 
 /** Portable configuration collections (no logs or corruption metadata). */
 data class ConfigState(
@@ -139,7 +141,13 @@ enum class ImportMode { REPLACE, MERGE }
 enum class MergeConflictPolicy {
     /** Default: any profile/rule id collision fails the import. */
     FAIL,
-    /** Keep existing colliding profiles/rules (and their records/secrets). */
+    /**
+     * Keep existing colliding profiles/rules (and their records/secrets).
+     * Imported rules for a skipped profile are only added when the archive
+     * profile points at the same account (base URL/username) as the existing
+     * profile; otherwise those rules, their records and secrets are skipped
+     * and reported through [ImportResult.skippedRuleIds]/[ImportResult.warnings].
+     */
     SKIP_EXISTING,
     /** Explicitly replace colliding profiles/rules (archived secrets clear them). */
     REPLACE_EXISTING,
@@ -159,6 +167,8 @@ data class ImportResult(
     val skippedRuleIds: Set<String> = emptySet(),
     val replacedProfileIds: Set<String> = emptySet(),
     val replacedRuleIds: Set<String> = emptySet(),
+    /** Secret-free, id-free notes about entries skipped for safety (for example account mismatch). */
+    val warnings: List<String> = emptyList(),
 )
 
 enum class ConfigArchiveError {
@@ -237,9 +247,30 @@ private data class ArchiveCipher(
  * timestamp, app version and payload schema version), so header/payload
  * tampering fails authentication. Import enforces KDF iteration bounds
  * ([KDF_MIN_ITERATIONS]..[KDF_MAX_ITERATIONS]), strict canonical Base64,
- * strict UTF-8/JSON, and byte/count/string caps; decryption failures return
- * one generic [ConfigArchiveError.DECRYPT_FAILED] error (wrong passphrase and
- * tampering are indistinguishable).
+ * strict UTF-8/JSON with duplicate object keys rejected (including nested
+ * objects and escaped-equivalent keys, scanned before validation), and
+ * byte/count/string caps; decryption failures return one generic
+ * [ConfigArchiveError.DECRYPT_FAILED] error (wrong passphrase and tampering
+ * are indistinguishable).
+ *
+ * ## Passphrase
+ * Passphrases are Unicode NFC-normalized before key derivation, so NFC and
+ * NFD spellings of the same passphrase interoperate. They must be non-blank,
+ * at least [MIN_PASSPHRASE_CHARS] characters and at most
+ * [MAX_PASSPHRASE_CHARS] characters after normalization; blank or too-short
+ * passphrases fail with [ConfigArchiveError.INVALID_PASSPHRASE].
+ *
+ * ## Validation parity
+ * Imported and merged state is validated against the same pure rules used by
+ * the runtime: KDF/header bounds, [FileFilter.validate] (regex length/compile,
+ * glob list count/length/blank rules, size/date bounds), [ScheduleSpec]
+ * validation via [ScheduleEvaluator.validate]/[CronExpression] (interval,
+ * weekday, window start<end, cron syntax and calendar/window intersections),
+ * and enabled-rule overlap via [RuleOverlap]. Overlapping enabled rules are
+ * rejected with [ConfigArchiveError.INVALID_CONFIG] for both REPLACE and
+ * MERGE (including cross overlap between existing and imported rules);
+ * disabled rules never conflict, and same-root rules with disjoint extension
+ * filters remain allowed per [RuleOverlap].
  *
  * ## Secrets
  * Device-bound Keystore ciphertext fields (`encryptedPassword`,
@@ -257,13 +288,28 @@ private data class ArchiveCipher(
  * - [ImportMode.MERGE]: existing settings are kept; colliding profile/rule ids
  *   follow [MergeConflictPolicy] (default [MergeConflictPolicy.FAIL], never
  *   silent overwrite). Imported rules that are added/replaced take their
- *   imported sync records (replacing existing records for that rule id);
- *   skipped rules keep existing records; replacing a profile with a changed
+ *   imported sync records (replacing existing records for that rule id; if
+ *   the archive has no records for an imported rule, any existing records
+ *   for that rule id are cleared so no stale baseline survives); skipped
+ *   rules keep existing records; replacing a profile with a changed
  *   account (base URL/username) clears existing records for rules on that
- *   profile. The merged result is revalidated; the operation is pure and
- *   either returns a complete consistent state or throws without mutation.
- *   Returned secrets only cover profiles/rules that were actually added or
- *   replaced.
+ *   profile. When [MergeConflictPolicy.SKIP_EXISTING] keeps an existing
+ *   profile whose account differs from the archive profile, imported rules
+ *   for that profile id are skipped too (with their records and secrets) and
+ *   reported in [ImportResult.skippedRuleIds]/[ImportResult.warnings]; when
+ *   the account matches, new imported rules/records attach to the existing
+ *   profile. The merged result is revalidated (including enabled-rule
+ *   overlap); the operation is pure and either returns a complete consistent
+ *   state or throws without mutation. Returned secrets only cover
+ *   profiles/rules that were actually added or replaced.
+ *
+ * ## Memory hygiene / limitations
+ * Decrypted payload bytes and UTF-8 payload encode buffers are zeroed in
+ * `finally` on success and failure; temporary passphrase `char[]` and
+ * PBEKeySpec/derived key material are cleared/destroyed best-effort. JVM
+ * `String` instances (archive text, decrypted payload JSON, passphrase) are
+ * immutable and cannot be reliably zeroized, and callers holding archive or
+ * secret strings should avoid logging them.
  *
  * ## Trash/version notes
  * [SyncedFileRecord] fields (including tombstones, sizes, ETags, hashes and
@@ -286,6 +332,7 @@ object ConfigArchive {
     const val TAG_BITS = 128
     const val MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
     const val MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+    const val MIN_PASSPHRASE_CHARS = 8
     const val MAX_PASSPHRASE_CHARS = 1024
     const val MAX_APP_VERSION_CHARS = 64
     const val MAX_PROFILES = 200
@@ -304,10 +351,10 @@ object ConfigArchive {
     const val MAX_ENCRYPTED_SECRET_CHARS = 1_000_000
 
     private const val PEM_FIELD_CHARS = MAX_FIELD_CHARS
-    private const val REGEX_FIELD_CHARS = 1_024
     private const val TAG_BYTES = TAG_BITS / 8
     private const val MAX_CIPHERTEXT_BYTES = MAX_PAYLOAD_BYTES + TAG_BYTES
     private const val AAD_DOMAIN = "webdav-sync-config-aad-v1"
+    private const val MAX_JSON_DEPTH = 256
     private val REQUIRED_PAYLOAD_KEYS = listOf("profiles", "rules", "settings", "syncedFiles")
 
     private val archiveJson = Json {
@@ -353,7 +400,6 @@ object ConfigArchive {
             secrets = archivedSecrets,
         )
         val payloadJson = archiveJson.encodeToString(ConfigPayload.serializer(), payload)
-        if (payloadJson.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) throw oversizedPayload()
         return sealRawPayload(payloadJson, passphrase, createdAtEpochMs, appVersion)
     }
 
@@ -381,9 +427,43 @@ object ConfigArchive {
         createdAtEpochMs: Long,
         appVersion: String,
     ): String {
-        validatePassphrase(passphrase)
+        val normalizedPassphrase = validatePassphrase(passphrase)
         validateArchiveMetadata(createdAtEpochMs, appVersion)
+        if (payloadJson.length > MAX_PAYLOAD_BYTES) throw oversizedPayload()
         val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
+        try {
+            return sealPayloadBytes(payloadBytes, normalizedPassphrase, createdAtEpochMs, appVersion)
+        } finally {
+            payloadBytes.fill(0)
+        }
+    }
+
+    /**
+     * Internal format/test seam: encrypts raw payload bytes (which are zeroed
+     * in `finally` on success and failure). Used to forge authenticated
+     * invalid-UTF-8 payload tests.
+     */
+    internal fun sealRawPayloadBytes(
+        payloadBytes: ByteArray,
+        passphrase: String,
+        createdAtEpochMs: Long,
+        appVersion: String,
+    ): String {
+        val normalizedPassphrase = validatePassphrase(passphrase)
+        validateArchiveMetadata(createdAtEpochMs, appVersion)
+        try {
+            return sealPayloadBytes(payloadBytes, normalizedPassphrase, createdAtEpochMs, appVersion)
+        } finally {
+            payloadBytes.fill(0)
+        }
+    }
+
+    private fun sealPayloadBytes(
+        payloadBytes: ByteArray,
+        normalizedPassphrase: String,
+        createdAtEpochMs: Long,
+        appVersion: String,
+    ): String {
         if (payloadBytes.size > MAX_PAYLOAD_BYTES) throw oversizedPayload()
         val salt = randomBytes(SALT_BYTES)
         val nonce = randomBytes(NONCE_BYTES)
@@ -403,9 +483,8 @@ object ConfigArchive {
             payloadSchemaVersion = PAYLOAD_SCHEMA_VERSION,
         )
         val ciphertext = try {
-            encryptAesGcm(payloadBytes, passphrase, salt, iterations, nonce, aad)
+            encryptAesGcm(payloadBytes, normalizedPassphrase, salt, iterations, nonce, aad)
         } catch (_: Exception) {
-            payloadBytes.fill(0)
             throw ConfigArchiveException(
                 ConfigArchiveError.INVALID_CONFIG,
                 "Could not encrypt the configuration archive.",
@@ -431,9 +510,9 @@ object ConfigArchive {
         existing: ConfigState? = null,
         options: ImportOptions = ImportOptions(),
     ): ImportResult {
-        if (archive.length > MAX_ARCHIVE_BYTES) throw oversizedArchive()
-        val bytes = archive.toByteArray(Charsets.UTF_8)
-        if (bytes.size > MAX_ARCHIVE_BYTES) throw oversizedArchive()
+        if (archive.length > MAX_ARCHIVE_BYTES || utf8ByteLengthExceeds(archive, MAX_ARCHIVE_BYTES)) {
+            throw oversizedArchive()
+        }
         return importArchiveText(archive, passphrase, existing, options)
     }
 
@@ -455,7 +534,8 @@ object ConfigArchive {
         existing: ConfigState?,
         options: ImportOptions,
     ): ImportResult {
-        validatePassphrase(passphrase)
+        val normalizedPassphrase = validatePassphrase(passphrase)
+        if (!hasUniqueJsonKeys(archive)) throw malformedArchive()
         val envelope = try {
             archiveJson.decodeFromString(ArchiveEnvelope.serializer(), archive)
         } catch (_: Exception) {
@@ -524,15 +604,17 @@ object ConfigArchive {
             payloadSchemaVersion = envelope.payloadSchemaVersion,
         )
         val plaintext = try {
-            decryptAesGcm(ciphertext, passphrase, salt, iterations, nonce, aad)
+            decryptAesGcm(ciphertext, normalizedPassphrase, salt, iterations, nonce, aad)
         } catch (_: Exception) {
             throw decryptFailed()
         }
-        if (plaintext.isEmpty()) throw malformedPayload()
-        val payloadText = decodeUtf8Strict(plaintext)
-        plaintext.fill(0)
-        if (payloadText == null) throw malformedPayload()
-        if (payloadText.toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) throw oversizedPayload()
+        val payloadText = try {
+            if (plaintext.isEmpty()) throw malformedPayload()
+            decodeUtf8Strict(plaintext) ?: throw malformedPayload()
+        } finally {
+            plaintext.fill(0)
+        }
+        if (!hasUniqueJsonKeys(payloadText)) throw malformedPayload()
         val payloadElement = try {
             archiveJson.parseToJsonElement(payloadText)
         } catch (_: Exception) {
@@ -612,6 +694,7 @@ object ConfigArchive {
         val skippedProfileIds = linkedSetOf<String>()
         val replacedProfileIds = linkedSetOf<String>()
         val accountChangedProfileIds = HashSet<String>()
+        val accountMismatchedSkippedProfileIds = HashSet<String>()
         for (profile in imported.profiles) {
             val idx = existingProfileIndex[profile.id]
             if (idx == null) {
@@ -623,7 +706,12 @@ object ConfigArchive {
                         ConfigArchiveError.CONFLICT,
                         "Import conflicts with existing servers or folder rules. Choose replace or skip.",
                     )
-                    MergeConflictPolicy.SKIP_EXISTING -> skippedProfileIds += profile.id
+                    MergeConflictPolicy.SKIP_EXISTING -> {
+                        skippedProfileIds += profile.id
+                        if (!RuleOverlap.sameProfileAccount(existing.profiles[idx], profile)) {
+                            accountMismatchedSkippedProfileIds += profile.id
+                        }
+                    }
                     MergeConflictPolicy.REPLACE_EXISTING -> {
                         val old = mergedProfiles[idx]
                         if (!RuleOverlap.sameProfileAccount(old, profile)) {
@@ -644,8 +732,16 @@ object ConfigArchive {
         for (rule in imported.rules) {
             val idx = existingRuleIndex[rule.id]
             if (idx == null) {
-                mergedRules += rule
-                importedRuleIds += rule.id
+                if (rule.profileId in accountMismatchedSkippedProfileIds) {
+                    // The retained existing profile points at a different account:
+                    // attaching archive rules/records would reuse archive ETags/hashes
+                    // against the wrong server/account. Skip the rule, its records
+                    // and its secrets (imported records/secrets are filtered below).
+                    skippedRuleIds += rule.id
+                } else {
+                    mergedRules += rule
+                    importedRuleIds += rule.id
+                }
             } else {
                 when (conflictPolicy) {
                     MergeConflictPolicy.FAIL -> throw ConfigArchiveException(
@@ -680,6 +776,13 @@ object ConfigArchive {
         )
         validateState(mergedState, rejectDeviceBoundSecrets = false)
         val resultSecrets = filterImportedSecrets(importedSecrets, importedProfileIds, importedRuleIds)
+        val warnings = if (accountMismatchedSkippedProfileIds.isEmpty()) {
+            emptyList()
+        } else {
+            listOf(
+                "Imported rules and records for a skipped server profile with a different account were skipped.",
+            )
+        }
         return ImportResult(
             state = mergedState,
             secrets = resultSecrets,
@@ -689,6 +792,7 @@ object ConfigArchive {
             skippedRuleIds = skippedRuleIds,
             replacedProfileIds = replacedProfileIds,
             replacedRuleIds = replacedRuleIds,
+            warnings = warnings,
         )
     }
 
@@ -737,6 +841,14 @@ object ConfigArchive {
         }
         for (rule in state.rules) {
             if (rule.profileId !in profileIds) invalid("A folder rule references a missing server profile.")
+        }
+        val enabledRules = ArrayList<FolderRule>()
+        for (rule in state.rules) {
+            if (!rule.enabled) continue
+            if (RuleOverlap.conflictsWith(rule, enabledRules, state.profiles).isNotEmpty()) {
+                invalid("Enabled folder rules overlap.")
+            }
+            enabledRules += rule
         }
         validateSettings(state.settings)
         val recordKeys = HashSet<Pair<String, String>>()
@@ -825,18 +937,8 @@ object ConfigArchive {
         validateStringList(rule.allowedWifiNames, "Folder rule Wi-Fi names")
         validateStringList(rule.includePatterns, "Folder rule include patterns")
         validateStringList(rule.excludePatterns, "Folder rule exclude patterns")
-        rule.includeRegex?.let { requireBounded(it, REGEX_FIELD_CHARS, "Folder rule include regex") }
-        rule.excludeRegex?.let { requireBounded(it, REGEX_FIELD_CHARS, "Folder rule exclude regex") }
-        rule.minFileSizeBytes?.let {
-            if (it < 0L) invalid("Folder rule minimum file size is invalid.")
-        }
-        rule.maxFileSizeBytes?.let {
-            if (it < 0L) invalid("Folder rule maximum file size is invalid.")
-        }
-        if (rule.minFileSizeBytes != null && rule.maxFileSizeBytes != null &&
-            rule.minFileSizeBytes > rule.maxFileSizeBytes
-        ) {
-            invalid("Folder rule file size bounds are invalid.")
+        if (FileFilter.fromRule(rule).validate().isNotEmpty()) {
+            invalid("Folder rule filter settings are invalid.")
         }
         if (rule.priority !in -10..10) invalid("Folder rule priority is invalid.")
         if (rule.scheduleHours !in 0..24) invalid("Folder rule schedule setting is invalid.")
@@ -860,21 +962,10 @@ object ConfigArchive {
 
     private fun validateScheduleSpec(spec: ScheduleSpec?) {
         if (spec == null) return
-        spec.intervalMinutes?.let {
-            if (it !in 15..10_080) invalid("Schedule interval is invalid.")
-        }
-        if (spec.weekdays.size > 7 || spec.weekdays.any { it !in 1..7 }) {
-            invalid("Schedule weekdays are invalid.")
-        }
         if (spec.windows.size > MAX_SCHEDULE_WINDOWS) invalid("Too many schedule windows.")
-        for (window in spec.windows) {
-            if (window.startMinute !in 0..1439 || window.endMinute !in 1..1440) {
-                invalid("Schedule time window is invalid.")
-            }
-        }
         spec.cron?.let { requireBounded(it, MAX_SHORT_FIELD_CHARS, "Schedule cron expression") }
-        spec.skipIfRecentMinutes?.let {
-            if (it !in 1..10_080) invalid("Schedule skip interval is invalid.")
+        if (ScheduleEvaluator.validate(spec).isNotEmpty()) {
+            invalid("Schedule settings are invalid.")
         }
     }
 
@@ -988,19 +1079,42 @@ object ConfigArchive {
         }
     }
 
-    private fun validatePassphrase(passphrase: String) {
-        if (passphrase.isEmpty()) {
-            throw ConfigArchiveException(
-                ConfigArchiveError.INVALID_PASSPHRASE,
-                "Enter an encryption passphrase.",
-            )
-        }
+    /**
+     * Validates and returns the Unicode NFC-normalized passphrase. Requires a
+     * non-blank passphrase of at least [MIN_PASSPHRASE_CHARS] and at most
+     * [MAX_PASSPHRASE_CHARS] characters; never includes the value in errors.
+     */
+    private fun validatePassphrase(passphrase: String): String {
         if (passphrase.length > MAX_PASSPHRASE_CHARS) {
             throw ConfigArchiveException(
                 ConfigArchiveError.INVALID_PASSPHRASE,
                 "The encryption passphrase is too long.",
             )
         }
+        val normalized = try {
+            Normalizer.normalize(passphrase, Normalizer.Form.NFC)
+        } catch (_: Exception) {
+            passphrase
+        }
+        if (normalized.isBlank()) {
+            throw ConfigArchiveException(
+                ConfigArchiveError.INVALID_PASSPHRASE,
+                "Enter an encryption passphrase.",
+            )
+        }
+        if (normalized.length < MIN_PASSPHRASE_CHARS) {
+            throw ConfigArchiveException(
+                ConfigArchiveError.INVALID_PASSPHRASE,
+                "The encryption passphrase must be at least $MIN_PASSPHRASE_CHARS characters.",
+            )
+        }
+        if (normalized.length > MAX_PASSPHRASE_CHARS) {
+            throw ConfigArchiveException(
+                ConfigArchiveError.INVALID_PASSPHRASE,
+                "The encryption passphrase is too long.",
+            )
+        }
+        return normalized
     }
 
     private fun validateArchiveMetadata(createdAtEpochMs: Long, appVersion: String) {
@@ -1086,15 +1200,26 @@ object ConfigArchive {
         val chars = passphrase.toCharArray()
         val spec = PBEKeySpec(chars, salt, iterations, 256)
         try {
-            val encoded = SecretKeyFactory.getInstance(KDF_ALGORITHM).generateSecret(spec).encoded
+            val generated = SecretKeyFactory.getInstance(KDF_ALGORITHM).generateSecret(spec)
             try {
-                return SecretKeySpec(encoded, "AES")
+                val encoded = generated.encoded
+                try {
+                    return SecretKeySpec(encoded, "AES")
+                } finally {
+                    encoded.fill(0)
+                }
             } finally {
-                encoded.fill(0)
+                destroySecretBestEffort(generated)
             }
         } finally {
             spec.clearPassword()
             chars.fill('\u0000')
+        }
+    }
+
+    private fun destroySecretBestEffort(secret: Any?) {
+        if (secret is Destroyable) {
+            runCatching { secret.destroy() }
         }
     }
 
@@ -1107,10 +1232,14 @@ object ConfigArchive {
         aad: ByteArray,
     ): ByteArray {
         val key = deriveKey(passphrase, salt, iterations)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(plaintext)
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(plaintext)
+        } finally {
+            destroySecretBestEffort(key)
+        }
     }
 
     private fun decryptAesGcm(
@@ -1122,10 +1251,14 @@ object ConfigArchive {
         aad: ByteArray,
     ): ByteArray {
         val key = deriveKey(passphrase, salt, iterations)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertext)
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ciphertext)
+        } finally {
+            destroySecretBestEffort(key)
+        }
     }
 
     private fun decodeStrictBase64Exact(value: String, expectedBytes: Int): ByteArray? {
@@ -1154,5 +1287,204 @@ object ConfigArchive {
             .toString()
     } catch (_: Exception) {
         null
+    }
+
+    /** Exact UTF-8 byte-length precheck without allocating an encoded copy. */
+    private fun utf8ByteLengthExceeds(text: String, limit: Int): Boolean {
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            val add: Int
+            val step: Int
+            when {
+                c.code <= 0x7F -> {
+                    add = 1
+                    step = 1
+                }
+                c.code <= 0x7FF -> {
+                    add = 2
+                    step = 1
+                }
+                Character.isHighSurrogate(c) &&
+                    i + 1 < text.length &&
+                    Character.isLowSurrogate(text[i + 1]) -> {
+                    add = 4
+                    step = 2
+                }
+                // JVM UTF-8 replaces an unpaired surrogate with '?' (one byte).
+                Character.isSurrogate(c) -> {
+                    add = 1
+                    step = 1
+                }
+                else -> {
+                    add = 3
+                    step = 1
+                }
+            }
+            bytes += add
+            if (bytes > limit) return true
+            i += step
+        }
+        return false
+    }
+
+    private class JsonObjectFrame {
+        val keys = HashSet<String>()
+        var expectKey = true
+    }
+
+    private val JSON_ARRAY_FRAME = Any()
+
+    private fun hexDigit(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
+    }
+
+    /**
+     * Bounded linear lexical scan rejecting duplicate object keys (including
+     * nested objects and escaped-equivalent keys) before kotlinx's last-wins
+     * decoder can hide them. Returns false for malformed JSON or excessive
+     * nesting as well; callers map false to the appropriate malformed error.
+     */
+    private fun hasUniqueJsonKeys(json: String): Boolean {
+        val stack = ArrayList<Any>(8)
+        var i = 0
+        val n = json.length
+        var started = false
+        while (i < n) {
+            val c = json[i]
+            when {
+                c == ' ' || c == '\t' || c == '\n' || c == '\r' -> i++
+                c == '"' -> {
+                    if (stack.isEmpty()) {
+                        if (started) return false
+                        started = true
+                    }
+                    val frame = stack.lastOrNull() as? JsonObjectFrame
+                    val isKey = frame != null && frame.expectKey
+                    val key = if (isKey) StringBuilder() else null
+                    i++
+                    var closed = false
+                    while (i < n) {
+                        val ch = json[i]
+                        when {
+                            ch == '"' -> {
+                                i++
+                                closed = true
+                            }
+                            ch == '\\' -> {
+                                i++
+                                if (i >= n) return false
+                                val esc = json[i]
+                                when (esc) {
+                                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> {
+                                        key?.append(
+                                            when (esc) {
+                                                'b' -> '\b'
+                                                'f' -> '\u000C'
+                                                'n' -> '\n'
+                                                'r' -> '\r'
+                                                't' -> '\t'
+                                                else -> esc
+                                            },
+                                        )
+                                        i++
+                                    }
+                                    'u' -> {
+                                        if (i + 4 >= n) return false
+                                        var code = 0
+                                        for (k in 1..4) {
+                                            val digit = hexDigit(json[i + k])
+                                            if (digit < 0) return false
+                                            code = (code shl 4) or digit
+                                        }
+                                        key?.append(code.toChar())
+                                        i += 5
+                                    }
+                                    else -> return false
+                                }
+                            }
+                            ch.code < 0x20 -> return false
+                            else -> {
+                                key?.append(ch)
+                                i++
+                            }
+                        }
+                        if (closed) break
+                    }
+                    if (!closed) return false
+                    if (isKey) {
+                        if (!frame!!.keys.add(key.toString())) return false
+                        frame.expectKey = false
+                    }
+                }
+                c == '{' -> {
+                    if (stack.isEmpty()) {
+                        if (started) return false
+                        started = true
+                    }
+                    val parent = stack.lastOrNull() as? JsonObjectFrame
+                    if (parent != null && parent.expectKey) return false
+                    if (stack.size >= MAX_JSON_DEPTH) return false
+                    stack.add(JsonObjectFrame())
+                    i++
+                }
+                c == '}' -> {
+                    if (stack.isEmpty() || stack.last() !is JsonObjectFrame) return false
+                    stack.removeAt(stack.size - 1)
+                    i++
+                }
+                c == '[' -> {
+                    if (stack.isEmpty()) {
+                        if (started) return false
+                        started = true
+                    }
+                    val parent = stack.lastOrNull() as? JsonObjectFrame
+                    if (parent != null && parent.expectKey) return false
+                    if (stack.size >= MAX_JSON_DEPTH) return false
+                    stack.add(JSON_ARRAY_FRAME)
+                    i++
+                }
+                c == ']' -> {
+                    if (stack.isEmpty() || stack.last() !== JSON_ARRAY_FRAME) return false
+                    stack.removeAt(stack.size - 1)
+                    i++
+                }
+                c == ',' -> {
+                    val frame = stack.lastOrNull() as? JsonObjectFrame
+                    frame?.expectKey = true
+                    i++
+                }
+                c == ':' -> {
+                    val frame = stack.lastOrNull() as? JsonObjectFrame
+                    frame?.expectKey = false
+                    i++
+                }
+                else -> {
+                    val frame = stack.lastOrNull() as? JsonObjectFrame
+                    if (frame != null && frame.expectKey) return false
+                    if (stack.isEmpty()) {
+                        if (started) return false
+                        started = true
+                    }
+                    var j = i + 1
+                    while (j < n) {
+                        val cj = json[j]
+                        if (cj == ' ' || cj == '\t' || cj == '\n' || cj == '\r' ||
+                            cj == '{' || cj == '}' || cj == '[' || cj == ']' ||
+                            cj == ',' || cj == ':' || cj == '"'
+                        ) {
+                            break
+                        }
+                        j++
+                    }
+                    i = j
+                }
+            }
+        }
+        return stack.isEmpty()
     }
 }

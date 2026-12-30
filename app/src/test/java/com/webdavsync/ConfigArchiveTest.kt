@@ -17,6 +17,7 @@ import com.webdavsync.sync.ConfigArchiveException
 import com.webdavsync.sync.ConfigPayload
 import com.webdavsync.sync.ConfigSecrets
 import com.webdavsync.sync.ConfigState
+import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.ImportedSecrets
 import com.webdavsync.sync.ImportMode
 import com.webdavsync.sync.ImportOptions
@@ -24,17 +25,22 @@ import com.webdavsync.sync.MergeConflictPolicy
 import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.toConfigState
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.text.Normalizer
 import java.util.Base64
 
 class ConfigArchiveTest {
@@ -1153,5 +1159,959 @@ class ConfigArchiveTest {
         )
         val rejectMs = (System.nanoTime() - rejectStart) / 1_000_000L
         assertTrue("KDF bound rejection took ${rejectMs}ms", rejectMs < 2_000L)
+    }
+
+    // ---- review fix helpers --------------------------------------------------
+
+    private fun cleanProfile(
+        id: String = "p-1",
+        name: String = "Server",
+        baseUrl: String = "https://dav.example.com/remote.php/dav/files/me",
+        username: String = "me",
+    ) = profile(id = id, name = name, baseUrl = baseUrl, username = username).copy(
+        encryptedPassword = "",
+        encryptedClientP12 = null,
+        encryptedClientCertPassword = null,
+        encryptedProxyPassword = null,
+    )
+
+    private fun cleanRule(
+        id: String = "r-1",
+        profileId: String = "p-1",
+        name: String = "Rule",
+    ) = rule(id = id, profileId = profileId, name = name).copy(encryptedPassphrase = "")
+
+    private val payloadJsonCodec = Json {
+        encodeDefaults = true
+        explicitNulls = true
+        allowStructuredMapKeys = false
+    }
+
+    private fun payloadJson(payload: ConfigPayload): String =
+        payloadJsonCodec.encodeToString(ConfigPayload.serializer(), payload)
+
+    private fun transformJsonObject(
+        raw: String,
+        transform: (MutableMap<String, JsonElement>) -> Unit,
+    ): String {
+        val obj = strictJson.parseToJsonElement(raw).jsonObject.toMutableMap()
+        transform(obj)
+        return JsonObject(obj).toString()
+    }
+
+    private fun transformPayload(
+        payload: ConfigPayload,
+        transform: (MutableMap<String, JsonElement>) -> Unit,
+    ): String = transformJsonObject(payloadJson(payload), transform)
+
+    private fun mutateObject(
+        element: JsonElement,
+        transform: (MutableMap<String, JsonElement>) -> Unit,
+    ): JsonObject {
+        val obj = element.jsonObject.toMutableMap()
+        transform(obj)
+        return JsonObject(obj)
+    }
+
+    private fun mutateArrayElement(
+        element: JsonElement,
+        index: Int,
+        transform: (MutableMap<String, JsonElement>) -> Unit,
+    ): JsonArray {
+        val elements = element.jsonArray.toMutableList()
+        elements[index] = mutateObject(elements[index], transform)
+        return JsonArray(elements)
+    }
+
+    private fun nonCanonicalPadBase64(value: String): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val idx = value.indexOfLast { it != '=' }
+        val v = alphabet.indexOf(value[idx])
+        val changed = alphabet[(v xor 1) and 63]
+        return value.substring(0, idx) + changed + value.substring(idx + 1)
+    }
+
+    // ---- P1.1 merge account mismatch -----------------------------------------
+
+    @Test
+    fun mergeSkipExistingDifferentAccountSkipsImportedRulesRecordsAndSecrets() {
+        val existing = ConfigState(
+            profiles = listOf(
+                profile(
+                    id = "p-1",
+                    name = "Existing server",
+                    baseUrl = "https://old.example.com/dav",
+                    username = "old",
+                ).copy(encryptedPassword = "EXISTING_DEVICE_PW"),
+            ),
+            rules = listOf(
+                rule(id = "r-existing", profileId = "p-1", name = "Existing rule").copy(
+                    encryptedPassphrase = "EXISTING_DEVICE_RULE_PASS",
+                ),
+            ),
+            settings = settings(),
+            syncedFiles = listOf(record(ruleId = "r-existing", relativePath = "existing.txt")),
+        )
+        val incoming = ConfigState(
+            profiles = listOf(
+                profile(id = "p-1", name = "Archive server", baseUrl = "https://new.example.com/dav", username = "new"),
+                profile(id = "p-2", name = "Other new server"),
+            ),
+            rules = listOf(
+                rule(id = "r-skip", profileId = "p-1", name = "Must not attach to old account"),
+                rule(id = "r-new", profileId = "p-2", name = "Allowed new rule"),
+            ),
+            settings = AppSettings(scheduleHours = 12),
+            syncedFiles = listOf(
+                record(ruleId = "r-skip", relativePath = "wrong-account.txt"),
+                record(ruleId = "r-new", relativePath = "allowed.txt"),
+            ),
+        )
+        val secrets = ConfigSecrets(
+            profilePasswords = mapOf("p-1" to "archive-prof-pass", "p-2" to "new-prof-pass"),
+            rulePassphrases = mapOf("r-skip" to "archive-rule-pass", "r-new" to "new-rule-pass"),
+        )
+        val result = ConfigArchive.importArchive(
+            export(incoming, includeSecrets = true, secrets = secrets),
+            passphrase,
+            existing = existing,
+            options = ImportOptions(mode = ImportMode.MERGE, conflictPolicy = MergeConflictPolicy.SKIP_EXISTING),
+        )
+        assertEquals(setOf("p-1"), result.skippedProfileIds)
+        assertEquals(setOf("r-skip"), result.skippedRuleIds)
+        assertTrue(result.replacedProfileIds.isEmpty())
+        assertTrue(result.replacedRuleIds.isEmpty())
+
+        assertEquals(listOf("p-1", "p-2"), result.state.profiles.map { it.id })
+        assertEquals("Existing server", result.state.profiles[0].name)
+        assertEquals("https://old.example.com/dav", result.state.profiles[0].baseUrl)
+        assertEquals("old", result.state.profiles[0].username)
+        assertEquals("EXISTING_DEVICE_PW", result.state.profiles[0].encryptedPassword)
+        assertEquals("Other new server", result.state.profiles[1].name)
+        assertEquals("", result.state.profiles[1].encryptedPassword)
+
+        assertEquals(listOf("r-existing", "r-new"), result.state.rules.map { it.id })
+        assertEquals("Existing rule", result.state.rules[0].name)
+        assertEquals("EXISTING_DEVICE_RULE_PASS", result.state.rules[0].encryptedPassphrase)
+        assertEquals("Allowed new rule", result.state.rules[1].name)
+        assertEquals(
+            listOf("r-existing" to "existing.txt", "r-new" to "allowed.txt"),
+            result.state.syncedFiles.map { it.ruleId to it.relativePath },
+        )
+        assertEquals(
+            ImportedSecrets(
+                profilePasswords = mapOf("p-2" to "new-prof-pass"),
+                rulePassphrases = mapOf("r-new" to "new-rule-pass"),
+            ),
+            result.secrets,
+        )
+        assertTrue(result.warnings.isNotEmpty())
+        val warningText = result.warnings.joinToString("\n")
+        for (sensitive in listOf("p-1", "r-skip", "archive-prof-pass", "archive-rule-pass", "new.example.com")) {
+            assertFalse("warning leaked $sensitive", warningText.contains(sensitive))
+        }
+        assertEquals(existing, existing.copy())
+    }
+
+    // ---- P1.2 overlap validation ---------------------------------------------
+
+    @Test
+    fun importRejectsOverlappingEnabledRulesAndAllowsDisjointOrDisabled() {
+        val p1 = cleanProfile(id = "p-1")
+        fun forged(
+            profiles: List<ServerProfile>,
+            rules: List<FolderRule>,
+        ): ConfigArchiveException {
+            val payload = ConfigPayload(profiles = profiles, rules = rules)
+            return expectError {
+                ConfigArchive.importArchive(
+                    ConfigArchive.sealPayload(payload, passphrase, created, version),
+                    passphrase,
+                )
+            }
+        }
+
+        val base = cleanRule(id = "r-a", profileId = "p-1").copy(
+            enabled = true,
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM",
+            remotePath = "photos",
+            includeExtensions = listOf("jpg"),
+        )
+        // Same local tree with overlapping extensions.
+        val sameLocal = base.copy(
+            id = "r-b",
+            localTreeUri = base.localTreeUri,
+            remotePath = "photos2",
+            includeExtensions = listOf("jpg", "png"),
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(listOf(p1), listOf(base, sameLocal)).error)
+
+        // Same remote path on the same profile account with overlapping extensions.
+        val sameRemote = base.copy(
+            id = "r-c",
+            localTreeUri = "content://tree/other",
+            remotePath = base.remotePath,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(listOf(p1), listOf(base, sameRemote)).error)
+
+        // Nested local tree where ancestor is recursive.
+        val root = base.copy(
+            id = "r-root",
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM",
+            remotePath = "root",
+            recursive = true,
+        )
+        val nested = base.copy(
+            id = "r-nested",
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM%2FCamera",
+            remotePath = "nested",
+            recursive = false,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(listOf(p1), listOf(root, nested)).error)
+
+        // Same server account through two profiles + same remote path.
+        val p2 = cleanProfile(id = "p-2")
+        val otherProfile = base.copy(
+            id = "r-other-profile",
+            profileId = "p-2",
+            localTreeUri = "content://tree/different",
+            remotePath = base.remotePath,
+        )
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            forged(listOf(p1, p2), listOf(base, otherProfile)).error,
+        )
+
+        // Disabled rules never conflict.
+        val disabled = ConfigArchive.importArchive(
+            ConfigArchive.sealPayload(
+                ConfigPayload(
+                    profiles = listOf(p1),
+                    rules = listOf(base.copy(enabled = false), base.copy(id = "r-disabled", enabled = false)),
+                ),
+                passphrase,
+                created,
+                version,
+            ),
+            passphrase,
+        )
+        assertEquals(2, disabled.state.rules.size)
+
+        // Same local root with disjoint extension filters remains allowed per RuleOverlap.
+        val jpg = base.copy(id = "r-jpg", localTreeUri = "tree://same-root", remotePath = "root", includeExtensions = listOf("jpg"))
+        val pdf = base.copy(id = "r-pdf", localTreeUri = "tree://same-root", remotePath = "root", includeExtensions = listOf("pdf"))
+        val disjoint = ConfigArchive.importArchive(
+            ConfigArchive.sealPayload(
+                ConfigPayload(profiles = listOf(p1), rules = listOf(jpg, pdf)),
+                passphrase,
+                created,
+                version,
+            ),
+            passphrase,
+        )
+        assertEquals(listOf("r-jpg", "r-pdf"), disjoint.state.rules.map { it.id })
+    }
+
+    @Test
+    fun mergeRejectsCrossOverlapBetweenExistingAndImportedRules() {
+        val existingProfile = cleanProfile(id = "p-1")
+        val existingRule = cleanRule(id = "r-existing", profileId = "p-1").copy(
+            enabled = true,
+            localTreeUri = "tree://shared-local",
+            remotePath = "existing-remote",
+            includeExtensions = listOf("jpg"),
+        )
+        val existing = ConfigState(profiles = listOf(existingProfile), rules = listOf(existingRule))
+        val cases = listOf(
+            // Cross overlap via same local tree.
+            FolderRule(
+                id = "r-in", profileId = "p-2", name = "Incoming local overlap",
+                localTreeUri = "tree://shared-local", localLabel = "In", remotePath = "incoming-remote",
+                includeExtensions = listOf("jpg"), enabled = true, recursive = false,
+            ),
+            // Cross overlap via same account remote path.
+            FolderRule(
+                id = "r-in", profileId = "p-2", name = "Incoming remote overlap",
+                localTreeUri = "tree://other-local", localLabel = "In", remotePath = "existing-remote",
+                includeExtensions = listOf("jpg"), enabled = true, recursive = false,
+            ),
+        )
+        for (incomingRule in cases) {
+            val incoming = ConfigState(
+                profiles = listOf(cleanProfile(id = "p-2")),
+                rules = listOf(incomingRule),
+            )
+            val archive = export(incoming)
+            for (policy in MergeConflictPolicy.entries) {
+                val err = expectError {
+                    ConfigArchive.importArchive(
+                        archive,
+                        passphrase,
+                        existing = existing,
+                        options = ImportOptions(mode = ImportMode.MERGE, conflictPolicy = policy),
+                    )
+                }
+                assertEquals(ConfigArchiveError.INVALID_CONFIG, err.error)
+            }
+        }
+        assertEquals(listOf("r-existing"), existing.rules.map { it.id })
+    }
+
+    @Test
+    fun mergeReplaceExistingRuleWithoutImportedRecordsClearsStaleRecords() {
+        val existing = ConfigState(
+            profiles = listOf(cleanProfile(id = "p-1")),
+            rules = listOf(
+                cleanRule(id = "r-1", profileId = "p-1", name = "Old r1"),
+                cleanRule(id = "r-keep", profileId = "p-1", name = "Keep"),
+            ),
+            syncedFiles = listOf(
+                record(ruleId = "r-1", relativePath = "stale.txt"),
+                record(ruleId = "r-keep", relativePath = "keep.txt"),
+            ),
+        )
+        val incoming = ConfigState(
+            profiles = listOf(cleanProfile(id = "p-1")),
+            rules = listOf(cleanRule(id = "r-1", profileId = "p-1", name = "Replaced r1")),
+            syncedFiles = emptyList(),
+        )
+        val result = ConfigArchive.importArchive(
+            export(incoming),
+            passphrase,
+            existing = existing,
+            options = ImportOptions(mode = ImportMode.MERGE, conflictPolicy = MergeConflictPolicy.REPLACE_EXISTING),
+        )
+        assertEquals(setOf("r-1"), result.replacedRuleIds)
+        assertEquals(listOf("r-1", "r-keep"), result.state.rules.map { it.id })
+        assertEquals(
+            listOf("r-keep" to "keep.txt"),
+            result.state.syncedFiles.map { it.ruleId to it.relativePath },
+        )
+    }
+
+    // ---- P2.3 strict JSON duplicate keys -------------------------------------
+
+    @Test
+    fun duplicateJsonKeysRejectedInEnvelopeAndPayloadIncludingNestedAndEscapedKeys() {
+        val archive = export(fullState())
+        val duplicateEnvelopeTop = archive.replaceFirst(
+            "\"format\":\"${ConfigArchive.FORMAT}\"",
+            "\"format\":\"${ConfigArchive.FORMAT}\",\"format\":\"other\"",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_ARCHIVE, expectError { ConfigArchive.importArchive(duplicateEnvelopeTop, passphrase) }.error)
+
+        val duplicateEnvelopeNested = archive.replaceFirst(
+            "\"iterations\":${ConfigArchive.KDF_DEFAULT_ITERATIONS}",
+            "\"iterations\":${ConfigArchive.KDF_DEFAULT_ITERATIONS},\"iterations\":1",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_ARCHIVE, expectError { ConfigArchive.importArchive(duplicateEnvelopeNested, passphrase) }.error)
+
+        val escapedEnvelopeKey = archive.replaceFirst(
+            "\"format\":\"${ConfigArchive.FORMAT}\"",
+            "\"format\":\"${ConfigArchive.FORMAT}\",\"\\u0066ormat\":\"other\"",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_ARCHIVE, expectError { ConfigArchive.importArchive(escapedEnvelopeKey, passphrase) }.error)
+
+        val payload = ConfigPayload(
+            profiles = listOf(cleanProfile()),
+            rules = listOf(cleanRule()),
+            settings = settings(),
+            syncedFiles = listOf(record()),
+        )
+        val rawPayload = payloadJson(payload)
+        assertEquals(1, ConfigArchive.importArchive(ConfigArchive.sealRawPayload(rawPayload, passphrase, created, version), passphrase).state.profiles.size)
+
+        fun forged(raw: String): ConfigArchiveException = expectError {
+            ConfigArchive.importArchive(ConfigArchive.sealRawPayload(raw, passphrase, created, version), passphrase)
+        }
+
+        val duplicatePayloadTop = "{\"profiles\":[]," + rawPayload.removePrefix("{")
+        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(duplicatePayloadTop).error)
+
+        val duplicateProfileNested = rawPayload.replaceFirst(
+            "\"id\":\"p-1\"",
+            "\"id\":\"p-1\",\"id\":\"p-1\"",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(duplicateProfileNested).error)
+
+        val escapedProfileKey = rawPayload.replaceFirst(
+            "\"id\":\"p-1\"",
+            "\"id\":\"p-1\",\"\\u0069d\":\"p-1\"",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(escapedProfileKey).error)
+
+        val secretPayload = payload.copy(
+            secrets = ConfigSecrets(rulePassphrases = mapOf("r-1" to "rule-secret-pass")),
+        )
+        val secretRaw = payloadJson(secretPayload)
+        assertTrue(secretRaw.contains("\"rulePassphrases\":{\"r-1\":\"rule-secret-pass\"}"))
+        val duplicateMapKey = secretRaw.replaceFirst(
+            "\"rulePassphrases\":{",
+            "\"rulePassphrases\":{\"\\u0072-1\":\"other\",",
+        )
+        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(duplicateMapKey).error)
+
+        // Non-duplicate escaped keys and strings with punctuation/escapes are valid JSON.
+        val escapedValidKey = rawPayload.replaceFirst("\"profiles\"", "\"\\u0070rofiles\"")
+        assertEquals(
+            1,
+            ConfigArchive.importArchive(ConfigArchive.sealRawPayload(escapedValidKey, passphrase, created, version), passphrase).state.profiles.size,
+        )
+        val punctuation = "Payload { \"quoted\" } [x] : , \\u0041 \n\t line ✓"
+        val trickyState = fullState().let { state ->
+            state.copy(profiles = state.profiles.map { it.copy(name = punctuation) })
+        }
+        val roundTrip = ConfigArchive.importArchive(export(trickyState), passphrase)
+        assertEquals(punctuation, roundTrip.state.profiles.single().name)
+
+        // Malformed JSON is still rejected.
+        for (malformed in listOf("{", "{\"a\":\"\\u12\"}", "{\"a\":\"\\q\"}")) {
+            assertEquals(ConfigArchiveError.MALFORMED_ARCHIVE, expectError { ConfigArchive.importArchive(malformed, passphrase) }.error)
+        }
+    }
+
+    // ---- P2.4 validation parity ----------------------------------------------
+
+    @Test
+    fun importValidationMatchesRuntimeFiltersAndSchedules() {
+        val p1 = cleanProfile(id = "p-1")
+        fun payload(rule: FolderRule = cleanRule(), settings: AppSettings = settings()): ConfigPayload =
+            ConfigPayload(profiles = listOf(p1), rules = listOf(rule), settings = settings)
+
+        fun forgedError(payload: ConfigPayload): ConfigArchiveException = expectError {
+            ConfigArchive.importArchive(
+                ConfigArchive.sealPayload(payload, passphrase, created, version),
+                passphrase,
+            )
+        }
+
+        fun assertRuleAccepted(rule: FolderRule): ConfigState =
+            ConfigArchive.importArchive(
+                ConfigArchive.sealPayload(payload(rule), passphrase, created, version),
+                passphrase,
+            ).state
+
+        // Regex: invalid/blank/over 256 rejected; 256 accepted.
+        for (regex in listOf("[", "   ", "a".repeat(FileFilter.MAX_REGEX_LENGTH + 1))) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedError(payload(cleanRule().copy(includeRegex = regex))).error,
+            )
+        }
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            forgedError(payload(cleanRule().copy(excludeRegex = "("))).error,
+        )
+        assertRuleAccepted(cleanRule().copy(includeRegex = "a".repeat(FileFilter.MAX_REGEX_LENGTH)))
+
+        // Globs: blank, too long, too many rejected; exact limits accepted.
+        for (patterns in listOf(
+            listOf("   "),
+            listOf("/"),
+            listOf("a".repeat(FileFilter.MAX_PATTERN_LENGTH + 1)),
+            (1..FileFilter.MAX_PATTERN_COUNT + 1).map { "file$it.txt" },
+        )) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedError(payload(cleanRule().copy(includePatterns = patterns))).error,
+            )
+        }
+        assertRuleAccepted(cleanRule().copy(includePatterns = (1..FileFilter.MAX_PATTERN_COUNT).map { "f$it.txt" }))
+        assertRuleAccepted(cleanRule().copy(includePatterns = listOf("a".repeat(FileFilter.MAX_PATTERN_LENGTH))))
+
+        // Size and modified-date bounds: negative and reversed rejected; equal bounds accepted.
+        for (rule in listOf(
+            cleanRule().copy(minFileSizeBytes = -1L),
+            cleanRule().copy(maxFileSizeBytes = -1L),
+            cleanRule().copy(minFileSizeBytes = 10L, maxFileSizeBytes = 9L),
+            cleanRule().copy(modifiedAfterEpochMs = -1L),
+            cleanRule().copy(modifiedBeforeEpochMs = -1L),
+            cleanRule().copy(modifiedAfterEpochMs = 2_000L, modifiedBeforeEpochMs = 1_000L),
+        )) {
+            assertEquals(ConfigArchiveError.INVALID_CONFIG, forgedError(payload(rule)).error)
+        }
+        assertRuleAccepted(cleanRule().copy(minFileSizeBytes = 10L, maxFileSizeBytes = 10L))
+        assertRuleAccepted(cleanRule().copy(modifiedAfterEpochMs = 1_000L, modifiedBeforeEpochMs = 1_000L))
+
+        // Schedule windows: start < end and bounds.
+        for (spec in listOf(
+            ScheduleSpec(windows = listOf(TimeWindow(600, 600))),
+            ScheduleSpec(windows = listOf(TimeWindow(700, 600))),
+            ScheduleSpec(windows = listOf(TimeWindow(0, 1441))),
+            ScheduleSpec(windows = listOf(TimeWindow(-1, 10))),
+        )) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedError(payload(cleanRule().copy(scheduleSpec = spec))).error,
+            )
+        }
+        assertRuleAccepted(cleanRule().copy(scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(0, 1440)))))
+
+        // Cron syntax/semantic validation via CronExpression/ScheduleEvaluator.
+        for (spec in listOf(
+            ScheduleSpec(cron = "not a cron"),
+            ScheduleSpec(cron = "61 * * * *"),
+            ScheduleSpec(cron = "0 0 31 2 *"),
+            ScheduleSpec(cron = "0 9 * * 1", weekdays = setOf(2)),
+            ScheduleSpec(cron = "0 9 * * *", windows = listOf(TimeWindow(600, 660))),
+            ScheduleSpec(intervalMinutes = 14),
+            ScheduleSpec(intervalMinutes = 10_081),
+            ScheduleSpec(skipIfRecentMinutes = 0),
+            ScheduleSpec(skipIfRecentMinutes = 10_081),
+            ScheduleSpec(weekdays = setOf(0)),
+            ScheduleSpec(weekdays = setOf(8)),
+        )) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedError(payload(cleanRule().copy(scheduleSpec = spec))).error,
+            )
+        }
+        assertRuleAccepted(
+            cleanRule().copy(
+                scheduleSpec = ScheduleSpec(
+                    cron = "0 9 * * 1-5",
+                    weekdays = setOf(1, 5),
+                    windows = listOf(TimeWindow(540, 541)),
+                    intervalMinutes = 15,
+                    skipIfRecentMinutes = 1,
+                ),
+            ),
+        )
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            forgedError(payload(settings = settings().copy(scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(100, 100)))))).error,
+        )
+
+        // List caps match backend: extensions allow MAX_LIST_ITEMS, patterns use FileFilter cap.
+        assertRuleAccepted(cleanRule().copy(includeExtensions = List(ConfigArchive.MAX_LIST_ITEMS) { "jpg" }))
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            forgedError(payload(cleanRule().copy(includeExtensions = List(ConfigArchive.MAX_LIST_ITEMS + 1) { "jpg" }))).error,
+        )
+    }
+
+    // ---- P2.5 passphrase policy / Unicode ------------------------------------
+
+    @Test
+    fun passphrasePolicyRejectsWeakBlankTooLongAndNormalizesNfc() {
+        val empty = ConfigState()
+        val weak = listOf("", " ", "        ", "short", "1234567", "\t\t\t\t")
+        for (candidate in weak) {
+            assertEquals(
+                ConfigArchiveError.INVALID_PASSPHRASE,
+                expectError { ConfigArchive.export(empty, candidate) }.error,
+            )
+        }
+        val archive = export(empty)
+        for (candidate in weak) {
+            assertEquals(
+                ConfigArchiveError.INVALID_PASSPHRASE,
+                expectError { ConfigArchive.importArchive(archive, candidate) }.error,
+            )
+        }
+        val minPass = "12345678"
+        assertEquals(
+            empty,
+            ConfigArchive.importArchive(
+                ConfigArchive.export(empty, minPass, createdAtEpochMs = created, appVersion = version),
+                minPass,
+            ).state,
+        )
+        val maxPass = "p".repeat(ConfigArchive.MAX_PASSPHRASE_CHARS)
+        assertEquals(
+            empty,
+            ConfigArchive.importArchive(
+                ConfigArchive.export(empty, maxPass, createdAtEpochMs = created, appVersion = version),
+                maxPass,
+            ).state,
+        )
+        assertEquals(
+            ConfigArchiveError.INVALID_PASSPHRASE,
+            expectError { ConfigArchive.export(empty, maxPass + "x") }.error,
+        )
+
+        val nfc = "café-päss-✓-secret"
+        val nfd = Normalizer.normalize(nfc, Normalizer.Form.NFD)
+        assertNotEquals(nfc, nfd)
+        val archiveFromNfd = ConfigArchive.export(fullState(), nfd, createdAtEpochMs = created, appVersion = version)
+        assertEquals(stripped(fullState()), ConfigArchive.importArchive(archiveFromNfd, nfc).state)
+        val archiveFromNfc = ConfigArchive.export(fullState(), nfc, createdAtEpochMs = created, appVersion = version)
+        assertEquals(stripped(fullState()), ConfigArchive.importArchive(archiveFromNfc, nfd).state)
+        assertEquals(
+            ConfigArchiveError.DECRYPT_FAILED,
+            expectError { ConfigArchive.importArchive(archiveFromNfc, "café-päss-✓-secreu") }.error,
+        )
+    }
+
+    // ---- P2.6 size boundaries / hygiene seams --------------------------------
+
+    @Test
+    fun sizeBoundariesAcceptExactCapsAndRejectOverCapsEarly() {
+        val exactString = "x".repeat(ConfigArchive.MAX_ARCHIVE_BYTES)
+        assertEquals(
+            ConfigArchiveError.MALFORMED_ARCHIVE,
+            expectError { ConfigArchive.importArchive(exactString, passphrase) }.error,
+        )
+        val exactBytes = ByteArray(ConfigArchive.MAX_ARCHIVE_BYTES) { 'x'.code.toByte() }
+        assertEquals(
+            ConfigArchiveError.MALFORMED_ARCHIVE,
+            expectError { ConfigArchive.importArchive(exactBytes, passphrase) }.error,
+        )
+        val multiByte = "✓".repeat(ConfigArchive.MAX_ARCHIVE_BYTES / 3 + 1)
+        assertTrue(multiByte.length < ConfigArchive.MAX_ARCHIVE_BYTES)
+        assertEquals(
+            ConfigArchiveError.OVERSIZED_ARCHIVE,
+            expectError { ConfigArchive.importArchive(multiByte, passphrase) }.error,
+        )
+
+        val maxPayload = "x".repeat(ConfigArchive.MAX_PAYLOAD_BYTES)
+        val maxPayloadArchive = ConfigArchive.sealRawPayload(maxPayload, passphrase, created, version)
+        assertTrue(maxPayloadArchive.isNotEmpty())
+        assertEquals(
+            ConfigArchiveError.OVERSIZED_PAYLOAD,
+            expectError {
+                ConfigArchive.sealRawPayload("x".repeat(ConfigArchive.MAX_PAYLOAD_BYTES + 1), passphrase, created, version)
+            }.error,
+        )
+
+        val payloadBytes = """{"profiles":[],"rules":[],"settings":{},"syncedFiles":[]}""".toByteArray(Charsets.UTF_8)
+        val archiveFromBytes = ConfigArchive.sealRawPayloadBytes(payloadBytes, passphrase, created, version)
+        assertTrue(payloadBytes.all { it == 0.toByte() })
+        assertEquals(0, ConfigArchive.importArchive(archiveFromBytes, passphrase).state.profiles.size)
+    }
+
+    // ---- P2.7 base64 header variants -----------------------------------------
+
+    @Test
+    fun nonCanonicalBase64HeaderAndCiphertextVariantsAreRejected() {
+        val archive = export(fullState())
+        val env = strictJson.parseToJsonElement(archive).jsonObject
+        val salt = env["kdf"]!!.jsonObject["salt"]!!.jsonPrimitive.content
+        val nonce = env["cipher"]!!.jsonObject["nonce"]!!.jsonPrimitive.content
+        val ciphertext = env["ciphertext"]!!.jsonPrimitive.content
+
+        val saltVariants = listOf(
+            salt.take(8) + "\n" + salt.drop(8),
+            " $salt",
+            "$salt ",
+            salt.dropLast(2),
+            nonCanonicalPadBase64(salt),
+        )
+        for (variant in saltVariants) {
+            val tampered = mutateEnvelope(archive) { obj ->
+                mutateNested(obj, "kdf") { it["salt"] = JsonPrimitive(variant) }
+            }
+            assertEquals(
+                ConfigArchiveError.INVALID_KDF_PARAMETERS,
+                expectError { ConfigArchive.importArchive(tampered, passphrase) }.error,
+            )
+        }
+        val nonceVariants = listOf(
+            nonce.take(4) + "\n" + nonce.drop(4),
+            "$nonce==",
+            nonce.dropLast(1),
+            nonce + " ",
+        )
+        for (variant in nonceVariants) {
+            val tampered = mutateEnvelope(archive) { obj ->
+                mutateNested(obj, "cipher") { it["nonce"] = JsonPrimitive(variant) }
+            }
+            assertEquals(
+                ConfigArchiveError.INVALID_HEADER,
+                expectError { ConfigArchive.importArchive(tampered, passphrase) }.error,
+            )
+        }
+        val ciphertextVariants = listOf(
+            ciphertext.take(8) + "\n" + ciphertext.drop(8),
+            " $ciphertext",
+            ciphertext.dropLast(2),
+        )
+        for (variant in ciphertextVariants) {
+            val tampered = mutateEnvelope(archive) { it["ciphertext"] = JsonPrimitive(variant) }
+            assertEquals(
+                ConfigArchiveError.MALFORMED_ARCHIVE,
+                expectError { ConfigArchive.importArchive(tampered, passphrase) }.error,
+            )
+        }
+    }
+
+    // ---- P2.7 caps boundaries -------------------------------------------------
+
+    @Test
+    fun collectionAndStringCapsAcceptExactMaximumAndRejectOneOver() {
+        val p1 = cleanProfile(id = "p-1")
+        fun importPayload(payload: ConfigPayload) =
+            ConfigArchive.importArchive(
+                ConfigArchive.sealPayload(payload, passphrase, created, version),
+                passphrase,
+            )
+
+        // Profiles exact max accepted; over rejected.
+        val maxProfiles = importPayload(
+            ConfigPayload(profiles = List(ConfigArchive.MAX_PROFILES) { cleanProfile(id = "p-$it") }),
+        )
+        assertEquals(ConfigArchive.MAX_PROFILES, maxProfiles.state.profiles.size)
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            expectError {
+                importPayload(ConfigPayload(profiles = List(ConfigArchive.MAX_PROFILES + 1) { cleanProfile(id = "p-$it") }))
+            }.error,
+        )
+
+        // Rules exact max accepted; over rejected.
+        fun minimalRule(id: String) = FolderRule(
+            id = id,
+            profileId = "p-1",
+            name = "Rule",
+            localTreeUri = "tree://r-$id",
+            localLabel = "Rule",
+            remotePath = "remote-$id",
+            enabled = false,
+        )
+        val maxRules = importPayload(
+            ConfigPayload(
+                profiles = listOf(p1),
+                rules = List(ConfigArchive.MAX_RULES) { minimalRule("r-$it") },
+            ),
+        )
+        assertEquals(ConfigArchive.MAX_RULES, maxRules.state.rules.size)
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            expectError {
+                importPayload(
+                    ConfigPayload(
+                        profiles = listOf(p1),
+                        rules = List(ConfigArchive.MAX_RULES + 1) { minimalRule("r-$it") },
+                    ),
+                )
+            }.error,
+        )
+
+        // String exact max accepted; over rejected.
+        val maxName = "x".repeat(ConfigArchive.MAX_NAME_CHARS)
+        val maxNameState = importPayload(ConfigPayload(profiles = listOf(cleanProfile(name = maxName))))
+        assertEquals(maxName, maxNameState.state.profiles.single().name)
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            expectError {
+                importPayload(ConfigPayload(profiles = listOf(cleanProfile(name = maxName + "x"))))
+            }.error,
+        )
+
+        // Schedule windows exact max accepted; over rejected.
+        val maxWindows = List(ConfigArchive.MAX_SCHEDULE_WINDOWS) { TimeWindow(0, 1440) }
+        val maxWindowsState = importPayload(
+            ConfigPayload(
+                profiles = listOf(p1),
+                rules = listOf(cleanRule().copy(scheduleSpec = ScheduleSpec(windows = maxWindows))),
+            ),
+        )
+        assertEquals(maxWindows.size, maxWindowsState.state.rules.single().scheduleSpec!!.windows.size)
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            expectError {
+                importPayload(
+                    ConfigPayload(
+                        profiles = listOf(p1),
+                        rules = listOf(
+                            cleanRule().copy(
+                                scheduleSpec = ScheduleSpec(windows = maxWindows + TimeWindow(0, 1440)),
+                            ),
+                        ),
+                    ),
+                )
+            }.error,
+        )
+    }
+
+    @Test
+    fun maxSyncedRecordsBoundaryAcceptedAndOneOverRejected() {
+        fun compactPayload(recordCount: Int): String {
+            val estimated = 160 + recordCount * 100
+            val sb = StringBuilder(estimated)
+            sb.append("{\"profiles\":[{\"id\":\"p-1\",\"name\":\"P\",\"baseUrl\":\"https://dav.example.com/dav\",\"username\":\"u\"}],")
+            sb.append("\"rules\":[{\"id\":\"r-1\",\"profileId\":\"p-1\",\"name\":\"R\",\"localTreeUri\":\"tree://r\",\"localLabel\":\"L\",\"remotePath\":\"remote\"}],")
+            sb.append("\"settings\":{},\"syncedFiles\":[")
+            for (i in 0 until recordCount) {
+                if (i > 0) sb.append(',')
+                sb.append("{\"localUri\":\"u\",\"ruleId\":\"r-1\",\"relativePath\":\"p")
+                    .append(i)
+                    .append("\",\"syncedAtEpochMs\":0,\"direction\":\"U\"}")
+            }
+            sb.append("]}")
+            return sb.toString()
+        }
+
+        fun importCompact(count: Int) = ConfigArchive.importArchive(
+            ConfigArchive.sealRawPayload(compactPayload(count), passphrase, created, version),
+            passphrase,
+        )
+
+        val exact = importCompact(ConfigArchive.MAX_SYNCED_RECORDS)
+        assertEquals(ConfigArchive.MAX_SYNCED_RECORDS, exact.state.syncedFiles.size)
+        assertEquals("p0", exact.state.syncedFiles.first().relativePath)
+        assertEquals("p${ConfigArchive.MAX_SYNCED_RECORDS - 1}", exact.state.syncedFiles.last().relativePath)
+        assertEquals(
+            ConfigArchiveError.INVALID_CONFIG,
+            expectError { importCompact(ConfigArchive.MAX_SYNCED_RECORDS + 1) }.error,
+        )
+    }
+
+    // ---- P2.7 payload structure + UTF-8 --------------------------------------
+
+    @Test
+    fun authenticatedPayloadRejectsUnknownMissingNestedFieldsAndInvalidUtf8() {
+        val basePayload = ConfigPayload(
+            profiles = listOf(cleanProfile()),
+            rules = listOf(cleanRule()),
+            settings = settings(),
+            syncedFiles = listOf(record()),
+        )
+        val baseRaw = payloadJson(basePayload)
+        assertEquals(
+            1,
+            ConfigArchive.importArchive(ConfigArchive.sealRawPayload(baseRaw, passphrase, created, version), passphrase).state.profiles.size,
+        )
+
+        fun forged(raw: String): ConfigArchiveException = expectError {
+            ConfigArchive.importArchive(ConfigArchive.sealRawPayload(raw, passphrase, created, version), passphrase)
+        }
+
+        val unknownCases = listOf(
+            transformPayload(basePayload) { it["extra"] = JsonPrimitive(true) },
+            transformPayload(basePayload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { it["future"] = JsonPrimitive(1) }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["rules"] = mutateArrayElement(obj["rules"]!!, 0) { it["future"] = JsonPrimitive(1) }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["settings"] = mutateObject(obj["settings"]!!) { it["future"] = JsonPrimitive("x") }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["syncedFiles"] = mutateArrayElement(obj["syncedFiles"]!!, 0) { it["future"] = JsonPrimitive("x") }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["rules"] = mutateArrayElement(obj["rules"]!!, 0) { r ->
+                    r["scheduleSpec"] = mutateObject(r["scheduleSpec"]!!) { it["future"] = JsonPrimitive(1) }
+                }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                    p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { it["future"] = JsonPrimitive(1) }
+                }
+            },
+            transformJsonObject(
+                payloadJson(basePayload.copy(secrets = ConfigSecrets(profilePasswords = mapOf("p-1" to "pw")))),
+            ) { obj ->
+                obj["secrets"] = mutateObject(obj["secrets"]!!) { it["future"] = JsonObject(emptyMap()) }
+            },
+        )
+        for (raw in unknownCases) {
+            assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(raw).error)
+        }
+
+        val missingCases = listOf(
+            transformPayload(basePayload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { it.remove("baseUrl") }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["rules"] = mutateArrayElement(obj["rules"]!!, 0) { it.remove("localTreeUri") }
+            },
+            transformPayload(basePayload) { obj ->
+                obj["syncedFiles"] = mutateArrayElement(obj["syncedFiles"]!!, 0) { it.remove("relativePath") }
+            },
+        )
+        for (raw in missingCases) {
+            assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, forged(raw).error)
+        }
+
+        val invalidUtf8Bytes = byteArrayOf(0x7B, 0xC3.toByte(), 0x28, 0x7D)
+        val forgedUtf8 = ConfigArchive.sealRawPayloadBytes(invalidUtf8Bytes, passphrase, created, version)
+        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, expectError { ConfigArchive.importArchive(forgedUtf8, passphrase) }.error)
+    }
+
+    // ---- P2.7 secret scanners / error hygiene --------------------------------
+
+    @Test
+    fun errorsHaveNullCauseAndSecretScannersCoverAllOutputChannels() {
+        val state = fullState()
+        val secrets = ConfigSecrets(
+            profilePasswords = mapOf("p-1" to serverPassword()),
+            profileClientP12 = mapOf("p-1" to clientP12()),
+            profileClientCertPasswords = mapOf("p-1" to clientP12Password()),
+            profileProxyPasswords = mapOf("p-1" to proxyPassword()),
+            rulePassphrases = mapOf("r-1" to rulePassphrase()),
+        )
+        val archive = export(state, includeSecrets = true, secrets = secrets)
+        val env = strictJson.parseToJsonElement(archive).jsonObject
+        val header = JsonObject(env.filterKeys { it != "ciphertext" }).toString()
+        val ciphertextB64 = env["ciphertext"]!!.jsonPrimitive.content
+        val ciphertextBytes = Base64.getDecoder().decode(ciphertextB64)
+        val ciphertextLatin1 = String(ciphertextBytes, Charsets.ISO_8859_1)
+        val result = ConfigArchive.importArchive(archive, passphrase)
+        val rendered = listOf(
+            archive,
+            header,
+            ciphertextB64,
+            ciphertextLatin1,
+            String(ciphertextBytes, Charsets.UTF_8),
+            result.toString(),
+            result.state.toString(),
+            result.metadata.toString(),
+            result.secrets.toString(),
+            result.secrets.asConfigSecrets().toString(),
+            result.warnings.toString(),
+        )
+        val allSecrets = listOf(
+            serverPassword(),
+            clientP12(),
+            clientP12Password(),
+            proxyPassword(),
+            rulePassphrase(),
+            passphrase,
+        )
+        for (secret in allSecrets) {
+            val base64Secret = Base64.getEncoder().encodeToString(secret.toByteArray(Charsets.UTF_8))
+            assertFalse("raw archive leaked secret", archive.contains(secret))
+            assertFalse("header leaked secret", header.contains(secret))
+            assertFalse("ciphertext leaked secret", ciphertextLatin1.contains(secret))
+            assertFalse("ciphertext base64 field leaked secret", ciphertextB64.contains(secret))
+            assertFalse("base64 secret leaked in raw archive", archive.contains(base64Secret))
+            assertFalse("base64 secret leaked in header", header.contains(base64Secret))
+            assertFalse("base64 secret leaked in ciphertext", ciphertextLatin1.contains(base64Secret))
+            for (text in rendered) {
+                assertFalse("rendered string leaked secret", text.contains(secret))
+            }
+        }
+
+        val attempted = "DefinitelyWrongSecret!999"
+        val errors = listOf(
+            expectError { ConfigArchive.importArchive(archive, attempted) },
+            expectError { ConfigArchive.importArchive("not json", passphrase) },
+            expectError { ConfigArchive.importArchive(archive, "short") },
+            expectError {
+                ConfigArchive.export(
+                    ConfigState(profiles = listOf(profile(name = "x".repeat(ConfigArchive.MAX_NAME_CHARS + 1)))),
+                    passphrase,
+                )
+            },
+            expectError {
+                ConfigArchive.export(
+                    ConfigState(),
+                    attempted,
+                    includeSecrets = true,
+                    secrets = ConfigSecrets(profilePasswords = mapOf("x" to serverPassword())),
+                )
+            },
+        )
+        for (err in errors) {
+            assertNull(err.cause)
+            val logText = listOf(err.toString(), err.message.orEmpty()).joinToString(" ")
+            assertFalse(logText.contains(attempted))
+            for (secret in allSecrets) {
+                assertFalse(logText.contains(secret))
+            }
+        }
     }
 }
