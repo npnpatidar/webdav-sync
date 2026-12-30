@@ -334,25 +334,93 @@ Safety rules (multi-device, R4):
 
 ## R5. Scheduling
 - Periodic background sync via WorkManager (long-running foreground
-  worker, so large transfers are not cut at the ~10 min limit): **manual
-  only (off), every 1 h, 4 h, 6 h, 12 h, 24 h**, 30 min linear retry backoff.
+  worker, so large transfers are not cut at the ~10 min limit): legacy
+  **manual only (off), every 1 h, 4 h, 6 h, 12 h, 24 h** remains supported
+  (30 min linear retry backoff; corrupt legacy values clamped 15..525600 min).
+- **Advanced flexible schedules (v0.7 Phase 3, AUTO-02 done-with-limits):**
+  `ScheduleSpec` on global settings and per rule (`perFolderConditions` scope):
+  `intervalMinutes` 15..10080; `cron` strict 5-field numeric expression
+  (minute hour day-of-month month day-of-week; lists/ranges/steps; DOW 0/7
+  Sunday; Vixie star-flag DOM+DOW semantics: `*`/`*/step` star flag AND, both
+  explicit OR); ISO weekdays 1..7 (empty = all); multiple same-day half-open
+  local HH:mm windows (overnight split; list only, no visual picker/drag-drop/
+  overlap/diff preview); `skipIfRecentMinutes` 1..10080; combined cron+interval;
+  priority -10..10 (effective clamp; orders eligible scheduled rules, ties
+  preserve stored order). Validation rejects invalid fields/ranges and
+  weekday/cron contradictions via exact bounded 400-year Gregorian
+  feasibility; invalid specs flagged Needs review, block save in validation,
+  are unscheduled and produce no DEFERRED logs/retry. `nextRun` bounded 146097
+  days covers Feb-29+weekday/century gaps. Due/never-run/catch-up: fires once
+  within the current local day's qualifying cron occurrences, no duplicate
+  same-minute, manual runs reset cadence (no trigger field); DST spring-forward
+  gaps skipped/window starts at transition, fall-back fires once at earlier
+  offset; interval is absolute elapsed time. Legacy `scheduleHours` and
+  per-folder precedence are preserved when `scheduleSpec` is null; global
+  legacy gating enforced (`scheduleHours <= 0` MANUAL_ONLY even offline;
+  interval NOT_DUE from last non-DEFERRED non-future run). Scheduler tick:
+  any calendar restriction (cron/weekdays/windows) uses 15-min minimum tick,
+  interval-only uses its interval, mixed global/per-folder uses minimum,
+  invalid specs unscheduled. Manual Sync now still resets cadence. Limits:
+  preview/WorkManager ticks approximate (min 15 min, Doze may delay; cron
+  minute precision best-effort); no exact alarms/watchdog; no visual cron/
+  window picker, drag-drop or overlap/diff preview; same-day windows only; no
+  trigger field.
 - **Insta-sync**: a "Sync now" button runs immediately, bypassing schedule
   and constraints (explicit user action), as a unique one-time foreground
   WorkManager job observed by `SyncViewModel` so it survives rotation,
   backgrounding and process death without duplicating runs.
+- **Background reliability (v0.7 Phase 3, AUTO-08 partial):**
+  `ScheduleRescheduleReceiver` (`RECEIVE_BOOT_COMPLETED`) reschedules periodic
+  work after `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `TIME_SET` and
+  `TIMEZONE_CHANGED` and enqueues one-time unique catch-up
+  `webdav-sync-catch-up` (`ExistingWorkPolicy.KEEP`, same constraints, 30-min
+  linear backoff); `schedule()` cancels stale catch-up; corrupt settings/rules/
+  store-reset skips update/catch-up without cancelling existing work, valid
+  manual-only cancels; rule toggle/delete/save reschedule; battery-optimization
+  status card (API guard, existing settings intent, no new permission) and Doze
+  guidance; schedule-only “Why didn't it run?” explains blocked/invalid/
+  deferred reasons while hiding healthy eligible/not-due (manual-only wording
+  clear/refers Sync now; scheduled labels schedule-only/device conditions not
+  evaluated). Limits: no exact alarms/watchdog; onboarding limited to battery
+  card; corrupt servers/logs still reschedule; startup self-heal corruptKeys
+  caveat; manual runs reset cadence.
 - WorkManager minimum periodic interval is 15 min; system battery
   optimisation may delay runs — documented, app asks user to exempt it.
 
-## R6. Network constraint (global setting)
+## R6. Network constraint (global/per-folder)
 - Wi-Fi / unmetered only, **or** any network including mobile data.
-- Implemented as WorkManager `NetworkType.UNMETERED` vs `CONNECTED`.
-  Manual insta-sync bypasses it.
+  Legacy `NetworkType.UNMETERED` vs `CONNECTED`; manual insta-sync bypasses.
+- **Expanded network conditions (v0.7 Phase 3, AUTO-03 done-with-limits):**
+  rule+settings `allowEthernet`, `allowUsb`, `allowVpn` (defaults true) and
+  `minNetworkSpeedKbps` (0/unknown never defers); `NetworkSnapshot` carries
+  ethernet/vpn/metered/usb/networkSpeedKbps/powerSave/thermalStatus;
+  `WIFI_ONLY` requires `unmetered && !metered` plus an allowed transport;
+  `ANY_NETWORK` allows metered while honoring allow flags (Ethernet/USB/VPN
+  still gated); conflicting snapshot fields are treated conservatively;
+  roaming/Wi-Fi SSID allow-list/charging/battery preserved; VPN over an allowed
+  Wi-Fi SSID may fail closed if `wifiName` is unavailable (on-device
+  untested); USB transport API 31+. Transient deferral statuses
+  NETWORK/VPN/POWER_SAVE/THERMAL/SPEED/BATTERY retry/log DEFERRED with 30-min
+  linear backoff; routine schedule states NOT_DUE/MANUAL_ONLY/
+  SCHEDULE_WINDOW/SCHEDULE_WEEKDAY/SKIP_RECENT/INVALID_SCHEDULE are
+  non-deferral success (no retry/DEFERRED churn); documented `describeStatus`
+  precedence (schedule eligibility/invalid/window/weekday/skip/not-due before
+  network/VPN/transports/SSID/roaming/speed/battery/power-save/thermal;
+  manual-only before network disconnect). Limits: no per-network profiles;
+  minimum speed is nominal downstream link kbps; VPN+SSID on-device untested.
+  Manual insta-sync bypasses conditions.
 
-## R7. Power constraints (global settings)
+## R7. Power constraints (global/per-folder)
 - "Only while charging" toggle → WorkManager `requiresCharging`.
 - Minimum battery % (0 = off, else 1–100) → worker checks battery level at
   run time; if below threshold and not charging, the run is deferred
   (`Result.retry()`), not counted as failure.
+- **Power-save/thermal/speed (v0.7 Phase 3, AUTO-03):**
+  `pauseInPowerSave` defers when battery saver active; `pauseOnThermalStress`
+  defers when thermal status >= MODERATE(2) (API 29+ guard; production reads
+  PowerManager thermal status); `minNetworkSpeedKbps` defers only when a known
+  positive nominal downstream speed is below threshold (unknown/0 never
+  defers). Manual Sync now bypasses.
 
 ## R8. Encryption ("ideally")
 Refined into two layers:
@@ -416,6 +484,47 @@ Refined into two layers:
   no storage/quota summary or quick actions.
 - Corrupt stored JSON is backed up (`<key>_corrupt_backup`) and reported
   instead of crashing; store updates are atomic (no lost records).
+- **Schedule/background diagnostics (v0.7 Phase 3):** schedule-only “Why
+  didn't it run?” hides healthy eligible/not-due states and shows blocked/
+  invalid/deferred reasons with clear manual-only (refers Sync now) vs
+  scheduled (schedule-only/device conditions not evaluated) labels; battery-
+  optimization status card (API guard, existing settings intent, no new
+  permission) + Doze guidance; editor shows schedule validation/cron
+  description/next-3 preview and worker tick preview. Limits: preview
+  approximate/Doze, no exact alarms/watchdog, no debug export/share UI, log
+  retention/archive, notification hiding or sync metrics yet; pure-helper UI
+  tests only.
+- **Privacy/diagnostics helpers (v0.7 Phase 3, pure helpers not wired):**
+  `LogRedaction` levels NONE/PATHS/STRICT with strict secret redaction always
+  (PEM, URL userinfo, secret query keys incl. encoded forms, sensitive headers/
+  JSON/XML/assignments, known secrets, conservative high-entropy heuristic),
+  PATHS path/URL-path hashes, STRICT URL/host/IP/domain/email/name/id hashes
+  using 12-hex unkeyed SHA-256 pseudonyms (offline-dictionary risk documented),
+  bounded input 256 KiB/output 64 KiB, fail-closed malformed scanners;
+  `DiagnosticsBundle` deterministic JSON (`formatVersion`, injected metadata/
+  counts/safe settings/logs/notes, 128 KiB UTF-8 byte cap, 200 newest logs,
+  conflict/field caps, conservative settings-key filtering with documented
+  false positives, safe filename). Limits: not wired to UI/lock gate/export;
+  no debug export/share UI, log retention/archive, notification hiding, sync
+  metrics; 1-char path segments skipped, IPv6 not auto-detected STRICT,
+  Base64 `/` heuristic, `name:digits` host:port ambiguity, settings-key false
+  positives (`keyboard*`/`monkey*`/`hashtag*`/`author*`).
+
+## R10. App lock and sensitive-screen handling (v0.7 Phase 3 core)
+- Pure `AppLockPolicy` (not wired yet): `LockMethod` NONE/BIOMETRIC/PIN/
+  BIOMETRIC_OR_PIN, timeout values 0/15/30/60/120/300 s, `lockOnScreenOff`;
+  launch locked when enabled; resume after timeout locks (0 = immediate);
+  repeated background events cannot extend the unlock window; screen-off locks
+  when configured and starts timeout otherwise; failed attempts stay locked
+  and saturate at `Int.MAX_VALUE`; invalid enabled settings (NONE method or
+  disallowed timeout) fail closed across all transitions; clock rollback
+  (`now < backgroundedAt`) fails closed (Android integration should use
+  monotonic elapsed time); disabled clears locked/timer/attempts state.
+  `FLAG_SECURE` is already set globally in baseline `MainActivity`.
+- Limits: no BiometricPrompt/PIN UI, no settings persistence/AppState fields,
+  no lock-gate wiring in MainActivity, no intent/widget gating, no lockout
+  policy/audit log, no notification content hiding; on-device lock UI flow not
+  tested.
 
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
@@ -430,13 +539,146 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.7 Phase 2 merged locally 2026-12-30 on Phase 1 docs commit `677c09f`; pending docs commit/push/CI; focused final delta verification of `64d5a2e` complete: no P0/P1 with P2 notes; live-rclone verification on main passed 709 total = 708 passed + 1 rclone skip, 0 failures/errors, 37 suites; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`; `origin/main` still `677c09f`)
+## Status (v0.7 Phase 3 merged locally at `4f91d4c` on 2026-12-30 on Phase 2 docs commit `3b8c3c8`; pending docs commit/push/CI; live-rclone verification on main passed 892 total = 891 passed + 1 rclone skip, 0 failures/errors, 46 suites; non-live equivalent 887 passed + 5 skipped; final UI delta verification of fix2/merge `4f91d4c` complete: no P0/P1 (P2 notes: CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim tested); off-main UI coroutine cancellation not exercised by Compose/UI tests (safe by inspection); save status checks pending-cron before non-cron errors (field-level non-cron errors still immediate); version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`; `origin/main` still `3b8c3c8`)
 
-Implemented: all R1–R9 above, plus **v0.7 Phase 2 merged into local main**
-as commits `53c2e5b` (advanced filters backend), `e505a24` (filter UI,
-templates, rule health), `d772c00` (backend review fixes), `5a27d4d`
-(UI/worker review fixes) and `64d5a2e` (final review fixes) on Phase 1 docs
-commit `677c09f`:
+Implemented: all R1–R10 above, plus **v0.7 Phase 3 merged into local main** at
+`4f91d4c`: merge `293f6df` (`62a568d` schedules/conditions/reliability backend,
+`309fa46` fixes, `82bbf53` final fixes), merge `2b4bfc8` (`f0cef84` security/
+privacy core, `78fc32b`/`45d5a00` fixes, fast-forward `c5ee7c5`/`e36f3c1`/
+`0b30ff8`/`c437c1d`), merge `4f91d4c` (`8036048` schedule/conditions UI,
+`b1b1b9a` fixes, `b7dc9e4` final fixes) on Phase 2 docs `3b8c3c8`:
+- **AUTO-02 Done-with-limits**: `ScheduleSpec`/`TimeWindow` on `FolderRule`/
+  `AppSettings`; interval 15..10080 min; ISO weekdays 1..7 (empty=all);
+  same-day half-open local HH:mm windows (list; no visual picker/drag-drop/
+  overlap/diff preview); 5-field numeric cron lists/ranges/steps DOW 0/7
+  Sunday with Vixie star-flag DOM+DOW semantics (`*`/`*/step` star flag AND,
+  both explicit OR); weekday/cron contradiction validation via exact bounded
+  400-year Gregorian feasibility; `nextRun` bounded 146097 days covering
+  Feb-29+weekday/century gaps; combined cron+interval; skip-if-recent
+  1..10080; priority -10..10 effective clamp; due/never-run/catch-up once
+  within current local day's qualifying cron occurrences/no duplicate
+  same-minute; DST spring-forward gaps skipped/window start at transition,
+  fall-back fires once at earlier offset; legacy `scheduleHours`/per-folder
+  precedence preserved when spec null; global legacy gating enforced;
+  scheduler tick calendar 15-min min tick/interval-only interval/legacy hours
+  Long clamp 15..525600/mixed min/invalid unscheduled; invalid specs flagged
+  Needs review/validation blocks save/no DEFERRED logs/retry; manual runs reset
+  cadence (no trigger field); editor off-main cached cron validation/
+  description (bounded LRU cache, pending save guard), off-main next-3 preview
+  (60s bucket, actual cron occurrences, calendar-only single next instant),
+  legacy chips disabled while advanced spec active with note, Settings
+  canonical dirty reset, worker tick preview, priority Text+steppers,
+  schedule+conditions hints. Limits: preview approximate/Doze, no visual
+  picker/drag-drop/overlap-diff, same-day windows only, no exact alarms,
+  WorkManager/cron minute precision best-effort.
+- **AUTO-03 Done-with-limits**: `NetworkSnapshot` ethernet/vpn/metered/usb/
+  networkSpeedKbps/powerSave/thermalStatus; rule+settings allowEthernet/
+  allowUsb/allowVpn/pauseInPowerSave/pauseOnThermalStress/minNetworkSpeedKbps;
+  WIFI_ONLY requires unmetered&&!metered plus allowed transport; ANY_NETWORK
+  allows metered while honoring allow flags; conflicting snapshot conservative;
+  VPN over allowed Wi-Fi SSID may fail closed if wifiName unavailable
+  (on-device untested); thermal MODERATE(2) API29+; USB API31+; speed nominal
+  downstream link kbps unknown/0 never defer; transient deferral statuses
+  NETWORK/VPN/POWER_SAVE/THERMAL/SPEED/BATTERY; routine states NOT_DUE/
+  MANUAL_ONLY/SCHEDULE_WINDOW/SCHEDULE_WEEKDAY/SKIP_RECENT/INVALID_SCHEDULE
+  non-deferral success; documented `describeStatus` precedence; condition
+  UI/validation/summaries. Limits: no per-network profiles, speed nominal,
+  VPN+SSID on-device untested.
+- **AUTO-08 Partial**: `ScheduleRescheduleReceiver` (`RECEIVE_BOOT_COMPLETED`;
+  `BOOT_COMPLETED`/`MY_PACKAGE_REPLACED`/`TIME_SET`/`TIMEZONE_CHANGED`;
+  exported protected broadcasts; rethrows CancellationException; finally
+  finish) reschedules periodic + enqueues one-time unique catch-up
+  `webdav-sync-catch-up` ExistingWorkPolicy.KEEP same constraints/30-min linear
+  backoff; `schedule()` cancels stale catch-up; corrupt settings/rules/
+  store-reset skips update/catch-up without cancelling existing work, valid
+  manual-only cancels; rule toggle/delete reschedule off-main; rule save
+  reschedules; battery-optimization status card (API guard,
+  `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`, no new permission) + Doze
+  guidance; schedule-only “Why didn't it run?” hides healthy eligible/not-due,
+  shows blocked/invalid/deferred reasons with manual-only vs schedule-only
+  labels. Limits: no exact alarms/watchdog, onboarding limited to battery
+  card, corrupt servers/logs still reschedule, startup self-heal corruptKeys
+  caveat, manual runs reset cadence.
+- **SEC-01 Partial**: pure `AppLockPolicy` only, not wired — methods NONE/
+  BIOMETRIC/PIN/BIOMETRIC_OR_PIN, timeouts 0/15/30/60/120/300s,
+  lockOnScreenOff, launch locked, resume timeout boundary, repeated background
+  keeps timer, screen-off, saturating failed attempts, invalid enabled
+  settings (NONE/timeout not in set) fail closed across transitions, clock
+  rollback (`now < backgroundedAt`) fail closed (recommend monotonic Android
+  integration), disabled clears state; `FLAG_SECURE` already globally set
+  baseline. Limits: no BiometricPrompt/PIN UI, settings persistence/lock-gate
+  wiring, intent/widget gating, lockout/audit, notification hiding.
+- **SEC-04 Partial + UX-05 Partial**: pure `LogRedaction`/`DiagnosticsBundle`
+  only, not wired — levels NONE/PATHS/STRICT; strict redaction at all levels
+  for PEM/URL userinfo/secret query keys incl. `;`, brackets, percent-encoded
+  up to 3 passes/sensitive headers incl. folded continuations/assignments
+  JSON/XML/quoted/angle/prefixed/underscore/known secrets/high-entropy
+  heuristic; PATHS hashes supplied paths/basenames/segments/URL paths/
+  conflicts; STRICT hashes whole URLs/hosts/IPv4/domains/emails/rule/profile
+  names/sensitive values/rule ids; 12-hex unkeyed SHA-256 pseudonyms stable
+  correlation with offline-dictionary risk documented; MAX_INPUT_CHARS 256 KiB
+  safe token-boundary drop/MAX_OUTPUT_CHARS 64 KiB; 1-char path segments
+  skipped; IPv6 not auto-detected STRICT; Base64 `/` heuristic excludes; XML
+  linear scanner CDATA/nested same-name/attributes redacted/self-closing
+  preserves following text/unclosed/malformed closing consumes to end; JSON
+  composite object/array values redacted balanced/unclosed fail closed; URL
+  authority heuristics fail-closed; `name:digits` without delimiter ambiguity
+  remains host:port documented; nested URL query recursion depth 3 + fallback
+  strips malformed userinfo; fragment always redacted idempotent trailing
+  punctuation; KDoc matches; `DiagnosticsBundle` deterministic JSON
+  formatVersion, injected metadata/counts/safe settings/logs/notes, 128 KiB
+  UTF-8 byte cap (`maxBundleBytes`, binary drop oldest valid JSON, legacy
+  `MAX_BUNDLE_CHARS` deprecated alias), 200 newest logs, MAX_CONTEXTS 20/log
+  & 200 total conflicts with fieldsTruncated, settings secret-key conservative
+  substring filter false positives `keyboard*`/`monkey*`/`hashtag*`/`author*`
+  documented/`wifiOnly` allowed/`wifiName` rejected, duplicate trimmed settings
+  keys deterministic smallest value wins, negative generatedAtEpochMs coerced
+  0, safe filename; non-circular structural-secret scanner tests without
+  knownSecrets. Limits: no debug export/share UI, log retention/archive,
+  notification hiding, sync metrics.
+- **UX-07/UX-11 Partial updated**: schedule editor/cron preview/why-didn't-run/
+  condition controls/priority/help snippets; still no visual schedule picker/
+  drag-drop, overlap/diff preview, full guided onboarding/remediation.
+- **Files**: new `sync/CronExpression.kt`, `sync/ScheduleEvaluator.kt`,
+  `sync/LogRedaction.kt`, `sync/DiagnosticsBundle.kt`,
+  `sync/AppLockPolicy.kt`, `ui/ScheduleFormUi.kt`, `ui/ConditionFormUi.kt`,
+  `ui/DiagnosticsUi.kt`, `worker/ScheduleRescheduleReceiver.kt`; changed
+  `Models.kt`, `RuleConditions.kt`, `SyncEngine.kt`, `worker/SyncWorker.kt`,
+  `worker/SyncScheduler.kt`, `ui/SyncPresentation.kt`, `ui/SyncViewModel.kt`,
+  `ui/App.kt`, manifest.
+- **Tests**: main XML `app/build/test-results/testDebugUnitTest`: **892 total
+  = 891 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 46
+  suites** (non-live 887 passed + 5 skipped); +183 tests/+9 suites vs Phase 2
+  709/37 (+157 new-suite +26 changed-suite) — new `CronExpressionTest` 8,
+  `ScheduleEvaluatorTest` 26, `ExpandedConditionsTest` 9, `LogRedactionTest`
+  48, `DiagnosticsBundleTest` 20, `AppLockPolicyTest` 15,
+  `ScheduleFormUiTest` 20, `ConditionFormUiTest` 5, `DiagnosticsUiTest` 6;
+  changed `RulesAndWorkerTest` 12→24, `SyncEngineTest` 68→69,
+  `WebDavUrlAndCodecTest` 17→19, `SyncPresentationTest` 16→27,
+  `RuleConditionsTest` 7→7 content updated; lint debug+release clean; debug+
+  androidTest APKs built. **Live-rclone verification on main (`4f91d4c`)
+  passed** (`/tmp/opencode/v07-phase3-ui-live.log`, `EXIT:0`): 892 total = 891
+  passed + 1 rclone skip, 0 failures/errors, 46 suites.
+- **Review**: schedules 3 reviewers + 2 delta rounds + fix rounds; security 3
+  reviewers + adversarial delta rounds fix2–fix6 + closure delta no P0/P1 on
+  contract cases; UI 3 reviewers + 2 delta/fix rounds; remaining P2 notes
+  documented in `REVIEW.md` §§16–18; **final UI delta verification of fix2/
+  merge `4f91d4c` complete: no P0/P1** (P2 notes: CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim tested); off-main UI coroutine cancellation not exercised by Compose/UI tests (safe by inspection); save status checks pending-cron before non-cron errors (field-level non-cron errors still immediate).
+  P2/test gaps: pure-helper UI tests only (no Compose/instrumented UI tests;
+  androidTest compile only); app lock/redaction/bundle helpers not wired;
+  preview approximate/Doze, no visual schedule picker/drag-drop/overlap-diff,
+  same-day windows only, no exact alarms/watchdog; speed nominal; VPN+SSID/
+  thermal/USB/battery-optimization on-device untested; unkeyed 12-hex
+  pseudonyms offline-dictionary risk; 1-char path segments skipped; IPv6 not
+  auto-detected STRICT; Base64 `/` heuristic; `name:digits` host:port
+  ambiguity; conservative settings-key false positives. `origin/main` remains
+  `3b8c3c8` until docs commit/push/CI; version `0.6.0`/9; **v0.7.0 release
+  pending owner**.
+
+**Historical v0.7 Phase 2** merged locally as commits `53c2e5b` (advanced
+filters backend), `e505a24` (filter UI, templates, rule health), `d772c00`
+(backend review fixes), `5a27d4d` (UI/worker review fixes) and `64d5a2e`
+(final review fixes) on Phase 1 docs commit `677c09f` (docs `3b8c3c8`):
 - **RULE-01/RULE-04 Done-with-limits**: 8 advanced `FolderRule` fields +
   `FileFilter`; glob/regex/size/date semantics, validation, deterministic
   char-access `MAX_MATCH_STEPS` fail-closed matching; symmetric planner/engine
@@ -589,7 +831,7 @@ protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI) and `95416d5`
   missing 507 code; direct-`<prop>` responses without status line tolerated;
   capability report dropped on edit-and-revert; cert-chain ordering edge; P12
   base64 fingerprint/encode main-thread work; `REVIEW.md` §14 historical).
-  Phase 1 is superseded as current local main by Phase 2 above.
+  Phase 1 is superseded by historical Phase 2 and current Phase 3 above.
 
 Previously released baseline **`v0.6.0`** at `f4ce09a` (tag `v0.6.0`;
 release-prep docs `15ae7f8`): 557 tests across 29 suites, live rclone
@@ -608,7 +850,29 @@ passed + 1 skipped with live rclone, 26 suites; historical v0.5.1 at `af0315e`:
 468 tests = 467 passed + 1 skipped, 25 suites; released v0.5.0: 419 tests =
 418 passed + 1 skipped. PR #1 merged as `f3502ad`; PR #3 deferred.
 
-Active v0.7 Phase 2 limitations: filters match file paths only (no directory
+Active v0.7 Phase 3 limitations: schedule preview/WorkManager ticks approximate
+(Doze/min 15 min; cron minute precision best-effort), no visual schedule/cron
+picker or drag-drop/overlap-diff preview, same-day windows only, no exact
+alarms/watchdog, invalid schedules unscheduled/no DEFERRED/retry, manual runs
+reset cadence/no trigger field; conditions no per-network profiles, speed
+nominal unknown/0 never defers, VPN+SSID on-device untested, USB API31+/
+thermal API29+, conflicting snapshots conservative; reliability corrupt
+servers/logs reschedule/startup self-heal corruptKeys caveat/onboarding
+limited to battery card; INVALID_SCHEDULE/routine states non-deferral;
+`AppLockPolicy` and `LogRedaction`/`DiagnosticsBundle` are pure helpers not
+wired (no BiometricPrompt/PIN UI, persistence/lock gate, intent/widget
+gating, lockout/audit, notification hiding, debug export/share UI, log
+retention/archive, sync metrics); `FLAG_SECURE` already baseline global;
+unkeyed 12-hex pseudonyms offline-dictionary risk; 1-char path segments
+skipped; IPv6 not auto-detected STRICT; Base64 `/` heuristic; `name:digits`
+host:port ambiguity; conservative settings-key false positives (`keyboard*`/
+`monkey*`/`hashtag*`/`author*`); pure-helper UI tests only (no Compose/
+instrumented UI tests; androidTest compile-only); UI final delta verification
+of fix2/merge `4f91d4c` complete: no P0/P1 (P2 notes: CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim tested); off-main UI coroutine cancellation not exercised by Compose/UI tests (safe by inspection); save status checks pending-cron before non-cron errors (field-level non-cron errors still immediate); live-rclone verification on main
+(`4f91d4c`) passed 892 total = 891 passed + 1 rclone skip, 0 failures/errors,
+46 suites.
+
+Historical v0.7 Phase 2 limitations: filters match file paths only (no directory
 pruning), overlap checks conservative, deterministic char-access ReDoS budget
 not a hard timeout/no absolute ReDoS guarantee, filter tester models
 single-side local metadata, date fields validated text not pickers, custom
