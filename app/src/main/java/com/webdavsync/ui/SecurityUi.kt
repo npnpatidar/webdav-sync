@@ -294,6 +294,36 @@ object SecurityUi {
     )
 
     /**
+     * Pure retention policy for the Home dashboard's prepared redaction
+     * context. While a fresh context is being rebuilt after log/synced-record
+     * updates, the previous ready context is reused (same profiles/rules and
+     * redaction level) so the active-transfer card stays stable instead of
+     * disappearing. A changed profile/rule dictionary or redaction level drops
+     * the cached context immediately so stale or weaker redaction is never
+     * used for new state.
+     */
+    data class RedactionContextCacheState(
+        val snapshot: RedactionContextSnapshot? = null,
+        val context: RedactionUiContext? = null,
+    ) {
+        fun usableContextFor(current: RedactionContextSnapshot): RedactionUiContext? {
+            val cached = context ?: return null
+            val previous = snapshot ?: return null
+            val currentLevel = parseRedactionLevel(current.levelName)
+            if (parseRedactionLevel(previous.levelName) != currentLevel) return null
+            if (cached.level != currentLevel) return null
+            if (previous.profiles != current.profiles) return null
+            if (previous.rules != current.rules) return null
+            return cached
+        }
+
+        fun updated(
+            current: RedactionContextSnapshot,
+            built: RedactionUiContext,
+        ): RedactionContextCacheState = copy(snapshot = current, context = built)
+    }
+
+    /**
      * Captures only references to the state-derived redaction inputs on the
      * main thread; iteration/percent-decoding/matcher compilation can then run
      * off-main via [redactionContext] + [RedactionUiContext.warmUp].

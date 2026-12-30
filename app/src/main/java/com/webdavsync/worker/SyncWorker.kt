@@ -20,6 +20,7 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.ActiveTransfer
+import com.webdavsync.sync.ActiveTransferSnapshot
 import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
@@ -260,16 +261,16 @@ class SyncWorker(
             if (control.isCancelled || snapshot.phase == SyncPhase.CANCELLED ||
                 snapshot.phase == SyncPhase.DONE
             ) {
-                ActiveTransfer.clear()
+                ActiveTransfer.clearIfControl(control)
                 return
             }
-            ActiveTransfer.publish(
+            ActiveTransfer.publishOwned(
+                control = control,
                 progress = snapshot,
                 source = source,
                 paused = control.isPaused || snapshot.phase == SyncPhase.PAUSED,
                 cancelled = false,
                 startedAtMs = runStartedAtMs,
-                control = control,
             )
         }
         val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() }) { snapshot ->
@@ -316,21 +317,21 @@ class SyncWorker(
         val controlListener = TransferControl.Listener { snapshot ->
             if (!registered.get() || runFinished.get()) return@Listener
             if (snapshot.cancelled || control.isCancelled) {
-                ActiveTransfer.clear()
+                ActiveTransfer.clearIfControl(control)
                 return@Listener
             }
             val latest = tracker.latest()
             if (latest.phase == SyncPhase.DONE || latest.phase == SyncPhase.CANCELLED) {
-                ActiveTransfer.clear()
+                ActiveTransfer.clearIfControl(control)
                 return@Listener
             }
-            ActiveTransfer.publish(
+            ActiveTransfer.publishOwned(
+                control = control,
                 progress = latest,
                 source = source,
                 paused = snapshot.paused || latest.phase == SyncPhase.PAUSED,
                 cancelled = false,
                 startedAtMs = runStartedAtMs,
-                control = control,
             )
         }
         val initialContent = NotificationContentBuilder.buildProgress(
@@ -345,9 +346,10 @@ class SyncWorker(
         if (registered.get()) {
             NotificationHelper.cancelPaused(applicationContext)
             if (control.isCancelled) {
-                ActiveTransfer.clear()
+                ActiveTransfer.clearIfControl(control)
             } else {
-                ActiveTransfer.publish(
+                ActiveTransfer.publishOwned(
+                    control = control,
                     progress = SyncProgressSnapshot(
                         phase = SyncPhase.SCANNING,
                         updatedAtMs = runStartedAtMs,
@@ -356,7 +358,6 @@ class SyncWorker(
                     paused = control.isPaused,
                     cancelled = false,
                     startedAtMs = runStartedAtMs,
-                    control = control,
                 )
             }
         }
@@ -394,28 +395,35 @@ class SyncWorker(
             // a finished run.
             postProgressUpdates.set(false)
             if (registered.get()) {
-                ActiveTransferControl.clear(control)
+                val released = ActiveTransferControl.releaseIfOwner(control)
                 if (summary.paused) {
-                    // Keep a paused card for the in-app dashboard; the worker is
-                    // finished, so resume starts a fresh run (control = null).
-                    val pausedProgress = tracker.latest().copy(
-                        phase = SyncPhase.PAUSED,
-                        currentRelativePath = null,
-                        currentFileBytes = 0L,
-                        currentFileTotal = null,
-                        etaSeconds = null,
-                    )
-                    ActiveTransfer.publish(
-                        progress = pausedProgress,
-                        source = source,
-                        paused = true,
-                        cancelled = false,
-                        startedAtMs = runStartedAtMs,
-                        control = null,
-                    )
-                    pausedRetained.set(true)
+                    if (released) {
+                        // Keep a paused card for the in-app dashboard; the worker is
+                        // finished, so resume starts a fresh run (control = null).
+                        // Publish only while this worker still owns the hub so a
+                        // superseded old run can never overwrite a newer run.
+                        val pausedProgress = tracker.latest().copy(
+                            phase = SyncPhase.PAUSED,
+                            currentRelativePath = null,
+                            currentFileBytes = 0L,
+                            currentFileTotal = null,
+                            etaSeconds = null,
+                        )
+                        val published = ActiveTransfer.publishRetainedPaused(
+                            control = control,
+                            snapshot = ActiveTransferSnapshot(
+                                progress = pausedProgress,
+                                source = source,
+                                paused = true,
+                                cancelled = false,
+                                startedAtMs = runStartedAtMs,
+                                control = null,
+                            ),
+                        )
+                        pausedRetained.set(published)
+                    }
                 } else {
-                    ActiveTransfer.clear()
+                    ActiveTransfer.clearIfControl(control)
                 }
             }
             runFinished.set(true)
@@ -486,7 +494,7 @@ class SyncWorker(
             control.removeListener(controlListener)
             if (registered.get()) {
                 ActiveTransferControl.clear(control)
-                if (!pausedRetained.get()) ActiveTransfer.clear()
+                if (!pausedRetained.get()) ActiveTransfer.clearIfControl(control)
             }
         }
     }

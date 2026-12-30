@@ -1141,6 +1141,57 @@ class ConfigArchiveTest {
     }
 
     @Test
+    fun openArchiveThenMergeWithFreshStateKeepsConcurrentRecordUpdatesAndExistingSecrets() {
+        val incoming = ConfigState(
+            profiles = listOf(profile(id = "p-new", name = "New server")),
+            rules = listOf(rule(id = "r-new", profileId = "p-new", name = "New rule")),
+        )
+        val archive = export(incoming)
+        // Decrypt/open once, then later merge against freshest state containing
+        // a worker-updated synced record and retained device-bound secret.
+        val opened = ConfigArchive.openArchive(archive, passphrase)
+        assertEquals(stripped(incoming).profiles, opened.importedState.profiles)
+        assertEquals(stripped(incoming).rules, opened.importedState.rules)
+
+        val freshExisting = ConfigState(
+            profiles = listOf(profile(id = "p-1", name = "Existing").copy(encryptedPassword = "LOCAL_DEVICE_PW")),
+            rules = listOf(rule(id = "r-1", profileId = "p-1", name = "Existing rule")),
+            settings = settings(),
+            syncedFiles = listOf(record(ruleId = "r-1", relativePath = "worker-fresh.txt")),
+        )
+        val result = ConfigArchive.mergeArchive(
+            opened = opened,
+            existing = freshExisting,
+            options = ImportOptions(mode = ImportMode.MERGE, conflictPolicy = MergeConflictPolicy.FAIL),
+        )
+        assertEquals(listOf("p-1", "p-new"), result.state.profiles.map { it.id })
+        assertEquals("LOCAL_DEVICE_PW", result.state.profiles.first { it.id == "p-1" }.encryptedPassword)
+        assertEquals("", result.state.profiles.first { it.id == "p-new" }.encryptedPassword)
+        assertEquals(
+            listOf("r-1" to "worker-fresh.txt"),
+            result.state.syncedFiles.map { it.ruleId to it.relativePath },
+        )
+        // Existing importArchive API still produces the same merged result.
+        val viaImportArchive = ConfigArchive.importArchive(
+            archive,
+            passphrase,
+            existing = freshExisting,
+            options = ImportOptions(mode = ImportMode.MERGE, conflictPolicy = MergeConflictPolicy.FAIL),
+        )
+        assertEquals(result.state, viaImportArchive.state)
+        assertEquals(result.secrets, viaImportArchive.secrets)
+        // REPLACE through mergeArchive ignores existing state like importArchive.
+        val replaced = ConfigArchive.mergeArchive(
+            opened,
+            freshExisting,
+            ImportOptions(mode = ImportMode.REPLACE),
+        )
+        assertEquals(stripped(incoming).profiles, replaced.state.profiles)
+        assertEquals(stripped(incoming).rules, replaced.state.rules)
+        assertTrue(replaced.state.syncedFiles.isEmpty())
+    }
+
+    @Test
     fun performanceIsReasonableAndKdfBoundsRejectWithoutDerivation() {
         val state = fullState()
         val start = System.nanoTime()

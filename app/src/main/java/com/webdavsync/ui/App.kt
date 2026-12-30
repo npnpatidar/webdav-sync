@@ -200,6 +200,8 @@ import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavPaths
 import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.ui.theme.WebDavSyncTheme
+import com.webdavsync.worker.NotificationActionRouter
+import com.webdavsync.worker.NotificationHelper
 import com.webdavsync.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -622,6 +624,7 @@ private fun WebDavSyncAppContent(
     val activeTransfer by ActiveTransfer.state.collectAsStateWithLifecycle(
         initialValue = ActiveTransfer.current(),
     )
+    val syncActive = busy || activeTransfer?.let { it.control != null && it.isActive } == true
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
     var statusEvent by remember { mutableStateOf<StatusEvent?>(null) }
     var statusSeq by remember { mutableLongStateOf(0L) }
@@ -707,9 +710,17 @@ private fun WebDavSyncAppContent(
     val onCancelTransfer: () -> Unit = {
         if (!syncVm.cancelActiveTransfer()) {
             val source = activeTransfer?.source
-            syncVm.clearPausedTransfer()
-            if (source == TransferSource.RETRY) {
-                runCatching { SyncScheduler.cancelRetry(context) }
+            if (syncVm.clearPausedTransfer()) {
+                val plan = NotificationActionRouter.decidePausedCardCancel(
+                    activeState = null,
+                    activeSource = source,
+                )
+                if (plan.dismissPausedNotification) {
+                    NotificationHelper.cancelPaused(context)
+                }
+                if (plan.cancelRetryWork) {
+                    runCatching { SyncScheduler.cancelRetry(context) }
+                }
             }
         }
     }
@@ -780,6 +791,7 @@ private fun WebDavSyncAppContent(
                             )
                             Screen.SETTINGS -> SettingsScreen(
                                 store = store, state = loaded, scope = scope, busy = busy,
+                                syncActive = syncActive,
                                 onChanged = {}, setStatus = { setStatus(it) },
                                 onFormOpenChange = { formOpen = it },
                                 debugExportVm = debugExportVm,
@@ -1152,16 +1164,18 @@ private fun rememberPreparedRedactionContext(state: AppState): SecurityUi.Redact
         state.syncedFiles,
         state.logs,
     ) { SecurityUi.redactionSnapshot(state) }
-    var readyContext by remember(snapshot) {
-        mutableStateOf<SecurityUi.RedactionUiContext?>(null)
-    }
+    val cache = remember { mutableStateOf(SecurityUi.RedactionContextCacheState()) }
     LaunchedEffect(snapshot) {
         val built = withContext(Dispatchers.Default) {
             SecurityUi.redactionContext(snapshot).also { it.warmUp() }
         }
-        readyContext = built
+        cache.value = cache.value.updated(snapshot, built)
     }
-    return readyContext
+    // Keep the previous ready context during log/synced rebuilds so the
+    // dashboard card does not flicker/disappear; drop immediately on changed
+    // profile/rule dictionaries or redaction level so stale/weaker redaction
+    // is never used for new state.
+    return cache.value.usableContextFor(snapshot)
 }
 
 @Composable
@@ -4643,6 +4657,30 @@ internal object FormPreservation {
         hideNotificationContent = settings.hideNotificationContent,
     )
 
+    /**
+     * Decides whether a change in persisted settings came from outside the
+     * Settings form (for example a configuration import) and must rebase the
+     * drafts/baseline. A normal own-save emission matches the already-rebased
+     * baseline and does nothing (no loops); unchanged lastSeen values do
+     * nothing; an external change reports whether local edits were discarded
+     * so the UI can notify the user safely.
+     */
+    data class ExternalSettingsRebase(
+        val rebase: Boolean,
+        val discardedEdits: Boolean,
+    )
+
+    fun reconcileExternalSettingsChange(
+        persistedSettings: AppSettings,
+        lastSeenPersistedSettings: AppSettings,
+        formBaseline: AppSettings,
+        formDirty: Boolean,
+    ): ExternalSettingsRebase = when {
+        persistedSettings == lastSeenPersistedSettings -> ExternalSettingsRebase(false, false)
+        persistedSettings == formBaseline -> ExternalSettingsRebase(false, false)
+        else -> ExternalSettingsRebase(rebase = true, discardedEdits = formDirty)
+    }
+
     /** Dirty comparison against canonical saved settings only. */
     fun isSettingsFormDirty(state: SettingsFormState, baseline: AppSettings): Boolean =
         state.scheduleHours != baseline.scheduleHours ||
@@ -7731,6 +7769,7 @@ private fun SettingsScreen(
     state: AppState,
     scope: CoroutineScope,
     busy: Boolean,
+    syncActive: Boolean,
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
     onFormOpenChange: (Boolean) -> Unit,
@@ -7766,13 +7805,14 @@ private fun SettingsScreen(
         screenLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { screenLifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    // Immediately rebase against the just-saved canonical settings before the
-    // DataStore flow emission arrives, so normalized raw input is not dirty.
-    var rebasedSettings by remember { mutableStateOf<AppSettings?>(null) }
-    LaunchedEffect(settings) {
-        if (rebasedSettings == settings) rebasedSettings = null
-    }
-    val baselineSettings = rebasedSettings ?: settings
+    // Baseline/rebased settings survive our own save immediately, and an
+    // external settings update (for example a configuration import) rebases
+    // the form drafts/baseline to the persisted values instead of leaving
+    // stale fields that could overwrite the imported configuration.
+    var formBaselineSettings by remember { mutableStateOf(settings) }
+    var lastSeenPersistedSettings by remember { mutableStateOf(settings) }
+    var externalSettingsNotice by remember { mutableStateOf<String?>(null) }
+    val baselineSettings = formBaselineSettings
     val baselineScheduleDraft = remember(baselineSettings) { ScheduleFormUi.fromSpec(baselineSettings.scheduleSpec, 0) }
     val baselineConditionDraft = remember(baselineSettings) { ConditionFormUi.draftFromSettings(baselineSettings) }
     var scheduleDraft by rememberSaveable(stateSaver = ScheduleDraftSaver) {
@@ -7875,8 +7915,8 @@ private fun SettingsScreen(
     // held by the Activity-scoped ConfigArchiveViewModel).
     val configExportState by configArchiveVm.export.collectAsStateWithLifecycle()
     val configImportState by configArchiveVm.import.collectAsStateWithLifecycle()
-    var configExportSubmitError by remember { mutableStateOf<String?>(null) }
-    var configImportSubmitError by remember { mutableStateOf<String?>(null) }
+    var configExportSubmitError by rememberSaveable { mutableStateOf<String?>(null) }
+    var configImportSubmitError by rememberSaveable { mutableStateOf<String?>(null) }
     var configPassphrase by remember { mutableStateOf("") }
     var configPassphraseConfirm by remember { mutableStateOf("") }
     var configIncludeSecrets by rememberSaveable { mutableStateOf(false) }
@@ -7895,7 +7935,16 @@ private fun SettingsScreen(
         if (configImportState.phase == ConfigArchiveUi.ImportPhase.READY) {
             configImportSubmitError = consumed
         } else {
-            configImportSubmitError = null
+            // Keep read/apply failures visible across rotation (saveable) in
+            // the backup card; success/cancel messages are transient status.
+            val isSuccess = configImportState.summary != null
+            configImportSubmitError = if (isSuccess ||
+                consumed == ConfigArchiveUi.IMPORT_CANCELLED_MESSAGE
+            ) {
+                null
+            } else {
+                consumed
+            }
             setStatus(consumed)
         }
     }
@@ -7921,7 +7970,8 @@ private fun SettingsScreen(
 
     fun applyCanonicalFormState(target: AppSettings) {
         val canonical = FormPreservation.settingsFormState(target)
-        rebasedSettings = target
+        formBaselineSettings = target
+        externalSettingsNotice = null
         scheduleHours = canonical.scheduleHours
         networkMode = canonical.networkMode
         chargingOnly = canonical.chargingOnly
@@ -7938,6 +7988,7 @@ private fun SettingsScreen(
 
     fun resetDraft() {
         val base = baselineSettings
+        externalSettingsNotice = null
         scheduleHours = base.scheduleHours
         networkMode = base.networkMode
         chargingOnly = base.chargingOnly
@@ -7950,6 +8001,29 @@ private fun SettingsScreen(
         appLockOnScreenOff = base.appLockOnScreenOff
         logRedactionLevelName = SecurityUi.redactionLevelName(base)
         hideNotificationContent = base.hideNotificationContent
+    }
+
+    LaunchedEffect(settings) {
+        if (settings == lastSeenPersistedSettings) return@LaunchedEffect
+        val previousPersisted = lastSeenPersistedSettings
+        lastSeenPersistedSettings = settings
+        val decision = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = settings,
+            lastSeenPersistedSettings = previousPersisted,
+            formBaseline = baselineSettings,
+            formDirty = dirty,
+        )
+        if (decision.rebase) {
+            applyCanonicalFormState(settings)
+            externalSettingsNotice = if (decision.discardedEdits) {
+                "Settings were updated by an imported configuration. Your unsaved settings edits were discarded."
+            } else {
+                "Settings were updated by an imported configuration."
+            }
+            if (decision.discardedEdits) {
+                setStatus("Settings were updated by an imported configuration; unsaved edits were discarded.")
+            }
+        }
     }
 
     fun saveSettings(onComplete: () -> Unit = {}) {
@@ -7996,6 +8070,9 @@ private fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            externalSettingsNotice?.let { notice ->
+                WarningCard(notice, isError = false)
+            }
             // Appearance card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -8285,6 +8362,7 @@ private fun SettingsScreen(
                 val exportBusy = configExportState.busy
                 val importBusy = configImportState.busy
                 val backupBusy = exportBusy || importBusy
+                val backupDisabled = backupBusy || saving || syncActive
                 val exportProgress = ConfigArchiveUi.exportProgressLabel(configExportState.phase)
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -8302,12 +8380,20 @@ private fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (syncActive) {
+                        Text(
+                            "Wait for the active sync to finish before exporting or importing configuration.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
                     Text("Export configuration", style = MaterialTheme.typography.titleSmall)
                     Field(
                         "Archive passphrase (min ${com.webdavsync.sync.ConfigArchive.MIN_PASSPHRASE_CHARS} characters)",
                         configPassphrase,
                         password = true,
-                        enabled = !backupBusy && !saving,
+                        enabled = !backupDisabled,
                         isError = configExportSubmitError != null,
                         supportingText = configExportSubmitError ?: ConfigArchiveUi.PASSPHRASE_HELP,
                     ) {
@@ -8318,7 +8404,7 @@ private fun SettingsScreen(
                         "Confirm passphrase",
                         configPassphraseConfirm,
                         password = true,
-                        enabled = !backupBusy && !saving,
+                        enabled = !backupDisabled,
                         isError = configExportSubmitError != null && configPassphraseConfirm.isNotEmpty(),
                     ) {
                         configPassphraseConfirm = it
@@ -8328,7 +8414,7 @@ private fun SettingsScreen(
                         title = "Include saved secrets",
                         subtitle = ConfigArchiveUi.INCLUDE_SECRETS_DESCRIPTION,
                         checked = configIncludeSecrets,
-                        enabled = !backupBusy && !saving,
+                        enabled = !backupDisabled,
                         onCheckedChange = { configIncludeSecrets = it },
                     )
                     if (exportBusy) {
@@ -8357,7 +8443,7 @@ private fun SettingsScreen(
                         }
                     }
                     Button(
-                        enabled = !backupBusy && !saving,
+                        enabled = !backupDisabled,
                         onClick = {
                             val validation = ConfigArchiveUi.validateNewPassphrase(
                                 configPassphrase,
@@ -8406,7 +8492,7 @@ private fun SettingsScreen(
                         }
                     }
                     OutlinedButton(
-                        enabled = !backupBusy && !saving,
+                        enabled = !backupDisabled,
                         onClick = {
                             configImportSubmitError = null
                             if (!launchConfigImportPicker()) {
@@ -8418,6 +8504,14 @@ private fun SettingsScreen(
                             .heightIn(min = 48.dp),
                     ) {
                         Text("Choose configuration archive to import…")
+                    }
+                    if (!configImportState.dialogVisible && configImportSubmitError != null) {
+                        Text(
+                            configImportSubmitError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
                     Text(
                         ConfigArchiveUi.SECRETS_NOT_INCLUDED_NOTE,
@@ -8935,9 +9029,12 @@ private fun SettingsScreen(
 
     val pendingImport = configImportState.pending
     if (configImportState.dialogVisible && pendingImport != null) {
+        val importApplying = configImportState.phase == ConfigArchiveUi.ImportPhase.APPLYING
         ConfigImportDialog(
             pending = pendingImport,
-            importing = configImportState.phase == ConfigArchiveUi.ImportPhase.IMPORTING,
+            importing = configImportState.phase == ConfigArchiveUi.ImportPhase.IMPORTING ||
+                importApplying,
+            applying = importApplying,
             serverError = configImportSubmitError,
             onClearError = { configImportSubmitError = null },
             onCancel = {
@@ -8976,6 +9073,7 @@ private fun SettingsScreen(
 private fun ConfigImportDialog(
     pending: ConfigArchiveUi.PendingConfigImport,
     importing: Boolean,
+    applying: Boolean,
     serverError: String?,
     onClearError: () -> Unit,
     onCancel: () -> Unit,
@@ -9092,7 +9190,11 @@ private fun ConfigImportDialog(
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            "Decrypting and importing configuration…",
+                            if (applying) {
+                                "Saving imported configuration…"
+                            } else {
+                                "Decrypting and importing configuration…"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
@@ -9106,15 +9208,24 @@ private fun ConfigImportDialog(
                 onClick = { submit() },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
-                Text(if (importing) "Importing…" else "Import configuration")
+                Text(
+                    when {
+                        applying -> "Saving…"
+                        importing -> "Importing…"
+                        else -> "Import configuration"
+                    },
+                )
             }
         },
         dismissButton = {
-            TextButton(
-                enabled = true,
-                onClick = onCancel,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text(if (importing) "Stop import" else "Cancel") }
+            // Applying is non-cancellable: hide Stop/Cancel in that phase.
+            if (!applying) {
+                TextButton(
+                    enabled = true,
+                    onClick = onCancel,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (importing) "Stop import" else "Cancel") }
+            }
         },
     )
 

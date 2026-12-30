@@ -90,16 +90,26 @@ object TransferUi {
         TransferSource.RETRY -> "Retry"
     }
 
-    /** Binary byte formatting used by the dashboard (unknown/negative becomes a dash). */
+    /**
+     * Binary byte formatting used by the dashboard (unknown/negative becomes a
+     * dash). Promotes units when rounding reaches 1024 so e.g. 1048575 bytes
+     * renders as "1.0 MiB", never "1024.0 KiB".
+     */
     fun formatBytes(bytes: Long): String {
         if (bytes < 0L) return "—"
         if (bytes < 1024L) return "$bytes B"
         val units = arrayOf("KiB", "MiB", "GiB", "TiB")
         var value = bytes.toDouble() / 1024.0
         var index = 0
-        while (value >= 1024.0 && index < units.lastIndex) {
-            value /= 1024.0
-            index++
+        while (index < units.lastIndex) {
+            val factor = if (value >= 100.0) 1.0 else 10.0
+            val rounded = Math.round(value * factor) / factor
+            if (value >= 1024.0 || rounded >= 1024.0) {
+                value /= 1024.0
+                index++
+            } else {
+                break
+            }
         }
         return if (value >= 100.0) {
             String.format(Locale.US, "%.0f %s", value, units[index])
@@ -176,8 +186,12 @@ object TransferUi {
     ): TransferCardModel {
         if (active == null) return TransferCardModel.HIDDEN
         val snapshot = active.progress
-        val paused = active.paused || snapshot.phase == SyncPhase.PAUSED
-        val visible = active.isActive || active.paused
+        val terminal = active.cancelled || snapshot.phase == SyncPhase.DONE ||
+            snapshot.phase == SyncPhase.CANCELLED || snapshot.phase == SyncPhase.IDLE
+        // A terminal snapshot never becomes a paused card just because a stale
+        // paused flag is set; only non-terminal runs/retained pauses are shown.
+        val paused = !terminal && (active.paused || snapshot.phase == SyncPhase.PAUSED)
+        val visible = !terminal && (active.isActive || paused)
         if (!visible) return TransferCardModel.HIDDEN
 
         val ruleName = redacted(snapshot.ruleName ?: snapshot.ruleId, redactionContext)
@@ -253,12 +267,9 @@ object TransferUi {
             }
             if (detailLog != null) add(detailLog)
         }
-        val canPause = !paused && !active.cancelled && snapshot.phase != SyncPhase.DONE &&
-            snapshot.phase != SyncPhase.CANCELLED && snapshot.phase != SyncPhase.IDLE
-        val canResume = paused && !active.cancelled
-        val canCancel = !active.cancelled && (
-            canPause || (paused && snapshot.phase != SyncPhase.DONE)
-            )
+        val canPause = !paused && !terminal
+        val canResume = paused && !terminal
+        val canCancel = !terminal && (canPause || paused)
         return TransferCardModel(
             visible = true,
             title = ruleName ?: "Active sync",

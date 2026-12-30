@@ -341,4 +341,170 @@ class TransferUiTest {
         val log = SyncLogEntry("id", 1L, "t", "m", true)
         assertTrue(state.copy(logs = listOf(log)).logs.isNotEmpty())
     }
+
+    @Test
+    fun formatBytesPromotesUnitWhenRoundingWouldReach1024() {
+        assertEquals("1023 KiB", TransferUi.formatBytes(1023L * 1024L))
+        assertEquals("1.0 MiB", TransferUi.formatBytes(1048575L))
+        assertEquals("1.0 MiB", TransferUi.formatBytes(1048576L))
+        assertEquals("1.0 GiB", TransferUi.formatBytes(1024L * 1024L * 1024L - 1L))
+        assertEquals("1.0 GiB", TransferUi.formatBytes(1024L * 1024L * 1024L))
+    }
+
+    @Test
+    fun pausedCardNeverShowsForTerminalDoneOrCancelledSnapshots() {
+        val doneWithStalePause = ActiveTransferSnapshot(
+            progress = SyncProgressSnapshot(phase = SyncPhase.DONE, ruleName = "Docs"),
+            paused = true,
+            control = null,
+        )
+        val doneModel = TransferUi.cardModel(doneWithStalePause)
+        assertFalse(doneModel.visible)
+        assertFalse(doneModel.paused)
+        assertFalse(doneModel.canResume)
+        assertFalse(doneModel.canPause)
+        assertFalse(doneModel.canCancel)
+
+        val cancelledWithPause = doneWithStalePause.copy(
+            progress = doneWithStalePause.progress.copy(phase = SyncPhase.CANCELLED),
+            paused = true,
+        )
+        assertFalse(TransferUi.cardModel(cancelledWithPause).visible)
+        val flaggedCancelled = doneWithStalePause.copy(
+            progress = doneWithStalePause.progress.copy(phase = SyncPhase.PAUSED),
+            cancelled = true,
+        )
+        assertFalse(TransferUi.cardModel(flaggedCancelled).visible)
+    }
+
+    @Test
+    fun activeTransferHubPublishIsOwnerScoped() {
+        ActiveTransfer.clear()
+        val first = TransferControl()
+        val second = TransferControl()
+        val firstProgress = SyncProgressSnapshot(phase = SyncPhase.UPLOADING, bytesTransferred = 1L, bytesTotal = 2L)
+        val secondProgress = SyncProgressSnapshot(phase = SyncPhase.UPLOADING, bytesTransferred = 1L, bytesTotal = 5L)
+        assertTrue(ActiveTransfer.publishOwned(first, firstProgress, TransferSource.MANUAL))
+        assertSame(first, ActiveTransfer.current()?.control)
+        assertFalse(ActiveTransfer.publishOwned(second, secondProgress, TransferSource.PERIODIC))
+        assertSame(first, ActiveTransfer.current()?.control)
+        ActiveTransfer.clearIfControl(second)
+        assertNotNull(ActiveTransfer.current())
+        ActiveTransfer.clearIfControl(first)
+        assertNull(ActiveTransfer.current())
+
+        // Retained paused snapshot publishes with control=null; a newer run may
+        // overwrite it, after which the old owner's paused publish is rejected.
+        assertTrue(ActiveTransfer.publishOwned(first, firstProgress, TransferSource.PERIODIC))
+        val paused = ActiveTransferSnapshot(
+            progress = firstProgress.copy(phase = SyncPhase.PAUSED),
+            source = TransferSource.PERIODIC,
+            paused = true,
+        )
+        assertTrue(ActiveTransfer.publishRetainedPaused(first, paused))
+        assertNull(ActiveTransfer.current()?.control)
+        assertTrue(ActiveTransfer.current()?.paused == true)
+        assertTrue(ActiveTransfer.publishOwned(second, secondProgress, TransferSource.RETRY))
+        assertSame(second, ActiveTransfer.current()?.control)
+        assertFalse(ActiveTransfer.publishRetainedPaused(first, paused))
+        assertSame(second, ActiveTransfer.current()?.control)
+        assertFalse(ActiveTransfer.publishOwned(first, firstProgress, TransferSource.MANUAL))
+        assertSame(second, ActiveTransfer.current()?.control)
+        ActiveTransfer.clearIfControl(second)
+        assertNull(ActiveTransfer.current())
+    }
+
+    @Test
+    fun externalSettingsChangeRebasesFormWithoutLoops() {
+        val old = AppSettings(scheduleHours = 4, minBatteryPercent = 20)
+        val imported = AppSettings(scheduleHours = 12, hideNotificationContent = true, minBatteryPercent = 50)
+
+        // Own-save emission matches the rebased baseline: no rebase loop.
+        val ownSave = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = old,
+            lastSeenPersistedSettings = imported,
+            formBaseline = old,
+            formDirty = false,
+        )
+        assertFalse(ownSave.rebase)
+        assertFalse(ownSave.discardedEdits)
+
+        // Unchanged lastSeen does nothing.
+        assertFalse(
+            FormPreservation.reconcileExternalSettingsChange(
+                persistedSettings = imported,
+                lastSeenPersistedSettings = imported,
+                formBaseline = old,
+                formDirty = true,
+            ).rebase,
+        )
+
+        // External import change while clean rebases without discarded edits.
+        val cleanExternal = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = imported,
+            lastSeenPersistedSettings = old,
+            formBaseline = old,
+            formDirty = false,
+        )
+        assertTrue(cleanExternal.rebase)
+        assertFalse(cleanExternal.discardedEdits)
+
+        // External change while dirty rebases and reports discarded edits.
+        val dirtyExternal = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = imported,
+            lastSeenPersistedSettings = old,
+            formBaseline = old,
+            formDirty = true,
+        )
+        assertTrue(dirtyExternal.rebase)
+        assertTrue(dirtyExternal.discardedEdits)
+
+        // After rebasing, baseline == persisted and dirty == false => stable.
+        val afterRebase = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = imported,
+            lastSeenPersistedSettings = imported,
+            formBaseline = imported,
+            formDirty = false,
+        )
+        assertFalse(afterRebase.rebase)
+    }
+
+    @Test
+    fun redactionContextCacheRetainsDuringLogAndSyncedUpdatesButDropsOnCoreChange() {
+        val profile = com.webdavsync.data.ServerProfile(
+            id = "p1",
+            name = "Home",
+            baseUrl = "https://dav.example.com/remote.php/dav/files/alice",
+            username = "alice",
+            encryptedPassword = "cipher-secret",
+        )
+        val log1 = SyncLogEntry("l1", 1L, "Sync", "Uploaded secret/photo.jpg", true)
+        val log2 = SyncLogEntry("l2", 2L, "Sync", "Uploaded secret/other.jpg", true)
+        val baseState = AppState(profiles = listOf(profile), logs = listOf(log1))
+        val snapshot1 = SecurityUi.redactionSnapshot(baseState)
+        val context1 = SecurityUi.redactionContext(snapshot1)
+        var cache = SecurityUi.RedactionContextCacheState().updated(snapshot1, context1)
+        assertNotNull(cache.usableContextFor(snapshot1))
+
+        // Logs/synced updates keep using the previous ready context while rebuilding.
+        val logsUpdated = SecurityUi.redactionSnapshot(baseState.copy(logs = listOf(log2)))
+        assertNotNull(cache.usableContextFor(logsUpdated))
+        val syncedUpdated = SecurityUi.redactionSnapshot(baseState.copy(syncedFiles = emptyList()))
+        assertNotNull(cache.usableContextFor(syncedUpdated))
+
+        // Redaction level change drops cached context immediately (never weaker/stale).
+        val strictSnapshot = SecurityUi.redactionSnapshot(
+            baseState.copy(settings = AppSettings(logRedactionLevel = LogRedactionLevel.STRICT.name)),
+        )
+        assertNull(cache.usableContextFor(strictSnapshot))
+
+        // Profile/rule dictionary change drops cached context until rebuilt.
+        val renamed = SecurityUi.redactionSnapshot(
+            baseState.copy(profiles = listOf(profile.copy(name = "Renamed"))),
+        )
+        assertNull(cache.usableContextFor(renamed))
+        val context2 = SecurityUi.redactionContext(renamed)
+        cache = cache.updated(renamed, context2)
+        assertNotNull(cache.usableContextFor(renamed))
+    }
 }

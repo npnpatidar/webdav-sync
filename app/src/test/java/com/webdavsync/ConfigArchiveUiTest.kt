@@ -56,9 +56,9 @@ class ConfigArchiveUiTest {
         id = id,
         profileId = "p1",
         name = name,
-        localTreeUri = "content://tree/primary%3APhotos",
-        localLabel = "Photos",
-        remotePath = "photos",
+        localTreeUri = "content://tree/primary%3APhotos-$id",
+        localLabel = "Photos $id",
+        remotePath = "photos/$id",
         encryptedPassphrase = encryptedPassphrase,
     )
 
@@ -599,5 +599,505 @@ class ConfigArchiveUiTest {
             "Safe error",
             ConfigArchiveUi.archiveErrorMessage(ConfigArchiveException(ConfigArchiveError.INVALID_CONFIG, "Safe error")),
         )
+    }
+
+    @Test
+    fun passphraseValidationMatchesRawAndNfcEngineBounds() {
+        // Raw string over MAX must be rejected even when NFC normalization is shorter.
+        val rawTooLongNfd = "a\u0301".repeat((ConfigArchive.MAX_PASSPHRASE_CHARS / 2) + 1)
+        assertTrue(rawTooLongNfd.length > ConfigArchive.MAX_PASSPHRASE_CHARS)
+        assertTrue(ConfigArchiveUi.normalizePassphrase(rawTooLongNfd).length <= ConfigArchive.MAX_PASSPHRASE_CHARS)
+        assertNotNull(ConfigArchiveUi.validateImportPassphrase(rawTooLongNfd))
+        assertNotNull(ConfigArchiveUi.validateNewPassphrase(rawTooLongNfd, rawTooLongNfd))
+
+        // Raw under MAX but NFC expansion over MAX must also be rejected.
+        val nfcTooLong = "\u0344" + "a".repeat(ConfigArchive.MAX_PASSPHRASE_CHARS - 1)
+        assertEquals(ConfigArchive.MAX_PASSPHRASE_CHARS, nfcTooLong.length)
+        assertTrue(ConfigArchiveUi.normalizePassphrase(nfcTooLong).length > ConfigArchive.MAX_PASSPHRASE_CHARS)
+        assertNotNull(ConfigArchiveUi.validateImportPassphrase(nfcTooLong))
+
+        // Engine and UI agree on these rejected passphrases.
+        val state = ConfigState(profiles = listOf(profile()))
+        for (candidate in listOf(rawTooLongNfd, nfcTooLong)) {
+            val uiError = ConfigArchiveUi.validateImportPassphrase(candidate)
+            assertNotNull(uiError)
+            try {
+                ConfigArchive.export(state, candidate)
+                throw AssertionError("engine accepted passphrase rejected by UI")
+            } catch (e: ConfigArchiveException) {
+                assertEquals(ConfigArchiveError.INVALID_PASSPHRASE, e.error)
+            }
+        }
+        assertNull(ConfigArchiveUi.validateImportPassphrase("valid passphrase"))
+    }
+
+    @Test
+    fun defaultDisplayNameDecodesPercentButNeverFormPlus() {
+        assertEquals("My Backup+final.json", ConfigArchiveUi.defaultDisplayName("content://docs/My%20Backup+final.json"))
+        assertEquals("a+b", ConfigArchiveUi.defaultDisplayName("content://docs/a+b"))
+        assertEquals("café.json", ConfigArchiveUi.defaultDisplayName("content://docs/caf%C3%A9.json"))
+        assertEquals("100%.json", ConfigArchiveUi.defaultDisplayName("content://docs/100%.json"))
+        assertEquals("bad%2.json", ConfigArchiveUi.defaultDisplayName("content://docs/bad%2.json"))
+        assertNull(ConfigArchiveUi.defaultDisplayName("content://docs/"))
+    }
+
+    @Test
+    fun mergeReencryptPreservesRetainedAndSkippedSecretsAndUpdatesNewOnly() {
+        val existing = ConfigState(
+            profiles = listOf(
+                profile(
+                    id = "p1",
+                    name = "Existing",
+                    encryptedPassword = "LOCAL_P1_PW",
+                    clientP12 = "LOCAL_P1_P12",
+                    certPassword = "LOCAL_P1_CERT",
+                    proxyPassword = "LOCAL_P1_PROXY",
+                ),
+                profile(id = "p2", name = "Untouched", encryptedPassword = "LOCAL_P2_PW"),
+            ),
+            rules = listOf(
+                rule(id = "r1", name = "Existing rule", encryptedPassphrase = "LOCAL_R1_PASS"),
+                rule(id = "r2", name = "Untouched rule", encryptedPassphrase = "LOCAL_R2_PASS"),
+            ),
+        )
+        val incoming = ConfigState(
+            profiles = listOf(
+                profile(id = "p1", name = "Archive P1"),
+                profile(id = "p3", name = "New P3"),
+            ),
+            rules = listOf(
+                rule(id = "r1", name = "Archive R1"),
+                rule(id = "r3", name = "New R3"),
+            ),
+        )
+        val archive = ConfigArchive.export(
+            state = incoming,
+            passphrase = "correct horse battery staple",
+            includeSecrets = true,
+            secrets = ConfigSecrets(
+                profilePasswords = mapOf("p1" to "arch-p1", "p3" to "arch-p3"),
+                rulePassphrases = mapOf("r1" to "arch-r1", "r3" to "arch-r3"),
+            ),
+        )
+        // SKIP_EXISTING: p1/r1 skipped, p2/r2 untouched, p3/r3 added.
+        val skipped = ConfigArchive.importArchive(
+            archive = archive,
+            passphrase = "correct horse battery staple",
+            existing = existing,
+            options = ImportOptions(ImportMode.MERGE, MergeConflictPolicy.SKIP_EXISTING),
+        )
+        assertEquals(setOf("p1"), skipped.skippedProfileIds)
+        assertEquals(setOf("r1"), skipped.skippedRuleIds)
+        assertEquals(setOf("p3"), skipped.secrets.profilePasswords.keys)
+        assertEquals(setOf("r3"), skipped.secrets.rulePassphrases.keys)
+        val reSkipped = ConfigArchiveUi.reencryptImportedSecrets(skipped.state, skipped.secrets) { _, context ->
+            "enc($context)"
+        }
+        val byId = reSkipped.state.profiles.associateBy { it.id }
+        assertEquals("LOCAL_P1_PW", byId.getValue("p1").encryptedPassword)
+        assertEquals("LOCAL_P1_P12", byId.getValue("p1").encryptedClientP12)
+        assertEquals("LOCAL_P1_CERT", byId.getValue("p1").encryptedClientCertPassword)
+        assertEquals("LOCAL_P1_PROXY", byId.getValue("p1").encryptedProxyPassword)
+        assertEquals("LOCAL_P2_PW", byId.getValue("p2").encryptedPassword)
+        assertEquals("enc(profile:p3:password)", byId.getValue("p3").encryptedPassword)
+        val rulesById = reSkipped.state.rules.associateBy { it.id }
+        assertEquals("LOCAL_R1_PASS", rulesById.getValue("r1").encryptedPassphrase)
+        assertEquals("LOCAL_R2_PASS", rulesById.getValue("r2").encryptedPassphrase)
+        assertEquals("enc(rule:r3:passphrase)", rulesById.getValue("r3").encryptedPassphrase)
+        assertEquals(2, reSkipped.encryptedCount)
+
+        // REPLACE_EXISTING: p1/r1 replaced (blank archive fields get new secrets),
+        // p2/r2 untouched retain local ciphertext, p3/r3 added get new secrets.
+        val replaced = ConfigArchive.importArchive(
+            archive = archive,
+            passphrase = "correct horse battery staple",
+            existing = existing,
+            options = ImportOptions(ImportMode.MERGE, MergeConflictPolicy.REPLACE_EXISTING),
+        )
+        assertEquals(setOf("p1"), replaced.replacedProfileIds)
+        assertEquals(setOf("r1"), replaced.replacedRuleIds)
+        val reReplaced = ConfigArchiveUi.reencryptImportedSecrets(replaced.state, replaced.secrets) { _, context ->
+            "enc($context)"
+        }
+        val replacedById = reReplaced.state.profiles.associateBy { it.id }
+        assertEquals("enc(profile:p1:password)", replacedById.getValue("p1").encryptedPassword)
+        assertEquals("LOCAL_P2_PW", replacedById.getValue("p2").encryptedPassword)
+        assertEquals("enc(profile:p3:password)", replacedById.getValue("p3").encryptedPassword)
+        val replacedRules = reReplaced.state.rules.associateBy { it.id }
+        assertEquals("enc(rule:r1:passphrase)", replacedRules.getValue("r1").encryptedPassphrase)
+        assertEquals("LOCAL_R2_PASS", replacedRules.getValue("r2").encryptedPassphrase)
+        assertEquals("enc(rule:r3:passphrase)", replacedRules.getValue("r3").encryptedPassphrase)
+    }
+
+    @Test
+    fun importWithoutSecretsPreservesRetainedSecretsAndClearsReplacedEntries() {
+        val existing = ConfigState(
+            profiles = listOf(
+                profile(id = "p1", name = "Replaced", encryptedPassword = "OLD_REPLACED_PW"),
+                profile(id = "p2", name = "Retained", encryptedPassword = "OLD_RETAINED_PW", clientP12 = "OLD_RETAINED_P12"),
+            ),
+            rules = listOf(
+                rule(id = "r1", name = "Replaced rule", encryptedPassphrase = "OLD_REPLACED_PASS"),
+                rule(id = "r2", name = "Retained rule", encryptedPassphrase = "OLD_RETAINED_PASS"),
+            ),
+        )
+        val incoming = ConfigState(
+            profiles = listOf(
+                profile(id = "p1", name = "Archive replaced"),
+                profile(id = "p3", name = "Archive added"),
+            ),
+            rules = listOf(
+                rule(id = "r1", name = "Archive replaced rule"),
+                rule(id = "r3", name = "Archive added rule"),
+            ),
+        )
+        val archive = ConfigArchive.export(
+            state = incoming,
+            passphrase = "correct horse battery staple",
+            includeSecrets = false,
+            secrets = ConfigSecrets(profilePasswords = mapOf("p1" to "should-not-export")),
+        )
+        val result = ConfigArchive.importArchive(
+            archive = archive,
+            passphrase = "correct horse battery staple",
+            existing = existing,
+            options = ImportOptions(ImportMode.MERGE, MergeConflictPolicy.REPLACE_EXISTING),
+        )
+        assertTrue(result.secrets.isEmpty())
+        val reencrypted = ConfigArchiveUi.reencryptImportedSecrets(result.state, result.secrets) { _, _ ->
+            throw AssertionError("no secrets should be encrypted")
+        }
+        val byId = reencrypted.state.profiles.associateBy { it.id }
+        // Replaced p1 and added p3 have blank archive fields; untouched p2 keeps its secrets.
+        assertEquals("", byId.getValue("p1").encryptedPassword)
+        assertNull(byId.getValue("p1").encryptedClientP12)
+        assertEquals("OLD_RETAINED_PW", byId.getValue("p2").encryptedPassword)
+        assertEquals("OLD_RETAINED_P12", byId.getValue("p2").encryptedClientP12)
+        assertEquals("", byId.getValue("p3").encryptedPassword)
+        val rulesById = reencrypted.state.rules.associateBy { it.id }
+        assertEquals("", rulesById.getValue("r1").encryptedPassphrase)
+        assertEquals("OLD_RETAINED_PASS", rulesById.getValue("r2").encryptedPassphrase)
+        assertEquals("", rulesById.getValue("r3").encryptedPassphrase)
+    }
+
+    @Test
+    fun reencryptFailureOnReplacedEntryLeavesBlankWithoutPlaintextOrOldCipher() {
+        val state = ConfigState(
+            profiles = listOf(
+                profile(id = "p1", name = "Replaced", encryptedPassword = "", clientP12 = null, proxyPassword = null),
+                profile(id = "p2", name = "Retained", encryptedPassword = "OLD_RETAINED_PW"),
+            ),
+            rules = listOf(
+                rule(id = "r1", name = "Replaced rule", encryptedPassphrase = ""),
+                rule(id = "r2", name = "Retained rule", encryptedPassphrase = "OLD_RETAINED_PASS"),
+            ),
+        )
+        val secrets = ImportedSecrets(
+            profilePasswords = mapOf("p1" to "PLAINTEXT_P1"),
+            profileProxyPasswords = mapOf("p1" to "PLAINTEXT_PROXY"),
+            rulePassphrases = mapOf("r1" to "PLAINTEXT_RULE"),
+        )
+        val result = ConfigArchiveUi.reencryptImportedSecrets(state, secrets) { plain, _ ->
+            if (plain == "PLAINTEXT_PROXY") "enc-proxy" else throw IllegalStateException("keystore")
+        }
+        val byId = result.state.profiles.associateBy { it.id }
+        assertEquals("", byId.getValue("p1").encryptedPassword)
+        assertEquals("enc-proxy", byId.getValue("p1").encryptedProxyPassword)
+        assertEquals("OLD_RETAINED_PW", byId.getValue("p2").encryptedPassword)
+        val rulesById = result.state.rules.associateBy { it.id }
+        assertEquals("", rulesById.getValue("r1").encryptedPassphrase)
+        assertEquals("OLD_RETAINED_PASS", rulesById.getValue("r2").encryptedPassphrase)
+        assertEquals(1, result.encryptedCount)
+        assertEquals(2, result.failedCount)
+        val rendered = result.state.toString() + result.warnings.joinToString("\n")
+        listOf("PLAINTEXT_P1", "PLAINTEXT_PROXY", "PLAINTEXT_RULE").forEach {
+            assertFalse(rendered.contains(it))
+        }
+        assertTrue(result.warnings.any { it.contains("Replaced") })
+    }
+
+    @Test
+    fun exportAndImportGenerationTokensIgnoreStaleCompletionsAndApplyPhaseIsNonCancellable() {
+        val summary = ConfigArchiveUi.ExportSummary(
+            profileCount = 1,
+            ruleCount = 0,
+            syncedRecordCount = 0,
+            includeSecretsRequested = false,
+            includedSecretCount = 0,
+        )
+        val (e1, started1) = ConfigArchiveUi.startConfigExport(ConfigArchiveUi.ConfigExportState())
+        assertTrue(started1)
+        assertEquals(1L, e1.generation)
+        val cancelledExport = ConfigArchiveUi.cancelConfigExport(e1)
+        assertEquals(ConfigArchiveUi.ExportPhase.IDLE, cancelledExport.phase)
+        assertEquals(2L, cancelledExport.generation)
+        val (e2, started2) = ConfigArchiveUi.startConfigExport(cancelledExport)
+        assertTrue(started2)
+        assertEquals(3L, e2.generation)
+        // Stale encryption completion/failure/cancel from generation 1 or 2 ignored.
+        assertEquals(
+            e2,
+            ConfigArchiveUi.finishConfigExportEncryption(
+                e2, "bytes".toByteArray(), 1L, summary, expectedGeneration = 1L,
+            ),
+        )
+        assertEquals(
+            e2,
+            ConfigArchiveUi.failConfigExport(e2, "old error", expectedGeneration = 2L),
+        )
+        assertEquals(
+            e2,
+            ConfigArchiveUi.cancelConfigExport(e2, expectedGeneration = 1L),
+        )
+        val awaiting = ConfigArchiveUi.finishConfigExportEncryption(
+            e2, "bytes".toByteArray(), 1L, summary, expectedGeneration = 3L,
+        )
+        assertEquals(ConfigArchiveUi.ExportPhase.AWAITING_LOCATION, awaiting.phase)
+        val (pending, pickerOpen) = ConfigArchiveUi.beginConfigExportPickerLaunch(awaiting)
+        assertNotNull(pending)
+        val (written, writing) = ConfigArchiveUi.beginConfigExportWrite(pickerOpen)
+        assertNotNull(written)
+        val newExport = ConfigArchiveUi.cancelConfigExport(writing)
+        val (freshExport, freshStarted) = ConfigArchiveUi.startConfigExport(newExport)
+        assertTrue(freshStarted)
+        assertEquals(freshExport, ConfigArchiveUi.configExportWriteSucceeded(freshExport, written!!, expectedGeneration = 3L))
+
+        val bytes = "archive-bytes".toByteArray()
+        val (read1, readStarted) = ConfigArchiveUi.startConfigImportRead(ConfigArchiveUi.ConfigImportState())
+        assertTrue(readStarted)
+        assertEquals(1L, read1.generation)
+        val cancelledRead = ConfigArchiveUi.cancelConfigImport(read1)
+        assertEquals(ConfigArchiveUi.ImportPhase.IDLE, cancelledRead.phase)
+        assertEquals(2L, cancelledRead.generation)
+        val (read2, read2Started) = ConfigArchiveUi.startConfigImportRead(cancelledRead)
+        assertTrue(read2Started)
+        assertEquals(3L, read2.generation)
+        // Stale read completion from generation 1 cannot overwrite the new read.
+        assertEquals(
+            read2,
+            ConfigArchiveUi.finishConfigImportRead(
+                read2, bytes, "old.json", expectedGeneration = 1L,
+            ),
+        )
+        assertEquals(
+            read2,
+            ConfigArchiveUi.failConfigImportRead(read2, "old read failure", expectedGeneration = 1L),
+        )
+        val ready = ConfigArchiveUi.finishConfigImportRead(read2, bytes, "Backup.json", expectedGeneration = 3L)
+        assertEquals(ConfigArchiveUi.ImportPhase.READY, ready.phase)
+        val (importing, applyStarted) = ConfigArchiveUi.startConfigImportApply(ready)
+        assertTrue(applyStarted)
+        assertEquals(4L, importing.generation)
+        val (applying, applyingStarted) = ConfigArchiveUi.beginConfigImportApplying(
+            importing,
+            expectedGeneration = importing.generation,
+        )
+        assertTrue(applyingStarted)
+        assertEquals(ConfigArchiveUi.ImportPhase.APPLYING, applying.phase)
+        assertTrue(applying.busy)
+        assertTrue(applying.applying)
+        assertTrue(applying.dialogVisible)
+        assertEquals("Saving imported configuration…", ConfigArchiveUi.importProgressLabel(applying))
+        // Stop/cancel is ignored during APPLYING (same state/gen, no clobber).
+        val cancelIgnored = ConfigArchiveUi.cancelConfigImport(applying)
+        assertEquals(applying, cancelIgnored)
+        assertEquals(ConfigArchiveUi.ImportPhase.APPLYING, cancelIgnored.phase)
+        // Stale apply failure/finish from older generations ignored.
+        assertEquals(applying, ConfigArchiveUi.failConfigImportApply(applying, "old", expectedGeneration = 3L))
+        assertEquals(applying, ConfigArchiveUi.finishConfigImportApply(applying, ConfigArchiveUi.ImportSummary(
+            mode = ImportMode.REPLACE,
+            conflictPolicy = null,
+            profileCount = 0,
+            ruleCount = 0,
+            syncedRecordCount = 0,
+            skippedProfileIds = emptyList(),
+            skippedRuleIds = emptyList(),
+            replacedProfileIds = emptyList(),
+            replacedRuleIds = emptyList(),
+            warnings = emptyList(),
+            archiveHadSecrets = false,
+            reencryptedSecretCount = 0,
+            failedSecretCount = 0,
+        ), expectedGeneration = 3L))
+        // Cancel/restart before apply: stale completion from old apply ignored.
+        val cancelledImport = ConfigArchiveUi.cancelConfigImport(importing)
+        assertEquals(ConfigArchiveUi.ImportPhase.IDLE, cancelledImport.phase)
+        assertEquals(5L, cancelledImport.generation)
+        val readyAgain = ConfigArchiveUi.finishConfigImportRead(
+            ConfigArchiveUi.startConfigImportRead(cancelledImport).first,
+            bytes,
+            "Backup.json",
+        )
+        val (newApplying, newStarted) = ConfigArchiveUi.startConfigImportApply(readyAgain)
+        assertTrue(newStarted)
+        assertEquals(7L, newApplying.generation)
+        val importSummary = ConfigArchiveUi.ImportSummary(
+            mode = ImportMode.MERGE,
+            conflictPolicy = MergeConflictPolicy.FAIL,
+            profileCount = 1,
+            ruleCount = 0,
+            syncedRecordCount = 0,
+            skippedProfileIds = emptyList(),
+            skippedRuleIds = emptyList(),
+            replacedProfileIds = emptyList(),
+            replacedRuleIds = emptyList(),
+            warnings = emptyList(),
+            archiveHadSecrets = false,
+            reencryptedSecretCount = 0,
+            failedSecretCount = 0,
+        )
+        assertEquals(
+            newApplying,
+            ConfigArchiveUi.finishConfigImportApply(newApplying, importSummary, expectedGeneration = importing.generation),
+        )
+        val finished = ConfigArchiveUi.finishConfigImportApply(
+            newApplying,
+            importSummary,
+            expectedGeneration = newApplying.generation,
+        )
+        assertEquals(ConfigArchiveUi.ImportPhase.IDLE, finished.phase)
+        assertEquals(importSummary, finished.summary)
+    }
+
+    @Test
+    fun freshStateMergeKeepsConcurrentRecordUpdatesAndRetainedSecrets() {
+        val incoming = ConfigState(
+            profiles = listOf(profile(id = "p-new", name = "Imported")),
+            rules = listOf(rule(id = "r-new", name = "Imported rule").copy(profileId = "p-new")),
+        )
+        val archive = ConfigArchive.export(
+            state = incoming,
+            passphrase = "correct horse battery staple",
+            includeSecrets = true,
+            secrets = ConfigSecrets(
+                profilePasswords = mapOf("p-new" to "new-pass"),
+                rulePassphrases = mapOf("r-new" to "new-rule-pass"),
+            ),
+        )
+        val opened = ConfigArchive.openArchive(archive, "correct horse battery staple")
+        val preEncrypted = ConfigArchiveUi.preEncryptImportedSecrets(opened.secrets) { _, context ->
+            "enc($context)"
+        }
+        val fresh = ConfigState(
+            profiles = listOf(profile(id = "p1", name = "Existing", encryptedPassword = "LOCAL_PW")),
+            rules = listOf(rule(id = "r1", name = "Existing rule", encryptedPassphrase = "LOCAL_PASS")),
+            settings = AppSettings(scheduleHours = 4),
+            syncedFiles = listOf(
+                SyncedFileRecord(
+                    localUri = "content://doc/fresh",
+                    ruleId = "r1",
+                    relativePath = "fresh-worker-update.txt",
+                    syncedAtEpochMs = 99L,
+                    direction = "UPLOAD",
+                ),
+            ),
+        )
+        val applied = ConfigArchiveUi.mergeAndApplyImportedConfig(
+            freshExisting = fresh,
+            opened = opened,
+            options = ImportOptions(ImportMode.MERGE, MergeConflictPolicy.FAIL),
+            preEncrypted = preEncrypted,
+        )
+        val byId = applied.reencrypted.state.profiles.associateBy { it.id }
+        assertEquals("LOCAL_PW", byId.getValue("p1").encryptedPassword)
+        assertEquals("enc(profile:p-new:password)", byId.getValue("p-new").encryptedPassword)
+        val rulesById = applied.reencrypted.state.rules.associateBy { it.id }
+        assertEquals("LOCAL_PASS", rulesById.getValue("r1").encryptedPassphrase)
+        assertEquals("enc(rule:r-new:passphrase)", rulesById.getValue("r-new").encryptedPassphrase)
+        assertEquals(
+            listOf("fresh-worker-update.txt"),
+            applied.reencrypted.state.syncedFiles.map { it.relativePath },
+        )
+        assertEquals(AppSettings(scheduleHours = 4), applied.reencrypted.state.settings)
+    }
+
+    @Test
+    fun freshAppStateApplyPreservesFreshLogsLastSeenCorruptAndStoreReset() {
+        val freshLog = SyncLogEntry("fresh-log", 50L, "Fresh title", "Fresh message", true)
+        val freshRecord = SyncedFileRecord(
+            localUri = "content://doc/fresh",
+            ruleId = "r1",
+            relativePath = "fresh.txt",
+            syncedAtEpochMs = 60L,
+            direction = "UPLOAD",
+        )
+        val fresh = AppState(
+            profiles = listOf(profile(id = "old")),
+            rules = listOf(rule(id = "old")),
+            settings = AppSettings(scheduleHours = 4),
+            syncedFiles = listOf(freshRecord),
+            logs = listOf(freshLog),
+            lastSeenLogId = "fresh-log",
+            corruptKeys = listOf("logs"),
+            storeReset = true,
+        )
+        val imported = ConfigState(
+            profiles = listOf(profile(id = "p1")),
+            rules = listOf(rule(id = "r1")),
+            settings = AppSettings(hideNotificationContent = true),
+            syncedFiles = listOf(freshRecord),
+        )
+        val applied = ConfigArchiveUi.applyImportedConfig(fresh, imported)
+        assertEquals(imported.profiles, applied.profiles)
+        assertEquals(imported.rules, applied.rules)
+        assertEquals(imported.settings, applied.settings)
+        assertEquals(imported.syncedFiles, applied.syncedFiles)
+        assertEquals(listOf(freshLog), applied.logs)
+        assertEquals("fresh-log", applied.lastSeenLogId)
+        assertEquals(listOf("logs"), applied.corruptKeys)
+        assertTrue(applied.storeReset)
+    }
+
+    @Test
+    fun secretCollectionAndPreEncryptionHonorCancellationChecks() {
+        val state = ConfigState(
+            profiles = listOf(
+                profile(id = "p1", encryptedPassword = "enc1"),
+                profile(id = "p2", encryptedPassword = "enc2"),
+            ),
+        )
+        var collectionChecks = 0
+        var decryptCalls = 0
+        try {
+            ConfigArchiveUi.collectSecretsForExport(
+                state = state,
+                checkCancelled = {
+                    collectionChecks++
+                    if (collectionChecks >= 2) throw kotlinx.coroutines.CancellationException("stop")
+                },
+                decrypt = { _, _ ->
+                    decryptCalls++
+                    "plain"
+                },
+            )
+            throw AssertionError("expected cancellation")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // expected
+        }
+        assertTrue(collectionChecks >= 2)
+        assertEquals(0, decryptCalls)
+
+        var encryptChecks = 0
+        var encryptCalls = 0
+        try {
+            ConfigArchiveUi.preEncryptImportedSecrets(
+                secrets = ImportedSecrets(
+                    profilePasswords = mapOf("p1" to "a", "p2" to "b"),
+                ),
+                checkCancelled = {
+                    encryptChecks++
+                    if (encryptChecks >= 2) throw kotlinx.coroutines.CancellationException("stop")
+                },
+                encrypt = { _, _ ->
+                    encryptCalls++
+                    "enc"
+                },
+            )
+            throw AssertionError("expected cancellation")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // expected
+        }
+        assertTrue(encryptChecks >= 2)
+        assertTrue(encryptCalls <= 1)
     }
 }

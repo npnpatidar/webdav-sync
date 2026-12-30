@@ -11,6 +11,7 @@ import com.webdavsync.sync.ImportOptions
 import com.webdavsync.sync.ImportResult
 import com.webdavsync.sync.ImportedSecrets
 import com.webdavsync.sync.MergeConflictPolicy
+import com.webdavsync.sync.OpenedConfigArchive
 import com.webdavsync.sync.ServerSecretContexts
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -39,6 +40,10 @@ object ConfigArchiveUi {
     const val IMPORT_FAILED_MESSAGE = "Could not import the configuration."
     const val EXPORT_FAILED_MESSAGE = "Could not export the configuration."
     const val PICKER_ERROR_MESSAGE = "Could not open the file picker."
+    const val EXPORT_SYNC_ACTIVE_MESSAGE =
+        "Finish or stop the active sync before exporting the configuration."
+    const val IMPORT_SYNC_ACTIVE_MESSAGE =
+        "Finish or stop the active sync before importing the configuration."
 
     const val SECRETS_NOT_INCLUDED_NOTE =
         "The archive did not include saved secrets. Saved server passwords, client certificates, " +
@@ -70,13 +75,18 @@ object ConfigArchiveUi {
     }
 
     private fun validatePassphraseValue(passphrase: String): String? {
+        // Match ConfigArchive.validatePassphrase exactly: reject the RAW string
+        // over the maximum first, then validate the NFC-normalized value.
+        if (passphrase.length > ConfigArchive.MAX_PASSPHRASE_CHARS) {
+            return "The encryption passphrase is too long (maximum ${ConfigArchive.MAX_PASSPHRASE_CHARS} characters)."
+        }
         val normalized = normalizePassphrase(passphrase)
         if (normalized.isBlank()) return "Enter an encryption passphrase."
-        if (normalized.length > ConfigArchive.MAX_PASSPHRASE_CHARS) {
-            return "The passphrase is too long (maximum ${ConfigArchive.MAX_PASSPHRASE_CHARS} characters)."
-        }
         if (normalized.length < ConfigArchive.MIN_PASSPHRASE_CHARS) {
-            return "The passphrase must be at least ${ConfigArchive.MIN_PASSPHRASE_CHARS} characters."
+            return "The encryption passphrase must be at least ${ConfigArchive.MIN_PASSPHRASE_CHARS} characters."
+        }
+        if (normalized.length > ConfigArchive.MAX_PASSPHRASE_CHARS) {
+            return "The encryption passphrase is too long (maximum ${ConfigArchive.MAX_PASSPHRASE_CHARS} characters)."
         }
         return null
     }
@@ -214,6 +224,7 @@ object ConfigArchiveUi {
      */
     fun collectSecretsForExport(
         state: ConfigState,
+        checkCancelled: () -> Unit = {},
         decrypt: (encoded: String, context: String) -> String,
     ): SecretCollection {
         val profilePasswords = LinkedHashMap<String, String>()
@@ -223,14 +234,19 @@ object ConfigArchiveUi {
         val rulePassphrases = LinkedHashMap<String, String>()
         val warnings = mutableListOf<String>()
 
+        checkCancelled()
         fun decryptOrWarn(encoded: String, context: String, warning: String): String? = try {
+            checkCancelled()
             decrypt(encoded, context).takeIf { it.isNotEmpty() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             warnings += warning
             null
         }
 
         for (profile in state.profiles) {
+            checkCancelled()
             val name = profile.name.ifBlank { profile.id }
             if (profile.encryptedPassword.isNotEmpty()) {
                 decryptOrWarn(
@@ -272,6 +288,7 @@ object ConfigArchiveUi {
             }
         }
         for (rule in state.rules) {
+            checkCancelled()
             if (rule.encryptedPassphrase.isNotEmpty()) {
                 val name = rule.name.ifBlank { rule.id }
                 decryptOrWarn(
@@ -282,6 +299,7 @@ object ConfigArchiveUi {
                 )?.let { rulePassphrases[rule.id] = it }
             }
         }
+        checkCancelled()
         return SecretCollection(
             secrets = ConfigSecrets(
                 profilePasswords = profilePasswords,
@@ -306,30 +324,29 @@ object ConfigArchiveUi {
     /**
      * Re-encrypts imported plaintext secrets with the local device Keystore
      * via injected [encrypt] (`KeystoreCrypto.encrypt` in production) using the
-     * exact per-field AAD contexts. Device-bound fields are cleared first, so
-     * a failed encryption leaves the field empty/null and never stores
-     * plaintext; each failure yields a secret-free warning.
+     * exact per-field AAD contexts. Only fields explicitly present in
+     * [secrets] are updated:
+     * - retained/untouched/skipped entries keep their existing device-bound
+     *   ciphertext untouched (a MERGE import must never wipe saved secrets for
+     *   entries it did not replace);
+     * - added/replaced entries arrive with blank device-bound fields and get
+     *   the newly encrypted values;
+     * - if encryption of a present field fails, that field is left blank/null
+     *   (never plaintext) and a secret-free warning is produced.
      */
     fun reencryptImportedSecrets(
         state: ConfigState,
         secrets: ImportedSecrets,
+        checkCancelled: () -> Unit = {},
         encrypt: (plain: String, context: String) -> String,
     ): ReencryptResult {
-        val profiles = state.profiles.associate { profile ->
-            profile.id to profile.copy(
-                encryptedPassword = "",
-                encryptedClientP12 = null,
-                encryptedClientCertPassword = null,
-                encryptedProxyPassword = null,
-            )
-        }.toMutableMap()
-        val rules = state.rules.associate { rule ->
-            rule.id to rule.copy(encryptedPassphrase = "")
-        }.toMutableMap()
+        val profiles = state.profiles.associateBy { it.id }.toMutableMap()
+        val rules = state.rules.associateBy { it.id }.toMutableMap()
         val warnings = mutableListOf<String>()
         var encryptedCount = 0
         var failedCount = 0
 
+        checkCancelled()
         fun encryptField(
             plain: String,
             context: String,
@@ -337,7 +354,10 @@ object ConfigArchiveUi {
         ): String? {
             if (plain.isEmpty()) return null
             val encrypted = try {
+                checkCancelled()
                 encrypt(plain, context)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }
@@ -351,60 +371,86 @@ object ConfigArchiveUi {
         }
 
         for ((id, plain) in secrets.profilePasswords) {
+            checkCancelled()
             val profile = profiles[id] ?: continue
             val name = profile.name.ifBlank { profile.id }
-            val encrypted = encryptField(
-                plain = plain,
-                context = ServerSecretContexts.password(id),
-                warning = "Could not save the imported password for server \"$name\" on this device — " +
-                    "re-enter it in Servers.",
-            ) ?: continue
-            profiles[id] = profile.copy(encryptedPassword = encrypted)
+            profiles[id] = if (plain.isEmpty()) {
+                profile.copy(encryptedPassword = "")
+            } else {
+                val encrypted = encryptField(
+                    plain = plain,
+                    context = ServerSecretContexts.password(id),
+                    warning = "Could not save the imported password for server \"$name\" on this device — " +
+                        "re-enter it in Servers.",
+                )
+                profile.copy(encryptedPassword = encrypted.orEmpty())
+            }
         }
         for ((id, plain) in secrets.profileClientP12) {
+            checkCancelled()
             val profile = profiles[id] ?: continue
             val name = profile.name.ifBlank { profile.id }
-            val encrypted = encryptField(
-                plain = plain,
-                context = ServerSecretContexts.clientP12(id),
-                warning = "Could not save the imported client certificate for server \"$name\" on this " +
-                    "device — import the certificate again in Servers.",
-            ) ?: continue
-            profiles[id] = profile.copy(encryptedClientP12 = encrypted)
+            profiles[id] = if (plain.isEmpty()) {
+                profile.copy(encryptedClientP12 = null)
+            } else {
+                val encrypted = encryptField(
+                    plain = plain,
+                    context = ServerSecretContexts.clientP12(id),
+                    warning = "Could not save the imported client certificate for server \"$name\" on this " +
+                        "device — import the certificate again in Servers.",
+                )
+                profile.copy(encryptedClientP12 = encrypted)
+            }
         }
         for ((id, plain) in secrets.profileClientCertPasswords) {
+            checkCancelled()
             val profile = profiles[id] ?: continue
             val name = profile.name.ifBlank { profile.id }
-            val encrypted = encryptField(
-                plain = plain,
-                context = ServerSecretContexts.clientCertPassword(id),
-                warning = "Could not save the imported client certificate password for server \"$name\" " +
-                    "on this device — re-enter it in Servers.",
-            ) ?: continue
-            profiles[id] = profile.copy(encryptedClientCertPassword = encrypted)
+            profiles[id] = if (plain.isEmpty()) {
+                profile.copy(encryptedClientCertPassword = null)
+            } else {
+                val encrypted = encryptField(
+                    plain = plain,
+                    context = ServerSecretContexts.clientCertPassword(id),
+                    warning = "Could not save the imported client certificate password for server \"$name\" " +
+                        "on this device — re-enter it in Servers.",
+                )
+                profile.copy(encryptedClientCertPassword = encrypted)
+            }
         }
         for ((id, plain) in secrets.profileProxyPasswords) {
+            checkCancelled()
             val profile = profiles[id] ?: continue
             val name = profile.name.ifBlank { profile.id }
-            val encrypted = encryptField(
-                plain = plain,
-                context = ServerSecretContexts.proxyPassword(id),
-                warning = "Could not save the imported proxy password for server \"$name\" on this " +
-                    "device — re-enter it in Servers.",
-            ) ?: continue
-            profiles[id] = profile.copy(encryptedProxyPassword = encrypted)
+            profiles[id] = if (plain.isEmpty()) {
+                profile.copy(encryptedProxyPassword = null)
+            } else {
+                val encrypted = encryptField(
+                    plain = plain,
+                    context = ServerSecretContexts.proxyPassword(id),
+                    warning = "Could not save the imported proxy password for server \"$name\" on this " +
+                        "device — re-enter it in Servers.",
+                )
+                profile.copy(encryptedProxyPassword = encrypted)
+            }
         }
         for ((id, plain) in secrets.rulePassphrases) {
+            checkCancelled()
             val rule = rules[id] ?: continue
             val name = rule.name.ifBlank { rule.id }
-            val encrypted = encryptField(
-                plain = plain,
-                context = rulePassphraseContext(id),
-                warning = "Could not save the imported encryption passphrase for folder rule \"$name\" " +
-                    "on this device — re-enter it in the folder rule.",
-            ) ?: continue
-            rules[id] = rule.copy(encryptedPassphrase = encrypted)
+            rules[id] = if (plain.isEmpty()) {
+                rule.copy(encryptedPassphrase = "")
+            } else {
+                val encrypted = encryptField(
+                    plain = plain,
+                    context = rulePassphraseContext(id),
+                    warning = "Could not save the imported encryption passphrase for folder rule \"$name\" " +
+                        "on this device — re-enter it in the folder rule.",
+                )
+                rule.copy(encryptedPassphrase = encrypted.orEmpty())
+            }
         }
+        checkCancelled()
         return ReencryptResult(
             state = state.copy(
                 profiles = state.profiles.map { profiles.getValue(it.id) },
@@ -414,6 +460,85 @@ object ConfigArchiveUi {
             encryptedCount = encryptedCount,
             failedCount = failedCount,
         )
+    }
+
+    /**
+     * Encrypts every archive secret ahead of the atomic store transaction.
+     * Each context maps to its ciphertext, or null when Keystore encryption
+     * failed. Failed secrets are reported via the normal [reencryptImportedSecrets]
+     * path only when the fresh merge actually includes that entry, and never
+     * store plaintext.
+     */
+    data class PreEncryptedSecrets(
+        val values: Map<String, String?> = emptyMap(),
+    ) {
+        fun encryptOrThrow(context: String): String {
+            if (!values.containsKey(context)) {
+                throw IllegalStateException("Missing pre-encrypted secret for context.")
+            }
+            return values[context] ?: throw IllegalStateException("Secret encryption failed.")
+        }
+    }
+
+    fun preEncryptImportedSecrets(
+        secrets: ImportedSecrets,
+        checkCancelled: () -> Unit = {},
+        encrypt: (plain: String, context: String) -> String,
+    ): PreEncryptedSecrets {
+        val values = LinkedHashMap<String, String?>()
+        fun encryptOne(plain: String, context: String) {
+            checkCancelled()
+            if (plain.isEmpty()) {
+                values[context] = null
+                return
+            }
+            values[context] = try {
+                encrypt(plain, context).takeIf { it.isNotEmpty() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            checkCancelled()
+        }
+        checkCancelled()
+        for ((id, plain) in secrets.profilePasswords) encryptOne(plain, ServerSecretContexts.password(id))
+        for ((id, plain) in secrets.profileClientP12) encryptOne(plain, ServerSecretContexts.clientP12(id))
+        for ((id, plain) in secrets.profileClientCertPasswords) {
+            encryptOne(plain, ServerSecretContexts.clientCertPassword(id))
+        }
+        for ((id, plain) in secrets.profileProxyPasswords) {
+            encryptOne(plain, ServerSecretContexts.proxyPassword(id))
+        }
+        for ((id, plain) in secrets.rulePassphrases) encryptOne(plain, rulePassphraseContext(id))
+        checkCancelled()
+        return PreEncryptedSecrets(values)
+    }
+
+    data class ImportApplyResult(
+        val result: ImportResult,
+        val reencrypted: ReencryptResult,
+    )
+
+    /**
+     * Pure fresh-state merge + pre-encrypted secret application used inside the
+     * atomic Store transaction. The merge runs against [freshExisting] so
+     * concurrent worker record updates are never overwritten by a stale
+     * pre-decrypt snapshot.
+     */
+    fun mergeAndApplyImportedConfig(
+        freshExisting: ConfigState,
+        opened: OpenedConfigArchive,
+        options: ImportOptions,
+        preEncrypted: PreEncryptedSecrets,
+    ): ImportApplyResult {
+        val result = ConfigArchive.mergeArchive(opened, freshExisting, options)
+        val reencrypted = reencryptImportedSecrets(
+            state = result.state,
+            secrets = result.secrets,
+            encrypt = { _, context -> preEncrypted.encryptOrThrow(context) },
+        )
+        return ImportApplyResult(result, reencrypted)
     }
 
     /** Applies imported config collections while preserving local-only state. */
@@ -588,9 +713,14 @@ object ConfigArchiveUi {
         val pending: PendingConfigExport? = null,
         val message: String? = null,
         val summary: ExportSummary? = null,
+        /** Monotonic operation token; stale async completions carry an older value. */
+        val generation: Long = 0L,
     ) {
         val busy: Boolean get() = phase != ExportPhase.IDLE
     }
+
+    private fun exportGenerationMatches(state: ConfigExportState, expectedGeneration: Long?): Boolean =
+        expectedGeneration == null || state.generation == expectedGeneration
 
     fun startConfigExport(state: ConfigExportState): Pair<ConfigExportState, Boolean> {
         if (state.phase != ExportPhase.IDLE) return state to false
@@ -599,6 +729,7 @@ object ConfigArchiveUi {
             pending = null,
             message = null,
             summary = null,
+            generation = state.generation + 1L,
         ) to true
     }
 
@@ -607,7 +738,9 @@ object ConfigArchiveUi {
         archiveBytes: ByteArray,
         createdAtEpochMs: Long,
         summary: ExportSummary,
+        expectedGeneration: Long? = null,
     ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
         if (state.phase != ExportPhase.ENCRYPTING) return state
         val pending = preparePendingConfigExport(archiveBytes, createdAtEpochMs, summary)
             ?: return state.copy(
@@ -624,23 +757,34 @@ object ConfigArchiveUi {
         )
     }
 
-    fun failConfigExport(state: ConfigExportState, message: String): ConfigExportState =
-        state.copy(
+    fun failConfigExport(
+        state: ConfigExportState,
+        message: String,
+        expectedGeneration: Long? = null,
+    ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
+        return state.copy(
             phase = ExportPhase.IDLE,
             pending = null,
             message = message,
             summary = null,
         )
+    }
 
     fun cancelConfigExport(
         state: ConfigExportState,
         message: String = EXPORT_CANCELLED_MESSAGE,
-    ): ConfigExportState = state.copy(
-        phase = ExportPhase.IDLE,
-        pending = null,
-        message = message,
-        summary = null,
-    )
+        expectedGeneration: Long? = null,
+    ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
+        return state.copy(
+            phase = ExportPhase.IDLE,
+            pending = null,
+            message = message,
+            summary = null,
+            generation = state.generation + 1L,
+        )
+    }
 
     fun beginConfigExportPickerLaunch(
         state: ConfigExportState,
@@ -665,7 +809,9 @@ object ConfigArchiveUi {
     fun configExportWriteSucceeded(
         state: ConfigExportState,
         written: PendingConfigExport,
+        expectedGeneration: Long? = null,
     ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
         if (state.pending !== written && !samePending(state.pending, written)) return state
         return state.copy(
             phase = ExportPhase.IDLE,
@@ -678,7 +824,9 @@ object ConfigArchiveUi {
     fun configExportWriteFailed(
         state: ConfigExportState,
         written: PendingConfigExport,
+        expectedGeneration: Long? = null,
     ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
         if (state.pending !== written && !samePending(state.pending, written)) return state
         return state.copy(
             phase = ExportPhase.IDLE,
@@ -691,7 +839,9 @@ object ConfigArchiveUi {
     fun configExportWriteCancelled(
         state: ConfigExportState,
         written: PendingConfigExport,
+        expectedGeneration: Long? = null,
     ): ConfigExportState {
+        if (!exportGenerationMatches(state, expectedGeneration)) return state
         if (state.pending !== written && !samePending(state.pending, written)) return state
         return state.copy(
             phase = ExportPhase.IDLE,
@@ -735,18 +885,26 @@ object ConfigArchiveUi {
         return PendingConfigImport(bytes = bytes.copyOf(), displayName = displayName)
     }
 
-    enum class ImportPhase { IDLE, READING, READY, IMPORTING }
+    enum class ImportPhase { IDLE, READING, READY, IMPORTING, APPLYING }
 
     data class ConfigImportState(
         val phase: ImportPhase = ImportPhase.IDLE,
         val pending: PendingConfigImport? = null,
         val message: String? = null,
         val summary: ImportSummary? = null,
+        /** Monotonic operation token; stale async completions carry an older value. */
+        val generation: Long = 0L,
     ) {
         val dialogVisible: Boolean
-            get() = (phase == ImportPhase.READY || phase == ImportPhase.IMPORTING) && pending != null
-        val busy: Boolean get() = phase == ImportPhase.READING || phase == ImportPhase.IMPORTING
+            get() = (phase == ImportPhase.READY || phase == ImportPhase.IMPORTING ||
+                phase == ImportPhase.APPLYING) && pending != null
+        val busy: Boolean get() = phase == ImportPhase.READING ||
+            phase == ImportPhase.IMPORTING || phase == ImportPhase.APPLYING
+        val applying: Boolean get() = phase == ImportPhase.APPLYING
     }
+
+    private fun importGenerationMatches(state: ConfigImportState, expectedGeneration: Long?): Boolean =
+        expectedGeneration == null || state.generation == expectedGeneration
 
     fun startConfigImportRead(state: ConfigImportState): Pair<ConfigImportState, Boolean> {
         if (state.phase != ImportPhase.IDLE) return state to false
@@ -755,6 +913,7 @@ object ConfigArchiveUi {
             pending = null,
             message = null,
             summary = null,
+            generation = state.generation + 1L,
         ) to true
     }
 
@@ -762,7 +921,9 @@ object ConfigArchiveUi {
         state: ConfigImportState,
         bytes: ByteArray,
         displayName: String? = null,
+        expectedGeneration: Long? = null,
     ): ConfigImportState {
+        if (!importGenerationMatches(state, expectedGeneration)) return state
         if (state.phase != ImportPhase.READING) return state
         val pending = preparePendingConfigImport(bytes, displayName)
             ?: return state.copy(
@@ -779,23 +940,37 @@ object ConfigArchiveUi {
         )
     }
 
-    fun failConfigImportRead(state: ConfigImportState, message: String): ConfigImportState =
-        state.copy(
+    fun failConfigImportRead(
+        state: ConfigImportState,
+        message: String,
+        expectedGeneration: Long? = null,
+    ): ConfigImportState {
+        if (!importGenerationMatches(state, expectedGeneration)) return state
+        return state.copy(
             phase = ImportPhase.IDLE,
             pending = null,
             message = message,
             summary = null,
         )
+    }
 
     fun cancelConfigImport(
         state: ConfigImportState,
         message: String = IMPORT_CANCELLED_MESSAGE,
-    ): ConfigImportState = state.copy(
-        phase = ImportPhase.IDLE,
-        pending = null,
-        message = message,
-        summary = null,
-    )
+        expectedGeneration: Long? = null,
+    ): ConfigImportState {
+        if (!importGenerationMatches(state, expectedGeneration)) return state
+        // Applying persisted changes is deliberately non-cancellable: the
+        // single atomic store write either completes or was never started.
+        if (state.phase == ImportPhase.APPLYING) return state
+        return state.copy(
+            phase = ImportPhase.IDLE,
+            pending = null,
+            message = message,
+            summary = null,
+            generation = state.generation + 1L,
+        )
+    }
 
     fun startConfigImportApply(state: ConfigImportState): Pair<ConfigImportState, Boolean> {
         if (state.phase != ImportPhase.READY || state.pending == null) return state to false
@@ -803,31 +978,54 @@ object ConfigArchiveUi {
             phase = ImportPhase.IMPORTING,
             message = null,
             summary = null,
+            generation = state.generation + 1L,
         ) to true
+    }
+
+    /**
+     * Transitions the cancellable decrypt/re-encrypt phase into the explicit
+     * non-cancellable APPLYING phase (atomic store write). The UI hides the
+     * Stop/Cancel control in this phase and cancel requests are ignored.
+     */
+    fun beginConfigImportApplying(
+        state: ConfigImportState,
+        expectedGeneration: Long? = null,
+    ): Pair<ConfigImportState, Boolean> {
+        if (!importGenerationMatches(state, expectedGeneration)) return state to false
+        if (state.phase != ImportPhase.IMPORTING || state.pending == null) return state to false
+        return state.copy(phase = ImportPhase.APPLYING, message = null, summary = null) to true
     }
 
     fun finishConfigImportApply(
         state: ConfigImportState,
         summary: ImportSummary,
-    ): ConfigImportState = state.copy(
-        phase = ImportPhase.IDLE,
-        pending = null,
-        message = summary.headline(),
-        summary = summary,
-    )
+        expectedGeneration: Long? = null,
+    ): ConfigImportState {
+        if (!importGenerationMatches(state, expectedGeneration)) return state
+        if (state.phase != ImportPhase.IMPORTING && state.phase != ImportPhase.APPLYING) return state
+        return state.copy(
+            phase = ImportPhase.IDLE,
+            pending = null,
+            message = summary.headline(),
+            summary = summary,
+        )
+    }
 
     fun failConfigImportApply(
         state: ConfigImportState,
         message: String,
+        expectedGeneration: Long? = null,
     ): ConfigImportState {
-        if (state.phase != ImportPhase.IMPORTING) return state
-        // Keep the picked archive so a wrong passphrase can be retried.
+        if (!importGenerationMatches(state, expectedGeneration)) return state
+        if (state.phase != ImportPhase.IMPORTING && state.phase != ImportPhase.APPLYING) return state
+        // Keep the picked archive so a wrong passphrase or transient failure can be retried.
         return state.copy(phase = ImportPhase.READY, message = message, summary = null)
     }
 
     fun importProgressLabel(state: ConfigImportState): String? = when (state.phase) {
         ImportPhase.READING -> "Reading configuration file…"
         ImportPhase.IMPORTING -> "Decrypting and importing configuration…"
+        ImportPhase.APPLYING -> "Saving imported configuration…"
         else -> null
     }
 
@@ -847,8 +1045,42 @@ object ConfigArchiveUi {
 
     fun defaultDisplayName(uriString: String?): String? {
         val tail = uriString?.substringAfterLast('/', "")?.takeIf { it.isNotBlank() } ?: return null
-        return runCatching { java.net.URLDecoder.decode(tail, "UTF-8") }.getOrDefault(tail)
-            .takeIf { it.isNotBlank() }
+        return percentDecodePathSegment(tail).takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Percent-decodes a URI path segment as UTF-8 without URL form-decoding
+     * (`+` stays a literal plus, never a space). Malformed percent escapes are
+     * kept literally; no exception escapes.
+     */
+    private fun percentDecodePathSegment(segment: String): String {
+        if ('%' !in segment) return segment
+        val out = ByteArrayOutputStream(segment.length)
+        var i = 0
+        while (i < segment.length) {
+            val c = segment[i]
+            if (c == '%' && i + 2 < segment.length) {
+                val hi = hexDigit(segment[i + 1])
+                val lo = hexDigit(segment[i + 2])
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val cp = segment.codePointAt(i)
+            val chunk = String(Character.toChars(cp))
+            out.write(chunk.toByteArray(Charsets.UTF_8))
+            i += Character.charCount(cp)
+        }
+        return out.toByteArray().toString(Charsets.UTF_8)
+    }
+
+    private fun hexDigit(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
     }
 
     fun normalizedLocaleTag(): String = Locale.getDefault().toLanguageTag()

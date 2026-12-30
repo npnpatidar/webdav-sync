@@ -580,4 +580,54 @@ object ActiveTransfer {
             if (_state.value?.control === control) _state.value = null
         }
     }
+
+    /**
+     * Publishes [snapshot] only when no other run owns the dashboard (or this
+     * [control] already owns it / only a retained paused snapshot with
+     * control=null is present). An older worker can never overwrite a newer
+     * run's card. Returns true when published.
+     */
+    fun publishOwned(
+        control: TransferControl,
+        snapshot: ActiveTransferSnapshot,
+    ): Boolean = synchronized(lock) {
+        val current = _state.value
+        if (current?.control != null && current.control !== control) return false
+        _state.value = snapshot.copy(control = control)
+        true
+    }
+
+    fun publishOwned(
+        control: TransferControl,
+        progress: SyncProgressSnapshot,
+        source: TransferSource,
+        paused: Boolean = false,
+        cancelled: Boolean = false,
+        startedAtMs: Long = 0L,
+    ): Boolean = publishOwned(
+        control,
+        ActiveTransferSnapshot(
+            progress = progress,
+            source = source,
+            paused = paused,
+            cancelled = cancelled,
+            startedAtMs = startedAtMs,
+            control = control,
+        ),
+    )
+
+    /**
+     * Publishes a retained paused snapshot (control=null) only when no other
+     * run has claimed the hub. If a newer run already published, this is a
+     * no-op so a paused old worker cannot overwrite it.
+     */
+    fun publishRetainedPaused(
+        control: TransferControl,
+        snapshot: ActiveTransferSnapshot,
+    ): Boolean = synchronized(lock) {
+        val current = _state.value
+        if (current?.control != null && current.control !== control) return false
+        _state.value = snapshot.copy(control = null, paused = true)
+        true
+    }
 }
