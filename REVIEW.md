@@ -1285,9 +1285,7 @@ policy.
 (Phase 1a protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI), and
 `95416d5` (review fixes) on plan commit `2ea53d1`; Phase 1 docs were committed
 at `677c09f` (pushed, CI green). At Phase 1 merge time `origin/main` was still
-`2ea53d1`; Phase 2 (§15 historical) followed on `677c09f`, and Phase 3
-(§§16–18) is current local main at `4f91d4c` with `origin/main` still
-`3b8c3c8` pending Phase 3 docs push/CI. Version is still `0.6.0`/9 and `v0.7.0`
+`2ea53d1`; Phase 2 (§15 historical) followed on `677c09f`, Phase 3 (§§16–18 historical) followed on `4f91d4c`/`e23e95e`, and Phase 3c (§19) is current local HEAD at `d629a1c` with `origin/main` `e23e95e` pending docs commit/push/CI. Version is still `0.6.0`/9 and `v0.7.0`
 release is pending owner. **Review status: Phase 1a 3 independent reviewers +
 Phase 1b 3 independent reviewers complete (6 total); review fixes applied in
 `95416d5`; delta verification complete: no P0/P1, only P2 notes documented**
@@ -1407,8 +1405,9 @@ health), `d772c00` (backend review fixes), `5a27d4d` (UI/worker review fixes)
 and `64d5a2e` (final review fixes) on Phase 1 docs commit `677c09f` (Phase 1
 code `5f4442a` + `68dbb61` + `95416d5` on `2ea53d1`; §14 historical).
 **At Phase 2 time `origin/main` was still `677c09f`** until Phase 2 docs push
-(later `3b8c3c8`); Phase 3 (§§16–18) is now current local main at `4f91d4c`
-with `origin/main` still `3b8c3c8`; version is still `0.6.0`/9 and `v0.7.0`
+(later `3b8c3c8`); Phase 3 (§§16–18 historical) followed at `4f91d4c`/`e23e95e`,
+and Phase 3c (§19) is current local HEAD at `d629a1c` with `origin/main`
+`e23e95e` pending docs commit/push/CI; version is still `0.6.0`/9 and `v0.7.0`
 release is pending owner. **Review status:** Phase 2a backend 3 independent reviewers +
 Phase 2b UI 3 independent reviewers complete (no P0; P1s fixed in `d772c00`,
 `5a27d4d`, `64d5a2e`); two delta reviews (backend/UI) found P1s fixed in
@@ -1545,9 +1544,9 @@ passed + 1 rclone skip, 0 failures/errors, 37 suites; lint clean; debug +
 androidTest APKs built. Prior §14 Phase 1 P2s/limitations and historical
 v0.6.0 P2s remain unless superseded.
 
-## 16. v0.7 Phase 3a review: flexible schedules, expanded conditions and background reliability (current local main; merged at `4f91d4c` via merge `293f6df`: `62a568d` backend, `309fa46` review fixes, `82bbf53` final fixes; 2026-12-30)
+## 16. v0.7 Phase 3a review: flexible schedules, expanded conditions and background reliability (historical; superseded by §19 Phase 3c; merged at `4f91d4c` via merge `293f6df`: `62a568d` backend, `309fa46` review fixes, `82bbf53` final fixes; 2026-12-30)
 
-**Status (current):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
+**Status (historical; superseded by §19):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
 (`origin/main` still `3b8c3c8`; docs dirty pending commit/push/CI); version
 `0.6.0`/9; `v0.7.0` release pending owner. **Schedules/conditions/reliability
 verified:** Phase 3a 3 independent reviewers + 2 delta review rounds + fix
@@ -1626,9 +1625,9 @@ device behavior untested; USB/thermal API guards; corrupt servers/logs still
 reschedule; startup self-heal corruptKeys caveat; onboarding limited to
 battery card.
 
-## 17. v0.7 Phase 3 security/privacy core review: log redaction, diagnostics bundle and app-lock policy (current local main; merged at `4f91d4c` via merge `2b4bfc8`: `f0cef84` core, `78fc32b` fixes, `45d5a00` fixes + fast-forward `c5ee7c5`, `e36f3c1`, `0b30ff8`, `c437c1d`; 2026-12-30)
+## 17. v0.7 Phase 3 security/privacy core review: log redaction, diagnostics bundle and app-lock policy (historical; superseded by §19 Phase 3c, which wires these helpers; merged at `4f91d4c` via merge `2b4bfc8`: `f0cef84` core, `78fc32b` fixes, `45d5a00` fixes + fast-forward `c5ee7c5`, `e36f3c1`, `0b30ff8`, `c437c1d`; 2026-12-30)
 
-**Status (current):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
+**Status (historical; superseded by §19):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
 (`origin/main` still `3b8c3c8`; docs dirty pending commit/push/CI); version
 `0.6.0`/9; `v0.7.0` release pending owner. **Security review verified:** 3
 independent reviewers + adversarial delta rounds fix2–fix6 + closure delta
@@ -1700,9 +1699,9 @@ persistence, intent/widget gating, lockout/audit; Android integration should
 use monotonic elapsed time for app-lock timeouts. No P0/P1 contracted findings
 remain.
 
-## 18. v0.7 Phase 3 UI review: schedule/conditions editor, diagnostics UI and help (current local main; merged at `4f91d4c` via merge `4f91d4c`: `8036048` UI, `b1b1b9a` fixes, `b7dc9e4` final fixes; UI final delta verification complete: no P0/P1)
+## 18. v0.7 Phase 3 UI review: schedule/conditions editor, diagnostics UI and help (historical; superseded by §19 Phase 3c; merged at `4f91d4c` via merge `4f91d4c`: `8036048` UI, `b1b1b9a` fixes, `b7dc9e4` final fixes; UI final delta verification complete: no P0/P1)
 
-**Status (current):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
+**Status (historical; superseded by §19):** merged locally at `4f91d4c` on Phase 2 docs `3b8c3c8`
 (`origin/main` still `3b8c3c8`; docs dirty pending commit/push/CI); version
 `0.6.0`/9; `v0.7.0` release pending owner. **Review status:** UI 3 independent
 reviewers + 2 delta/fix rounds (`8036048` → `b1b1b9a` → `b7dc9e4`); **final
@@ -1749,7 +1748,140 @@ compile only); no visual schedule picker/drag-drop; no visual cron/window
 picker; no overlap/diff preview; preview approximate (60s bucket, WorkManager/
 Doze); same-day windows only; no exact alarms/watchdog; speed nominal;
 VPN+SSID/thermal/USB/battery-optimization on-device untested; app lock/
-redaction/bundle helpers not wired to UI/settings/lock gate/export; no full
-guided onboarding/remediation; `FLAG_SECURE` already baseline global. Historical
+redaction/bundle helpers were not wired at Phase 3 (now wired in Phase 3c,
+see §19; notifications remain unhidden); no full guided onboarding/
+remediation; `FLAG_SECURE` already baseline global. Historical
 §15 Phase 2 P2s, §16/§17 Phase 3 backend/security P2s and §14/§13 historical
 P2s remain unless superseded.
+
+## 19. v0.7 Phase 3c security UI/integration review: app-lock gate, display redaction and debug bundle export (current local HEAD; merged locally at `d629a1c`: `f8af5d3` feature, `0836f9c` review fixes, `d260a6f` fix2, `d629a1c` fix3; linear on Phase 3 docs `e23e95e`; 2026-12-30)
+
+**Status (current):** local branch `feature/v1-webdav-sync` at `d629a1c`
+(4 commits ahead of `origin/main` `e23e95e`; docs dirty pending commit/push/CI);
+version `0.6.0`/9; `v0.7.0` release pending owner. **Main live-rclone
+verification on `d629a1c` passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**. **Review status:** 3 specialist reviews of `f8af5d3`
+(no P0; P1s fixed in `0836f9c`/`d260a6f`/`d629a1c`); multiple focused delta
+re-reviews; **final closure verification of `d629a1c` is complete: no P0/P1**
+— P2 notes: `SyncViewModel.consumeMessage` has no direct unit test though UI
+wiring/clear helper tested; generic path heuristic is bounded/conservative
+with deliberate over-redaction limits; prepared over-bound conflict chunks
+are privacy-covering but cost scales; no Compose/instrumented tests.
+**Worktree verification `/tmp/opencode/wt/v07-security-ui-fix2`: 947 total =
+942 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 49 suites**;
++55 tests/+3 suites vs Phase 3 892/46 (+39 new-suite +16 changed-suite):
+new `AppLockUiTest` 16, `SecurityUiTest` 13, `DebugBundleExportTest` 10;
+changed `LogRedactionTest` 48→58, `DiagnosticsBundleTest` 20→22,
+`SyncPresentationTest` 27→29, `WebDavUrlAndCodecTest` 19→21; intermediate
+feature 924/49, fixes 934, fix2 943, fix3 947; lint debug+release clean (6
+pre-existing hints); debug + androidTest APKs built.
+
+**Scope delivered (SEC-01 Done-with-limits, SEC-04 Done-with-limits,
+UX-05 Partial updated, UX-11 Partial updated):**
+- **App lock (SEC-01):** persisted `appLockEnabled=false`,
+  `appLockTimeoutSeconds=60` (0/15/30/60/120/300; persisted
+  invalid/negative/overflow/non-numeric normalized to 60 on decode;
+  programmatic invalid still fails closed), `appLockOnScreenOff=false`
+  (corrupt flags fail closed enabled=true/screen-off=false). Pure
+  `AppLockPolicy` + `ui/SecurityUi.kt` `AppLockController` (no Android
+  imports) wired with monotonic `SystemClock.elapsedRealtime`; root Compose
+  gate covers every screen/dialog/snackbar and composes no content when
+  locked; launch locked, resume timeout boundary, timeout 0 immediate,
+  repeated background preserves first timestamp, screen-off receiver lock
+  when configured, clock rollback fail closed, invalid enabled config fail
+  closed even after auth, device insecure fails closed/never auto-unlocks,
+  enabling while unlocked locks immediately on save, disabling clears
+  state/attempts. Unlock via system device credential
+  `KeyguardManager.createConfirmDeviceCredentialIntent(null, "Unlock WebDAV
+  Sync")` (PIN/pattern/password/biometric per system); cancel/failure stays
+  locked; missing activity/keyguard/insecure handled safely; insecure/invalid
+  guidance + `ACTION_SECURITY_SETTINGS` fallback `ACTION_SETTINGS`; no
+  auto-unlock/bypass. Settings “App lock” section enable
+  disabled/blocked with guidance/shortcut when insecure, timeout
+  Immediate/15s/30s/1m/2m/5m, lock on screen off, description, validation
+  blocks save; `FLAG_SECURE` already baseline. Limits: device credential only
+  (no in-app PIN), no androidx.biometric prompt library, no lockout/audit/
+  per-profile audit, no notification/widget gating, no Compose/device
+  instrumentation tests (Intent/Keyguard/SAF wiring compile/inspection only);
+  invalid-config recovery via clearing app data/reinstall/system settings.
+- **Log privacy controls/display redaction (SEC-04; display+export wired,
+  notifications still out):** persisted `logRedactionLevel` String default
+  `NONE` (always removes secrets); unknown/corrupt persisted
+  non-string/unknown normalized to `PATHS`, missing/blank `NONE`; UI levels
+  None (secrets only)/Paths/Strict with accurate descriptions/limits note.
+  State-derived `RedactionUiContext` covers rule/profile names, rule
+  `localLabel`/`localTreeUri`/decoded/display components/`remotePath`,
+  profile base-URL path, synced record relative paths/URIs, log conflict
+  paths, usernames/hosts/SSIDs/encrypted blobs (no decryption). Display
+  redaction applied to Logs list/filter/attention/detail/conflict review,
+  Home recent/folder rows, Folders inspector overview/activity,
+  `SyncViewModel` completion snackbar; search filters redacted display text;
+  conflict resolution uses raw paths internally; encrypted blobs treated as
+  known secrets without decrypting. `PreparedRedactor`/`RedactionUiContext`
+  cached matchers, snapshot built/warmed off-main (`Dispatchers.Default`),
+  SYNCHRONIZED lazy, batched log redaction with loading states, off-main
+  stale-context drops. Bounded generic PATHS/STRICT heuristic: absolute/
+  relative/Windows/UNC paths, spaced/parenthesized chains and URL/file-URI
+  tails, angle/quote/apostrophe/inner-quote-delimited paths, `@`/`=` inside
+  path/filename tokens, `content://`/`file://` URIs, standalone filenames
+  with common extensions (not TLD-like com/net/org/local), unicode. Limits:
+  anchored path/URL tails up to 4 continuation tokens/2048 URL chars, generic
+  path 512 chars, standalone filename max 2 continuations/3 words with case
+  guards, input 256 KiB/output 64 KiB, unkeyed 12-hex placeholders/offline
+  dictionary caveat, conservative over-redaction of path-like prose, PATHS
+  does not guarantee rule/profile names visible (may hide segments/
+  descriptors), arbitrary extensionless folder/display names only hidden
+  when known from state, helper Prepared over-bound conflict chunks
+  privacy-covering but cost scales (UI context includes all state log
+  conflicts so one pass normally), notifications content counts-only/no log
+  text already, no sync metrics/notification content hiding option yet.
+- **Sanitized debug bundle export (UX-05):** Settings “Privacy & diagnostics”
+  export via SAF `CreateDocument("application/json")` with
+  `DiagnosticsBundle.fileName(now)`; pure
+  `SecurityUi.buildDebugBundleInput` from saved state/logs + injected app
+  version/device info/counts/safe settings summary keys (no secrets/certs/
+  SSIDs/URLs/passphrases) + knownSecrets (profiles usernames/hosts/SSIDs/
+  encrypted blobs) + rule/profile names + file paths (records relative
+  paths/URIs/local folder metadata/conflicts); export redaction forced
+  >=PATHS; `DiagnosticsBundle.build` on `Dispatchers.IO` (deterministic JSON,
+  128 KiB UTF-8 byte cap, 200 newest logs, bounded conflicts, truncation
+  indicators). Activity-scoped `DebugBundleExportViewModel`/
+  `DebugBundleExportState` outside lock gate survives rotation/lock-gate
+  disposal/unlock (in-memory bounded 128 KiB payload, not process-death
+  durable), pure transitions prepare overwrite/concurrent validation/write
+  success/error/cancel/message clear, one-shot `consumeMessage` wired, SAF
+  write on viewModelScope+IO app context, cleanup pending on success/cancel/
+  error, no bundle content logged; export uses saved settings not unsaved
+  drafts; limits: no import/archive/retention UI (existing Store 200-log
+  cap), no process-death pending export durability, no Compose/instrumented
+  tests; debug bundle status message one-shot consumed (no stale replay).
+  UX-11 updated with app-lock/device-credential guidance/security-settings
+  shortcut + redaction/export limits notes.
+- **Files:** new `ui/SecurityUi.kt`; changed `data/Models.kt`,
+  `data/StateCodec.kt`, `sync/LogRedaction.kt`, `ui/App.kt`,
+  `ui/SyncPresentation.kt`, `ui/SyncViewModel.kt`; tests new
+  `AppLockUiTest` 16, `SecurityUiTest` 13, `DebugBundleExportTest` 10;
+  changed `LogRedactionTest` 48→58, `DiagnosticsBundleTest` 20→22,
+  `SyncPresentationTest` 27→29, `WebDavUrlAndCodecTest` 19→21.
+
+**Review findings / fixes:** 3 specialist reviews of `f8af5d3` found no P0;
+P1s were PATHS path leaks/generic path misses and invalid persisted timeout
+lockout/unrecoverable recovery, plus P2s; fixes in `0836f9c` (generic path
+redaction/misses, app-lock recovery + persisted timeout normalization, export
+state/ViewModel), `d260a6f` (spaced/delimited paths, export transitions) and
+`d629a1c` (full spaced/delimited path spans); multiple focused delta
+re-reviews; **final closure verification of `d629a1c` complete: no P0/P1** —
+P2 notes: `SyncViewModel.consumeMessage` has no direct unit test though UI
+wiring/clear helper tested; generic path heuristic is bounded/conservative
+with deliberate over-redaction limits; prepared over-bound conflict chunks
+are privacy-covering but cost scales; no Compose/instrumented tests.
+Remaining P2/limits: app-lock device-credential/Keyguard/screen-off/SAF
+wiring is compile/inspection-only (no Compose/device instrumentation tests);
+no in-app PIN/biometric library/lockout/audit; no notification/widget gating;
+log redaction applies to in-app logs + exported bundles only (notifications
+counts-only/no log text already; no content-hiding option yet); no sync
+metrics/structured transfer events/log retention/archive/debug import UI;
+pending debug export is in-memory only (not process-death durable);
+unkeyed 12-hex pseudonyms offline-dictionary caveat; PATHS may hide rule/
+profile names/segments; extensionless arbitrary names only hidden when known
+from state; main live-rclone verification on `d629a1c` passed (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): 947 total = 946 passed + 1 rclone skip, 0 failures/errors, 49 suites. Historical §15 Phase 2, §16–18 Phase 3 and §14/§13
+historical P2s remain unless superseded.
