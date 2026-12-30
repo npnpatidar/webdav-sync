@@ -25,6 +25,10 @@ object NotificationHelper {
     const val RESULT_CHANNEL_ID = NotificationContentBuilder.RESULT_CHANNEL_ID
     private const val REQUEST_CONTENT = 0
     private const val REQUEST_CONFLICT_REVIEW = 1
+    /** Serializes progress posts with cancel/pause actions to avoid stale flicker. */
+    private val progressActionLock = Any()
+
+    fun <T> withProgressActionLock(block: () -> T): T = synchronized(progressActionLock, block)
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -96,11 +100,17 @@ object NotificationHelper {
     @SuppressLint("MissingPermission")
     fun postProgress(context: Context, content: NotificationContent) {
         if (!canNotify(context)) return
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                content.notificationId,
-                buildNotification(context, content),
-            )
+        withProgressActionLock {
+            runCatching {
+                val manager = NotificationManagerCompat.from(context)
+                for (staleId in NotificationContentBuilder.staleNotificationIdsFor(content)) {
+                    manager.cancel(staleId)
+                }
+                manager.notify(
+                    content.notificationId,
+                    buildNotification(context, content),
+                )
+            }
         }
     }
 
@@ -116,17 +126,31 @@ object NotificationHelper {
     }
 
     fun cancelProgress(context: Context) {
-        runCatching {
-            val manager = NotificationManagerCompat.from(context)
-            manager.cancel(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID)
-            manager.cancel(NotificationContentBuilder.PAUSED_NOTIFICATION_ID)
+        withProgressActionLock {
+            runCatching {
+                val manager = NotificationManagerCompat.from(context)
+                manager.cancel(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID)
+                manager.cancel(NotificationContentBuilder.PAUSED_NOTIFICATION_ID)
+            }
         }
     }
 
     fun cancelPaused(context: Context) {
-        runCatching {
-            NotificationManagerCompat.from(context)
-                .cancel(NotificationContentBuilder.PAUSED_NOTIFICATION_ID)
+        withProgressActionLock {
+            runCatching {
+                NotificationManagerCompat.from(context)
+                    .cancel(NotificationContentBuilder.PAUSED_NOTIFICATION_ID)
+            }
+        }
+    }
+
+    /** Cancels only the ongoing progress notification (1001) when pausing. */
+    fun cancelOngoingProgress(context: Context) {
+        withProgressActionLock {
+            runCatching {
+                NotificationManagerCompat.from(context)
+                    .cancel(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID)
+            }
         }
     }
 

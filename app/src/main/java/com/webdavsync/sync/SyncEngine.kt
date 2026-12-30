@@ -233,9 +233,19 @@ class SyncEngine(
             for ((index, ruleId) in enabledIds.withIndex()) {
                 val preStop = stopRequested()
                 if (preStop != null) {
-                    markProgressStopped(preStop)
                     val nextName = namesById[ruleId] ?: ruleId
                     val paused = preStop == StopReason.PAUSED
+                    // Replace the previous rule's snapshot with the next rule's
+                    // identity/zeroed progress so paused notifications never
+                    // show stale previous-rule name/progress.
+                    progress?.markStoppedBetweenRules(
+                        ruleId = ruleId,
+                        ruleName = nextName,
+                        currentRuleIndex = index + 1,
+                        rulesTotal = enabledIds.size,
+                        queuedRules = enabledIds.size - index - 1,
+                        cancelled = !paused,
+                    )
                     val title = if (paused) "Sync paused" else "Sync cancelled"
                     val msg = if (paused) {
                         "Paused before starting $nextName. Completed files are saved; resume to continue."
@@ -593,6 +603,42 @@ class SyncEngine(
         deps.store.appendLog(newLog(title, message, success = false, outcome = LogOutcome.ERROR, ruleId = ruleId))
     }
 
+    /** Clean stop requested during scanning/listing before any transfer action. */
+    private suspend fun earlyStoppedRuleSummary(
+        rule: FolderRule,
+        reason: StopReason,
+        messages: List<String>,
+    ): RunSummary {
+        val paused = reason == StopReason.PAUSED
+        val stopText = if (paused) {
+            "Paused at a safe file boundary; completed files were saved. "
+        } else {
+            "Cancelled at a safe file boundary; completed files were saved. "
+        }
+        val allMessages = messages + buildString {
+            append(stopText)
+            append("Uploaded 0, downloaded 0, conflicts 0, expired-deleted 0, errors 0")
+            val shown = messages.take(LOG_MESSAGE_LIMIT)
+            shown.forEach { append("\n• $it") }
+            if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")
+        }
+        val title = if (paused) "Sync paused: ${rule.name}" else "Sync cancelled: ${rule.name}"
+        deps.store.appendLog(
+            newLog(
+                title = title,
+                message = allMessages.last(),
+                success = true,
+                outcome = LogOutcome.SUCCESS,
+                ruleId = rule.id,
+            ),
+        )
+        return RunSummary(
+            paused = paused,
+            cancelled = !paused,
+            messages = allMessages,
+        )
+    }
+
     private fun newLog(
         title: String,
         message: String,
@@ -679,7 +725,19 @@ class SyncEngine(
         }
 
         val messages = mutableListOf<String>()
+        var stopReason: StopReason? = null
+        fun shouldStopAtBoundary(): Boolean {
+            if (stopReason != null) return true
+            val reason = stopRequested() ?: return false
+            stopReason = reason
+            markProgressStopped(reason)
+            return true
+        }
+        // Honor pause/cancel requested during scanning/listing before any
+        // planning or destructive work starts.
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, messages)
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
 
         val client = deps.remotes.create(profile, password)
         val ensuredDirs = mutableSetOf<String>()
@@ -689,6 +747,7 @@ class SyncEngine(
         }
 
         val listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey)
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         messages += listing.notes
         val remotes = listing.files
         val remoteByPath = remotes.associate { it.relativePath to it.size }
@@ -741,12 +800,16 @@ class SyncEngine(
                 for (local in locals) {
                     if (local.relativePath in filteredOutPaths) continue
                     currentCoroutineContext().ensureActive()
+                    if (shouldStopAtBoundary()) {
+                        return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+                    }
                     hashes[local.relativePath] = hashNode(local.node)
                 }
                 hashes
             } else {
                 emptyMap()
             }
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val plan = Planner.plan(
             mode = rule.mode,
             locals = locals.map {
@@ -874,8 +937,15 @@ class SyncEngine(
         var allPlannedSizesKnown = true
         fun addPlanned(size: Long?) {
             plannedFiles++
-            if (size == null || size < 0L) allPlannedSizesKnown = false
-            else plannedBytes += size
+            if (size == null || size < 0L) {
+                allPlannedSizesKnown = false
+            } else {
+                plannedBytes = if (size > Long.MAX_VALUE - plannedBytes) {
+                    Long.MAX_VALUE
+                } else {
+                    plannedBytes + size
+                }
+            }
         }
         for (path in plan.uploads) addPlanned(localByPath[path]?.size)
         for (path in plan.replaceUploads) addPlanned(localByPath[path]?.size)
@@ -892,15 +962,7 @@ class SyncEngine(
             for (path in plan.conflicts) addPlanned(0L)
         }
         progress?.plan(plannedFiles, if (allPlannedSizesKnown) plannedBytes else null)
-        var stopReason: StopReason? = null
         val handledConflictPaths = mutableSetOf<String>()
-        fun shouldStopAtBoundary(): Boolean {
-            if (stopReason != null) return true
-            val reason = stopRequested() ?: return false
-            stopReason = reason
-            markProgressStopped(reason)
-            return true
-        }
         // Honor a pause/cancel requested during scanning/planning before any
         // transfer starts; loops also re-check before every file action.
         shouldStopAtBoundary()
@@ -946,6 +1008,9 @@ class SyncEngine(
                 messages += "${rule.name}: upload $relativePath failed: ${e.message}"
             }
         }
+        if (shouldStopAtBoundary()) {
+            // Boundary check even when the last action completed the whole run.
+        }
 
         for (relativePath in plan.downloads) {
             if (shouldStopAtBoundary()) break
@@ -989,6 +1054,7 @@ class SyncEngine(
                 messages += "${rule.name}: download $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
 
         for (relativePath in plan.replaceUploads) {
             if (shouldStopAtBoundary()) break
@@ -1048,6 +1114,7 @@ class SyncEngine(
                 messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.replaceDownloads) {
             if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
@@ -1103,10 +1170,11 @@ class SyncEngine(
                 messages += "${rule.name}: propagate download $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.deleteRemotes) {
             if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
-            progress?.startFile(null, relativePath, 0L)
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
             try {
                 val rel = remotePathFor(
                     rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
@@ -1137,10 +1205,11 @@ class SyncEngine(
                 messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
         for (relativePath in plan.deleteLocals) {
             if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
-            progress?.startFile(null, relativePath, 0L)
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
             try {
                 val local = localByPath[relativePath]
                 if (local == null) {
@@ -1172,6 +1241,7 @@ class SyncEngine(
                 messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
             }
         }
+        shouldStopAtBoundary()
 
         val conflictPaths = (plan.conflicts + lateConflicts).distinct().sorted()
         if (conflictPaths.isNotEmpty()) progress?.enterPhase(SyncPhase.CONFLICT)
@@ -1265,9 +1335,15 @@ class SyncEngine(
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
                 } catch (e: Exception) {
-                    if (plannedConflict) progress?.failFile()
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
+                }
+                // Safe boundary between uploading the conflict copy and
+                // restoring the canonical remote version locally.
+                if (shouldStopAtBoundary()) {
+                    unresolvedConflicts += relativePath
+                    messages += "${rule.name}: conflict copy saved; restoring server version deferred for $relativePath"
+                    continue
                 }
                 // Restore remote canonical at the original path, keeping the phone
                 // edit in the conflict copy and backing up the old local file
@@ -1322,6 +1398,7 @@ class SyncEngine(
                 unresolvedConflicts += relativePath
             }
         }
+        shouldStopAtBoundary()
         } catch (e: CancellationException) {
             // Persist completed transfers/removals once on cancellation so
             // bookkeeping is not lost and delete-after-sync timers stay accurate.
@@ -1336,7 +1413,7 @@ class SyncEngine(
             }
             throw e
         }
-        val stopped = stopReason != null
+        var stopped = stopReason != null
         if (stopped) {
             // Any conflict path not reached before the pause/cancel boundary
             // remains protected/unresolved and is counted in the log summary.
@@ -1369,7 +1446,12 @@ class SyncEngine(
                 rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
                 removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
                 filteredOutPaths,
+                shouldStop = { shouldStopAtBoundary() },
             )
+        }
+        if (stopReason != null) {
+            stopped = true
+            protectedPaths += plannedPaths
         }
 
         // Persist BEFORE sweep: completed records must survive cancellation
@@ -1388,7 +1470,10 @@ class SyncEngine(
         // failure fail the sync, and propagate cancellation only after merge.
         if (!stopped) {
             try {
-                sweepTrash(rule, profile, client, root, now)
+                sweepTrash(
+                    rule, profile, client, root, now,
+                    shouldStop = { shouldStopAtBoundary() },
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1951,9 +2036,26 @@ class SyncEngine(
                 uploadedHash = ContentHash.hex(digest.digest())
                 expectedRemoteSize = tmp.length()
                 val tmpBody = tmp.asRequestBody("application/octet-stream".toMediaTypeOrNull())
+                // Progress totals use plaintext sizes. Encrypted uploads send a
+                // larger ciphertext stream; map wire bytes proportionally onto
+                // the plaintext total so progress never over-reports or reaches
+                // 100% prematurely.
+                val progressSink: ((Long) -> Unit)? = onProgress?.let { callback ->
+                    val plainTotal = if (rule.encryptionEnabled) local.size.takeIf { it >= 0L } else null
+                    if (plainTotal != null && expectedRemoteSize > 0L) {
+                        { wireBytes ->
+                            val clampedWire = wireBytes.coerceIn(0L, expectedRemoteSize)
+                            val mapped = ((clampedWire.toDouble() / expectedRemoteSize.toDouble()) *
+                                plainTotal.toDouble()).toLong().coerceIn(0L, plainTotal)
+                            callback(mapped)
+                        }
+                    } else {
+                        callback
+                    }
+                }
                 if (strongReplaceEtag != null) {
-                    val ok = if (onProgress != null) {
-                        client.putReplaceWithProgress(remotePath, tmpBody, strongReplaceEtag, onProgress)
+                    val ok = if (progressSink != null) {
+                        client.putReplaceWithProgress(remotePath, tmpBody, strongReplaceEtag, progressSink)
                     } else {
                         client.putReplace(remotePath, tmpBody, strongReplaceEtag)
                     }
@@ -1964,7 +2066,7 @@ class SyncEngine(
                     putWithRecovery(
                         client, remotePath, tmpBody, expectedRemoteSize, baseName,
                         uploadedHash = { uploadedHash },
-                        onProgress = onProgress,
+                        onProgress = progressSink,
                     )
                 }
             } finally {
@@ -3621,7 +3723,9 @@ class SyncEngine(
         client: RemoteApi,
         root: FsNode,
         nowMs: Long,
+        shouldStop: () -> Boolean,
     ) {
+        if (shouldStop()) return
         val freshState = try {
             deps.store.load()
         } catch (e: CancellationException) {
@@ -3629,6 +3733,7 @@ class SyncEngine(
         } catch (_: Exception) {
             return
         }
+        if (shouldStop()) return
         val fresh = freshState.rules.firstOrNull { it.id == rule.id } ?: return
         if (!fresh.enabled || !RuleIdentity.sameIdentity(fresh, rule)) return
         val freshProfile = freshState.profiles.firstOrNull { it.id == profile.id } ?: return
@@ -3641,13 +3746,14 @@ class SyncEngine(
         )
         if (localDays != null) {
             try {
-                sweepLocalTrash(root, localDays, nowMs)
+                sweepLocalTrash(root, localDays, nowMs, shouldStop)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // Never fail the sync because a trash sweep failed.
             }
         }
+        if (shouldStop()) return
         if (fresh.mode == SyncMode.DOWNLOAD_ONLY) return
         val freshRemote = WebDavPaths.normalizeRemotePath(fresh.remotePath)
         val remoteDays = sharedRetentionDays(
@@ -3661,7 +3767,7 @@ class SyncEngine(
         )
         if (remoteDays != null) {
             try {
-                sweepRemoteTrash(fresh, client, remoteDays, nowMs)
+                sweepRemoteTrash(fresh, client, remoteDays, nowMs, shouldStop)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -3670,15 +3776,22 @@ class SyncEngine(
         }
     }
 
-    private fun sweepLocalTrash(root: FsNode, retentionDays: Int, nowMs: Long) {
+    private fun sweepLocalTrash(
+        root: FsNode,
+        retentionDays: Int,
+        nowMs: Long,
+        shouldStop: () -> Boolean,
+    ) {
         val queue = ArrayDeque<Pair<FsNode, Int>>()
         queue.add(root to 0)
         var visited = 0
         var deletedCandidates = 0
         while (queue.isNotEmpty()) {
+            if (shouldStop()) return
             val (dir, depth) = queue.removeFirst()
             val children = runCatching { deps.fs.children(dir) }.getOrDefault(emptyList())
             for (child in children) {
+                if (shouldStop()) return
                 if (visited >= MAX_TRASH_SWEEP_LOCAL_VISITS) return
                 visited++
                 val name = child.name ?: continue
@@ -3689,6 +3802,7 @@ class SyncEngine(
                     val stamp = parseLocalTrashStamp(name)?.takeIf { it > 0L } ?: continue
                     if (!SyncConstraints.isExpired(stamp, retentionDays, nowMs)) continue
                     if (deletedCandidates >= MAX_TRASH_SWEEP_LOCAL_ENTRIES) return
+                    if (shouldStop()) return
                     deletedCandidates++
                     runCatching { deps.fs.delete(child) }
                     continue
@@ -3700,7 +3814,14 @@ class SyncEngine(
         }
     }
 
-    private fun sweepRemoteTrash(rule: FolderRule, client: RemoteApi, retentionDays: Int, nowMs: Long) {
+    private fun sweepRemoteTrash(
+        rule: FolderRule,
+        client: RemoteApi,
+        retentionDays: Int,
+        nowMs: Long,
+        shouldStop: () -> Boolean,
+    ) {
+        if (shouldStop()) return
         val trashDir = WebDavPaths.joinRelativePath(
             WebDavPaths.normalizeRemotePath(rule.remotePath), REMOTE_TRASH_DIR,
         )
@@ -3714,6 +3835,7 @@ class SyncEngine(
         val selfPath = runCatching { client.decodedServerPath(trashDir).trimEnd('/') }.getOrNull()
         var deletedCandidates = 0
         for (entry in entries) {
+            if (shouldStop()) return
             if (entry.isCollection) continue
             val entryPath = entry.decodedPath.trimEnd('/')
             if (selfPath != null && entryPath == selfPath) continue
@@ -3729,6 +3851,7 @@ class SyncEngine(
             val stamp = parseTrashStamp(rawName)?.takeIf { it > 0L } ?: continue
             if (!SyncConstraints.isExpired(stamp, retentionDays, nowMs)) continue
             if (deletedCandidates >= MAX_TRASH_SWEEP_REMOTE) break
+            if (shouldStop()) return
             deletedCandidates++
             val target = WebDavPaths.joinRelativePath(trashDir, rawName)
             if (!target.startsWith("$trashDir/")) continue
@@ -3839,6 +3962,7 @@ class SyncEngine(
         remoteEtags: Map<String, String?> = emptyMap(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
         filteredOutPaths: Set<String> = emptySet(),
+        shouldStop: () -> Boolean = { false },
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
@@ -3863,6 +3987,7 @@ class SyncEngine(
 
         try {
         for (record in records) {
+            if (shouldStop()) break
             // Excluded by the rule's filters: leave the record untouched/inert
             // and never delete a file hidden by a filter.
             if (record.relativePath in filteredOutPaths) continue
@@ -3919,6 +4044,7 @@ class SyncEngine(
                     removedKeys += recordKey(record)
                 }
                 ExpiryDecision.DELETE -> {
+                    if (shouldStop()) break
                     val effectiveBaselineHash =
                         record.localHash ?: migratedLocalHashes[record.relativePath]
                     val hashConfirmed = effectiveBaselineHash?.let { expected ->
@@ -3928,6 +4054,8 @@ class SyncEngine(
                     if (!hashConfirmed) {
                         messages += "${rule.name}: kept ${record.relativePath} (content changed since sync)"
                         // Keep the record untouched (no tombstone/removal).
+                    } else if (shouldStop()) {
+                        break
                     } else if (deps.fs.delete(doc)) {
                         deleted++
                         tombstoneKeys += recordKey(record)

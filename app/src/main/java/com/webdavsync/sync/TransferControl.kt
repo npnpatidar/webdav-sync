@@ -15,6 +15,13 @@ enum class TransferState { IDLE, RUNNING, PAUSED, CANCELLED }
  * aborted half-way and risking a partial remote/local object. Completed
  * records are persisted before a paused/cancelled run returns.
  *
+ * All state transitions are atomic under one lock and listener/waiters are
+ * notified outside the lock. Rules:
+ * - [requestCancel] is terminal and wins over pause/resume (idempotent);
+ * - [beginRun] only promotes IDLE -> RUNNING, so an early cancel/stop requested
+ *   after worker registration and before the engine starts is never lost;
+ * - [reset] explicitly clears terminal state between runs.
+ *
  * The control intentionally has no Android dependencies and does not itself
  * wait for transfers; a run can either return at the next boundary (worker
  * pause/resume design) or await [awaitResumeOrCancel] if a caller wants to
@@ -48,29 +55,33 @@ class TransferControl {
     fun snapshot(): Snapshot = synchronized(lock) { Snapshot(currentState) }
 
     /** Resets to idle and clears pause/cancel requests (between runs). */
-    fun reset() = transition(TransferState.IDLE)
+    fun reset() = atomicTransition(TransferState.IDLE) { true }
 
-    /** Starts a fresh run, clearing any previous pause/cancel state. */
-    fun beginRun() = transition(TransferState.RUNNING)
+    /**
+     * Starts a fresh run. Only IDLE promotes to RUNNING; an early CANCELLED or
+     * PAUSED state is preserved so actions taken right after worker
+     * registration cannot be overwritten by engine startup.
+     */
+    fun beginRun() = atomicTransition(TransferState.RUNNING) { it == TransferState.IDLE }
 
-    /** Requests pause at the next safe boundary; idempotent. */
-    fun requestPause() {
-        synchronized(lock) {
-            if (currentState != TransferState.RUNNING && currentState != TransferState.PAUSED) return
-        }
-        transition(TransferState.PAUSED)
+    /**
+     * Requests pause at the next safe boundary; idempotent. An early pause
+     * before [beginRun] is preserved (IDLE -> PAUSED) so a notification Pause
+     * tap during worker startup is not lost.
+     */
+    fun requestPause() = atomicTransition(TransferState.PAUSED) {
+        it == TransferState.IDLE || it == TransferState.RUNNING
     }
 
     /** Resumes a paused run; idempotent and ignored after cancellation. */
-    fun requestResume() {
-        synchronized(lock) {
-            if (currentState != TransferState.PAUSED) return
-        }
-        transition(TransferState.RUNNING)
+    fun requestResume() = atomicTransition(TransferState.RUNNING) {
+        it == TransferState.PAUSED
     }
 
     /** Requests cancellation; terminal for this run (cancel wins over pause). */
-    fun requestCancel() = transition(TransferState.CANCELLED)
+    fun requestCancel() = atomicTransition(TransferState.CANCELLED) {
+        it != TransferState.CANCELLED
+    }
 
     fun addListener(listener: Listener) {
         listeners.addIfAbsent(listener)
@@ -101,10 +112,19 @@ class TransferControl {
         if (immediate != null) cont.resume(immediate)
     }
 
-    private fun transition(newState: TransferState) {
-        var snapshot: Snapshot
+    /**
+     * Atomically applies a transition when [allowed] accepts the current state.
+     * No state change means no notification (idempotent actions).
+     */
+    private fun atomicTransition(
+        newState: TransferState,
+        allowed: (TransferState) -> Boolean,
+    ) {
+        var snapshot: Snapshot? = null
         val toResume = ArrayList<Pair<CancellableContinuation<Boolean>, Boolean>>()
         synchronized(lock) {
+            val oldState = currentState
+            if (oldState == newState || !allowed(oldState)) return
             currentState = newState
             snapshot = Snapshot(newState)
             if (newState != TransferState.PAUSED) {
@@ -118,8 +138,9 @@ class TransferControl {
         for ((cont, value) in toResume) {
             runCatching { cont.resume(value) }
         }
+        val emitted = snapshot ?: return
         for (listener in listeners) {
-            runCatching { listener.onStateChanged(snapshot) }
+            runCatching { listener.onStateChanged(emitted) }
         }
     }
 }

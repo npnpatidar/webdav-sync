@@ -141,7 +141,8 @@ class WebDavUrlAndCodecTest {
 
         val corruptSettings = StateCodec.decodeSettings("{")
         assertFalse(corruptSettings.ok)
-        assertEquals(AppSettings(), corruptSettings.value)
+        // Whole-blob corruption fails closed for notification privacy.
+        assertEquals(AppSettings(hideNotificationContent = true), corruptSettings.value)
 
         // Unknown keys are tolerated (forward compatibility).
         val unknown = StateCodec.decodeSettings("""{"scheduleHours":6,"futureField":true}""")
@@ -751,10 +752,11 @@ class WebDavUrlAndCodecTest {
             ).requiresUnlock(0L),
         )
 
-        // Still corrupt JSON falls back to defaults with ok=false.
+        // Still corrupt JSON falls back to defaults with ok=false, keeping
+        // notification content hidden as a privacy fail-closed default.
         val corrupt = StateCodec.decodeSettings("{not json")
         assertFalse(corrupt.ok)
-        assertEquals(AppSettings(), corrupt.value)
+        assertEquals(AppSettings(hideNotificationContent = true), corrupt.value)
     }
 
     @Test
@@ -874,6 +876,11 @@ class WebDavUrlAndCodecTest {
 
         val corruptJson = StateCodec.decodeSettings("{not json")
         assertFalse(corruptJson.ok)
-        assertFalse(corruptJson.value.hideNotificationContent)
+        // A corrupt whole settings blob is privacy-fail-closed (hide content);
+        // only missing legacy fields/settings keep the visible default false.
+        assertTrue(corruptJson.value.hideNotificationContent)
+        val missingRaw = StateCodec.decodeSettings(null)
+        assertTrue(missingRaw.ok)
+        assertFalse(missingRaw.value.hideNotificationContent)
     }
 }

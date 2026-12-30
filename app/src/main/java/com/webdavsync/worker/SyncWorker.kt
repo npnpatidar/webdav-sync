@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Pure worker result mapping (unit-testable on the JVM). */
 object WorkerDecision {
@@ -62,6 +63,9 @@ object WorkerDecision {
  * into either the eligible rule ids to run or the blocked rules to defer.
  */
 object WorkerGate {
+    /** Manual/retry user actions bypass schedule/battery/network gates entirely. */
+    fun requiresScheduleGate(manual: Boolean): Boolean = !manual
+
     data class Decision(
         val eligibleRuleIds: Set<String>,
         val blocked: List<Pair<FolderRule, RuleConditions.Status>>,
@@ -190,7 +194,7 @@ class SyncWorker(
 
         var eligibleIds: Set<String>? = null
         var eligibleOrder: List<String>? = null
-        if (!manual) {
+        if (WorkerGate.requiresScheduleGate(manual)) {
             val battery = readBattery()
             val network = readNetworkSnapshot()
             val nowMs = System.currentTimeMillis()
@@ -241,35 +245,68 @@ class SyncWorker(
         ensureChannels()
         val hideContent = settings.hideNotificationContent
         val control = TransferControl()
-        var registered = false
-        var foreground = true
+        val registered = AtomicBoolean(false)
+        val foreground = AtomicBoolean(true)
+        val postProgressUpdates = AtomicBoolean(true)
         val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() }) { snapshot ->
             // Terminal phases are posted explicitly below (paused notification
             // stays after WorkManager stops the foreground; done/cancel rely on
-            // the result notification / foreground removal).
+            // the result notification / foreground removal). Cancel is terminal:
+            // once cancel is requested, no further non-terminal progress update
+            // may be posted (avoid flicker after cancelProgress).
             val terminal = snapshot.phase == SyncPhase.PAUSED ||
                 snapshot.phase == SyncPhase.DONE || snapshot.phase == SyncPhase.CANCELLED
-            if (foreground && registered && !terminal) {
-                NotificationHelper.postProgress(
-                    applicationContext,
-                    NotificationContentBuilder.buildProgress(snapshot, hideContent),
+            if (terminal || control.isCancelled) {
+                if (snapshot.phase == SyncPhase.DONE || snapshot.phase == SyncPhase.CANCELLED) {
+                    postProgressUpdates.set(false)
+                }
+                return@TransferProgressTracker
+            }
+            if (!NotificationUpdatePolicy.shouldPostProgress(
+                    snapshot = snapshot,
+                    controlCancelled = control.isCancelled,
+                    updatesAllowed = postProgressUpdates.get(),
+                    foreground = foreground.get(),
+                    registered = registered.get(),
                 )
+            ) {
+                return@TransferProgressTracker
+            }
+            NotificationHelper.withProgressActionLock {
+                if (NotificationUpdatePolicy.shouldPostProgress(
+                        snapshot = snapshot,
+                        controlCancelled = control.isCancelled,
+                        updatesAllowed = postProgressUpdates.get(),
+                        foreground = foreground.get(),
+                        registered = registered.get(),
+                    )
+                ) {
+                    NotificationHelper.postProgress(
+                        applicationContext,
+                        NotificationContentBuilder.buildProgress(snapshot, hideContent),
+                    )
+                }
             }
         }
         val initialContent = NotificationContentBuilder.buildProgress(
             SyncProgressSnapshot(phase = SyncPhase.SCANNING),
             hideContent,
         )
+        // Register before foreground setup and engine start so notification
+        // Pause/Cancel actions can find the control immediately; beginRun only
+        // promotes IDLE -> RUNNING, preserving an early cancel.
+        registered.set(ActiveTransferControl.registerIfAbsent(control))
+        if (registered.get()) NotificationHelper.cancelPaused(applicationContext)
         try {
             setForeground(createForegroundInfo(initialContent))
         } catch (e: IllegalStateException) {
             // ForegroundServiceStartNotAllowedException / start restrictions:
             // keep syncing without foreground status (10-minute job limit).
-            foreground = false
+            foreground.set(false)
         } catch (e: SecurityException) {
-            foreground = false
+            foreground.set(false)
         }
-        if (!foreground) {
+        if (!foreground.get()) {
             withContext(NonCancellable) {
                 runCatching {
                     store.addLog(
@@ -285,8 +322,6 @@ class SyncWorker(
                 }
             }
         }
-        registered = ActiveTransferControl.registerIfAbsent(control)
-        if (registered) NotificationHelper.cancelPaused(applicationContext)
 
         return try {
             val summary = SyncEngine(applicationContext, store, tracker, control)
@@ -294,20 +329,28 @@ class SyncWorker(
             // Clear the active control before posting the paused notification so
             // a Resume tap immediately enqueues a fresh worker instead of racing
             // a finished run.
-            if (registered) ActiveTransferControl.clear(control)
+            postProgressUpdates.set(false)
+            if (registered.get()) ActiveTransferControl.clear(control)
             when {
                 summary.paused -> {
                     // Paused run returned cleanly; show a persistent paused
-                    // notification with Resume/Cancel actions. The worker result
-                    // is SUCCESS so periodic work stays scheduled.
+                    // notification with Resume/Cancel actions. Cancel the
+                    // ongoing progress slot (1001) explicitly before posting the
+                    // paused notification (1003). The worker result is SUCCESS
+                    // so periodic work stays scheduled.
                     val pausedContent = NotificationContentBuilder.buildProgress(
                         tracker.latest(),
                         hideContent,
                     )
-                    NotificationHelper.postProgress(applicationContext, pausedContent)
+                    NotificationHelper.withProgressActionLock {
+                        NotificationHelper.cancelOngoingProgress(applicationContext)
+                        NotificationHelper.postProgress(applicationContext, pausedContent)
+                    }
                 }
                 summary.cancelled -> {
-                    NotificationHelper.cancelProgress(applicationContext)
+                    NotificationHelper.withProgressActionLock {
+                        NotificationHelper.cancelProgress(applicationContext)
+                    }
                 }
                 !manual -> notifyResult(store, summary)
             }
@@ -318,6 +361,7 @@ class SyncWorker(
             }
         } catch (e: CancellationException) {
             // System stopped the worker (timeout, quota, constraints lost).
+            postProgressUpdates.set(false)
             NotificationHelper.cancelProgress(applicationContext)
             withContext(NonCancellable) {
                 runCatching {
@@ -335,6 +379,7 @@ class SyncWorker(
             }
             throw e
         } catch (e: Exception) {
+            postProgressUpdates.set(false)
             withContext(NonCancellable) {
                 runCatching {
                     store.addLog(
@@ -349,7 +394,8 @@ class SyncWorker(
             }
             Result.failure()
         } finally {
-            if (registered) ActiveTransferControl.clear(control)
+            postProgressUpdates.set(false)
+            if (registered.get()) ActiveTransferControl.clear(control)
         }
     }
 

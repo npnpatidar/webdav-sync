@@ -72,6 +72,18 @@ object NotificationContentBuilder {
     fun progressNotificationId(phase: SyncPhase): Int =
         if (phase == SyncPhase.PAUSED) PAUSED_NOTIFICATION_ID else PROGRESS_NOTIFICATION_ID
 
+    /**
+     * Stale progress notification IDs that must be cancelled before posting
+     * [content]; keeps the paused (1003) and ongoing progress (1001) slots from
+     * showing stale duplicate state after pause/resume/cancel transitions.
+     */
+    fun staleNotificationIdsFor(content: NotificationContent): List<Int> =
+        when (content.notificationId) {
+            PROGRESS_NOTIFICATION_ID -> listOf(PAUSED_NOTIFICATION_ID)
+            PAUSED_NOTIFICATION_ID -> listOf(PROGRESS_NOTIFICATION_ID)
+            else -> emptyList()
+        }
+
     fun buildProgress(snapshot: SyncProgressSnapshot, hideContent: Boolean): NotificationContent {
         val safe = snapshot.forNotification(hideContent)
         val ruleName = safe.ruleName?.trim()?.takeIf { it.isNotEmpty() }
@@ -92,6 +104,11 @@ object NotificationContentBuilder {
                 ruleName != null -> "Downloading: $ruleName"
                 else -> "Downloading files…"
             }
+            SyncPhase.DELETING -> when {
+                path != null -> "Deleting $path"
+                ruleName != null -> "Deleting: $ruleName"
+                else -> "Deleting files…"
+            }
             SyncPhase.CONFLICT -> when {
                 path != null -> "Conflict: $path"
                 ruleName != null -> "Resolving conflicts: $ruleName"
@@ -105,13 +122,16 @@ object NotificationContentBuilder {
             SyncPhase.SCANNING -> "Scanning files"
             SyncPhase.UPLOADING -> "Uploading"
             SyncPhase.DOWNLOADING -> "Downloading"
+            SyncPhase.DELETING -> "Deleting"
             SyncPhase.CONFLICT -> "Resolving conflicts"
             SyncPhase.PAUSED -> "Paused — progress saved"
             SyncPhase.CANCELLED -> "Cancelled — completed files saved"
             SyncPhase.DONE -> "Finished"
             SyncPhase.IDLE -> "Idle"
         }
-        if (phase == SyncPhase.UPLOADING || phase == SyncPhase.DOWNLOADING || phase == SyncPhase.CONFLICT) {
+        if (phase == SyncPhase.UPLOADING || phase == SyncPhase.DOWNLOADING ||
+            phase == SyncPhase.DELETING || phase == SyncPhase.CONFLICT
+        ) {
             if (path != null) parts += "$status $path" else parts += status
         } else {
             parts += status
@@ -233,7 +253,7 @@ object NotificationContentBuilder {
     private fun progressBar(snapshot: SyncProgressSnapshot, phase: SyncPhase): Bar {
         val show = phase == SyncPhase.IDLE || phase == SyncPhase.SCANNING ||
             phase == SyncPhase.UPLOADING || phase == SyncPhase.DOWNLOADING ||
-            phase == SyncPhase.CONFLICT || phase == SyncPhase.PAUSED
+            phase == SyncPhase.DELETING || phase == SyncPhase.CONFLICT || phase == SyncPhase.PAUSED
         if (!show) return Bar(false, false, 0L, 0L)
         val bytesTotal = snapshot.bytesTotal
         if (bytesTotal != null && bytesTotal > 0L) {
@@ -263,7 +283,35 @@ object NotificationContentBuilder {
         Integer.toHexString(value.hashCode())
 }
 
-/** Pure per-rule notification preference filter (preserves legacy behavior). */
+/**
+ * Pure decision for posting non-terminal progress updates from the worker's
+ * tracker listener. Cancel is terminal and must never be followed by stale
+ * progress notifications; paused/done/cancelled phases are posted explicitly
+ * by the worker/summary paths instead.
+ */
+object NotificationUpdatePolicy {
+    fun shouldPostProgress(
+        snapshot: SyncProgressSnapshot,
+        controlCancelled: Boolean,
+        updatesAllowed: Boolean,
+        foreground: Boolean,
+        registered: Boolean,
+    ): Boolean {
+        if (controlCancelled || !updatesAllowed || !foreground || !registered) return false
+        return snapshot.phase != SyncPhase.PAUSED &&
+            snapshot.phase != SyncPhase.DONE &&
+            snapshot.phase != SyncPhase.CANCELLED
+    }
+}
+
+/**
+ * Pure per-rule notification preference filter (preserves legacy behavior).
+ * Result notifications are app-level aggregate summaries only: [RunSummary]
+ * carries no per-rule outcome list, so per-folder notify* flags decide whether
+ * the aggregate summary is posted (any rule matching the outcome kind enables
+ * it). Per-rule result notifications remain a documented limitation rather
+ * than posting partial/incorrect per-rule counts.
+ */
 object WorkerNotificationPolicy {
     fun shouldNotify(rules: List<FolderRule>, summary: RunSummary): Boolean {
         if (summary.skippedBusy || summary.paused || summary.cancelled) return false

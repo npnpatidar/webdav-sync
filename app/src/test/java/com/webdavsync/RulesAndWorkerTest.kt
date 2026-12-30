@@ -19,10 +19,14 @@ import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.NotificationAction
+import com.webdavsync.worker.NotificationActionRouter
 import com.webdavsync.worker.NotificationContentBuilder
+import com.webdavsync.worker.NotificationUpdatePolicy
 import com.webdavsync.worker.ScheduleReschedule
 import com.webdavsync.worker.SyncScheduler
+import com.webdavsync.worker.SyncWorker
 import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerDeferrals
 import com.webdavsync.worker.WorkerGate
@@ -32,6 +36,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.time.ZoneOffset
 
 class RulesAndWorkerTest {
@@ -1146,6 +1151,263 @@ class RulesAndWorkerTest {
         assertTrue(cancelled.autoCancel)
         assertEquals("Sync cancelled: Rule One", cancelled.title)
         assertEquals(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID, cancelled.notificationId)
+    }
+
+    @Test
+    fun notificationDeletingPhaseIsDistinctFromUploadAndDownload() {
+        val deleting = SyncProgressSnapshot(
+            phase = SyncPhase.DELETING,
+            ruleId = "r1",
+            ruleName = "Rule One",
+            currentRelativePath = "obsolete.txt",
+            filesCompleted = 1,
+            filesTotal = 3,
+        )
+        val content = NotificationContentBuilder.buildProgress(deleting, hideContent = false)
+        assertEquals(SyncPhase.DELETING, deleting.phase)
+        assertEquals("Deleting obsolete.txt", content.title)
+        assertTrue(content.text.contains("Deleting obsolete.txt"))
+        assertFalse(content.title.contains("Uploading"))
+        assertFalse(content.title.contains("Downloading"))
+        assertEquals(listOf(NotificationAction.PAUSE, NotificationAction.CANCEL), content.actions)
+        assertTrue(content.showProgress)
+        assertTrue(content.ongoing)
+        val hidden = NotificationContentBuilder.buildProgress(deleting, hideContent = true)
+        assertEquals("Deleting files…", hidden.title)
+        assertFalse(hidden.title.contains("obsolete"))
+    }
+
+    @Test
+    fun pausedAndProgressNotificationsCancelStaleSlotIdsExplicitly() {
+        val pausedSnapshot = SyncProgressSnapshot(phase = SyncPhase.PAUSED, ruleName = "Rule")
+        val paused = NotificationContentBuilder.buildProgress(pausedSnapshot, hideContent = false)
+        assertEquals(NotificationContentBuilder.PAUSED_NOTIFICATION_ID, paused.notificationId)
+        assertEquals(
+            listOf(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID),
+            NotificationContentBuilder.staleNotificationIdsFor(paused),
+        )
+        val uploading = SyncProgressSnapshot(phase = SyncPhase.UPLOADING, ruleName = "Rule")
+        val progress = NotificationContentBuilder.buildProgress(uploading, hideContent = false)
+        assertEquals(NotificationContentBuilder.PROGRESS_NOTIFICATION_ID, progress.notificationId)
+        assertEquals(
+            listOf(NotificationContentBuilder.PAUSED_NOTIFICATION_ID),
+            NotificationContentBuilder.staleNotificationIdsFor(progress),
+        )
+        val result = NotificationContentBuilder.buildResult(RunSummary(uploaded = 1), hideContent = false)
+        assertTrue(NotificationContentBuilder.staleNotificationIdsFor(result).isEmpty())
+    }
+
+    @Test
+    fun notificationUpdatePolicySuppressesProgressAfterCancelTerminalAndBackground() {
+        val uploading = SyncProgressSnapshot(phase = SyncPhase.UPLOADING, ruleName = "Rule")
+        assertTrue(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading, controlCancelled = false, updatesAllowed = true,
+                foreground = true, registered = true,
+            ),
+        )
+        // Cancel is terminal: no non-terminal progress updates after cancel.
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading, controlCancelled = true, updatesAllowed = true,
+                foreground = true, registered = true,
+            ),
+        )
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading.copy(phase = SyncPhase.CANCELLED), controlCancelled = false,
+                updatesAllowed = true, foreground = true, registered = true,
+            ),
+        )
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading.copy(phase = SyncPhase.PAUSED), controlCancelled = false,
+                updatesAllowed = true, foreground = true, registered = true,
+            ),
+        )
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading, controlCancelled = false, updatesAllowed = false,
+                foreground = true, registered = true,
+            ),
+        )
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading, controlCancelled = false, updatesAllowed = true,
+                foreground = false, registered = true,
+            ),
+        )
+        assertFalse(
+            NotificationUpdatePolicy.shouldPostProgress(
+                uploading, controlCancelled = false, updatesAllowed = true,
+                foreground = true, registered = false,
+            ),
+        )
+    }
+
+    @Test
+    fun retryWorkPolicyUsesManualBypassAndImmediateConstraints() {
+        val policy = SyncScheduler.RETRY_WORK_POLICY
+        assertEquals("manual", SyncWorker.KEY_MANUAL)
+        assertTrue(policy.manualInput)
+        assertTrue("retry must not require UNMETERED", policy.requireNetworkConnected)
+        assertFalse("retry must not require charging", policy.requiresCharging)
+        assertTrue(policy.requiresStorageNotLow)
+
+        // Manual/retry bypasses the scheduled gate entirely; scheduled runs use it.
+        assertFalse(WorkerGate.requiresScheduleGate(manual = true))
+        assertTrue(WorkerGate.requiresScheduleGate(manual = false))
+
+        // A manual-only rule (and a deferred paused rule) is blocked by the
+        // scheduled gate, which is exactly why Retry/Resume must set KEY_MANUAL.
+        val manualOnly = rule("manual").copy(perFolderConditions = true, scheduleHours = 0)
+        val deferred = rule("deferred").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            pauseInPowerSave = true,
+        )
+        val gate = WorkerGate.evaluate(
+            rules = listOf(manualOnly, deferred),
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(
+                connected = true, unmetered = true, powerSave = true,
+            ),
+            nowMs = 100_000_000_000L,
+            zone = ZoneOffset.UTC,
+        )
+        assertFalse("scheduled gate must block manual-only/deferred", gate.hasEligible)
+        // Deferred rule is blocked; MANUAL_ONLY is a routine state (no deferral log).
+        assertEquals(1, gate.blocked.size)
+        assertEquals("deferred", gate.blocked.single().first.id)
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, WorkerGate.evaluate(
+            rules = listOf(manualOnly),
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = 100_000_000_000L,
+            zone = ZoneOffset.UTC,
+        ).let { decision ->
+            // Evaluate status via blocked/eligible omission: neither eligible nor
+            // a transient deferral -> routine not-due state.
+            when {
+                decision.hasEligible -> RuleConditions.Status.ELIGIBLE
+                else -> RuleConditions.status(
+                    rule = manualOnly,
+                    settings = AppSettings(scheduleHours = 0),
+                    lastRunAtMs = null,
+                    nowMs = 100_000_000_000L,
+                    batteryPercent = 80,
+                    charging = false,
+                    network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+                    zone = ZoneOffset.UTC,
+                )
+            }
+        })
+        // With the manual flag set, SyncWorker skips this gate and runs all
+        // enabled rules (including previously paused/failed/manual-only ones).
+        assertFalse(WorkerGate.requiresScheduleGate(manual = policy.manualInput))
+
+        // A rule whose last run errored recently is NOT_DUE by schedule; an
+        // explicit Retry/Resume manual run still bypasses that gate.
+        val now = 100_000_000_000L
+        val errorRule = rule("errored").copy(perFolderConditions = true, scheduleHours = 4)
+        val errorLog = SyncLogEntry(
+            id = "e1",
+            timestampEpochMs = now - 60_000L,
+            title = "Sync failed: errored",
+            message = "boom",
+            success = false,
+            outcome = LogOutcome.ERROR,
+            ruleId = "errored",
+        )
+        val errorGate = WorkerGate.evaluate(
+            rules = listOf(errorRule),
+            logs = listOf(errorLog),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertFalse("recent error run is NOT_DUE for scheduled gate", errorGate.hasEligible)
+        assertTrue(errorGate.blocked.isEmpty())
+        assertFalse(WorkerGate.requiresScheduleGate(manual = policy.manualInput))
+    }
+
+    @Test
+    fun notificationActionRouterMapsPauseResumeCancelRetryAndAbsentRuns() {
+        assertEquals(
+            NotificationActionRouter.Effect.PAUSE_ACTIVE,
+            NotificationActionRouter.decide(NotificationAction.PAUSE, TransferState.RUNNING),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.PAUSE_ACTIVE,
+            NotificationActionRouter.decide(NotificationAction.PAUSE, TransferState.PAUSED),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.PAUSE_ACTIVE,
+            NotificationActionRouter.decide(NotificationAction.PAUSE, TransferState.IDLE),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.NONE,
+            NotificationActionRouter.decide(NotificationAction.PAUSE, TransferState.CANCELLED),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.NONE,
+            NotificationActionRouter.decide(NotificationAction.PAUSE, null),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.RESUME_ACTIVE,
+            NotificationActionRouter.decide(NotificationAction.RESUME, TransferState.PAUSED),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.ACTIVE_NOOP,
+            NotificationActionRouter.decide(NotificationAction.RESUME, TransferState.RUNNING),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.ENQUEUE_IMMEDIATE,
+            NotificationActionRouter.decide(NotificationAction.RESUME, null),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.ENQUEUE_IMMEDIATE,
+            NotificationActionRouter.decide(NotificationAction.RESUME, TransferState.CANCELLED),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.ENQUEUE_IMMEDIATE,
+            NotificationActionRouter.decide(NotificationAction.RETRY, TransferState.RUNNING),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.CANCEL_ACTIVE,
+            NotificationActionRouter.decide(NotificationAction.CANCEL, null),
+        )
+        assertEquals(
+            NotificationActionRouter.Effect.NONE,
+            NotificationActionRouter.decide(NotificationAction.CONFLICT_REVIEW, TransferState.RUNNING),
+        )
+    }
+
+    @Test
+    fun notificationActionReceiverIsDeclaredNonExportedInManifest() {
+        val candidates = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        )
+        val manifest = candidates.firstOrNull { it.isFile }
+        assertTrue("AndroidManifest.xml not found", manifest != null)
+        val text = manifest!!.readText()
+        val receiverDecl = Regex(
+            """<receiver\s+[^>]*android:name="\.worker\.SyncNotificationActionReceiver"[^>]*>""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(text)?.value
+        assertTrue("receiver declaration missing", receiverDecl != null)
+        assertTrue("notification receiver must be exported=false", receiverDecl!!.contains("android:exported=\"false\""))
+        assertTrue(receiverDecl.contains("android:enabled=\"true\""))
     }
 
     @Test

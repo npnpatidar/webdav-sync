@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.TransferControl
 import com.webdavsync.sync.TransferState
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -30,10 +31,14 @@ class TransferControlTest {
         assertEquals(TransferState.IDLE, control.state)
         assertFalse(control.isPaused)
         assertFalse(control.isCancelled)
-        control.requestPause() // ignored while idle
-        assertEquals(TransferState.IDLE, control.state)
-
+        // Early pause before beginRun is accepted and preserved by beginRun.
+        control.requestPause()
+        assertTrue(control.isPaused)
+        assertEquals(TransferState.PAUSED, control.state)
         control.beginRun()
+        assertTrue("beginRun must preserve early pause", control.isPaused)
+        assertEquals(TransferState.PAUSED, control.state)
+        control.requestResume()
         assertEquals(TransferState.RUNNING, control.state)
         control.requestPause()
         assertTrue(control.isPaused)
@@ -92,16 +97,20 @@ class TransferControlTest {
         assertTrue(control.awaitResumeOrCancel())
 
         control.requestPause()
-        val waitingResume = async { control.awaitResumeOrCancel() }
-        Thread.sleep(30)
+        // UNDISPATCHED runs until the first suspension, so the waiter is
+        // registered deterministically before we resume/cancel (no sleeps).
+        val waitingResume = async(start = CoroutineStart.UNDISPATCHED) {
+            control.awaitResumeOrCancel()
+        }
         assertFalse(waitingResume.isCompleted)
         control.requestResume()
         assertTrue(waitingResume.await())
         assertTrue(control.awaitResumeOrCancel())
 
         control.requestPause()
-        val waitingCancel = async { control.awaitResumeOrCancel() }
-        Thread.sleep(30)
+        val waitingCancel = async(start = CoroutineStart.UNDISPATCHED) {
+            control.awaitResumeOrCancel()
+        }
         assertFalse(waitingCancel.isCompleted)
         control.requestCancel()
         assertFalse(waitingCancel.await())
@@ -109,26 +118,70 @@ class TransferControlTest {
     }
 
     @Test
-    fun concurrentCommandsLeaveAValidTerminalState() {
+    fun cancelAndPauseTransitionsAreAtomicAndBeginRunPreservesEarlyCancel() {
+        val control = TransferControl()
+        val snapshots = AtomicInteger()
+        control.addListener { snapshots.incrementAndGet() }
+        // Early cancel before engine startup (between register and beginRun).
+        control.requestCancel()
+        assertEquals(TransferState.CANCELLED, control.state)
+        assertEquals(1, snapshots.get())
+        control.beginRun() // must not overwrite terminal cancel
+        assertEquals(TransferState.CANCELLED, control.state)
+        assertEquals(1, snapshots.get())
+        control.requestPause()
+        control.requestResume()
+        assertEquals(TransferState.CANCELLED, control.state)
+        assertEquals(1, snapshots.get())
+        control.requestCancel() // idempotent
+        assertEquals(1, snapshots.get())
+
+        // Reset explicitly clears and beginRun promotes only IDLE -> RUNNING.
+        control.reset()
+        assertEquals(TransferState.IDLE, control.state)
+        control.beginRun()
+        assertEquals(TransferState.RUNNING, control.state)
+        control.beginRun() // idempotent
+        assertEquals(TransferState.RUNNING, control.state)
+        control.requestPause()
+        assertEquals(TransferState.PAUSED, control.state)
+        control.beginRun() // preserves paused state
+        assertEquals(TransferState.PAUSED, control.state)
+        control.requestResume()
+        assertEquals(TransferState.RUNNING, control.state)
+    }
+
+    @Test
+    fun concurrentCancelWinsOverPauseResumeWithoutLockedListeners() {
         val control = TransferControl()
         control.beginRun()
         val threads = 8
         val start = CountDownLatch(1)
         val done = CountDownLatch(threads)
-        val transitions = AtomicInteger()
+        val order = CountDownLatch(1)
+        val listenerGotSnapshot = CountDownLatch(1)
+        // Listener calls back into the control while holding no lock.
+        control.addListener { snapshot ->
+            if (snapshot.state == TransferState.CANCELLED) {
+                // Must be able to re-enter control methods without deadlocking.
+                control.snapshot()
+                listenerGotSnapshot.countDown()
+            }
+        }
         val executor = Executors.newFixedThreadPool(threads)
         repeat(threads) { index ->
             executor.execute {
                 try {
                     start.await()
-                    repeat(200) { step ->
-                        when ((index + step) % 3) {
-                            0 -> control.requestPause()
-                            1 -> control.requestResume()
-                            else -> control.requestCancel()
+                    if (index == threads - 1) {
+                        // One deterministic cancel; others race pause/resume.
+                        order.await()
+                        control.requestCancel()
+                    } else {
+                        order.countDown()
+                        repeat(200) { step ->
+                            if ((index + step) % 2 == 0) control.requestPause() else control.requestResume()
                         }
-                        transitions.incrementAndGet()
-                        control.snapshot()
                     }
                 } finally {
                     done.countDown()
@@ -136,9 +189,11 @@ class TransferControlTest {
             }
         }
         start.countDown()
+        // Give non-cancel threads a head start, then cancel deterministically.
+        order.countDown()
         assertTrue(done.await(10, TimeUnit.SECONDS))
         executor.shutdownNow()
-        assertEquals(threads * 200, transitions.get())
+        assertTrue(listenerGotSnapshot.await(1, TimeUnit.SECONDS))
         assertEquals(TransferState.CANCELLED, control.state)
         assertTrue(control.isCancelled)
     }
@@ -170,8 +225,8 @@ class TransferControlTest {
         val control = TransferControl()
         control.beginRun()
         control.requestPause()
-        val waiter = async { control.awaitResumeOrCancel() }
-        Thread.sleep(20)
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { control.awaitResumeOrCancel() }
+        assertFalse(waiter.isCompleted)
         control.requestCancel()
         control.requestCancel()
         assertFalse(waiter.await())

@@ -11,6 +11,7 @@ import com.webdavsync.sync.EngineDeps
 import com.webdavsync.sync.FileFilter
 import com.webdavsync.worker.WorkerGate
 import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.SyncEngine
 import com.webdavsync.sync.SyncPhase
@@ -2016,7 +2017,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun pauseBetweenRulesLogsAppLevelStoppedOutcomeAndSkipsLaterRule() {
+    fun pauseBetweenRulesLogsAppLevelStoppedOutcomeAndUpdatesNotificationSnapshot() {
         val f = EngineFixture()
         val t1 = f.tree("t1")
         val t2 = f.tree("t2")
@@ -2031,14 +2032,12 @@ class SyncEngineTest {
         val tracker = TransferProgressTracker(
             clock = { f.now },
             minUpdateIntervalMs = 0L,
-            listener = { snapshot ->
-                if (snapshot.ruleId == "r1" && snapshot.filesCompleted == snapshot.filesTotal &&
-                    snapshot.filesTotal != null && snapshot.phase != SyncPhase.DONE
-                ) {
-                    control.requestPause()
-                }
-            },
         )
+        // Pause exactly after r1's completion log is appended (true between-rules
+        // boundary: r1 returned cleanly, r2 has not started).
+        f.store.onAppendLog = { entry ->
+            if (entry.ruleId == "r1") control.requestPause()
+        }
         val summary = runBlocking {
             SyncEngine(f.deps, tracker, control).runRules(setOf("r1", "r2"))
         }
@@ -2048,5 +2047,321 @@ class SyncEngineTest {
         assertFalse(f.remote.files.containsKey("two/b.txt"))
         assertTrue(f.store.state.logs.any { it.title == "Sync paused" && it.ruleId == null })
         assertTrue(f.store.state.logs.any { it.title == "Sync: One" && it.ruleId == "r1" })
+        // Snapshot must describe the next rule with zeroed progress, not stale r1.
+        val stopped = tracker.latest()
+        assertEquals(SyncPhase.PAUSED, stopped.phase)
+        assertEquals("r2", stopped.ruleId)
+        assertEquals("Two", stopped.ruleName)
+        assertEquals(2, stopped.currentRuleIndex)
+        assertEquals(0, stopped.queuedRules)
+        assertNull(stopped.currentRelativePath)
+        assertEquals(0, stopped.filesCompleted)
+        assertEquals(0L, stopped.bytesTransferred)
+    }
+
+    // ---- review fixes: stop boundaries / expiry / sweep / progress --------
+
+    @Test
+    fun cancelDuringFinalFileIsHonoredAndReportedCancelled() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "only.txt", "data".toByteArray(), modified = 500L)
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        f.remote.beforePut = { path -> if (path.endsWith("/only.txt")) control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertFalse(summary.paused)
+        assertEquals(1, summary.uploaded)
+        assertEquals(0, summary.errors)
+        assertTrue(f.remote.files.containsKey("sync/only.txt"))
+        assertEquals("only.txt", f.store.state.syncedFiles.single().relativePath)
+        val log = f.store.state.logs.single()
+        assertEquals("Sync cancelled: Rule", log.title)
+        assertTrue(log.message.contains("Cancelled at a safe file boundary"))
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringScanningListingStopsBeforePlanningOrTransfers() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "a".toByteArray(), modified = 500L)
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        f.remote.onList = { dir -> if (dir == "sync") control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertEquals(0, summary.uploaded)
+        assertEquals(0, summary.downloaded)
+        assertEquals(0, summary.errors)
+        assertTrue(f.remote.files.isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertEquals("Sync cancelled: Rule", f.store.state.logs.single().title)
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringFinalDownloadIsHonored() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        f.remote.beforeGet = { path -> if (path == "sync/a.txt") control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertEquals(1, summary.downloaded)
+        assertEquals(0, summary.errors)
+        assertEquals("a.txt", f.store.state.syncedFiles.single().relativePath)
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringReplaceDownloadIsHonoredAndPersistsRecord() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "0123456789".toByteArray())
+        val rec = f.record(rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        f.remote.beforeGet = { path -> if (path == "sync/a.txt") control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertEquals(1, summary.downloaded)
+        assertEquals(0, summary.errors)
+        val fresh = f.fs.allNodes.last { it.name == "a.txt" && it.exists() && !it.isDirectory }
+        assertArrayEquals("0123456789".toByteArray(), fresh.content)
+        assertEquals(10L, f.store.state.syncedFiles.single().localSize)
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringDeleteLoopIsHonoredWithDeletingPhase() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        val node = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "old".toByteArray())
+        val rec = f.record(rule, node, relativePath = "gone.txt", syncedAt = f.now - day, remoteSize = 3, localSize = 3, localModified = 500L)
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.delete(node)
+        val control = TransferControl()
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now },
+            minUpdateIntervalMs = 0L,
+            listener = { snapshots += it },
+        )
+        f.remote.onMove = { from, _ -> if (from == "sync/gone.txt") control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertNull(f.remote.files["sync/gone.txt"])
+        assertTrue(f.remote.files.keys.any { it.startsWith("sync/.wds-trash/") && it.endsWith("-gone.txt") })
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(
+            "deletion phase must be reported distinctly",
+            snapshots.any { it.phase == SyncPhase.DELETING && it.currentRelativePath == "gone.txt" },
+        )
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringConflictCopyStopsBeforeCanonicalDownload() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true)
+        f.setState(listOf(rule))
+        val localNode = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server version".toByteArray(), modified = 500L)
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        f.remote.beforePut = { path ->
+            if (path.contains(".conflict-phone-")) control.requestCancel()
+        }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertFalse(summary.paused)
+        assertEquals(1, summary.uploaded)
+        assertEquals(0, summary.downloaded)
+        assertEquals(0, summary.errors)
+        assertEquals(1, summary.conflicts)
+        // Phone copy uploaded; canonical server version was NOT downloaded over
+        // the local file before the stop boundary.
+        assertTrue(f.remote.files.keys.any { it.contains(".conflict-phone-") })
+        assertArrayEquals("phone".toByteArray(), localNode.content)
+        assertArrayEquals("server version".toByteArray(), f.remote.files.getValue("sync/c.txt"))
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun cancelDuringExpiryLoopStopsRemainingDeletesAndPreservesRecords() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val a = f.fs.addFile(root, "a.txt", "a".toByteArray(), modified = 500L)
+        val b = f.fs.addFile(root, "b.txt", "b".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "a".toByteArray())
+        f.remote.addFile("sync/b.txt", "b".toByteArray())
+        val recA = f.record(rule, a, relativePath = "a.txt", syncedAt = f.now - 40 * day, remoteSize = 1, localSize = 1, localModified = 500L)
+        val recB = f.record(rule, b, relativePath = "b.txt", syncedAt = f.now - 40 * day, remoteSize = 1, localSize = 1, localModified = 500L)
+        f.setState(listOf(rule), listOf(recA, recB))
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+        var hookFired = false
+        f.fs.beforeDelete = { node ->
+            if (!hookFired && node.name == "a.txt") {
+                hookFired = true
+                control.requestCancel()
+            }
+        }
+        val summary = runBlocking { SyncEngine(f.deps, tracker, control).runAll() }
+        assertTrue(hookFired)
+        assertTrue(summary.cancelled)
+        assertEquals(1, summary.deletedExpired)
+        assertEquals(0, summary.errors)
+        assertFalse(a.exists())
+        assertTrue("remaining expired file must survive deferred expiry", b.exists())
+        val records = f.store.state.syncedFiles.associateBy { it.relativePath }
+        assertTrue(records.getValue("a.txt").tombstone)
+        assertFalse("unreached record must keep its non-tombstone baseline", records.getValue("b.txt").tombstone)
+        assertEquals("Sync cancelled: Rule", f.store.state.logs.single().title)
+        assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun pauseAndRetryResumesRemainingFilesWithoutReuploadingCompletedRecord() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "aaa".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "b.txt", "bbb".toByteArray(), modified = 500L)
+        val control1 = TransferControl()
+        f.remote.beforePut = { path -> if (path.endsWith("/a.txt")) control1.requestPause() }
+        val first = runBlocking { SyncEngine(f.deps, null, control1).runAll() }
+        assertTrue(first.paused)
+        assertEquals(1, first.uploaded)
+        assertEquals(listOf("a.txt"), f.store.state.syncedFiles.map { it.relativePath })
+
+        // Retry/Resume worker runs with manual=true (all rules, no gate) and
+        // must keep the completed record and only transfer the remaining file.
+        val control2 = TransferControl()
+        f.remote.beforePut = null
+        val second = runBlocking { SyncEngine(f.deps, null, control2).runAll() }
+        assertFalse(second.paused)
+        assertFalse(second.cancelled)
+        assertEquals(1, second.uploaded)
+        assertEquals(0, second.errors)
+        assertEquals(setOf("a.txt", "b.txt"), f.store.state.syncedFiles.map { it.relativePath }.toSet())
+        assertArrayEquals("aaa".toByteArray(), f.remote.files.getValue("sync/a.txt"))
+        assertArrayEquals("bbb".toByteArray(), f.remote.files.getValue("sync/b.txt"))
+    }
+
+    @Test
+    fun encryptedUploadProgressIsMappedToPlaintextTotalAndNeverOverReports() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val pass = "correct horse battery staple"
+        val plain = ByteArray(300) { (it % 251).toByte() }
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault",
+            encryption = true, passphrase = pass,
+        )
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "secret.bin", plain, modified = 500L)
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now },
+            minUpdateIntervalMs = 0L,
+            listener = { snapshots += it },
+        )
+        val summary = runBlocking { SyncEngine(f.deps, tracker, TransferControl()).runAll() }
+        assertEquals(1, summary.uploaded)
+        assertEquals(0, summary.errors)
+        assertTrue("wire ciphertext is larger than plaintext", f.remote.files.getValue("vault/secret.bin.enc").size > plain.size)
+        val uploadSnapshots = snapshots.filter {
+            it.phase == SyncPhase.UPLOADING && it.currentRelativePath == "secret.bin"
+        }
+        assertTrue(uploadSnapshots.isNotEmpty())
+        assertTrue(uploadSnapshots.all { it.currentFileTotal == plain.size.toLong() })
+        assertTrue(uploadSnapshots.all { it.currentFileBytes in 0L..plain.size.toLong() })
+        assertTrue(uploadSnapshots.all { (it.bytesTransferred ?: 0L) <= plain.size.toLong() })
+        assertTrue(
+            "upload progress must be monotonic",
+            uploadSnapshots.map { it.currentFileBytes }.zipWithNext().all { (a, b) -> b >= a },
+        )
+        assertTrue(uploadSnapshots.any { it.currentFileBytes > 0L })
+        val done = tracker.latest()
+        assertEquals(SyncPhase.DONE, done.phase)
+        assertEquals(plain.size.toLong(), done.bytesTotal)
+        assertEquals(plain.size.toLong(), done.bytesTransferred)
+    }
+
+    @Test
+    fun full200GetFallbackKeepsProgressMonotonic() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (call.offset == 0L) {
+                RangeGetResult.Full(
+                    scriptedResponseBody(content, deliverBytes = 6, error = IOException("connection reset")),
+                )
+            } else {
+                // Server ignores Range on retry and sends the full 200 body again.
+                RangeGetResult.Full(scriptedResponseBody(content))
+            }
+        }
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now },
+            minUpdateIntervalMs = 0L,
+            listener = { snapshots += it },
+        )
+        val summary = runBlocking { SyncEngine(f.deps, tracker, TransferControl()).runAll() }
+        assertEquals(1, summary.downloaded)
+        assertEquals(0, summary.errors)
+        val fileSnapshots = snapshots.filter { it.phase == SyncPhase.DOWNLOADING && it.currentRelativePath == "a.bin" }
+        assertTrue(fileSnapshots.isNotEmpty())
+        assertTrue(
+            "full-200 fallback must not rewind progress: ${fileSnapshots.map { it.currentFileBytes }}",
+            fileSnapshots.map { it.currentFileBytes }.zipWithNext().all { (a, b) -> b >= a },
+        )
+        assertEquals(content.size.toLong(), tracker.latest().bytesTransferred)
+        val local = f.fs.allNodes.single { it.name == "a.bin" && it.existsFlag }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+    }
+
+    @Test
+    fun throwingEngineProgressListenerNeverAbortsTransfers() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        val engine = SyncEngine(
+            f.deps,
+            progressListener = { throw IllegalStateException("listener boom") },
+            control = TransferControl(),
+        )
+        val summary = runBlocking { engine.runAll() }
+        assertEquals(1, summary.uploaded)
+        assertEquals(0, summary.errors)
+        assertArrayEquals("hello".toByteArray(), f.remote.files.getValue("sync/a.txt"))
+        assertEquals("a.txt", f.store.state.syncedFiles.single().relativePath)
     }
 }

@@ -12,6 +12,41 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+/** Pure action routing for notification buttons (JVM-testable). */
+object NotificationActionRouter {
+    enum class Effect {
+        PAUSE_ACTIVE,
+        RESUME_ACTIVE,
+        ACTIVE_NOOP,
+        ENQUEUE_IMMEDIATE,
+        CANCEL_ACTIVE,
+        NONE,
+    }
+
+    fun decide(
+        action: NotificationAction,
+        activeState: TransferState?,
+        activeCancelled: Boolean = activeState == TransferState.CANCELLED,
+    ): Effect = when (action) {
+        NotificationAction.PAUSE ->
+            if (!activeCancelled && (activeState == TransferState.RUNNING ||
+                    activeState == TransferState.PAUSED || activeState == TransferState.IDLE)
+            ) {
+                Effect.PAUSE_ACTIVE
+            } else {
+                Effect.NONE
+            }
+        NotificationAction.RESUME -> when {
+            activeState == null || activeCancelled -> Effect.ENQUEUE_IMMEDIATE
+            activeState == TransferState.PAUSED -> Effect.RESUME_ACTIVE
+            else -> Effect.ACTIVE_NOOP
+        }
+        NotificationAction.CANCEL -> Effect.CANCEL_ACTIVE
+        NotificationAction.RETRY -> Effect.ENQUEUE_IMMEDIATE
+        NotificationAction.CONFLICT_REVIEW -> Effect.NONE
+    }
+}
+
 /**
  * Exported=false broadcast receiver for notification actions (AUTO-07):
  * Pause/Resume/Cancel act on the process-local active [com.webdavsync.sync.TransferControl]; Retry
@@ -24,34 +59,34 @@ class SyncNotificationActionReceiver : BroadcastReceiver() {
         val appContext = context?.applicationContext ?: return
         val action = NotificationAction.fromWire(intent?.action) ?: return
         try {
-            when (action) {
-                NotificationAction.PAUSE -> {
-                    ActiveTransferControl.current()?.let { control ->
-                        if (control.state == TransferState.RUNNING || control.state == TransferState.PAUSED) {
-                            control.requestPause()
-                        }
-                    }
+            val active = ActiveTransferControl.current()
+            val effect = NotificationActionRouter.decide(
+                action = action,
+                activeState = active?.state,
+                activeCancelled = active?.isCancelled == true,
+            )
+            when (effect) {
+                NotificationActionRouter.Effect.PAUSE_ACTIVE -> active?.requestPause()
+                NotificationActionRouter.Effect.RESUME_ACTIVE -> {
+                    active?.requestResume()
+                    NotificationHelper.cancelPaused(appContext)
                 }
-                NotificationAction.RESUME -> {
-                    val active = ActiveTransferControl.current()
-                    if (active != null && !active.isCancelled) {
-                        if (active.state == TransferState.PAUSED) active.requestResume()
-                        NotificationHelper.cancelPaused(appContext)
-                    } else {
-                        NotificationHelper.cancelPaused(appContext)
-                        enqueueImmediate(appContext)
-                    }
-                }
-                NotificationAction.CANCEL -> {
-                    ActiveTransferControl.current()?.requestCancel()
-                    NotificationHelper.cancelProgress(appContext)
-                    runCatching { SyncScheduler.cancelRetry(appContext) }
-                }
-                NotificationAction.RETRY -> {
+                NotificationActionRouter.Effect.ACTIVE_NOOP -> NotificationHelper.cancelPaused(appContext)
+                NotificationActionRouter.Effect.ENQUEUE_IMMEDIATE -> {
                     NotificationHelper.cancelPaused(appContext)
                     enqueueImmediate(appContext)
                 }
-                NotificationAction.CONFLICT_REVIEW -> Unit // handled by MainActivity PendingIntent
+                NotificationActionRouter.Effect.CANCEL_ACTIVE -> {
+                    // Keep the cancel request and progress notification removal
+                    // under the same lock as the worker's progress posts so no
+                    // stale progress update can appear after cancel.
+                    NotificationHelper.withProgressActionLock {
+                        active?.requestCancel()
+                        NotificationHelper.cancelProgress(appContext)
+                    }
+                    runCatching { SyncScheduler.cancelRetry(appContext) }
+                }
+                NotificationActionRouter.Effect.NONE -> Unit
             }
         } catch (_: Exception) {
             // A broadcast receiver must never crash on missing state/worker.

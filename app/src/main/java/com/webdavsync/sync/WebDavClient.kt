@@ -1397,6 +1397,11 @@ class WebDavClient(
  */
 internal fun RequestBody.withProgressCallback(onProgress: (Long) -> Unit): RequestBody {
     val delegate = this
+    // Shared across writeTo re-invocations (417/Expect retry, digest auth,
+    // retry interceptor/redirects) so a replayed body never reports progress
+    // going backwards; each attempt reports its own cumulative bytes and only
+    // values above the highest reported total are forwarded.
+    var reportedMax = 0L
     return object : RequestBody() {
         override fun contentType() = delegate.contentType()
         override fun contentLength(): Long = delegate.contentLength()
@@ -1407,8 +1412,11 @@ internal fun RequestBody.withProgressCallback(onProgress: (Long) -> Unit): Reque
             val counting = object : Sink {
                 override fun write(source: Buffer, byteCount: Long) {
                     sink.write(source, byteCount)
-                    total += byteCount
-                    onProgress(total)
+                    total = if (byteCount > Long.MAX_VALUE - total) Long.MAX_VALUE else total + byteCount
+                    if (total > reportedMax) {
+                        reportedMax = total
+                        runCatching { onProgress(total) }
+                    }
                 }
                 override fun flush() = sink.flush()
                 override fun timeout(): Timeout = sink.timeout()
@@ -1441,7 +1449,7 @@ internal fun ResponseBody.withProgressCallback(onProgress: (Long) -> Unit): Resp
                     val n = raw.read(sink, byteCount)
                     if (n > 0L) {
                         total += n
-                        onProgress(total)
+                        runCatching { onProgress(total) }
                     }
                     return n
                 }

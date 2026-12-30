@@ -157,6 +157,118 @@ class WebDavClientTest {
         assertEquals(3L, progress.last())
     }
 
+    @Test
+    fun putReplaceWithProgressReportsCumulativeBytesAndSendsIfMatch() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(204))
+        val payload = ByteArray(24_000) { (it % 239).toByte() }
+        val progress = mutableListOf<Long>()
+        val ok = client.putReplaceWithProgress(
+            "replace.bin",
+            payload.toRequestBody("application/octet-stream".toMediaType()),
+            "\"etag-1\"",
+        ) { progress += it }
+        assertTrue(ok)
+        assertTrue("progress callback expected", progress.isNotEmpty())
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue(progress.zipWithNext().all { (a, b) -> b >= a })
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("\"etag-1\"", request.getHeader("If-Match"))
+        assertEquals(payload.size.toLong(), request.bodySize)
+    }
+
+    @Test
+    fun putWithProgressStaysMonotonicWhenDigestAuthReplaysBody() {
+        val digestClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret", auth = WebDavAuth.DIGEST,
+        )
+        expectRequests(2)
+        server.enqueue(
+            MockResponse().setResponseCode(401)
+                .setHeader(
+                    "WWW-Authenticate",
+                    "Digest realm=\"dav\", nonce=\"abc123\", qop=\"auth\", algorithm=MD5, opaque=\"op\"",
+                ),
+        )
+        server.enqueue(MockResponse().setResponseCode(201))
+        val payload = ByteArray(20_000) { (it % 251).toByte() }
+        val progress = mutableListOf<Long>()
+        digestClient.putWithProgress(
+            "replay.bin",
+            payload.toRequestBody("application/octet-stream".toMediaType()),
+        ) { progress += it }
+        assertTrue("progress callback expected", progress.isNotEmpty())
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue("replayed progress must not go backwards: $progress", progress.zipWithNext().all { (a, b) -> b >= a })
+        assertTrue(progress.all { it in 0L..payload.size.toLong() })
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun throwingProgressCallbackNeverAbortsTransfer() {
+        expectRequests(1)
+        server.enqueue(MockResponse().setResponseCode(201))
+        val payload = ByteArray(16_000) { it.toByte() }
+        client.putWithProgress(
+            "safe.bin",
+            payload.toRequestBody("application/octet-stream".toMediaType()),
+        ) { throw IllegalStateException("callback boom") }
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals(payload.size.toLong(), request.bodySize)
+    }
+
+    @Test
+    fun progressCallbacksStreamMultipleChunksWithoutBufferingWholeBody() {
+        expectRequests(2)
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(okio.Buffer().write(ByteArray(192 * 1024) { (it % 197).toByte() })),
+        )
+        val upload = ByteArray(192 * 1024) { (it % 193).toByte() }
+        val uploadProgress = mutableListOf<Long>()
+        val chunkedBody = object : okhttp3.RequestBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = upload.size.toLong()
+            override fun writeTo(sink: okio.BufferedSink) {
+                var offset = 0
+                while (offset < upload.size) {
+                    val n = minOf(4 * 1024, upload.size - offset)
+                    sink.write(upload, offset, n)
+                    sink.flush()
+                    offset += n
+                }
+            }
+        }
+        client.putWithProgress("chunked.bin", chunkedBody) { uploadProgress += it }
+        assertTrue("upload should report multiple chunks", uploadProgress.size > 1)
+        assertEquals(upload.size.toLong(), uploadProgress.last())
+        assertTrue(uploadProgress.zipWithNext().all { (a, b) -> b >= a })
+
+        val downloadProgress = mutableListOf<Long>()
+        val result = client.openGetRangeWithProgress(
+            "chunked.bin", 0L, null, null, null,
+        ) { downloadProgress += it }
+        assertTrue(result is RangeGetResult.Full)
+        val body = (result as RangeGetResult.Full).body
+        val input = body.byteStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+        }
+        input.close()
+        assertEquals(192 * 1024, total)
+        assertTrue("download should report multiple chunks", downloadProgress.size > 1)
+        assertEquals(total.toLong(), downloadProgress.last())
+        assertTrue(downloadProgress.zipWithNext().all { (a, b) -> b >= a })
+    }
+
     // ---- connection test & auth -------------------------------------------
 
     @Test

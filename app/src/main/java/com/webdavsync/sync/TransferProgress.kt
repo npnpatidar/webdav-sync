@@ -4,7 +4,17 @@ import java.util.Locale
 import kotlin.math.ceil
 
 /** High-level phase shown in progress UI/notifications (XFER-02/03). */
-enum class SyncPhase { IDLE, SCANNING, UPLOADING, DOWNLOADING, CONFLICT, DONE, PAUSED, CANCELLED }
+enum class SyncPhase {
+    IDLE,
+    SCANNING,
+    UPLOADING,
+    DOWNLOADING,
+    DELETING,
+    CONFLICT,
+    DONE,
+    PAUSED,
+    CANCELLED,
+}
 
 /**
  * Immutable progress snapshot for one sync run (pure JVM, no Android).
@@ -77,10 +87,10 @@ class TransferProgressTracker(
     fun startRun(rulesTotal: Int) {
         val now = clock()
         val total = rulesTotal.coerceAtLeast(0)
-        bytesCommitted = 0L
-        pausedAtMs = null
-        phaseBeforePause = null
         synchronized(lock) {
+            bytesCommitted = 0L
+            pausedAtMs = null
+            phaseBeforePause = null
             speedStartMs = now
         }
         mutate(force = true) {
@@ -103,10 +113,10 @@ class TransferProgressTracker(
         queuedRules: Int,
     ) {
         val now = clock()
-        bytesCommitted = 0L
-        pausedAtMs = null
-        phaseBeforePause = null
         synchronized(lock) {
+            bytesCommitted = 0L
+            pausedAtMs = null
+            phaseBeforePause = null
             speedStartMs = now
         }
         mutate(force = false) { current ->
@@ -134,8 +144,8 @@ class TransferProgressTracker(
     fun plan(filesTotal: Int, bytesTotal: Long?) {
         val now = clock()
         val totalBytes = bytesTotal?.takeIf { it >= 0L }
-        bytesCommitted = 0L
         synchronized(lock) {
+            bytesCommitted = 0L
             if (speedStartMs == null) speedStartMs = now
         }
         mutate(force = false) { current ->
@@ -175,14 +185,18 @@ class TransferProgressTracker(
     fun updateCurrentFileBytes(bytes: Long) {
         val now = clock()
         mutate(force = false) { current ->
+            val requested = bytes.coerceAtLeast(0L)
+            // Retries/digest replays/full-200 fallbacks may restart the byte
+            // stream from zero; keep progress monotonic for the current file.
+            val monotonic = maxOf(current.currentFileBytes.coerceAtLeast(0L), requested)
             val clamped = if (current.currentFileTotal != null) {
-                bytes.coerceIn(0L, current.currentFileTotal)
+                monotonic.coerceIn(0L, current.currentFileTotal)
             } else {
-                bytes.coerceAtLeast(0L)
+                monotonic
             }
             current.copy(
                 currentFileBytes = clamped,
-                bytesTransferred = safeAdd(bytesCommitted, clamped),
+                bytesTransferred = clampToPlannedTotal(current, safeAdd(bytesCommitted, clamped)),
                 updatedAtMs = now,
             )
         }
@@ -193,14 +207,14 @@ class TransferProgressTracker(
         val now = clock()
         mutate(force = false) { current ->
             val added = current.currentFileTotal
-                ?: actualBytes?.coerceAtLeast(0L)
+                ?: actualBytes?.takeIf { it >= 0L }
                 ?: current.currentFileBytes.coerceAtLeast(0L)
             synchronized(lock) {
-                bytesCommitted = safeAdd(bytesCommitted, added)
+                bytesCommitted = safeAdd(bytesCommitted, added.coerceAtLeast(0L))
             }
             current.copy(
                 filesCompleted = (current.filesCompleted ?: 0) + 1,
-                bytesTransferred = bytesCommitted,
+                bytesTransferred = clampToPlannedTotal(current, bytesCommitted),
                 currentRelativePath = null,
                 currentFileBytes = 0L,
                 currentFileTotal = null,
@@ -219,7 +233,7 @@ class TransferProgressTracker(
             }
             current.copy(
                 filesCompleted = (current.filesCompleted ?: 0) + 1,
-                bytesTransferred = bytesCommitted,
+                bytesTransferred = clampToPlannedTotal(current, bytesCommitted),
                 currentRelativePath = null,
                 currentFileBytes = 0L,
                 currentFileTotal = null,
@@ -277,6 +291,47 @@ class TransferProgressTracker(
         }
     }
 
+    /**
+     * Marks a stop (pause/cancel) requested between rules: replaces the
+     * previous rule's snapshot with the next rule's identity and zeroed
+     * per-rule counters so paused notifications do not show stale progress.
+     */
+    fun markStoppedBetweenRules(
+        ruleId: String?,
+        ruleName: String?,
+        currentRuleIndex: Int,
+        rulesTotal: Int,
+        queuedRules: Int,
+        cancelled: Boolean,
+    ) {
+        val now = clock()
+        synchronized(lock) {
+            bytesCommitted = 0L
+            speedStartMs = null
+            pausedAtMs = null
+            phaseBeforePause = null
+        }
+        mutate(force = true) { current ->
+            current.copy(
+                phase = if (cancelled) SyncPhase.CANCELLED else SyncPhase.PAUSED,
+                ruleId = ruleId,
+                ruleName = ruleName,
+                currentRelativePath = null,
+                currentRuleIndex = currentRuleIndex.coerceAtLeast(0),
+                rulesTotal = rulesTotal.coerceAtLeast(0),
+                queuedRules = queuedRules.coerceAtLeast(0),
+                filesCompleted = 0,
+                filesTotal = null,
+                bytesTransferred = 0L,
+                bytesTotal = null,
+                currentFileBytes = 0L,
+                currentFileTotal = null,
+                etaSeconds = null,
+                updatedAtMs = now,
+            )
+        }
+    }
+
     /** Marks the run cancelled; emits immediately and clears transfer ETA. */
     fun markCancelled() {
         val now = clock()
@@ -296,7 +351,11 @@ class TransferProgressTracker(
         }
     }
 
-    /** Marks completion with summary counts; emits terminal snapshot immediately. */
+    /**
+     * Marks completion with summary counts; emits terminal snapshot immediately.
+     * Actual completed-file/byte counters are preserved (never overwritten with
+     * planned totals), so failed/partial/unknown-size runs report truthfully.
+     */
     fun markDone(
         uploaded: Int = 0,
         downloaded: Int = 0,
@@ -313,8 +372,6 @@ class TransferProgressTracker(
         mutate(force = true) { current ->
             current.copy(
                 phase = SyncPhase.DONE,
-                filesCompleted = current.filesTotal ?: current.filesCompleted,
-                bytesTransferred = current.bytesTotal ?: current.bytesTransferred,
                 currentRelativePath = null,
                 currentFileBytes = 0L,
                 currentFileTotal = null,
@@ -332,8 +389,8 @@ class TransferProgressTracker(
     /** Clears all state for a new run. */
     fun reset() {
         val now = clock()
-        bytesCommitted = 0L
         synchronized(lock) {
+            bytesCommitted = 0L
             speedStartMs = null
             pausedAtMs = null
             phaseBeforePause = null
@@ -356,7 +413,7 @@ class TransferProgressTracker(
                 null
             }
         }
-        emitNow?.let { listener?.invoke(it) }
+        emitNow?.let { notifyListener(it) }
     }
 
     private fun mutate(
@@ -373,7 +430,18 @@ class TransferProgressTracker(
                 emitted = updated
             }
         }
-        emitted?.let { listener?.invoke(it) }
+        emitted?.let { notifyListener(it) }
+    }
+
+    /** Listener failures must never abort a transfer or corrupt tracker state. */
+    private fun notifyListener(snapshot: SyncProgressSnapshot) {
+        val callback = listener ?: return
+        runCatching { callback(snapshot) }
+    }
+
+    private fun clampToPlannedTotal(current: SyncProgressSnapshot, value: Long): Long {
+        val total = current.bytesTotal ?: return value
+        return value.coerceAtMost(total)
     }
 
     private fun shouldEmit(now: Long, force: Boolean): Boolean {
