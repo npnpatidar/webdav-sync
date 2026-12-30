@@ -189,11 +189,12 @@ object SecurityUi {
                 "hosts and usernames stay visible in logs."
         LogRedactionLevel.PATHS ->
             "Also hides file and folder paths and file names with stable placeholders, including " +
-                "a conservative heuristic for path-like tokens and filenames with spaces or " +
-                "parentheses not in saved state. URLs keep their host but lose the path and query; " +
-                "hosts and usernames generally stay visible, but rule/profile names (or other " +
-                "text) that overlap a path segment or look path/filename-like may also be hidden " +
-                "by the conservative heuristic."
+                "a conservative heuristic for path-like tokens, multi-segment spaced paths, " +
+                "short parenthesized/quoted/angle-wrapped filenames and URL/file-URI path tails " +
+                "not in saved state. URLs keep their host but lose the path and query (local " +
+                "file/content URIs hide the whole path); hosts and usernames generally stay " +
+                "visible, but rule/profile names (or other text) that overlap a path segment or " +
+                "look path/filename-like may also be hidden by the conservative heuristic."
         LogRedactionLevel.STRICT ->
             "Also hides URLs and hosts, rule and profile names, usernames, Wi-Fi names, e-mail " +
                 "addresses and bare IP/domain addresses with placeholders."
@@ -202,16 +203,20 @@ object SecurityUi {
     const val REDACTION_LIMITS_NOTE: String =
         "Redaction applies to logs shown in the app and to exported debug bundles. Secrets are " +
             "always removed even at None. Paths also uses a conservative heuristic for path-like " +
-            "tokens, spaced/parenthesized file names and common file extensions, so ordinary text " +
-            "that resembles a path or filename may be over-redacted (a deliberate privacy " +
-            "trade-off). At Paths, rule/profile names are not separately hidden as names, but they " +
-            "may still be hidden when they overlap a path segment or look path/filename-like " +
-            "because the same dictionary/heuristic applies to all log text; arbitrary " +
-            "folder/display names without an extension are only hidden when known from saved " +
-            "rules/state. Placeholders are unkeyed hashes, not encryption, and only protect text " +
-            "that was actually logged in a recognised form; very large logs or bundles are " +
-            "truncated. Log search matches the redacted text shown on screen. Debug bundle export " +
-            "always uses at least Paths redaction."
+            "tokens, short spaced/parenthesized path spans (anchored paths and URL/file-URI tails " +
+            "up to 4 continuation tokens; standalone filenames up to 2 continuations / 3 words, " +
+            "bounded by span length and case/prose guards), quoted or angle-wrapped filenames and " +
+            "common file extensions, so ordinary text or short capitalized prose that resembles " +
+            "a path or filename may be over-redacted (a deliberate privacy trade-off), while " +
+            "longer standalone spaced names may be only partially hidden. At Paths, rule/profile " +
+            "names are not separately hidden as names, but they may still be hidden when they " +
+            "overlap a path segment or look path/filename-like because the same dictionary/" +
+            "heuristic applies to all log text; arbitrary folder/display names without an " +
+            "extension are only hidden when known from saved rules/state. Placeholders are " +
+            "unkeyed hashes, not encryption, and only protect text that was actually logged in a " +
+            "recognised form; very large logs or bundles are truncated. Log search matches the " +
+            "redacted text shown on screen. Debug bundle export always uses at least Paths " +
+            "redaction."
 
     /**
      * Parses the persisted String redaction level. Missing/blank (legacy)

@@ -254,6 +254,7 @@ class SecurityUiTest {
         // (conservative dictionary over-redaction, matching LogRedaction's
         // existing path-segment behavior); "Backup" remains visible.
         assertTrue(msg.contains("dav.example.com"))
+        assertTrue(msg.contains("example.com"))
         assertTrue(msg.contains("alice_cloud"))
         assertTrue(msg.contains("HomeWiFi"))
         assertTrue(redacted.title.startsWith("Sync: "))
@@ -301,6 +302,11 @@ class SecurityUiTest {
                         Folder list failed for DCIM at content://tree/primary%3ADCIM (decoded content://tree/primary:DCIM)
                         Remote path photos/2026 standalone report.pdf and IMG_1234.JPG
                         Spaced report (1).pdf docs/report (1).pdf docs/My Report final.pdf
+                        Multi-segment photos/2026/My Report final.pdf C:\Users\A\My Report final.pdf \\server\share\My Report final.pdf a/b/My Report final.pdf
+                        URL https://example.com/report (1).pdf and https://example.com/docs/My Report final.pdf
+                        Local URI file:///storage/emulated/0/My Report final.pdf
+                        Wrapped <docs/My Report final.pdf> and "docs/My Report final.pdf" and docs/Bob's Report.pdf and docs/My "Report final".pdf
+                        Windows C:\Users\Alice\Documents\secret.txt and file:///storage/emulated/0/Documents/Report.pdf
                         At/eq /sdcard/Download/photo@2x.png C:\Users\Alice\Documents\report=final.txt photos/icon@2x.png backup=2026.zip
                         Profile base path /remote.php/dav/files/alice_cloud user alice_cloud host dav.example.com handle user@host
                     """.trimIndent(),
@@ -310,6 +316,23 @@ class SecurityUiTest {
                 ),
             ),
         )
+        val rawMessage = failed.logs.single().message
+        // Ensure the Windows/file-URI/multi-segment inputs are actually present
+        // in the fixture (no vacuous absence assertions).
+        for (actualInput in listOf(
+            "C:\\Users\\Alice\\Documents\\secret.txt",
+            "C:\\Users\\A\\My Report final.pdf",
+            "\\\\server\\share\\My Report final.pdf",
+            "file:///storage/emulated/0/Documents/Report.pdf",
+            "file:///storage/emulated/0/My Report final.pdf",
+            "photos/2026/My Report final.pdf",
+            "https://example.com/report (1).pdf",
+            "docs/Bob's Report.pdf",
+            "<docs/My Report final.pdf>",
+            "\"docs/My Report final.pdf\"",
+        )) {
+            assertTrue("fixture missing input [$actualInput]", rawMessage.contains(actualInput))
+        }
         val msg = SecurityUi.redactLogsForDisplay(failed).single().message
         for (hidden in listOf(
             "new-unsynced.jpg",
@@ -325,6 +348,16 @@ class SecurityUiTest {
             "docs/report (1).pdf",
             "docs/My Report final.pdf",
             "My Report final.pdf",
+            "photos/2026/My Report final.pdf",
+            "C:\\Users\\A\\My Report final.pdf",
+            "\\\\server\\share\\My Report final.pdf",
+            "a/b/My Report final.pdf",
+            "https://example.com/report (1).pdf",
+            "https://example.com/docs/My Report final.pdf",
+            "file:///storage/emulated/0/My Report final.pdf",
+            "docs/Bob's Report.pdf",
+            "Bob's Report",
+            "Report final\".pdf",
             "photo@2x.png",
             "/sdcard/Download/photo@2x.png",
             "C:\\Users\\Alice\\Documents\\report=final.txt",
@@ -342,7 +375,9 @@ class SecurityUiTest {
         assertTrue("standalone user@host stays non-path prose: $msg", msg.contains("user@host"))
         // Still-visible PATHS values and secrets remain handled.
         assertTrue(msg.contains("dav.example.com"))
+        assertTrue(msg.contains("example.com"))
         assertTrue(msg.contains("alice_cloud"))
+        assertFalse(msg.contains("Report final\".pdf"))
         assertFalse(msg.contains("s3cretPass"))
         assertEquals(
             msg,

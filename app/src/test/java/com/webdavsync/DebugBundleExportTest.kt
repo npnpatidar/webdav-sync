@@ -559,6 +559,16 @@ class DebugBundleExportTest {
         assertNull(consumed.message)
         assertNull(consumed.pending)
         assertFalse(consumed.exporting)
+        // Consuming/clearing a message preserves pending/exporting state.
+        val withMessage = SecurityUi.DebugBundleExportState(
+            pending = pending1,
+            exporting = true,
+            message = "one-shot message",
+        )
+        val clearedOnly = SecurityUi.clearDebugBundleExportMessage(withMessage)
+        assertNull(clearedOnly.message)
+        assertEquals(pending1, clearedOnly.pending)
+        assertTrue(clearedOnly.exporting)
 
         // Write error clears the failed payload and reports an error message.
         val failed = SecurityUi.debugBundleExportWriteFailed(
@@ -615,13 +625,20 @@ class DebugBundleExportTest {
             title = "Sync: Photos Backup failed",
             message = """
                 Failed upload report (1).pdf docs/report (1).pdf docs/My Report final.pdf
+                Multi photos/2026/My Report final.pdf C:\Users\A\My Report final.pdf \\server\share\My Report final.pdf a/b/My Report final.pdf
+                URL https://example.com/report (1).pdf and https://example.com/docs/My Report final.pdf
+                Local file:///storage/emulated/0/My Report final.pdf
+                Wrapped <docs/My Report final.pdf> and "docs/My Report final.pdf" and docs/Bob's Report.pdf and docs/My "Report final".pdf
                 At/eq /sdcard/Download/photo@2x.png C:\Users\A\report=final.txt photos/icon@2x.png backup=2026.zip
                 Preserved handle user@host and mode=fast
             """.trimIndent(),
             success = false,
             outcome = LogOutcome.ERROR,
             ruleId = "r1",
-            conflicts = listOf(ConflictInfo("docs/My Report final.pdf", 1L, 2L)),
+            conflicts = listOf(
+                ConflictInfo("docs/My Report final.pdf", 1L, 2L),
+                ConflictInfo("photos/2026/My Report final.pdf", 1L, 2L),
+            ),
         )
         val state = base.copy(
             profiles = emptyList(),
@@ -629,29 +646,53 @@ class DebugBundleExportTest {
             syncedFiles = emptyList(),
             logs = listOf(failedLog),
         )
-        val bundle = DiagnosticsBundle.build(
-            inputFor(state, LogRedactionLevel.NONE),
-        )
-        parse(bundle)
-        assertAbsent(
-            bundle,
-            listOf(
-                "report (1).pdf",
-                "docs/report (1).pdf",
-                "docs/My Report final.pdf",
-                "My Report final.pdf",
-                "/sdcard/Download/photo@2x.png",
-                "photo@2x.png",
-                "C:\\Users\\A\\report=final.txt",
-                "report=final.txt",
-                "photos/icon@2x.png",
-                "backup=2026.zip",
-                "2026.zip",
-            ),
-        )
-        assertTrue(bundle.contains("<path:"))
-        assertTrue(bundle.contains("user@host"))
-        assertTrue(bundle.contains("mode=fast"))
+        for (requested in listOf(
+            LogRedactionLevel.NONE,
+            LogRedactionLevel.PATHS,
+            LogRedactionLevel.STRICT,
+        )) {
+            val bundle = DiagnosticsBundle.build(
+                inputFor(state, requested),
+            )
+            parse(bundle)
+            assertAbsent(
+                bundle,
+                listOf(
+                    "report (1).pdf",
+                    "docs/report (1).pdf",
+                    "docs/My Report final.pdf",
+                    "My Report final.pdf",
+                    "photos/2026/My Report final.pdf",
+                    "C:\\Users\\A\\My Report final.pdf",
+                    "\\\\server\\share\\My Report final.pdf",
+                    "a/b/My Report final.pdf",
+                    "https://example.com/report (1).pdf",
+                    "https://example.com/docs/My Report final.pdf",
+                    "file:///storage/emulated/0/My Report final.pdf",
+                    "<docs/My Report final.pdf>",
+                    "\"docs/My Report final.pdf\"",
+                    "docs/Bob's Report.pdf",
+                    "Bob's Report",
+                    "Report final\".pdf",
+                    "/sdcard/Download/photo@2x.png",
+                    "photo@2x.png",
+                    "C:\\Users\\A\\report=final.txt",
+                    "report=final.txt",
+                    "photos/icon@2x.png",
+                    "backup=2026.zip",
+                    "2026.zip",
+                ),
+            )
+            assertTrue(bundle.contains("<path:"))
+            if (requested == LogRedactionLevel.STRICT) {
+                assertFalse(bundle.contains("example.com"))
+                assertTrue(bundle.contains("<url:"))
+            } else {
+                assertTrue(bundle.contains("example.com"))
+            }
+            assertTrue(bundle.contains("user@host"))
+            assertTrue(bundle.contains("mode=fast"))
+        }
     }
 
 }

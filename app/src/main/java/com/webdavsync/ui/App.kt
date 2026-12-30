@@ -7598,12 +7598,11 @@ private fun SettingsScreen(
     val bundleExporting by debugExportVm.exporting.collectAsStateWithLifecycle()
     val bundleMessage by debugExportVm.message.collectAsStateWithLifecycle()
     LaunchedEffect(bundleMessage) {
-        // Consume the one-shot export result so it is not replayed after
-        // rotation, recomposition or leaving/returning to Settings.
-        bundleMessage?.let {
-            setStatus(it)
-            debugExportVm.clearMessage()
-        }
+        // Atomically consume the one-shot export result so it is not replayed
+        // after rotation, recomposition or leaving/returning to Settings.
+        if (bundleMessage == null) return@LaunchedEffect
+        val consumed = debugExportVm.consumeMessage() ?: return@LaunchedEffect
+        setStatus(consumed)
     }
 
     fun requestNotificationsIfNeeded(scheduleActive: Boolean) {

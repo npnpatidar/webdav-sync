@@ -2125,6 +2125,45 @@ class LogRedactionTest {
         assertFalse(manyOut.message.contains(many.last()))
         assertTrue(manyOut.conflicts.none { it.relativePath.startsWith("SecretConflict") })
         assertEquals(manyOut, prepared.redactEntry(manyOut))
+
+        // Over-bound batch fallback still covers cross-entry references to a
+        // single-token conflict name via bounded chunk passes.
+        val crossEntry = SyncLogEntry(
+            id = "cross",
+            timestampEpochMs = 3L,
+            title = "Cross entry",
+            message = "References ${many.last()} and ${many.first()}",
+            success = false,
+            outcome = "CONFLICTS",
+            conflicts = emptyList(),
+        )
+        val batchOut = prepared.redactEntries(listOf(manyEntry, crossEntry))
+        assertFalse(batchOut[1].message.contains(many.last()))
+        assertFalse(batchOut[1].message.contains(many.first()))
+        assertEquals(batchOut, prepared.redactEntries(batchOut))
+
+        // Duplicate base filePaths must not drop the supplemental conflict
+        // dictionary during merge-size comparison.
+        val duplicatePrepared = LogRedaction.prepare(
+            LogRedactionLevel.PATHS,
+            filePaths = listOf("dupe/path.txt", "dupe/path.txt"),
+        )
+        val dupeEntry = SyncLogEntry(
+            id = "dupe",
+            timestampEpochMs = 4L,
+            title = "Dupe base",
+            message = "Conflict DuplicateOnlyName and dupe/path.txt",
+            success = false,
+            outcome = "CONFLICTS",
+            conflicts = listOf(ConflictInfo("DuplicateOnlyName", 1L, 2L)),
+        )
+        val dupeOut = duplicatePrepared.redactEntry(dupeEntry)
+        assertFalse(dupeOut.message.contains("DuplicateOnlyName"))
+        assertFalse(dupeOut.message.contains("dupe/path.txt"))
+        assertFalse(dupeOut.conflicts.single().relativePath.contains("DuplicateOnlyName"))
+        assertEquals(dupeOut, duplicatePrepared.redactEntry(dupeOut))
+        val dupeBatch = duplicatePrepared.redactEntries(listOf(dupeEntry))
+        assertFalse(dupeBatch.single().message.contains("DuplicateOnlyName"))
     }
 
     @Test
@@ -2144,6 +2183,199 @@ class LogRedactionTest {
         assertFalse(out.contains("backup=2026.zip"))
         assertTrue(out.contains("<path:"))
         assertNoUnmatchedSurrogates(out)
+    }
+
+
+    @Test
+    fun anchoredMultiSegmentSpacedPathsAndUrlFileUriTailsAreFullyRedacted() {
+        val paths = listOf(
+            "photos/2026/My Report final.pdf",
+            "C:\\Users\\A\\My Report final.pdf",
+            "\\\\server\\share\\My Report final.pdf",
+            "a/b/My Report final.pdf",
+            "photos/2026/My Report (1).pdf",
+            "C:\\Users\\A\\My Report (1).pdf",
+            "My Folder/report.pdf",
+            "My Folder/My Report final.pdf",
+        )
+        for (path in paths) {
+            val text = "before $path after"
+            assertEquals(text, redactText(text, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(text, level)
+                for (fragment in listOf(
+                    path,
+                    "My Report",
+                    "Report final.pdf",
+                    "final.pdf",
+                    "report.pdf",
+                    "(1).pdf",
+                )) {
+                    assertFalse("$level leaked [$fragment] for $path: $out", out.contains(fragment))
+                }
+                assertEquals("$level placeholder count for $path: $out", 1, pathPlaceholder.findAll(out).count())
+                assertTrue("$level lost prose for $path: $out", out.startsWith("before ") && out.endsWith(" after"))
+                assertEquals("$level not idempotent for $path", out, redactText(out, level))
+            }
+        }
+
+        val urls = listOf(
+            "https://example.com/report (1).pdf",
+            "https://example.com/docs/My Report final.pdf",
+            "https://example.com/docs/My \"Report final\".pdf",
+            "https://example.com/report (1).pdf?token=secret123&x=1",
+            "https://example.com/docs/Bob's Report.pdf",
+        )
+        for (url in urls) {
+            val text = "GET $url end"
+            val none = redactText(text, LogRedactionLevel.NONE)
+            if (url.contains("token=")) {
+                assertTrue(
+                    "NONE should keep URL path tail and only redact query secret: $none",
+                    none.contains("https://example.com/report (1).pdf?token=<redacted>"),
+                )
+                assertFalse(none.contains("<path:"))
+            } else {
+                assertEquals(text, none)
+            }
+            val pathsOut = redactText(text, LogRedactionLevel.PATHS)
+            assertTrue("host must stay at PATHS for $url: $pathsOut", pathsOut.contains("https://example.com/"))
+            for (fragment in listOf(
+                "report",
+                "Report",
+                "final.pdf",
+                "(1).pdf",
+                "Bob's",
+                "secret123",
+                "token=",
+            )) {
+                assertFalse("PATHS leaked [$fragment] for $url: $pathsOut", pathsOut.contains(fragment))
+            }
+            assertTrue("PATHS should hash URL path for $url: $pathsOut", pathsOut.contains("<path:"))
+            assertTrue(pathsOut.startsWith("GET ") && pathsOut.endsWith(" end"))
+            assertEquals("PATHS URL not idempotent for $url", pathsOut, redactText(pathsOut, LogRedactionLevel.PATHS))
+            val strictOut = redactText(text, LogRedactionLevel.STRICT)
+            for (fragment in listOf("example.com", "report", "Report", "final.pdf", "secret123")) {
+                assertFalse("STRICT leaked [$fragment] for $url: $strictOut", strictOut.contains(fragment))
+            }
+            assertTrue(urlPlaceholder.containsMatchIn(strictOut))
+            assertEquals("STRICT URL not idempotent for $url", strictOut, redactText(strictOut, LogRedactionLevel.STRICT))
+        }
+
+        val localUris = listOf(
+            "file:///storage/emulated/0/My Report final.pdf",
+            "file:///storage/emulated/0/report (1).pdf",
+            "file:///storage/emulated/0/My Report (1).pdf",
+        )
+        for (uri in localUris) {
+            val text = "GET $uri end"
+            assertEquals(text, redactText(text, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(text, level)
+                for (fragment in listOf(
+                    "file:///",
+                    "storage",
+                    "My Report",
+                    "Report final.pdf",
+                    "(1).pdf",
+                )) {
+                    assertFalse("$level leaked [$fragment] for $uri: $out", out.contains(fragment))
+                }
+                if (level == LogRedactionLevel.PATHS) {
+                    assertEquals("PATHS file URI placeholder count: $out", 1, pathPlaceholder.findAll(out).count())
+                } else {
+                    assertTrue("STRICT file URI url placeholder: $out", urlPlaceholder.containsMatchIn(out))
+                }
+                assertTrue(out.startsWith("GET ") && out.endsWith(" end"))
+                assertEquals("$level file URI not idempotent", out, redactText(out, level))
+            }
+        }
+
+        // Backward expansion is conservative: prose before a lowercase path
+        // segment stays visible while capitalized leading words join the path.
+        val proseGuard = "Failed upload photos/2026/new.jpg and My Folder/report.pdf"
+        val guardOut = redactText(proseGuard, LogRedactionLevel.PATHS)
+        assertTrue("prose before lowercase path should stay: $guardOut", guardOut.contains("Failed upload"))
+        assertFalse(guardOut.contains("My Folder"))
+        assertFalse(guardOut.contains("report.pdf"))
+        assertEquals(guardOut, redactText(guardOut, LogRedactionLevel.PATHS))
+    }
+
+    @Test
+    fun quoteTagAndApostropheDelimitedPathsAreFullyRedacted() {
+        val wrappedCases = listOf(
+            "<report.pdf>" to Regex("""^<path:[0-9a-f]{12}>$"""),
+            "<docs/My Report final.pdf>" to Regex("""^<path:[0-9a-f]{12}>$"""),
+            "<report (1).pdf>" to Regex("""^<path:[0-9a-f]{12}>$"""),
+            "\"docs/My Report final.pdf\"" to Regex("""^"<path:[0-9a-f]{12}>"$"""),
+            "'docs/My Report final.pdf'" to Regex("""^'<path:[0-9a-f]{12}>'$"""),
+        )
+        for ((input, expectedPattern) in wrappedCases) {
+            assertEquals(input, redactText(input, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(input, level)
+                assertTrue("$level wrapper mismatch for $input: $out", expectedPattern.matches(out))
+                assertEquals("$level not idempotent for $input", out, redactText(out, level))
+            }
+        }
+
+        val bareCases = listOf(
+            "docs/Bob's Report.pdf" to listOf("Bob's", "s Report", "Report.pdf"),
+            "docs/My \"Report final\".pdf" to listOf("Report", "final", "\""),
+        )
+        for ((input, hiddenFragments) in bareCases) {
+            assertEquals(input, redactText(input, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(input, level)
+                assertTrue("$level expected one placeholder for $input: $out", pathPlaceholder.matches(out))
+                for (fragment in hiddenFragments) {
+                    assertFalse("$level leaked [$fragment] for $input: $out", out.contains(fragment))
+                }
+                assertEquals("$level not idempotent for $input", out, redactText(out, level))
+            }
+        }
+
+        val wrappedInProse = "see <docs/My Report final.pdf> and \"docs/My Report final.pdf\" now"
+        for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+            val out = redactText(wrappedInProse, level)
+            assertTrue("angle wrapper should be preserved: $out", out.startsWith("see <path:"))
+            assertTrue("quoted wrapper should be preserved: $out", out.contains("and \"<path:"))
+            assertTrue(out.endsWith(" now"))
+            assertFalse(out.contains("Report"))
+            assertFalse(out.contains("final.pdf"))
+            assertEquals(out, redactText(out, level))
+        }
+
+        // Closing tag tokens are not mistaken for absolute paths.
+        val xmlTags = "<password><redacted></password> <report.pdf>"
+        val xmlOut = redactText(xmlTags, LogRedactionLevel.PATHS)
+        assertTrue("closing tag should be preserved: $xmlOut", xmlOut.contains("</password>"))
+        assertFalse(xmlOut.contains("report.pdf"))
+    }
+
+
+    @Test
+    fun anchoredSpacedUrlAndDelimitedPathScanIsBoundedAndLinear() {
+        val payload = (
+            "photos/2026/My Report final.pdf " +
+                "https://example.com/report (1).pdf " +
+                "file:///storage/emulated/0/My Report final.pdf " +
+                "<docs/My Report final.pdf> \"docs/My Report final.pdf\" docs/Bob's Report.pdf "
+            ).repeat(1200)
+        val startNs = System.nanoTime()
+        val out = redactText(payload, LogRedactionLevel.PATHS)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+        assertTrue("anchored/URL generic path scan took ${elapsedMs}ms", elapsedMs < 4000)
+        assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+        assertFalse(out.contains("photos/2026/My Report final.pdf"))
+        assertFalse(out.contains("https://example.com/report (1).pdf"))
+        assertFalse(out.contains("file:///storage/emulated/0/My Report final.pdf"))
+        assertFalse(out.contains("docs/Bob's Report.pdf"))
+        assertFalse(out.contains("Bob's Report"))
+        assertTrue(out.contains("<path:"))
+        assertTrue(out.contains("example.com"))
+        assertNoUnmatchedSurrogates(out)
+        assertEquals(out, redactText(out, LogRedactionLevel.PATHS))
     }
 
 }

@@ -837,6 +837,10 @@ class DiagnosticsBundleTest {
             Folder list failed at content://tree/primary%3ADCIM
             Windows C:\Users\Alice\Documents\secret.txt and /sdcard/Download/notes.txt
             Spaced docs/My Report.pdf docs/My Report final.pdf report (1).pdf docs/report (1).pdf
+            Multi photos/2026/My Report final.pdf C:\Users\A\My Report final.pdf \\server\share\My Report final.pdf a/b/My Report final.pdf
+            URL https://example.com/report (1).pdf and https://example.com/docs/My Report final.pdf
+            Local URI file:///storage/emulated/0/My Report final.pdf
+            Wrapped <docs/My Report final.pdf> and "docs/My Report final.pdf" and docs/Bob's Report.pdf and docs/My "Report final".pdf
             At/eq /sdcard/Download/photo@2x.png C:\Users\A\report=final.txt photos/icon@2x.png backup=2026.zip
             unicode 📁/фото/кот.jpg handle user@host mode=fast
         """.trimIndent()
@@ -875,6 +879,18 @@ class DiagnosticsBundleTest {
             "My Report final.pdf",
             "report (1).pdf",
             "docs/report (1).pdf",
+            "photos/2026/My Report final.pdf",
+            "C:\\Users\\A\\My Report final.pdf",
+            "\\\\server\\share\\My Report final.pdf",
+            "a/b/My Report final.pdf",
+            "https://example.com/report (1).pdf",
+            "https://example.com/docs/My Report final.pdf",
+            "file:///storage/emulated/0/My Report final.pdf",
+            "<docs/My Report final.pdf>",
+            "\"docs/My Report final.pdf\"",
+            "docs/Bob's Report.pdf",
+            "Bob's Report",
+            "Report final\".pdf",
             "/sdcard/Download/photo@2x.png",
             "photo@2x.png",
             "C:\\Users\\A\\report=final.txt",
@@ -884,6 +900,50 @@ class DiagnosticsBundleTest {
             "2026.zip",
             "📁/фото/кот.jpg",
             "кот.jpg",
+        ))
+        assertTrue(bundle.contains("<path:"))
+        assertTrue(bundle.contains("example.com"))
+        assertTrue(bundle.contains("user@host"))
+        assertTrue(bundle.contains("mode=fast"))
+    }
+
+
+    @Test
+    fun failedRunBundleHidesSpacedUrlFileUriAndDelimitedPaths() {
+        val message = """
+            Failed upload photos/2026/My Report final.pdf and C:\Users\A\My Report final.pdf
+            URL https://example.com/report (1).pdf and https://example.com/docs/My Report final.pdf
+            Local file:///storage/emulated/0/My Report final.pdf
+            Wrapped <docs/My Report final.pdf> "docs/My Report final.pdf" docs/Bob's Report.pdf
+            Prose user@host mode=fast
+        """.trimIndent()
+        val input = baseInput().copy(
+            filePaths = emptyList(),
+            logs = listOf(
+                SyncLogEntry(
+                    id = "forced-paths-spaced",
+                    timestampEpochMs = 5L,
+                    title = "Sync failed",
+                    message = message,
+                    success = false,
+                    outcome = "ERROR",
+                ),
+            ),
+            redactionLevel = LogRedactionLevel.PATHS,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        parse(bundle)
+        assertNoSecrets(bundle, listOf(
+            "photos/2026/My Report final.pdf",
+            "My Report final.pdf",
+            "C:\\Users\\A\\My Report final.pdf",
+            "https://example.com/report (1).pdf",
+            "https://example.com/docs/My Report final.pdf",
+            "file:///storage/emulated/0/My Report final.pdf",
+            "<docs/My Report final.pdf>",
+            "\"docs/My Report final.pdf\"",
+            "docs/Bob's Report.pdf",
+            "Bob's Report",
         ))
         assertTrue(bundle.contains("<path:"))
         assertTrue(bundle.contains("user@host"))
