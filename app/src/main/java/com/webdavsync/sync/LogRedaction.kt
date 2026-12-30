@@ -1,0 +1,1792 @@
+package com.webdavsync.sync
+
+import com.webdavsync.data.SyncLogEntry
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+
+/**
+ * Privacy levels for log/diagnostic redaction (SEC-04).
+ *
+ * Every level is conservative about secrets: credentials, tokens, URL userinfo,
+ * secret query parameters, PEM private keys, sensitive headers and
+ * [knownSecrets][redactText] are always removed.
+ *
+ * - [NONE]: removes secrets only; keeps paths, names, URLs (without credentials)
+ *   and normal log prose intact. URLs keep their non-secret query parameters,
+ *   but fragments are always redacted. Structural secret formats (headers,
+ *   JSON/XML assignments, `key=value`, folded header continuations) are also
+ *   redacted.
+ * - [PATHS]: as [NONE] plus file/folder paths, basenames and path segments
+ *   (including URL paths) are replaced with stable `<path:xxxxxxxxxxxx>`
+ *   placeholders, and URL queries are replaced with `<redacted>`. URL hosts are
+ *   kept; short path segments are matched with boundaries so they do not rewrite
+ *   words or URL hosts (e.g. a `dav` segment does not alter `dav.example.com`).
+ * - [STRICT]: as [PATHS] plus URLs become `<url:xxxxxxxxxxxx>`, rule/profile
+ *   names and [sensitiveValues][redactText] (usernames, SSIDs, server
+ *   addresses) become `<name:xxxxxxxxxxxx>`, bare e-mail addresses become
+ *   `<user:xxxxxxxxxxxx>`, bare IPv4/domain addresses become
+ *   `<host:xxxxxxxxxxxx>`, and rule ids in [redactEntries] become
+ *   `<id:xxxxxxxxxxxx>`.
+ *
+ * Placeholder hashes are the first 12 lowercase hex characters (48 bits) of
+ * SHA-256 of the original value, so repeating the same value produces the same
+ * token while hiding the value itself. These placeholders are unkeyed pseudonyms
+ * and are not resistant to offline dictionary attacks against low-entropy
+ * values; they are intended to avoid disclosing names/paths in casual logs, not
+ * as a cryptographic anonymisation scheme. Replacement placeholders
+ * (`<redacted>`, `<path:...>`, ...) are treated as protected only when they are
+ * complete standalone tokens, and are never re-redacted, which makes redaction
+ * idempotent. A placeholder adjacent to word characters is not trusted, so
+ * injected strings such as `password=<redacted>hunter2` are still redacted.
+ *
+ * Known secrets are matched literally, case-insensitively, longest first, in a
+ * single pass outside existing standalone placeholders. Non-blank secrets of
+ * any length are replaced; URL-encoded forms (both `+` and `%20` space
+ * encodings) are included. Blank secrets are ignored. A known secret that looks
+ * like a placeholder token is still redacted. Base64/hex strings that are not
+ * credential headers or known secrets are not decoded; the conservative
+ * high-entropy heuristic only catches mixed-class base64-like tokens of 32+
+ * characters and intentionally excludes `/` so path-like strings are not
+ * mistaken for Base64 blobs, which means Base64 values containing `/` may not be
+ * auto-detected unless they appear in a credential header or knownSecrets.
+ * IPv6 addresses are not auto-detected at [STRICT]. One-character path segments
+ * are not added to the literal path dictionary (documented limitation).
+ *
+ * Very large input is bounded before regex preprocessing at [MAX_INPUT_CHARS]
+ * (safe boundary truncation that never cuts through a known secret or URL
+ * token), and the final result is capped to [MAX_OUTPUT_CHARS] after all
+ * redaction/known-secret passes so output truncation never emits a partial
+ * secret.
+ */
+enum class LogRedactionLevel { NONE, PATHS, STRICT }
+
+object LogRedaction {
+
+    /** Maximum returned character count for [redactText] and [redactUrl] output. */
+    const val MAX_OUTPUT_CHARS: Int = 64 * 1024
+
+    /**
+     * Maximum input character count processed by [redactText] before
+     * redaction. Longer input is truncated at a safe boundary (preferring a
+     * line/whitespace boundary and never splitting a known secret or partial
+     * URL token); the output is still capped to [MAX_OUTPUT_CHARS] afterwards.
+     */
+    const val MAX_INPUT_CHARS: Int = 256 * 1024
+
+    const val SECRET_PLACEHOLDER: String = "<redacted>"
+    private const val TRUNCATION_MARKER = "\n…[truncated]"
+
+    /** Placeholder tokens (12 hex = 48-bit unkeyed pseudonym hash). */
+    private const val PLACEHOLDER_PATTERN =
+        """<(?:redacted|path:[0-9a-f]{12}|name:[0-9a-f]{12}|url:[0-9a-f]{12}|host:[0-9a-f]{12}|user:[0-9a-f]{12}|id:[0-9a-f]{12})>"""
+
+    /** A placeholder is protected only as a complete standalone token. */
+    private const val PROTECTED_PLACEHOLDER_PATTERN =
+        """(?<![A-Za-z0-9_.-])$PLACEHOLDER_PATTERN(?![A-Za-z0-9_.-])"""
+
+    /**
+     * Sensitive key name components. Separators (`-`, `_`, `.`, and `:` for
+     * XML tag names) split a key into components; a key is sensitive when any
+     * component or adjacent pair matches one of these names. This mirrors the
+     * previous regex semantics (`my_password`, `secret_key`, `X_API_KEY`,
+     * `Set_Cookie`, `api_key`, `auth:session`) without regex backtracking.
+     */
+    private val SENSITIVE_KEY_COMPONENTS = setOf(
+        "authorization",
+        "credential",
+        "credentials",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "session",
+        "sessionid",
+        "sid",
+        "jwt",
+        "bearer",
+        "cookie",
+        "etag",
+        "signature",
+        "sig",
+        "auth",
+        "pass",
+        "code",
+        "key",
+    )
+
+    private val SENSITIVE_COMPOUND_COMPONENTS = setOf(
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+    )
+
+    private val SENSITIVE_COMPOUND_PAIRS = setOf(
+        "apikey",
+        "privatekey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+    )
+
+    private val URL_PLACEHOLDER = Regex("""^<url:[0-9a-f]{12}>$""")
+    private val PATH_PLACEHOLDER = Regex("""^/<path:[0-9a-f]{12}>$""")
+    private val FULL_PLACEHOLDER = Regex("""^$PLACEHOLDER_PATTERN$""")
+
+    /**
+     * JSON-style sensitive key/value pairs, e.g. `"password":"hunter2"` or
+     * `'token': 'x y'`. Both quoted and unquoted values are fully redacted;
+     * an unterminated quoted value is redacted to end of line as a fail-closed
+     * fallback. Implemented as a linear scanner (no unbounded regex
+     * repetition) so very long values cannot overflow the regex stack.
+     */
+    // (JSON handled by redactJsonSecrets)
+
+    /**
+     * XML-style sensitive elements, e.g. `<password>hunter2</password>` and
+     * `<token>...</token>`. Tag names may be namespaced/prefixed. Implemented
+     * as a linear fail-closed scanner in [redactXmlSecrets].
+     */
+    // (XML handled by redactXmlSecrets)
+
+    /**
+     * Sensitive header lines (Authorization, Proxy-Authorization, Cookie,
+     * Set-Cookie, Set_Cookie, X-Api-Key, X_Auth_Token, Token, Password, ...).
+     * Header names allow `_`, `.` and `-`. Folded continuation lines (LF/CRLF
+     * followed by leading whitespace) are consumed and redacted with the
+     * header value until the next non-continuation line, including when the
+     * first-line value is empty. Implemented in [redactSensitiveHeaders].
+     */
+    // (headers handled by redactSensitiveHeaders)
+
+    /**
+     * Explicit `password=`, `my_password=`, `token=`, `api_key=`,
+     * `password=<hunter2>`, quoted values with spaces and `code=` style
+     * values. Angle-bracket values (`password=<my secret>`) are redacted
+     * including internal spaces; unterminated `<` values fail closed to a
+     * strong delimiter/end of line. Implemented in
+     * [redactSensitiveAssignments].
+     */
+    // (assignments handled by redactSensitiveAssignments)
+
+    private val BEARER_TOKEN = Regex(
+        """(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})""",
+    )
+
+    /** Conservative Base64 Basic credentials; avoids normal prose like "Basic settings". */
+    private val BASIC_TOKEN = Regex(
+        """(?i)(\bbasic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{12,}""",
+    )
+
+    // Slash is intentionally excluded so path-like strings are not mistaken
+    // for Base64 blobs; path privacy is handled by the level-specific rules.
+    private val HIGH_ENTROPY_TOKEN = Regex(
+        """(?<![A-Za-z0-9+=_-])([A-Za-z0-9+=_-]{32,})(?![A-Za-z0-9+=_-])""",
+    )
+
+    private val SECRET_QUERY_SEGMENTS = setOf(
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "secret",
+        "apikey",
+        "signature",
+        "sig",
+        "authorization",
+        "auth",
+        "credential",
+        "credentials",
+        "session",
+        "sessionid",
+        "sid",
+        "jwt",
+        "bearer",
+        "cookie",
+        "etag",
+        "code",
+        "key",
+    )
+
+    private val SECRET_QUERY_KEY_EXACT = SECRET_QUERY_SEGMENTS + setOf(
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "clientsecret",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+    )
+
+    private val PLACEHOLDER_TOKEN = Regex(PROTECTED_PLACEHOLDER_PATTERN)
+
+    private val STRICT_EMAIL = Regex(
+        """\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}\b""",
+    )
+
+    private val STRICT_IPV4 = Regex(
+        """(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])""",
+    )
+
+    private val STRICT_HOSTNAME = Regex(
+        """(?i)(?<![A-Za-z0-9._-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?![A-Za-z0-9._-])""",
+    )
+
+    /** Short literal path segments use boundary/authority-aware matching. */
+    private const val SHORT_LITERAL_MAX_CHARS = 4
+
+    /**
+     * Redacts [text] for the given privacy [level].
+     *
+     * @param knownSecrets exact secret values known by the app (passwords,
+     *   tokens, client-cert passphrases, proxy passwords, ...). All non-blank
+     *   values and their URL-encoded forms are replaced atomically, longest
+     *   first, case-insensitively.
+     * @param ruleNames folder-rule names; redacted as `<name:hash>` at [STRICT].
+     * @param profileNames server-profile names; redacted as `<name:hash>` at [STRICT].
+     * @param filePaths file/folder paths (relative or absolute), their
+     *   basenames and path segments; redacted as `<path:hash>` at [PATHS] and
+     *   [STRICT]. One-character segments are intentionally skipped.
+     * @param sensitiveValues extra values that must never appear at [STRICT]
+     *   (usernames, SSIDs, server hostnames/addresses). Values shorter than 2
+     *   characters are ignored to avoid destroying normal text.
+     */
+    fun redactText(
+        text: String,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): String {
+        if (text.isEmpty()) return text
+        val context = buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            filePaths,
+            sensitiveValues,
+        )
+        return redactTextWithContext(text, context)
+    }
+
+    /**
+     * Redacts a single URL. Always removes userinfo, secret query values and
+     * fragments. At [PATHS] the path is hashed and the query is hidden; at
+     * [STRICT] the whole URL becomes `<url:hash>`. Scheme-relative URLs
+     * (`//user:pass@host/path`) are handled like absolute URLs; malformed
+     * `?`/`#` characters inside userinfo are stripped as userinfo up to the
+     * first `/` after the scheme. Malformed/non-URL input is secret-redacted
+     * at [NONE] and hashed as a URL at [PATHS]/[STRICT]. Output is bounded by
+     * [MAX_OUTPUT_CHARS].
+     */
+    fun redactUrl(
+        url: String,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+    ): String {
+        val raw = url.trim()
+        if (raw.isEmpty()) return ""
+        val secrets = buildSecretMatcher(knownSecrets)
+        val core = redactUrlCore(raw, level)
+        // Final pass after reassembly catches structured secrets that may have
+        // been exposed inside an otherwise non-secret URL component.
+        val structured = mapOutsidePlaceholders(core) { chunk ->
+            redactStructuredSecrets(chunk, includeHighEntropy = false)
+        }
+        val out = secrets?.apply(structured) ?: structured
+        return truncate(out, MAX_OUTPUT_CHARS)
+    }
+
+    /**
+     * Returns a copy of [entries] with titles, messages, conflict paths and
+     * (at [STRICT]) rule ids redacted. Conflict relative paths are also added
+     * to the file-path dictionary automatically so their occurrences in
+     * messages are hidden at [PATHS]/[STRICT]. Literal dictionaries and known
+     * secret matchers are built once for the whole batch.
+     */
+    fun redactEntries(
+        entries: List<SyncLogEntry>,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): List<SyncLogEntry> {
+        if (entries.isEmpty()) return entries
+        val allPaths = LinkedHashSet<String>()
+        allPaths.addAll(filePaths)
+        for (entry in entries) {
+            for (conflict in entry.conflicts) {
+                if (conflict.relativePath.isNotBlank()) allPaths.add(conflict.relativePath)
+            }
+        }
+        val context = buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            allPaths,
+            sensitiveValues,
+        )
+        return entries.map { entry -> redactEntryWithContext(entry, level, context) }
+    }
+
+    /**
+     * Single-entry convenience variant of [redactEntries]. Automatically
+     * collects this entry's conflict relative paths into its own path
+     * dictionary (parity with [redactEntries]).
+     */
+    fun redactEntry(
+        entry: SyncLogEntry,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): SyncLogEntry {
+        val allPaths = LinkedHashSet<String>()
+        allPaths.addAll(filePaths)
+        for (conflict in entry.conflicts) {
+            if (conflict.relativePath.isNotBlank()) allPaths.add(conflict.relativePath)
+        }
+        val context = buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            allPaths,
+            sensitiveValues,
+        )
+        return redactEntryWithContext(entry, level, context)
+    }
+
+    private fun redactEntryWithContext(
+        entry: SyncLogEntry,
+        level: LogRedactionLevel,
+        context: RedactionContext,
+    ): SyncLogEntry {
+        val ruleId = when {
+            entry.ruleId == null -> null
+            level == LogRedactionLevel.STRICT && entry.ruleId.isNotBlank() ->
+                "<id:${shortHash(entry.ruleId)}>"
+            else -> entry.ruleId
+        }
+        return entry.copy(
+            title = redactTextWithContext(entry.title, context),
+            message = redactTextWithContext(entry.message, context),
+            ruleId = ruleId,
+            conflicts = entry.conflicts.map { conflict ->
+                conflict.copy(
+                    relativePath = redactTextWithContext(conflict.relativePath, context),
+                )
+            },
+        )
+    }
+
+    private fun redactTextWithContext(text: String, context: RedactionContext): String {
+        if (text.isEmpty()) return text
+        val (prepared, inputCapped) = capInput(text, context.secretMatcher)
+        if (prepared.isEmpty()) {
+            return if (inputCapped) truncate(TRUNCATION_MARKER, MAX_OUTPUT_CHARS) else ""
+        }
+        var out = prepared
+
+        // 1. PEM private key blocks (terminated, then unterminated tail).
+        out = redactPemBlocks(out)
+
+        // 2. URLs embedded in free text (scheme-absolute and scheme-relative:
+        //    credentials, query secrets, paths, or the whole URL at STRICT).
+        if (out.contains("//")) {
+            out = redactUrlsInText(out, context.level)
+        }
+
+        // 3. Structured secrets, header lines, explicit assignments,
+        //    bearer/basic tokens and conservative high-entropy base64-like
+        //    tokens. Scanners are linear and idempotent on already-redacted
+        //    placeholders, so they run on the full text (allowing a known
+        //    secret to span a placeholder token before the final pass).
+        out = redactStructuredSecrets(out, includeHighEntropy = true)
+
+        // 4. Paths/names at the configured level, using dictionaries built
+        //    once per call/batch.
+        val literalMatcher = context.literalMatcher
+        if (literalMatcher != null) {
+            out = mapOutsidePlaceholders(out) { chunk -> literalMatcher.apply(chunk) }
+        }
+
+        // 5. STRICT: addresses/identities that were not supplied explicitly.
+        if (context.level == LogRedactionLevel.STRICT) {
+            out = mapOutsidePlaceholders(out) { chunk ->
+                var s = STRICT_EMAIL.replace(chunk) { "<user:${shortHash(it.value)}>" }
+                s = STRICT_IPV4.replace(s) { "<host:${shortHash(it.value)}>" }
+                s = STRICT_HOSTNAME.replace(s) { "<host:${shortHash(it.value)}>" }
+                s
+            }
+        }
+
+        // 6. Known secrets last so they also clean up any residual occurrence
+        //    in text that survived structural redaction.
+        val secretMatcher = context.secretMatcher
+        if (secretMatcher != null) {
+            out = secretMatcher.apply(out)
+        }
+
+        if (inputCapped && !out.endsWith(TRUNCATION_MARKER)) {
+            out += TRUNCATION_MARKER
+        }
+
+        // 7. Bounded output (after all redaction, surrogate-safe).
+        return truncate(out, MAX_OUTPUT_CHARS)
+    }
+
+    private fun redactStructuredSecrets(chunk: String, includeHighEntropy: Boolean): String {
+        var s = redactJsonSecrets(chunk)
+        s = redactXmlSecrets(s)
+        s = redactSensitiveHeaders(s)
+        s = redactSensitiveAssignments(s)
+        s = BEARER_TOKEN.replace(s) { match ->
+            match.groupValues[1] + SECRET_PLACEHOLDER
+        }
+        s = BASIC_TOKEN.replace(s) { match ->
+            match.groupValues[1] + SECRET_PLACEHOLDER
+        }
+        if (includeHighEntropy) {
+            s = HIGH_ENTROPY_TOKEN.replace(s) { match ->
+                val token = match.value
+                if (looksHighEntropy(token)) SECRET_PLACEHOLDER else token
+            }
+        }
+        return s
+    }
+
+    // -- Linear structural scanners ---------------------------------------
+
+    private fun isRegexWhitespace(c: Char): Boolean =
+        c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
+
+    private fun isSensitiveKeyName(raw: String, allowColon: Boolean): Boolean {
+        if (raw.isEmpty()) return false
+        val lower = raw.lowercase(Locale.ROOT)
+        val components = ArrayList<String>(4)
+        var start = 0
+        for (i in lower.indices) {
+            val c = lower[i]
+            if (c == '-' || c == '_' || c == '.' || (allowColon && c == ':')) {
+                if (i > start) components.add(lower.substring(start, i))
+                start = i + 1
+            }
+        }
+        if (start < lower.length) components.add(lower.substring(start))
+        if (components.isEmpty()) return false
+        for (component in components) {
+            if (component in SENSITIVE_KEY_COMPONENTS ||
+                component in SENSITIVE_COMPOUND_COMPONENTS
+            ) {
+                return true
+            }
+        }
+        for (i in 0 until components.size - 1) {
+            val pair = components[i] + components[i + 1]
+            if (pair in SENSITIVE_COMPOUND_PAIRS) return true
+        }
+        return false
+    }
+
+    private fun isHeaderNameChar(c: Char): Boolean =
+        c.isAsciiLetter() || c in '0'..'9' || c == '_' || c == '.' || c == '-'
+
+    private fun isXmlNameChar(c: Char): Boolean =
+        isHeaderNameChar(c) || c == ':'
+
+    // -- PEM ---------------------------------------------------------------
+
+    private fun redactPemBlocks(text: String): String {
+        if (!text.contains("-----")) return text
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        var search = 0
+        while (search < text.length) {
+            val begin = indexOfIgnoreCase(text, "-----BEGIN ", search)
+            if (begin < 0) break
+            val labelEnd = text.indexOf("-----", begin + 11)
+            if (labelEnd < 0) {
+                search = begin + 1
+                continue
+            }
+            var newline = false
+            for (k in begin + 11 until labelEnd) {
+                if (text[k] == '\r' || text[k] == '\n') {
+                    newline = true
+                    break
+                }
+            }
+            if (newline || !isPemLabel(text.substring(begin + 11, labelEnd))) {
+                search = begin + 1
+                continue
+            }
+            val endMarker = findPemEnd(text, labelEnd + 5)
+            out.append(text, cursor, begin)
+            out.append(SECRET_PLACEHOLDER)
+            if (endMarker < 0) {
+                cursor = text.length
+                search = text.length
+            } else {
+                cursor = endMarker
+                search = endMarker
+            }
+        }
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    private fun isPemLabel(label: String): Boolean {
+        if (label.isEmpty()) return false
+        val upper = label.uppercase(Locale.ROOT)
+        for (c in upper) {
+            if (!(c in 'A'..'Z' || c in '0'..'9' || c == ' ')) return false
+        }
+        var core = upper
+        if (core.endsWith(" BLOCK")) core = core.substring(0, core.length - 6)
+        return core.endsWith("PRIVATE KEY")
+    }
+
+    private fun findPemEnd(text: String, from: Int): Int {
+        var idx = indexOfIgnoreCase(text, "-----END ", from)
+        while (idx >= 0) {
+            val labelEnd = text.indexOf("-----", idx + 9)
+            if (labelEnd < 0) return -1
+            var newline = false
+            for (k in idx + 9 until labelEnd) {
+                if (text[k] == '\r' || text[k] == '\n') {
+                    newline = true
+                    break
+                }
+            }
+            if (!newline && isPemLabel(text.substring(idx + 9, labelEnd))) {
+                return labelEnd + 5
+            }
+            idx = indexOfIgnoreCase(text, "-----END ", idx + 1)
+        }
+        return -1
+    }
+
+    private fun indexOfIgnoreCase(text: String, needle: String, from: Int): Int {
+        val last = text.length - needle.length
+        var i = from.coerceAtLeast(0)
+        while (i <= last) {
+            if (text.regionMatches(i, needle, 0, needle.length, ignoreCase = true)) return i
+            i++
+        }
+        return -1
+    }
+
+    // -- URLs in free text ------------------------------------------------
+
+    private fun isUrlPrecedingChar(c: Char): Boolean =
+        c.isAsciiLetter() || c in '0'..'9' || c == '_' || c == '/'
+
+    private fun isSchemeChar(c: Char): Boolean =
+        c.isAsciiLetter() || c in '0'..'9' || c == '+' || c == '-' || c == '.'
+
+    private fun placeholderLengthAt(text: String, pos: Int): Int {
+        if (pos < 0 || pos >= text.length || text[pos] != '<') return 0
+        val end = text.indexOf('>', pos + 1)
+        if (end < 0 || end - pos > 40) return 0
+        val token = text.substring(pos, end + 1)
+        return if (FULL_PLACEHOLDER.matches(token)) token.length else 0
+    }
+
+    private fun redactUrlsInText(text: String, level: LogRedactionLevel): String {
+        if (!text.contains("//")) return text
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        var matched = false
+        var searchFrom = 0
+        while (searchFrom < text.length) {
+            val slashPair = text.indexOf("//", searchFrom)
+            if (slashPair < 0) break
+            var urlStart = slashPair
+            var valid = false
+            if (slashPair > 0 && text[slashPair - 1] == ':') {
+                var s = slashPair - 2
+                while (s >= 0 && isSchemeChar(text[s])) s--
+                s++
+                if (s <= slashPair - 2 && s < text.length && text[s].isAsciiLetter()) {
+                    if (s == 0 || !isUrlPrecedingChar(text[s - 1])) {
+                        urlStart = s
+                        valid = true
+                    }
+                }
+            }
+            if (!valid) {
+                if (slashPair == 0 || !isUrlPrecedingChar(text[slashPair - 1])) {
+                    urlStart = slashPair
+                    valid = true
+                }
+            }
+            if (!valid) {
+                searchFrom = slashPair + 2
+                continue
+            }
+            if (urlStart < cursor) {
+                searchFrom = slashPair + 2
+                continue
+            }
+            val bodyStart = slashPair + 2
+            var bodyEnd = bodyStart
+            while (bodyEnd < text.length) {
+                val c = text[bodyEnd]
+                if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>') {
+                    if (c == '<') {
+                        val phLen = placeholderLengthAt(text, bodyEnd)
+                        if (phLen > 0) {
+                            bodyEnd += phLen
+                            continue
+                        }
+                    }
+                    break
+                }
+                bodyEnd++
+            }
+            if (bodyEnd == bodyStart) {
+                searchFrom = slashPair + 2
+                continue
+            }
+            var coreEnd = bodyEnd
+            while (coreEnd > bodyStart && text[coreEnd - 1] in ".,;:!?)]}") {
+                coreEnd--
+            }
+            val core = text.substring(urlStart, coreEnd)
+            val suffix = text.substring(coreEnd, bodyEnd)
+            out.append(text, cursor, urlStart)
+            out.append(redactUrlCore(core, level))
+            out.append(suffix)
+            matched = true
+            cursor = bodyEnd
+            searchFrom = bodyEnd
+        }
+        if (!matched) return text
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    // -- JSON --------------------------------------------------------------
+
+    private fun redactJsonSecrets(text: String): String {
+        if (!text.contains(':')) return text
+        val out = StringBuilder(text.length)
+        var last = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c != '"' && c != '\'') {
+                i++
+                continue
+            }
+            val keyEnd = findJsonStringEnd(text, i, c)
+            if (keyEnd < 0) {
+                var nl = i
+                while (nl < text.length && text[nl] != '\r' && text[nl] != '\n') nl++
+                i = nl
+                continue
+            }
+            val key = text.substring(i + 1, keyEnd)
+            if (isSensitiveKeyName(key, allowColon = false)) {
+                var p = keyEnd + 1
+                while (p < text.length && isRegexWhitespace(text[p])) p++
+                if (p < text.length && text[p] == ':') {
+                    p++
+                    while (p < text.length && isRegexWhitespace(text[p])) p++
+                    if (p < text.length) {
+                        val valueEnd = findJsonValueEnd(text, p)
+                        if (valueEnd > p) {
+                            out.append(text, last, p)
+                            val quote = text[p]
+                            if (quote == '"' || quote == '\'') {
+                                out.append(quote).append(SECRET_PLACEHOLDER).append(quote)
+                            } else {
+                                out.append(SECRET_PLACEHOLDER)
+                            }
+                            last = valueEnd
+                            i = valueEnd
+                            continue
+                        }
+                    }
+                }
+            }
+            i = keyEnd + 1
+        }
+        if (last == 0 && i == 0) return text
+        out.append(text, last, text.length)
+        return out.toString()
+    }
+
+    /** Returns the index of the closing quote, or -1 if none before EOL/EOF. */
+    private fun findJsonStringEnd(text: String, open: Int, quote: Char): Int {
+        var j = open + 1
+        while (j < text.length) {
+            val c = text[j]
+            if (c == '\\') {
+                if (j + 1 < text.length && text[j + 1] != '\r' && text[j + 1] != '\n') {
+                    j += 2
+                    continue
+                }
+                j++
+                continue
+            }
+            if (c == quote) return j
+            if (c == '\r' || c == '\n') return -1
+            j++
+        }
+        return -1
+    }
+
+    private fun findJsonValueEnd(text: String, start: Int): Int {
+        val c = text[start]
+        if (c == '"' || c == '\'') {
+            val close = findJsonStringEnd(text, start, c)
+            if (close >= 0) return close + 1
+            // Fail closed to end of line.
+            var j = start + 1
+            while (j < text.length && text[j] != '\r' && text[j] != '\n') j++
+            return j
+        }
+        var j = start
+        while (j < text.length) {
+            val ch = text[j]
+            if (isRegexWhitespace(ch) || ch == ',' || ch == '}' || ch == ']' ||
+                ch == '"' || ch == '\''
+            ) {
+                break
+            }
+            j++
+        }
+        return j
+    }
+
+    // -- XML ---------------------------------------------------------------
+
+    private fun redactXmlSecrets(text: String): String {
+        if (!text.contains('<')) return text
+        val out = StringBuilder(text.length)
+        var last = 0
+        var i = 0
+        while (i < text.length) {
+            val lt = text.indexOf('<', i)
+            if (lt < 0 || lt + 1 >= text.length) break
+            val next = text[lt + 1]
+            if (next == '/' || next == '!' || next == '?') {
+                i = lt + 1
+                continue
+            }
+            val nameStart = lt + 1
+            var p = nameStart
+            while (p < text.length && isXmlNameChar(text[p])) p++
+            if (p == nameStart) {
+                i = lt + 1
+                continue
+            }
+            val name = text.substring(nameStart, p)
+            val sensitive = isSensitiveKeyName(name, allowColon = true)
+            if (p >= text.length) {
+                if (sensitive) {
+                    out.append(text, last, lt)
+                    out.append(SECRET_PLACEHOLDER)
+                    last = text.length
+                    i = text.length
+                }
+                break
+            }
+            val afterName = text[p]
+            if (afterName != '>' && !isRegexWhitespace(afterName)) {
+                i = lt + 1
+                continue
+            }
+            var tagEnd = -1
+            if (afterName == '>') {
+                tagEnd = p
+            } else {
+                var q = p + 1
+                var quote: Char? = null
+                while (q < text.length) {
+                    val ch = text[q]
+                    if (quote != null) {
+                        if (ch == quote) quote = null
+                    } else if (ch == '"' || ch == '\'') {
+                        quote = ch
+                    } else if (ch == '>') {
+                        tagEnd = q
+                        break
+                    }
+                    q++
+                }
+            }
+            if (tagEnd < 0) {
+                if (sensitive) {
+                    out.append(text, last, lt)
+                    out.append(SECRET_PLACEHOLDER)
+                    last = text.length
+                    i = text.length
+                }
+                break
+            }
+            if (!sensitive) {
+                i = lt + 1
+                continue
+            }
+            val opening = text.substring(lt, tagEnd + 1)
+            val close = findXmlClosing(text, name, tagEnd + 1)
+            out.append(text, last, lt)
+            if (close != null) {
+                out.append(opening).append(SECRET_PLACEHOLDER)
+                out.append(text, close.first, close.second)
+                last = close.second
+                i = close.second
+            } else {
+                out.append(opening).append(SECRET_PLACEHOLDER)
+                last = text.length
+                i = text.length
+            }
+        }
+        out.append(text, last, text.length)
+        return out.toString()
+    }
+
+    private fun findXmlClosing(text: String, name: String, from: Int): Pair<Int, Int>? {
+        var idx = text.indexOf("</", from)
+        while (idx >= 0) {
+            var p = idx + 2
+            val nameStart = p
+            while (p < text.length && isXmlNameChar(text[p])) p++
+            if (p > nameStart &&
+                text.regionMatches(nameStart, name, 0, name.length, ignoreCase = true) &&
+                p - nameStart == name.length
+            ) {
+                var q = p
+                while (q < text.length && isRegexWhitespace(text[q])) q++
+                if (q < text.length && text[q] == '>') return idx to q + 1
+            }
+            idx = text.indexOf("</", idx + 2)
+        }
+        return null
+    }
+
+    // -- Headers -----------------------------------------------------------
+
+    private fun redactSensitiveHeaders(text: String): String {
+        if (!text.contains(':')) return text
+        val out = StringBuilder(text.length)
+        var last = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (!isHeaderNameChar(c)) {
+                i++
+                continue
+            }
+            if (i > 0 && isHeaderNameChar(text[i - 1])) {
+                i++
+                continue
+            }
+            if (i > 0 && (text[i - 1] == '<' || text[i - 1] == ':' ||
+                    (i >= 2 && text[i - 2] == '<' && text[i - 1] == '/'))
+            ) {
+                i++
+                continue
+            }
+            val nameStart = i
+            var p = i
+            while (p < text.length && isHeaderNameChar(text[p])) p++
+            val name = text.substring(nameStart, p)
+            var q = p
+            while (q < text.length && (text[q] == ' ' || text[q] == '\t')) q++
+            if (q < text.length && text[q] == ':' && isSensitiveKeyName(name, false)) {
+                var valueStart = q + 1
+                while (valueStart < text.length &&
+                    (text[valueStart] == ' ' || text[valueStart] == '\t')
+                ) {
+                    valueStart++
+                }
+                var lineEnd = valueStart
+                while (lineEnd < text.length && text[lineEnd] != '\r' && text[lineEnd] != '\n') {
+                    lineEnd++
+                }
+                var lastLineEnd = lineEnd
+                var scan = lineEnd
+                while (scan < text.length) {
+                    val nlEnd = when {
+                        text[scan] == '\r' && scan + 1 < text.length && text[scan + 1] == '\n' -> scan + 2
+                        text[scan] == '\r' -> scan + 1
+                        text[scan] == '\n' -> scan + 1
+                        else -> break
+                    }
+                    if (nlEnd < text.length && (text[nlEnd] == ' ' || text[nlEnd] == '\t')) {
+                        var ce = nlEnd
+                        while (ce < text.length && text[ce] != '\r' && text[ce] != '\n') ce++
+                        lastLineEnd = ce
+                        scan = ce
+                    } else {
+                        break
+                    }
+                }
+                out.append(text, last, valueStart)
+                out.append(SECRET_PLACEHOLDER)
+                last = lastLineEnd
+                i = lastLineEnd
+                continue
+            }
+            i = p
+        }
+        out.append(text, last, text.length)
+        return out.toString()
+    }
+
+    // -- Assignments -------------------------------------------------------
+
+    private fun isUnquotedValueTerminator(c: Char): Boolean =
+        isRegexWhitespace(c) || c == '&' || c == ';' || c == ',' || c == ')' ||
+            c == ']' || c == '}' || c == '"' || c == '\''
+
+    private fun isAngleFailClosedTerminator(c: Char): Boolean =
+        c == '\r' || c == '\n' || c == '&' || c == ';' || c == ',' || c == ')' ||
+            c == ']' || c == '}' || c == '"' || c == '\''
+
+    private fun redactSensitiveAssignments(text: String): String {
+        if (!text.contains('=') && !text.contains(':')) return text
+        val out = StringBuilder(text.length)
+        var last = 0
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (!isHeaderNameChar(c)) {
+                i++
+                continue
+            }
+            if (i > 0 && isHeaderNameChar(text[i - 1])) {
+                i++
+                continue
+            }
+            if (i > 0 && (text[i - 1] == '<' || text[i - 1] == ':' ||
+                    (i >= 2 && text[i - 2] == '<' && text[i - 1] == '/'))
+            ) {
+                i++
+                continue
+            }
+            val nameStart = i
+            var p = i
+            while (p < text.length && isHeaderNameChar(text[p])) p++
+            val name = text.substring(nameStart, p)
+            if (!isSensitiveKeyName(name, false)) {
+                i = p
+                continue
+            }
+            var q = p
+            while (q < text.length && (text[q] == ' ' || text[q] == '\t')) q++
+            if (q >= text.length || (text[q] != ':' && text[q] != '=')) {
+                i = p
+                continue
+            }
+            var valueStart = q + 1
+            while (valueStart < text.length &&
+                (text[valueStart] == ' ' || text[valueStart] == '\t')
+            ) {
+                valueStart++
+            }
+            if (valueStart >= text.length) {
+                i = p
+                continue
+            }
+            val first = text[valueStart]
+            val quoted = first == '"' || first == '\''
+            val angle = first == '<'
+            if (!quoted && !angle && (isRegexWhitespace(first) || first == '&' ||
+                    first == ';' || first == ',' || first == ')' || first == ']' ||
+                    first == '}')
+            ) {
+                i = p
+                continue
+            }
+            var valueEnd: Int
+            if (quoted) {
+                var j = valueStart + 1
+                var closed = -1
+                while (j < text.length) {
+                    val ch = text[j]
+                    if (ch == '\\') {
+                        if (j + 1 < text.length && text[j + 1] != '\r' && text[j + 1] != '\n') {
+                            j += 2
+                            continue
+                        }
+                        j++
+                        continue
+                    }
+                    if (ch == first) {
+                        closed = j
+                        break
+                    }
+                    if (ch == '\r' || ch == '\n') break
+                    j++
+                }
+                if (closed >= 0) {
+                    valueEnd = closed + 1
+                } else {
+                    var j2 = valueStart + 1
+                    while (j2 < text.length && text[j2] != '\r' && text[j2] != '\n') j2++
+                    valueEnd = j2
+                }
+            } else if (angle) {
+                var j = valueStart + 1
+                var found = -1
+                while (j < text.length && text[j] != '\r' && text[j] != '\n') {
+                    if (text[j] == '>') {
+                        found = j
+                        break
+                    }
+                    j++
+                }
+                if (found >= 0) {
+                    valueEnd = found + 1
+                    while (valueEnd < text.length && !isUnquotedValueTerminator(text[valueEnd])) {
+                        valueEnd++
+                    }
+                } else {
+                    var k = valueStart + 1
+                    while (k < text.length && !isAngleFailClosedTerminator(text[k])) k++
+                    valueEnd = k
+                }
+            } else {
+                var j = valueStart
+                while (j < text.length && !isUnquotedValueTerminator(text[j])) j++
+                valueEnd = j
+            }
+            if (valueEnd > valueStart) {
+                out.append(text, last, valueStart)
+                out.append(SECRET_PLACEHOLDER)
+                last = valueEnd
+                i = valueEnd
+                continue
+            }
+            i = p
+        }
+        out.append(text, last, text.length)
+        return out.toString()
+    }
+
+    // -- Contexts ----------------------------------------------------------
+
+    private class RedactionContext(
+        val level: LogRedactionLevel,
+        val secretMatcher: SecretMatcher?,
+        val literalMatcher: LiteralMatcher?,
+    )
+
+    private fun buildContext(
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String>,
+        ruleNames: Collection<String>,
+        profileNames: Collection<String>,
+        filePaths: Collection<String>,
+        sensitiveValues: Collection<String>,
+    ): RedactionContext {
+        val secretMatcher = buildSecretMatcher(knownSecrets)
+        val literalMatcher = if (level == LogRedactionLevel.NONE) {
+            null
+        } else {
+            buildLiteralMatcher(level, filePaths, ruleNames, profileNames, sensitiveValues)
+        }
+        return RedactionContext(level, secretMatcher, literalMatcher)
+    }
+
+    private fun buildSecretMatcher(knownSecrets: Collection<String>): SecretMatcher? {
+        val variants = secretVariants(knownSecrets)
+        return if (variants.isEmpty()) null else SecretMatcher(variants)
+    }
+
+    // -- URL handling ------------------------------------------------------
+
+    private fun redactUrlCore(raw: String, level: LogRedactionLevel): String {
+        if (level == LogRedactionLevel.STRICT) {
+            if (URL_PLACEHOLDER.matches(raw)) return raw
+            return "<url:${shortHash(raw)}>"
+        }
+
+        val schemeIdx = raw.indexOf("://")
+        val outputPrefix: String
+        val afterScheme: String
+        if (schemeIdx > 0) {
+            val scheme = raw.substring(0, schemeIdx)
+            if (!isValidScheme(scheme)) {
+                return if (level == LogRedactionLevel.NONE) {
+                    redactStructuredSecrets(raw, includeHighEntropy = true)
+                } else {
+                    if (URL_PLACEHOLDER.matches(raw)) raw else "<url:${shortHash(raw)}>"
+                }
+            }
+            outputPrefix = "$scheme://"
+            afterScheme = raw.substring(schemeIdx + 3)
+        } else if (raw.startsWith("//")) {
+            outputPrefix = "//"
+            afterScheme = raw.substring(2)
+        } else {
+            // No usable scheme: cannot split authority/path safely.
+            if (level == LogRedactionLevel.NONE) {
+                return redactStructuredSecrets(raw, includeHighEntropy = true)
+            }
+            if (URL_PLACEHOLDER.matches(raw)) return raw
+            return "<url:${shortHash(raw)}>"
+        }
+
+        // Normal userinfo is an `@` before the first `/`, `?` or `#`. A
+        // malformed `?`/`#` before `@` followed by a `/` after `@`
+        // (`https://user:p?ss@host/path`) is treated as userinfo through the
+        // last `@` before the path slash, while a pure query `@`
+        // (`https://host?email=a@b.com`) stays in the query.
+        val firstDelim = indexOfFirstDelimiter(afterScheme)
+        var userinfoAt = -1
+        if (firstDelim > 0) {
+            val atBefore = afterScheme.lastIndexOf('@', firstDelim - 1)
+            if (atBefore >= 0) userinfoAt = atBefore
+        }
+        if (userinfoAt < 0 && firstDelim < afterScheme.length &&
+            (afterScheme[firstDelim] == '?' || afterScheme[firstDelim] == '#')
+        ) {
+            val slashAfter = afterScheme.indexOf('/', firstDelim + 1)
+            if (slashAfter > firstDelim) {
+                val atBeforeSlash = afterScheme.lastIndexOf('@', slashAfter - 1)
+                if (atBeforeSlash > firstDelim) userinfoAt = atBeforeSlash
+            }
+        }
+        var remainder = afterScheme
+        val hadUserinfo = userinfoAt >= 0
+        if (hadUserinfo) {
+            remainder = afterScheme.substring(userinfoAt + 1)
+        }
+
+        // Authority ends at the first `/`, `?` or `#` of the remainder.
+        var authorityEnd = remainder.length
+        for (i in remainder.indices) {
+            val c = remainder[i]
+            if (c == '/' || c == '?' || c == '#') {
+                authorityEnd = i
+                break
+            }
+        }
+        val authority = remainder.substring(0, authorityEnd)
+        var tail = remainder.substring(authorityEnd)
+
+        var fragment: String? = null
+        val hashIdx = tail.indexOf('#')
+        if (hashIdx >= 0) {
+            fragment = tail.substring(hashIdx + 1)
+            tail = tail.substring(0, hashIdx)
+        }
+
+        var query: String? = null
+        val queryIdx = tail.indexOf('?')
+        if (queryIdx >= 0) {
+            query = tail.substring(queryIdx + 1)
+            tail = tail.substring(0, queryIdx)
+        }
+        val path = tail
+
+        val redactedAuthority = if (hadUserinfo) "$SECRET_PLACEHOLDER@$authority" else authority
+
+        val redactedPath = when (level) {
+            LogRedactionLevel.NONE -> path
+            LogRedactionLevel.PATHS, LogRedactionLevel.STRICT -> {
+                if (path.isEmpty() || path == "/" || PATH_PLACEHOLDER.matches(path)) {
+                    path
+                } else {
+                    "/<path:${shortHash(path)}>"
+                }
+            }
+        }
+
+        val redactedQuery: String? = when {
+            query == null -> null
+            level == LogRedactionLevel.PATHS || level == LogRedactionLevel.STRICT -> {
+                if (query.isEmpty()) "" else SECRET_PLACEHOLDER
+            }
+            else -> redactQuerySecrets(query)
+        }
+
+        val out = StringBuilder()
+        out.append(outputPrefix).append(redactedAuthority).append(redactedPath)
+        if (redactedQuery != null && redactedQuery.isNotEmpty()) {
+            out.append('?').append(redactedQuery)
+        }
+        if (fragment != null) {
+            out.append('#').append(SECRET_PLACEHOLDER)
+        }
+        return out.toString()
+    }
+
+    private fun isValidScheme(scheme: String): Boolean {
+        if (scheme.isEmpty() || !scheme[0].isAsciiLetter()) return false
+        for (i in 1 until scheme.length) {
+            val c = scheme[i]
+            if (!(c.isAsciiLetter() || c in '0'..'9' || c == '+' || c == '-' || c == '.')) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun Char.isAsciiLetter(): Boolean =
+        this in 'A'..'Z' || this in 'a'..'z'
+
+    private fun indexOfFirstDelimiter(text: String): Int {
+        for (i in text.indices) {
+            val c = text[i]
+            if (c == '/' || c == '?' || c == '#') return i
+        }
+        return text.length
+    }
+
+    private fun redactQuerySecrets(query: String): String {
+        if (query.isEmpty()) return query
+        val out = StringBuilder(query.length)
+        var start = 0
+        while (start <= query.length) {
+            var end = start
+            while (end < query.length && query[end] != '&' && query[end] != ';') {
+                end++
+            }
+            if (end > start) {
+                val part = query.substring(start, end)
+                val eq = part.indexOf('=')
+                if (eq >= 0) {
+                    val rawKey = part.substring(0, eq)
+                    val rawValue = part.substring(eq + 1)
+                    val secretKey = isSecretQueryKey(urlDecodeTolerant(rawKey)) ||
+                        containsMalformedEncodedSecret(part)
+                    if (secretKey) {
+                        out.append(rawKey).append('=').append(SECRET_PLACEHOLDER)
+                    } else {
+                        val value = redactStructuredSecrets(rawValue, includeHighEntropy = false)
+                        out.append(rawKey).append('=').append(value)
+                    }
+                } else {
+                    val secretKey = isSecretQueryKey(urlDecodeTolerant(part))
+                    if (secretKey) {
+                        out.append(part).append('=').append(SECRET_PLACEHOLDER)
+                    } else {
+                        out.append(redactStructuredSecrets(part, false))
+                    }
+                }
+            }
+            if (end < query.length) {
+                out.append(query[end])
+                start = end + 1
+            } else {
+                break
+            }
+        }
+        return out.toString()
+    }
+
+    private fun containsMalformedEncodedSecret(part: String): Boolean {
+        if (!part.contains('%')) return false
+        val segments = part.split('=')
+        if (segments.size < 2) return false
+        for (i in 0 until segments.size - 1) {
+            val segment = segments[i]
+            if (!hasMalformedPercent(segment)) continue
+            if (isSecretQueryKey(urlDecodeTolerant(segment))) return true
+        }
+        return false
+    }
+
+    private fun hasMalformedPercent(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            if (value[i] == '%') {
+                if (i + 2 >= value.length || !isHexDigit(value[i + 1]) || !isHexDigit(value[i + 2])) {
+                    return true
+                }
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return false
+    }
+
+    private fun isHexDigit(c: Char): Boolean =
+        c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+    private fun isSecretQueryKey(key: String): Boolean {
+        val lower = key.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return false
+        if (lower in SECRET_QUERY_KEY_EXACT) return true
+        // Split into alphanumeric segments without regex.
+        var i = 0
+        while (i < lower.length) {
+            while (i < lower.length && !lower[i].isAsciiLowerAlnum()) i++
+            val start = i
+            while (i < lower.length && lower[i].isAsciiLowerAlnum()) i++
+            if (i > start) {
+                val segment = lower.substring(start, i)
+                if (segment in SECRET_QUERY_SEGMENTS || segment in SECRET_QUERY_KEY_EXACT) {
+                    return true
+                }
+            }
+        }
+        // A malformed percent escape is retained literally; conservatively
+        // detect sensitive names that follow/precede it once the `%` itself
+        // has separated the valid encoded prefix.
+        if (lower.contains('%')) {
+            for (name in SECRET_QUERY_KEY_EXACT) {
+                if (lower.contains(name)) return true
+            }
+        }
+        return false
+    }
+
+    private fun Char.isAsciiLowerAlnum(): Boolean =
+        this in 'a'..'z' || this in '0'..'9'
+
+    /** URL-decodes valid `%XX` escapes and `+`, keeping invalid `%` literally. */
+    private fun urlDecodeTolerant(value: String): String {
+        if (!value.contains('%') && !value.contains('+')) return value
+        val out = StringBuilder(value.length)
+        val bytes = java.io.ByteArrayOutputStream()
+        fun flushBytes() {
+            if (bytes.size() > 0) {
+                out.append(String(bytes.toByteArray(), StandardCharsets.UTF_8))
+                bytes.reset()
+            }
+        }
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '+') {
+                flushBytes()
+                out.append(' ')
+                i++
+            } else if (c == '%' && i + 2 < value.length &&
+                isHexDigit(value[i + 1]) && isHexDigit(value[i + 2])
+            ) {
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                bytes.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                flushBytes()
+                out.append(c)
+                i++
+            }
+        }
+        flushBytes()
+        return out.toString()
+    }
+
+    // -- Known secrets -----------------------------------------------------
+
+    private fun secretVariants(knownSecrets: Collection<String>): List<String> {
+        if (knownSecrets.isEmpty()) return emptyList()
+        val variants = LinkedHashSet<String>()
+        for (secret in knownSecrets) {
+            if (secret.isBlank()) continue
+            variants.add(secret)
+            val encoded = URLEncoder.encode(secret, StandardCharsets.UTF_8.name())
+            variants.add(encoded)
+            if (encoded.contains('+')) variants.add(encoded.replace("+", "%20"))
+        }
+        return variants.sortedWith(
+            compareByDescending<String> { it.length }.thenBy { it.lowercase(Locale.ROOT) },
+        )
+    }
+
+    private class SecretMatcher(val variants: List<String>) {
+        private val regex: Regex = Regex(
+            variants.joinToString("|") { Regex.escape(it) },
+            RegexOption.IGNORE_CASE,
+        )
+        private val placeholderLikeVariants = variants.filter { FULL_PLACEHOLDER.matches(it) }
+        private val placeholderRegex: Regex? = if (placeholderLikeVariants.isEmpty()) {
+            null
+        } else {
+            Regex(
+                placeholderLikeVariants.joinToString("|") { Regex.escape(it) },
+                RegexOption.IGNORE_CASE,
+            )
+        }
+        private val maxVariantLength: Int = variants.maxOfOrNull { it.length } ?: 0
+
+        fun apply(text: String): String {
+            if (text.isEmpty()) return text
+            // Find all known-secret occurrences (including overlaps) and redact
+            // their union. A match is skipped only when it lies entirely inside
+            // a standalone placeholder, so a known secret containing a
+            // placeholder token still matches across it.
+            val placeholderRanges = if (text.contains('<')) {
+                PLACEHOLDER_TOKEN.findAll(text).map { it.range.first to (it.range.last + 1) }.toList()
+            } else {
+                emptyList()
+            }
+            val intervals = ArrayList<IntArray>()
+            var searchFrom = 0
+            while (searchFrom < text.length) {
+                val match = regex.find(text, searchFrom) ?: break
+                val start = match.range.first
+                val end = match.range.last + 1
+                if (!isEntirelyInsidePlaceholder(placeholderRanges, start, end)) {
+                    if (intervals.isNotEmpty() && start < intervals.last()[1]) {
+                        // Merge true overlaps into one redacted span.
+                        if (end > intervals.last()[1]) intervals.last()[1] = end
+                    } else {
+                        // Keep adjacent matches separate (stable idempotency).
+                        intervals.add(intArrayOf(start, end))
+                    }
+                }
+                searchFrom = start + 1
+            }
+            var out = text
+            if (intervals.isNotEmpty()) {
+                val sb = StringBuilder(text.length)
+                var cursor = 0
+                for (interval in intervals) {
+                    val s = interval[0]
+                    val e = interval[1]
+                    if (s > cursor) sb.append(text, cursor, s)
+                    sb.append(SECRET_PLACEHOLDER)
+                    cursor = e
+                }
+                if (cursor < text.length) sb.append(text, cursor, text.length)
+                out = sb.toString()
+            }
+            if (out.isEmpty()) return out
+            val directPlaceholder = placeholderRegex
+            if (directPlaceholder != null) {
+                out = directPlaceholder.replace(out) { SECRET_PLACEHOLDER }
+            }
+            return out
+        }
+
+        private fun isEntirelyInsidePlaceholder(
+            ranges: List<Pair<Int, Int>>,
+            start: Int,
+            endExclusive: Int,
+        ): Boolean {
+            if (ranges.isEmpty()) return false
+            for ((rs, re) in ranges) {
+                if (rs > start) return false
+                if (rs <= start && endExclusive <= re) return true
+            }
+            return false
+        }
+
+        /**
+         * Moves [cut] backwards so it never falls inside a known secret (or
+         * URL-encoded variant) spanning the truncation boundary.
+         */
+        fun adjustCutBeforeSecrets(text: String, cut: Int): Int {
+            if (cut <= 0 || cut >= text.length) return cut
+            var adjusted = cut
+            var iterations = 0
+            while (adjusted > 0 && iterations < 8) {
+                iterations++
+                val windowStart = maxOf(0, adjusted - maxVariantLength)
+                val windowEnd = minOf(text.length, adjusted + maxVariantLength)
+                if (windowEnd <= windowStart) break
+                val window = text.substring(windowStart, windowEnd)
+                var nextCut = adjusted
+                for (match in regex.findAll(window)) {
+                    val absStart = windowStart + match.range.first
+                    val absEnd = windowStart + match.range.last + 1
+                    if (absStart < adjusted && absEnd > adjusted && absStart < nextCut) {
+                        nextCut = absStart
+                    }
+                }
+                if (nextCut == adjusted) break
+                adjusted = nextCut
+            }
+            return adjusted
+        }
+    }
+
+    private fun mapOutsidePlaceholders(text: String, transform: (String) -> String): String {
+        if (text.isEmpty()) return text
+        val matches = PLACEHOLDER_TOKEN.findAll(text)
+        var last = 0
+        val out = StringBuilder(text.length)
+        for (match in matches) {
+            val start = match.range.first
+            if (start > last) out.append(transform(text.substring(last, start)))
+            out.append(match.value)
+            last = match.range.last + 1
+        }
+        if (last < text.length) out.append(transform(text.substring(last)))
+        return out.toString()
+    }
+
+    // -- Literal paths/names -----------------------------------------------
+
+    private fun buildLiteralMatcher(
+        level: LogRedactionLevel,
+        filePaths: Collection<String>,
+        ruleNames: Collection<String>,
+        profileNames: Collection<String>,
+        sensitiveValues: Collection<String>,
+    ): LiteralMatcher? {
+        // key = lower-cased literal variant, value = placeholder
+        val byLower = LinkedHashMap<String, String>()
+        fun add(raw: String, placeholder: String, minLength: Int = 2) {
+            val value = raw.trim()
+            if (value.length < minLength) return
+            val key = value.lowercase(Locale.ROOT)
+            if (!byLower.containsKey(key)) byLower[key] = placeholder
+        }
+
+        if (level == LogRedactionLevel.PATHS || level == LogRedactionLevel.STRICT) {
+            for (rawPath in filePaths) {
+                val path = rawPath.trim()
+                if (path.length < 2) continue
+                add(path, "<path:${shortHash(path)}>")
+                val normalized = path.replace('\\', '/')
+                if (normalized != path) add(normalized, "<path:${shortHash(path)}>")
+                val segments = normalized.split('/')
+                for (segment in segments) {
+                    val trimmed = segment.trim()
+                    if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") continue
+                    add(trimmed, "<path:${shortHash(trimmed)}>")
+                }
+            }
+        }
+        if (level == LogRedactionLevel.STRICT) {
+            for (rawName in ruleNames) {
+                val name = rawName.trim()
+                add(name, "<name:${shortHash(name)}>")
+            }
+            for (rawName in profileNames) {
+                val name = rawName.trim()
+                add(name, "<name:${shortHash(name)}>")
+            }
+            for (rawValue in sensitiveValues) {
+                val value = rawValue.trim()
+                add(value, "<name:${shortHash(value)}>")
+            }
+        }
+        if (byLower.isEmpty()) return null
+        return LiteralMatcher(byLower)
+    }
+
+    private class LiteralMatcher(private val byLower: Map<String, String>) {
+        private val shortKeys: Set<String> =
+            byLower.keys.filter { it.length <= SHORT_LITERAL_MAX_CHARS }.toSet()
+
+        private val regex: Regex? = run {
+            if (byLower.isEmpty()) return@run null
+            val variants = byLower.keys.sortedWith(
+                compareByDescending<String> { it.length }.thenBy { it },
+            )
+            val parts = variants.map { variant ->
+                val escaped = Regex.escape(variant)
+                if (variant.length <= SHORT_LITERAL_MAX_CHARS) {
+                    "(?<![A-Za-z0-9_.-])$escaped(?![A-Za-z0-9_.-])"
+                } else {
+                    "(?<![A-Za-z0-9_])$escaped(?![A-Za-z0-9_])"
+                }
+            }
+            Regex(parts.joinToString("|"), RegexOption.IGNORE_CASE)
+        }
+
+        fun apply(text: String): String {
+            val matcher = regex ?: return text
+            if (text.isEmpty()) return text
+            return matcher.replace(text) { match ->
+                val key = match.value.lowercase(Locale.ROOT)
+                val placeholder = byLower[key] ?: return@replace match.value
+                if (isInsideUrlAuthority(text, match.range.first)) {
+                    match.value
+                } else {
+                    placeholder
+                }
+            }
+        }
+
+        private fun isInsideUrlAuthority(text: String, index: Int): Boolean {
+            var tokenStart = index
+            while (tokenStart > 0) {
+                val c = text[tokenStart - 1]
+                if (c.isWhitespace() || c in "\"'()[]{}<>") break
+                tokenStart--
+            }
+            val prefix = text.substring(tokenStart, index)
+            val schemeIdx = prefix.indexOf("://")
+            val authorityStart = when {
+                schemeIdx >= 0 -> schemeIdx + 3
+                prefix.startsWith("//") -> 2
+                else -> return false
+            }
+            return prefix.indexOf('/', authorityStart) < 0
+        }
+    }
+
+    // -- Input/output bounds -----------------------------------------------
+
+    private fun isTokenBoundaryChar(c: Char): Boolean =
+        c.isWhitespace() || c == '"' || c == '\'' || c == '(' || c == ')' ||
+            c == '[' || c == ']' || c == '{' || c == '}' || c == '<' || c == '>'
+
+    private fun capInput(text: String, secretMatcher: SecretMatcher?): Pair<String, Boolean> {
+        if (text.length <= MAX_INPUT_CHARS) return text to false
+        var end = MAX_INPUT_CHARS
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
+
+        // Prefer a clean line boundary in a small window, then whitespace.
+        val newlineIdx = text.lastIndexOf('\n', end - 1)
+        if (newlineIdx >= 0 && newlineIdx >= end - 4096) {
+            end = newlineIdx
+        } else {
+            val windowStart = maxOf(0, end - 512)
+            var ws = end - 1
+            while (ws >= windowStart && !text[ws].isWhitespace()) ws--
+            if (ws >= windowStart && ws > 0) end = ws
+        }
+
+        fun dropPartialTokenAtCut(candidate: Int): Int {
+            if (candidate <= 0 || candidate >= text.length) return candidate
+            val prevIsToken = !isTokenBoundaryChar(text[candidate - 1])
+            val nextIsToken = !isTokenBoundaryChar(text[candidate])
+            if (!prevIsToken || !nextIsToken) return candidate
+            // The cut falls inside a whitespace-delimited token. Drop the whole
+            // partial prefix of that token: it could be a URL userinfo
+            // fragment, malformed percent escape, quote, or known-secret
+            // fragment that would otherwise leak after later redaction.
+            var tokenStart = candidate - 1
+            while (tokenStart > 0 && !isTokenBoundaryChar(text[tokenStart - 1])) tokenStart--
+            return tokenStart
+        }
+
+        // Adjust for known secrets and partial tokens until stable.
+        var iterations = 0
+        while (iterations++ < 4) {
+            var next = end
+            if (secretMatcher != null) {
+                next = secretMatcher.adjustCutBeforeSecrets(text, next)
+            }
+            next = dropPartialTokenAtCut(next)
+            if (next == end) break
+            end = next
+        }
+
+        // Also drop a final whitespace-delimited token that looks like a URL /
+        // userinfo fragment even when the cut was nominally on a boundary.
+        if (end > 0 && !isTokenBoundaryChar(text[end - 1])) {
+            var tokenStart = end - 1
+            while (tokenStart > 0 && !isTokenBoundaryChar(text[tokenStart - 1])) tokenStart--
+            val token = text.substring(tokenStart, end)
+            if (token.contains("://") || token.contains("//") || token.contains('@')) {
+                end = tokenStart
+                var next = end
+                if (secretMatcher != null) {
+                    next = secretMatcher.adjustCutBeforeSecrets(text, next)
+                }
+                next = dropPartialTokenAtCut(next)
+                end = next
+            }
+        }
+
+        val safeEnd = end.coerceIn(0, text.length)
+        val prefix = if (safeEnd == 0) "" else text.substring(0, safeEnd)
+        return prefix to true
+    }
+
+    internal fun capInputForTest(
+        text: String,
+        knownSecrets: Collection<String> = emptyList(),
+    ): Pair<String, Boolean> = capInput(text, buildSecretMatcher(knownSecrets))
+
+    private fun looksHighEntropy(token: String): Boolean {
+        if (token.length < 32) return false
+        var upper = false
+        var lower = false
+        var digit = false
+        for (c in token) {
+            when {
+                c in 'A'..'Z' -> upper = true
+                c in 'a'..'z' -> lower = true
+                c in '0'..'9' -> digit = true
+            }
+            if (upper && lower && digit) return true
+        }
+        return false
+    }
+
+    private fun truncate(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        if (maxChars <= TRUNCATION_MARKER.length) return TRUNCATION_MARKER.take(maxChars)
+        var end = maxChars - TRUNCATION_MARKER.length
+        if (end > 0 && end < text.length && Character.isHighSurrogate(text[end - 1])) end -= 1
+        return text.substring(0, end) + TRUNCATION_MARKER
+    }
+
+    internal fun shortHash(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(StandardCharsets.UTF_8))
+        val hex = "0123456789abcdef"
+        val sb = StringBuilder(12)
+        for (i in 0 until 6) {
+            val b = digest[i].toInt() and 0xff
+            sb.append(hex[b ushr 4])
+            sb.append(hex[b and 0x0f])
+        }
+        return sb.toString()
+    }
+}
+
+// Top-level aliases for callers that prefer plain functions.
+fun redactText(
+    text: String,
+    level: LogRedactionLevel,
+    knownSecrets: Collection<String> = emptyList(),
+    ruleNames: Collection<String> = emptyList(),
+    profileNames: Collection<String> = emptyList(),
+    filePaths: Collection<String> = emptyList(),
+    sensitiveValues: Collection<String> = emptyList(),
+): String = LogRedaction.redactText(
+    text,
+    level,
+    knownSecrets,
+    ruleNames,
+    profileNames,
+    filePaths,
+    sensitiveValues,
+)
+
+fun redactUrl(
+    url: String,
+    level: LogRedactionLevel,
+    knownSecrets: Collection<String> = emptyList(),
+): String = LogRedaction.redactUrl(url, level, knownSecrets)
+
+fun redactEntries(
+    entries: List<SyncLogEntry>,
+    level: LogRedactionLevel,
+    knownSecrets: Collection<String> = emptyList(),
+    ruleNames: Collection<String> = emptyList(),
+    profileNames: Collection<String> = emptyList(),
+    filePaths: Collection<String> = emptyList(),
+    sensitiveValues: Collection<String> = emptyList(),
+): List<SyncLogEntry> = LogRedaction.redactEntries(
+    entries,
+    level,
+    knownSecrets,
+    ruleNames,
+    profileNames,
+    filePaths,
+    sensitiveValues,
+)
