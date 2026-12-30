@@ -550,6 +550,11 @@ object SyncPresentation {
                 ?: "last scheduled run was deferred (see Logs for the runtime reason)"
             return WhyNotRun(detail, scheduleOnly = false)
         }
+        if (lastRun?.let { SafetyUi.isSafetyBlockedLog(it) } == true) {
+            val detail = firstNonBlankLine(lastRun.message)
+                ?: "last run was blocked before any destructive changes"
+            return WhyNotRun("blocked by safety brake: $detail", scheduleOnly = false)
+        }
         if (lastRun?.outcome == LogOutcome.ERROR || lastRun?.outcome == LogOutcome.CONFLICTS) {
             val detail = firstNonBlankLine(lastRun.message)
             val label = if (lastRun.outcome == LogOutcome.ERROR) "last run failed" else "last run had conflicts"
@@ -557,11 +562,6 @@ object SyncPresentation {
                 if (detail != null) "$label: $detail" else label,
                 scheduleOnly = false,
             )
-        }
-        if (lastRun?.let { SafetyUi.isSafetyBlockedLog(it) } == true) {
-            val detail = firstNonBlankLine(lastRun.message)
-                ?: "last run was blocked before any destructive changes"
-            return WhyNotRun("blocked by safety brake: $detail", scheduleOnly = false)
         }
         val status = healthSummary?.scheduleStatus ?: return null
         if (status == RuleConditions.Status.ELIGIBLE || status == RuleConditions.Status.NOT_DUE) {
@@ -602,7 +602,7 @@ object SyncPresentation {
         }
         if (lastRun?.let { SafetyUi.isSafetyBlockedLog(it) } == true) {
             val detail = firstNonBlankLine(lastRun.message)
-                ?: "Nothing was deleted; confirm in the app if intended."
+                ?: "Nothing was deleted for the blocked rule; confirm in the app if intended."
             return "Last run was blocked by the safety brake: $detail"
         }
         if (lastRun?.outcome == LogOutcome.ERROR || lastRun?.outcome == LogOutcome.CONFLICTS) {
@@ -629,7 +629,8 @@ object SyncPresentation {
         scheduleStatus: RuleConditions.Status? = null,
     ): String {
         val hasRuntimeSnapshot = lastRun != null && (
-            lastRun.outcome == LogOutcome.DEFERRED ||
+            SafetyUi.isSafetyBlockedLog(lastRun) ||
+                lastRun.outcome == LogOutcome.DEFERRED ||
                 lastRun.outcome == LogOutcome.ERROR ||
                 lastRun.outcome == LogOutcome.CONFLICTS
             )

@@ -966,12 +966,14 @@ private fun WebDavSyncAppContent(
                     }
                     WarningCard(
                         if (SafetyUi.canConfirm(model)) {
-                            "Nothing was deleted, moved or replaced and sync records are untouched. " +
-                                "Confirming applies only to this exact plan once; if files changed since, " +
-                                "the run is blocked again with new counts."
+                            "The blocked rule's files were not deleted, moved or replaced and its sync records " +
+                                "are untouched. Engine temp cleanup is deferred. Earlier rules in a multi-rule " +
+                                "run may have completed; later rules were not run. Confirming applies only to " +
+                                "this exact plan once; if files changed since, the run is blocked again with new counts."
                         } else {
-                            "This deletion target is blocked by path/root safety and cannot be confirmed. " +
-                                "Fix the local/remote files or rule filters instead."
+                            "This deletion target is blocked by path/root safety and cannot be confirmed or " +
+                                "bypassed. The blocked rule's files were not changed; fix the local/remote " +
+                                "files or rule filters instead."
                         },
                         isError = !SafetyUi.canConfirm(model),
                     )
@@ -8366,8 +8368,10 @@ private fun SettingsScreen(
                     Text(
                         "A sync run is blocked before any deletion, trash move or replacement when it would " +
                             "exceed these limits, or when one side looks empty while files are tracked. " +
-                            "Blocked runs change nothing and pause until you confirm once or opt a rule in. " +
-                            "Path and root safety checks can never be bypassed.",
+                            "Blocked rules do not change synced/user files or records (engine temp cleanup is " +
+                            "deferred; earlier rules in a multi-rule run may have completed) and stop until you " +
+                            "confirm once or opt a rule in. Path and root safety checks can never be bypassed. " +
+                            SafetyUi.SCOPE_NOTE,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -10498,7 +10502,8 @@ private fun ConflictReviewDialog(
                     "These files exist on both the phone and the server with different sizes. " +
                         "Nothing has been overwritten. Choose one side to keep and the other side's copy " +
                         "will be moved to trash first; if that fails nothing is deleted and an error is shown, " +
-                        "then Sync now copies the kept side across.",
+                        "then Sync now copies the kept side across. Explicit per-path conflict resolution is " +
+                        "confirmed here and is not counted by the mass-delete safety brake.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

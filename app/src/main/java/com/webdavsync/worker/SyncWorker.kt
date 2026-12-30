@@ -46,10 +46,12 @@ object WorkerDecision {
     enum class Outcome { SUCCESS, RETRY, FAILURE }
 
     fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
-        // Safety-blocked runs already logged an actionable error and made no
-        // destructive changes; return success so WorkManager does not retry
-        // and flood logs/notifications for the same blocked plan.
-        summary.safetyBlocked -> Outcome.SUCCESS
+        // Safety-blocked runs with no other errors already logged an
+        // actionable error and made no destructive changes; return success so
+        // WorkManager does not retry and flood logs/notifications. Mixed
+        // safety-blocked + retryable errors fall through to normal retry logic
+        // (a consumed one-shot approval cannot be replayed).
+        summary.safetyBlocked && summary.errors == 0 -> Outcome.SUCCESS
         // Cooperative pause/cancel stops at a safe boundary: treat as success
         // so the periodic schedule stays intact; Resume/Retry enqueues a fresh
         // immediate one-time worker separately.
@@ -506,13 +508,13 @@ class SyncWorker(
         }
     }
 
-    private fun readSafetyApproval(): SafetyApproval? {
-        val ruleId = inputData.getString(KEY_SAFETY_RULE_ID)?.trim().orEmpty()
-        val fingerprint = inputData.getString(KEY_SAFETY_FINGERPRINT)?.trim().orEmpty()
-        val expiresAt = inputData.getLong(KEY_SAFETY_EXPIRES_AT, 0L)
-        if (ruleId.isEmpty() || fingerprint.isEmpty() || expiresAt <= 0L) return null
-        return SafetyApproval(ruleId = ruleId, fingerprint = fingerprint, expiresAtEpochMs = expiresAt)
-    }
+    private fun readSafetyApproval(): SafetyApproval? = SafetyApproval.parse(
+        ruleId = inputData.getString(KEY_SAFETY_RULE_ID),
+        fingerprint = inputData.getString(KEY_SAFETY_FINGERPRINT),
+        expiresAtEpochMs = inputData.getLong(KEY_SAFETY_EXPIRES_AT, 0L),
+        nonce = inputData.getString(KEY_SAFETY_NONCE),
+        nowMs = System.currentTimeMillis(),
+    )
 
     private fun safetyOutputData(summary: RunSummary): androidx.work.Data {
         if (!summary.safetyBlocked) return androidx.work.Data.EMPTY
@@ -654,6 +656,7 @@ class SyncWorker(
         const val KEY_SAFETY_RULE_ID = "safety_approval_rule_id"
         const val KEY_SAFETY_FINGERPRINT = "safety_approval_fingerprint"
         const val KEY_SAFETY_EXPIRES_AT = "safety_approval_expires_at"
+        const val KEY_SAFETY_NONCE = "safety_approval_nonce"
         const val OUTPUT_SAFETY_BLOCKED = "safety_blocked"
         const val OUTPUT_SAFETY_RULE_ID = "safety_rule_id"
         const val OUTPUT_SAFETY_RULE_NAME = "safety_rule_name"

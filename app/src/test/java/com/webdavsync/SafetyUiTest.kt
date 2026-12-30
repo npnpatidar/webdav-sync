@@ -114,7 +114,11 @@ class SafetyUiTest {
         assertEquals("Empty-side guard", SafetyUi.reasonLabel(SafetyReason.EMPTY_SIDE.name))
         assertEquals("Delete count limit", SafetyUi.reasonLabel(SafetyReason.MASS_DELETE_COUNT.name))
         assertEquals("Approval no longer matches", SafetyUi.reasonLabel(SafetyReason.APPROVAL_MISMATCH.name))
+        assertEquals("Approval already used", SafetyUi.reasonLabel(SafetyReason.APPROVAL_REPLAY.name))
         assertEquals("Safety brake", SafetyUi.reasonLabel("BOGUS"))
+        assertTrue(SafetyUi.SCOPE_NOTE.contains("Trash-retention"))
+        assertTrue(SafetyUi.SCOPE_NOTE.contains("conflict resolution"))
+        assertTrue(SafetyUi.SCOPE_NOTE.contains("not counted"))
         assertTrue(
             SafetyUi.blockedSummaryMessage(6, 10, 60.0, SafetyReason.MASS_DELETE_PERCENT.name)
                 .contains("6 of 10"),
@@ -152,12 +156,16 @@ class SafetyUiTest {
         assertEquals(SyncHealth.NEEDS_REVIEW, summary.health)
         val why = SyncPresentation.whyDidntRun(r, summary, blocked)
         assertNotNull(why)
-        assertTrue(why!!.message.contains("blocked by safety brake"))
-        assertFalse(why.scheduleOnly)
-        assertTrue(
-            SyncPresentation.inspectorScheduleCheck(r, summary, blocked)
-                .contains("safety brake"),
+        assertEquals(
+            "blocked by safety brake: Sync blocked by safety brake: 6 deletions (60% of 10 items) — exceeds the 25% limit",
+            why!!.message,
         )
+        assertFalse(why.scheduleOnly)
+        assertEquals(
+            "Last run was blocked by the safety brake: Sync blocked by safety brake: 6 deletions (60% of 10 items) — exceeds the 25% limit",
+            SyncPresentation.inspectorScheduleCheck(r, summary, blocked),
+        )
+        assertEquals("Why didn't it run?", SyncPresentation.inspectorWhyNotRunLabel(blocked))
     }
 
     @Test
@@ -209,6 +217,13 @@ class SafetyUiTest {
         assertEquals("r1", approval!!.ruleId)
         assertEquals(fp, approval.fingerprint)
         assertEquals(6_000L, approval.expiresAtEpochMs)
+        assertTrue(approval.nonce.isNotBlank())
+        val second = SafetyUi.confirmationApproval(model, nowMs = 1_000L, ttlMs = 5_000L)!!
+        assertTrue("each confirmation gets a fresh nonce", approval.nonce != second.nonce)
+        assertNull(
+            "approval TTL above the hard bound is rejected",
+            SafetyUi.confirmationApproval(model, nowMs = 1_000L, ttlMs = com.webdavsync.sync.SafetyApproval.MAX_TTL_MS + 1L),
+        )
 
         val blankFp = model.copy(fingerprint = "")
         assertNull(SafetyUi.confirmationApproval(blankFp, 1_000L))
@@ -375,10 +390,19 @@ class SafetyUiTest {
         )
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(summary, 0))
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(summary, 2))
-        // A blocked run with other errors must still not retry.
+        // Mixed safety-blocked + retryable errors follows normal retry logic.
         assertEquals(
-            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.Outcome.RETRY,
             WorkerDecision.decide(summary.copy(errors = 3), 0),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.FAILURE,
+            WorkerDecision.decide(summary.copy(errors = 3), 2),
+        )
+        assertEquals(
+            "partial success with other errors is still SUCCESS",
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(summary.copy(errors = 3, uploaded = 1), 0),
         )
         assertTrue(
             WorkerNotificationPolicy.shouldNotify(
@@ -401,9 +425,39 @@ class SafetyUiTest {
         assertNotNull(content.errorRemediationHint)
         // Privacy mode hides rule/path content but keeps blocked counts.
         val hidden = NotificationContentBuilder.buildResult(
-            summary.copy(safetyRuleName = "Private"), hideContent = true,
+            summary.copy(safetyRuleName = "Private"),
+            hideContent = true,
+            ruleName = "Private",
         )
         assertFalse(hidden.title.contains("Private"))
+        assertFalse(hidden.text.contains("Private"))
+        assertFalse(hidden.bigText!!.contains("Private"))
         assertTrue(hidden.text.contains("Blocked by safety brake"))
+        assertTrue(hidden.text.contains("6"))
+        // Non-private blocked notifications name the blocked rule and state scope precisely.
+        val named = NotificationContentBuilder.buildResult(
+            summary.copy(safetyRuleName = "Private"), hideContent = false, ruleName = "Private",
+        )
+        assertTrue(named.title.contains("Private"))
+        assertTrue(named.text.contains("for Private"))
+        assertTrue(named.text.contains("this rule's files were not changed"))
+        assertFalse(named.text.contains("nothing was changed"))
+        val mixed = NotificationContentBuilder.buildResult(
+            summary.copy(uploaded = 2), hideContent = false, ruleName = "Private",
+        )
+        assertTrue(mixed.text.contains("other rules in the same run may have completed"))
+        // Path/root blocks are never presented as confirmable.
+        val pathBlocked = NotificationContentBuilder.buildResult(
+            summary.copy(
+                safetyReason = SafetyReason.UNSAFE_PATH.name,
+                safetyDeleteCount = 0,
+                safetyPercent = 0.0,
+                safetyRuleName = "Photos",
+            ),
+            hideContent = false,
+            ruleName = "Photos",
+        )
+        assertFalse(pathBlocked.bigText!!.contains("confirm"))
+        assertTrue(pathBlocked.bigText!!.contains("cannot be bypassed or approved away"))
     }
 }

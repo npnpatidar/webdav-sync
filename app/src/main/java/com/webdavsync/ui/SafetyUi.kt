@@ -20,6 +20,9 @@ object SafetyUi {
     const val OPT_OUT_WARNING =
         "Bypasses the mass-delete and empty-side brakes for this rule only (logged every run). " +
             "Path/root safety is never bypassed."
+    const val SCOPE_NOTE =
+        "Trash-retention cleanup (bounded by its configured retention) and explicit per-path " +
+            "conflict resolution are not counted toward this brake."
 
     data class SettingsValidation(
         val maxPercent: Int? = null,
@@ -121,6 +124,7 @@ object SafetyUi {
         SafetyReason.MASS_DELETE_COUNT -> "Delete count limit"
         SafetyReason.MASS_DELETE_PERCENT -> "Delete percentage limit"
         SafetyReason.APPROVAL_MISMATCH -> "Approval no longer matches"
+        SafetyReason.APPROVAL_REPLAY -> "Approval already used"
         SafetyReason.ALLOWED -> "Allowed"
         null -> "Safety brake"
     }
@@ -189,6 +193,7 @@ object SafetyUi {
             "Why: ${reasonLabel(reason)}",
             "Affected destructive operations: $deleteCount of $totalCount items ($pct)",
             "Plan fingerprint: ${if (shortened.isBlank()) "(missing)" else shortened}",
+            "Scope: blocked rule only; earlier rules in the same run may have completed, later rules were not run.",
         )
         return BlockedDialogModel(
             ruleId = ruleId.trim(),
@@ -203,8 +208,9 @@ object SafetyUi {
             fingerprintShort = shortened,
             title = "Sync blocked by safety brake",
             message = message?.trim()?.takeIf { it.isNotEmpty() }
-                ?: "This run would make $deleteCount destructive change(s) ($pct of $totalCount items). " +
-                    "Nothing was deleted or changed.",
+                ?: "This run would make $deleteCount destructive change(s) ($pct of $totalCount items) " +
+                    "for the blocked rule. Nothing was deleted or changed for that rule; engine temp " +
+                    "cleanup is deferred.",
             details = details,
             confirmLabel = CONFIRM_ONCE_LABEL,
             cancelLabel = CANCEL_LABEL,
@@ -232,11 +238,12 @@ object SafetyUi {
         ttlMs: Long = SafetyApproval.DEFAULT_TTL_MS,
     ): SafetyApproval? {
         if (!canConfirm(model)) return null
-        if (ttlMs <= 0L) return null
+        if (nowMs < 0L || ttlMs <= 0L || ttlMs > SafetyApproval.MAX_TTL_MS) return null
         return SafetyApproval(
             ruleId = model.ruleId,
             fingerprint = model.fingerprint,
             expiresAtEpochMs = nowMs + ttlMs,
+            nonce = java.util.UUID.randomUUID().toString(),
         )
     }
 

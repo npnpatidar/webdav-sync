@@ -987,6 +987,9 @@ object ConfigArchive {
         if (rule.scheduleHours !in 0..24) invalid("Folder rule schedule setting is invalid.")
         if (rule.minBatteryPercent !in 0..100) invalid("Folder rule battery threshold is invalid.")
         if (rule.minNetworkSpeedKbps < 0) invalid("Folder rule network speed setting is invalid.")
+        if (SafetyLimits.validateRule(rule).isNotEmpty()) {
+            invalid("Folder rule safety settings are invalid.")
+        }
         validateScheduleSpec(rule.scheduleSpec)
         validateDeviceBoundSecret(rule.encryptedPassphrase, rejectDeviceBoundSecrets)
     }
@@ -999,6 +1002,9 @@ object ConfigArchive {
         if (settings.logRedactionLevel !in levels) invalid("Log redaction setting is invalid.")
         if (settings.appLockTimeoutSeconds !in AppLockPolicy.ALLOWED_TIMEOUT_SECONDS) {
             invalid("App lock timeout setting is invalid.")
+        }
+        if (SafetyLimits.validate(settings).isNotEmpty()) {
+            invalid("Global safety settings are invalid.")
         }
         validateScheduleSpec(settings.scheduleSpec)
     }

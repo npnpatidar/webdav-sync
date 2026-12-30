@@ -338,6 +338,8 @@ data class AppSettings(
      * default 25). Only evaluated once the planned destructive count reaches
      * [massDeleteMinCountForPercent] so tiny libraries are not blocked by the
      * percentage floor; the absolute [massDeleteMaxCount] still applies.
+     * Opt-in trash-retention sweeps (bounded configured retention) and explicit
+     * per-path conflict resolution are not counted toward this brake.
      */
     val massDeleteMaxPercent: Int = 25,
     /** Maximum destructive operations (deletes/trash moves/replacements/expiry) per rule run (1..10000, default 50). */

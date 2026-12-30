@@ -832,6 +832,71 @@ class ConfigArchiveTest {
                 ),
             ).error,
         )
+        // Invalid SYNC-11 safety settings and per-rule overrides are rejected.
+        for (badSettings in listOf(
+            settings().copy(massDeleteMaxPercent = 0),
+            settings().copy(massDeleteMaxPercent = 101),
+            settings().copy(massDeleteMaxCount = 0),
+            settings().copy(massDeleteMaxCount = 10_001),
+            settings().copy(massDeleteMinCountForPercent = 0),
+            settings().copy(massDeleteMinCountForPercent = 10_001),
+        )) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedImport(
+                    ConfigPayload(
+                        profiles = listOf(cleanProfile),
+                        rules = listOf(cleanRule),
+                        settings = badSettings,
+                    ),
+                ).error,
+            )
+        }
+        for (badRule in listOf(
+            cleanRule.copy(massDeleteMaxPercent = 0),
+            cleanRule.copy(massDeleteMaxPercent = 101),
+            cleanRule.copy(massDeleteMaxCount = 0),
+            cleanRule.copy(massDeleteMaxCount = 10_001),
+        )) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedImport(
+                    ConfigPayload(
+                        profiles = listOf(cleanProfile),
+                        rules = listOf(badRule),
+                    ),
+                ).error,
+            )
+        }
+
+        // Valid bounds and rule overrides are accepted by archive validation.
+        val validArchive = ConfigArchive.sealPayload(
+            ConfigPayload(
+                profiles = listOf(cleanProfile),
+                rules = listOf(
+                    cleanRule.copy(
+                        allowMassDeletes = true,
+                        massDeleteMaxPercent = 100,
+                        massDeleteMaxCount = 10_000,
+                    ),
+                ),
+                settings = settings().copy(
+                    massDeleteMaxPercent = 1,
+                    massDeleteMaxCount = 1,
+                    massDeleteMinCountForPercent = 10_000,
+                ),
+            ),
+            passphrase,
+            created,
+            version,
+        )
+        val imported = ConfigArchive.importArchive(validArchive, passphrase)
+        assertEquals(1, imported.state.settings.massDeleteMaxPercent)
+        assertEquals(1, imported.state.settings.massDeleteMaxCount)
+        assertEquals(10_000, imported.state.settings.massDeleteMinCountForPercent)
+        assertEquals(100, imported.state.rules.single().massDeleteMaxPercent)
+        assertEquals(10_000, imported.state.rules.single().massDeleteMaxCount)
+        assertTrue(imported.state.rules.single().allowMassDeletes)
     }
 
     @Test

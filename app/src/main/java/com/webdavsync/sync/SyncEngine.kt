@@ -3,6 +3,7 @@ package com.webdavsync.sync
 import android.content.Context
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.crypto.KeystoreCrypto
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.FolderRule
@@ -54,6 +55,8 @@ data class RunSummary(
     val messages: List<String> = emptyList(),
     /** SYNC-11: true when a rule run was blocked before any destructive mutation. */
     val safetyBlocked: Boolean = false,
+    /** Number of rule runs blocked by the safety brake (aggregate; first blocked details kept). */
+    val safetyBlockedCount: Int = 0,
     /** [SafetyReason] name for the blocked rule (null when allowed). */
     val safetyReason: String? = null,
     /** Planned destructive operations (deletes/trash moves/replacements/expiry) counted. */
@@ -121,6 +124,15 @@ data class EngineDeps(
  *   (strict: unknown mtime never auto-deletes).
  * On success the record is kept as a tombstone so download modes do not
  * pull the just-deleted file back while the remote is unchanged.
+ *
+ * SYNC-11/SYNC-15 scope: the safety brake counts every planned destructive
+ * operation of the rule run (local/remote delete propagation, trash-backed
+ * replacements, conflict copies and expiry deletions) before any mutation.
+ * Excluded by design: opt-in trash-retention sweeps (bounded/configured
+ * retention, cleanup only) and explicit per-path conflict resolution
+ * ([resolveConflicts], which requires separate user confirmation and guards
+ * each path/root target individually). A safety-blocked rule stops later
+ * rules in the same run; earlier rules may already have completed.
  */
 private fun productionDeps(context: Context, store: Store): EngineDeps {
     val secretCrypto = SecretCrypto { encoded, context ->
@@ -303,6 +315,9 @@ class SyncEngine(
                 }
                 total = total.plus(result)
                 if (result.paused || result.cancelled) break
+                // Stop the run at a safety-blocked rule: later rules must not
+                // make partial/unexpected changes while the run awaits review.
+                if (result.safetyBlocked) break
             }
             when {
                 total.paused -> markProgressStopped(StopReason.PAUSED)
@@ -332,6 +347,7 @@ class SyncEngine(
         cancelled = cancelled || other.cancelled,
         messages = messages + other.messages,
         safetyBlocked = safetyBlocked || other.safetyBlocked,
+        safetyBlockedCount = safetyBlockedCount + other.safetyBlockedCount,
         safetyReason = safetyReason ?: other.safetyReason,
         safetyDeleteCount = if (safetyBlocked) safetyDeleteCount else other.safetyDeleteCount,
         safetyTotalCount = if (safetyBlocked) safetyTotalCount else other.safetyTotalCount,
@@ -694,6 +710,89 @@ class SyncEngine(
         conflicts = conflicts,
     )
 
+    private suspend fun blockedSafetySummary(rule: FolderRule, decision: SafetyDecision): RunSummary {
+        val nonConfirmable = decision.reason == SafetyReason.ROOT_PROTECTED ||
+            decision.reason == SafetyReason.UNSAFE_PATH
+        val logMessage = buildString {
+            append(decision.message)
+            decision.anomaly?.let { append("\nAnomaly: $it") }
+            append(
+                "\nNo synced or user files were deleted, moved or replaced by this rule and " +
+                    "its sync records/baselines were left untouched. " +
+                    "Engine temp/partial-download cleanup is deferred.",
+            )
+            if (nonConfirmable) {
+                append(
+                    "\nPath/root safety cannot be confirmed, opted out or bypassed; " +
+                        "rename/remove the unsafe entry or fix the rule path/filters.",
+                )
+            } else {
+                append(
+                    "\nTo proceed, run Sync now and confirm the one-shot approval, " +
+                        "or enable 'Allow mass deletes' in Edit rule for this explicit opt-out.",
+                )
+            }
+        }
+        deps.store.appendLog(
+            newLog(
+                title = "Sync blocked by safety brake: ${rule.name}",
+                message = logMessage,
+                success = false,
+                outcome = LogOutcome.ERROR,
+                ruleId = rule.id,
+            ),
+        )
+        return RunSummary(
+            safetyBlocked = true,
+            safetyBlockedCount = 1,
+            safetyReason = decision.reason.name,
+            safetyDeleteCount = decision.deleteCount,
+            safetyTotalCount = decision.totalCount,
+            safetyPercent = decision.percent,
+            safetyFingerprint = decision.fingerprint,
+            safetyMessage = decision.message,
+            safetyRuleId = rule.id,
+            safetyRuleName = rule.name,
+            messages = listOf(decision.message),
+        )
+    }
+
+    private suspend fun safetyPathBlocked(
+        rule: FolderRule,
+        settings: AppSettings,
+        reason: SafetyReason,
+        detail: String,
+    ): RunSummary {
+        val effectiveReason = if (reason == SafetyReason.ROOT_PROTECTED) {
+            SafetyReason.ROOT_PROTECTED
+        } else {
+            SafetyReason.UNSAFE_PATH
+        }
+        val fp = SafetyBrake.fingerprint(emptyList())
+        val message = "Sync blocked by safety brake: $detail"
+        val anomaly = "${effectiveReason.name}: deleteCount=0 totalCount=1 percent=0% " +
+            "maxPercent=${SafetyLimits.effectiveMaxPercent(rule, settings)} " +
+            "maxCount=${SafetyLimits.effectiveMaxCount(rule, settings)} " +
+            "minCountForPercent=${SafetyLimits.effectiveMinCount(settings)} " +
+            "local=0 remote=0 tracked=0 fingerprint=${fp.take(16)}"
+        val decision = SafetyDecision(
+            allowed = false,
+            reason = effectiveReason,
+            deleteCount = 0,
+            totalCount = 1,
+            percent = 0.0,
+            maxPercent = SafetyLimits.effectiveMaxPercent(rule, settings),
+            maxCount = SafetyLimits.effectiveMaxCount(rule, settings),
+            minCountForPercent = SafetyLimits.effectiveMinCount(settings),
+            fingerprint = fp,
+            message = message,
+            anomaly = anomaly,
+        )
+        // Preserve the path/root-specific wording rather than generic count detail.
+        val summary = blockedSafetySummary(rule, decision)
+        return summary
+    }
+
     private suspend fun runRule(
         rule: FolderRule,
         state: AppState,
@@ -775,17 +874,28 @@ class SyncEngine(
         // Honor pause/cancel requested during scanning/listing before any
         // planning or destructive work starts.
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
-        val locals = collectLocalFiles(root, rule.recursive, rule.includeHidden, messages)
+        val deferredLocalCleanup = mutableListOf<FsNode>()
+        val locals = try {
+            collectLocalFiles(
+                root, rule.recursive, rule.includeHidden, messages,
+                deferredCleanup = deferredLocalCleanup,
+            )
+        } catch (e: SafetyPathException) {
+            return safetyPathBlocked(rule, state.settings, e.reason, e.detail)
+        }
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
 
         val client = deps.remotes.create(profile, password)
         val ensuredDirs = mutableSetOf<String>()
-        // Never MKCOL for download-only rules: the share may be read-only.
-        if (rule.mode != SyncMode.DOWNLOAD_ONLY) {
-            ensureRemoteDir(client, WebDavPaths.normalizeRemotePath(rule.remotePath), ensuredDirs)
+        // Remote directory creation is deferred until AFTER the safety brake
+        // allows the run so a blocked run has no remote side effects. Listing
+        // a missing writable rule root (404) is treated as an empty folder
+        // and created below once safety passes.
+        val listing = try {
+            listRemoteFiles(client, rule, fileNameKey, folderNameKey)
+        } catch (e: SafetyPathException) {
+            return safetyPathBlocked(rule, state.settings, e.reason, e.detail)
         }
-
-        val listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey)
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         messages += listing.notes
         val remotes = listing.files
@@ -818,7 +928,10 @@ class SyncEngine(
             }
         }
 
-        val recordSynced = deps.store.load().syncedFiles.filter {
+        // One consistent safety/expiry snapshot: planning/brake and applyExpiry
+        // both use these rules/records and the same cutoff time (safetyNowMs).
+        val safetySnapshot = deps.store.load()
+        val recordSynced = safetySnapshot.syncedFiles.filter {
             it.ruleId == rule.id && EngineRules.recordBelongsToRule(it, rule, filter)
         }
         val recordByPath = recordSynced.filter { !it.tombstone }.associateBy { it.relativePath }
@@ -904,8 +1017,8 @@ class SyncEngine(
                 EngineRules.otherRuleNeedsDocument(
                     record = rec,
                     ruleId = rule.id,
-                    synced = state.syncedFiles,
-                    allRules = state.rules,
+                    synced = safetySnapshot.syncedFiles,
+                    allRules = safetySnapshot.rules,
                     nowMs = safetyNowMs,
                 )
             },
@@ -921,47 +1034,48 @@ class SyncEngine(
             }
             addAll(plannedExpiryTargets)
         }
+        val approvalAlreadyConsumed = safetyApproval != null &&
+            SafetyApprovalRegistry.isConsumed(safetyApproval, safetyNowMs)
         val safetyDecision = SafetyBrake.evaluate(
             rule = rule,
-            settings = state.settings,
+            settings = safetySnapshot.settings,
             localVisibleCount = localVisibleCount,
             remoteVisibleCount = remoteVisibleCount,
             trackedCount = trackedVisibleCount,
             targets = safetyTargets,
             approval = safetyApproval,
             nowMs = safetyNowMs,
+            approvalAlreadyConsumed = approvalAlreadyConsumed,
         )
         if (!safetyDecision.allowed) {
-            val logMessage = buildString {
-                append(safetyDecision.message)
-                safetyDecision.anomaly?.let { append("\nAnomaly: $it") }
-                append("\nNo files were deleted, moved or replaced and sync records/baselines were left untouched.")
-                append(
-                    "\nTo proceed, run Sync now and confirm the one-shot approval, " +
-                        "or enable 'Allow mass deletes' in Edit rule for this explicit opt-out.",
+            return blockedSafetySummary(rule, safetyDecision)
+        }
+        if (safetyDecision.approvedByOneShot) {
+            if (safetyApproval == null ||
+                !SafetyApprovalRegistry.consume(safetyApproval, safetyNowMs)
+            ) {
+                // Lost a race with another consumer: fail closed as replay.
+                val replay = SafetyBrake.evaluate(
+                    rule = rule,
+                    settings = safetySnapshot.settings,
+                    localVisibleCount = localVisibleCount,
+                    remoteVisibleCount = remoteVisibleCount,
+                    trackedCount = trackedVisibleCount,
+                    targets = safetyTargets,
+                    approval = safetyApproval,
+                    nowMs = safetyNowMs,
+                    approvalAlreadyConsumed = true,
                 )
+                return blockedSafetySummary(rule, replay)
             }
-            deps.store.appendLog(
-                newLog(
-                    title = "Sync blocked by safety brake: ${rule.name}",
-                    message = logMessage,
-                    success = false,
-                    outcome = LogOutcome.ERROR,
-                    ruleId = rule.id,
-                ),
-            )
-            return RunSummary(
-                safetyBlocked = true,
-                safetyReason = safetyDecision.reason.name,
-                safetyDeleteCount = safetyDecision.deleteCount,
-                safetyTotalCount = safetyDecision.totalCount,
-                safetyPercent = safetyDecision.percent,
-                safetyFingerprint = safetyDecision.fingerprint,
-                safetyMessage = safetyDecision.message,
-                safetyRuleId = rule.id,
-                safetyRuleName = rule.name,
-                messages = listOf(safetyDecision.message),
-            )
+        }
+        // Safety allowed: now it is safe to perform deferred engine housekeeping
+        // (stale temp/resume cleanup) and create the remote root directory.
+        for (node in deferredLocalCleanup) {
+            runCatching { if (node.exists()) deps.fs.delete(node) }
+        }
+        if (rule.mode != SyncMode.DOWNLOAD_ONLY) {
+            ensureRemoteDir(client, WebDavPaths.normalizeRemotePath(rule.remotePath), ensuredDirs)
         }
         if (safetyDecision.approvedByOptOut) {
             messages += "${rule.name}: safety brake bypassed by per-rule 'Allow mass deletes' opt-in " +
@@ -1597,6 +1711,9 @@ class SyncEngine(
                 shouldStop = { shouldStopAtBoundary() },
                 root = root,
                 localByPath = localByPath,
+                expiryNowMs = safetyNowMs,
+                expiryState = safetySnapshot,
+                plannedExpiryPaths = plannedExpiryTargets.mapTo(mutableSetOf()) { it.relativePath },
             )
         }
         if (stopReason != null) {
@@ -1693,9 +1810,17 @@ class SyncEngine(
         recursive: Boolean,
         includeHidden: Boolean,
         messages: MutableList<String>,
+        deferredCleanup: MutableList<FsNode>? = null,
     ): List<LocalFile> {
         val out = mutableListOf<LocalFile>()
         val now = deps.clock.now()
+        fun cleanupNode(node: FsNode) {
+            if (deferredCleanup != null) {
+                deferredCleanup += node
+            } else {
+                runCatching { deps.fs.delete(node) }
+            }
+        }
         fun walk(dir: FsNode, prefix: String) {
             val children = try {
                 deps.fs.children(dir)
@@ -1713,7 +1838,12 @@ class SyncEngine(
             for (child in children) {
                 val name = child.name ?: continue
                 if (!SafetyPaths.isSafeRelativePath(name)) {
-                    throw IOException("Local folder contains an unsafe file/folder name; sync stopped safely")
+                    val reason = unsafePathReason(name)
+                    throw SafetyPathException(
+                        reason,
+                        "unsafe local file/folder name rejected (${reason.name}); " +
+                            "rename or remove it (path/root safety cannot be confirmed or bypassed)",
+                    )
                 }
                 if (name == REMOTE_TRASH_DIR ||
                     name.startsWith(LOCAL_TRASH_PREFIX) ||
@@ -1737,13 +1867,13 @@ class SyncEngine(
                             val sidecarModified = sidecar.lastModified
                             val age = now - maxOf(tempModified, sidecarModified)
                             if (tempModified <= 0L || sidecarModified <= 0L || age > MAX_RESUME_AGE_MS) {
-                                runCatching { deps.fs.delete(tempChild) }
-                                runCatching { deps.fs.delete(sidecar) }
+                                cleanupNode(tempChild)
+                                cleanupNode(sidecar)
                             }
                         }
                     } else if (child.isFile && now - child.lastModified > TEMP_MAX_AGE_MS) {
                         // Orphan temp or orphan sidecar without its pair.
-                        runCatching { deps.fs.delete(child) }
+                        cleanupNode(child)
                     }
                     continue
                 }
@@ -1810,6 +1940,13 @@ class SyncEngine(
          */
         val remoteDirs: Map<String, String> = emptyMap(),
     )
+
+    private fun unsafePathReason(name: String): SafetyReason =
+        if (SafetyPaths.validateRelativePath(name) == SafetyReason.ROOT_PROTECTED) {
+            SafetyReason.ROOT_PROTECTED
+        } else {
+            SafetyReason.UNSAFE_PATH
+        }
 
     private fun isReservedRemoteName(name: String): Boolean =
         name == REMOTE_TRASH_DIR ||
@@ -1944,7 +2081,28 @@ class SyncEngine(
             }
             val requestedRemote = WebDavPaths.joinRelativePath(rootRemote, actualDir)
             val selfPath = client.decodedServerPath(requestedRemote).trimEnd('/')
-            for (entry in client.list(requestedRemote)) {
+            val missingWritableRoot = relativeDir.isEmpty() && actualDir.isEmpty() &&
+                rule.mode != SyncMode.DOWNLOAD_ONLY
+            val entries = try {
+                client.list(requestedRemote)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (missingWritableRoot && e is HttpStatusException && e.code == 404) {
+                    notes += "${rule.name}: remote folder did not exist yet and will be created after safety checks"
+                    continue
+                }
+                throw e
+            }
+            // Fail closed on an empty/partial proxy or server listing that
+            // omits the collection itself: never treat that as "no files".
+            if (entries.none { it.decodedPath.trimEnd('/') == selfPath && it.isCollection }) {
+                throw IOException(
+                    "Remote listing for '${displayRemoteDir(relativeDir)}' is missing the folder entry " +
+                        "(empty or partial PROPFIND response); sync stopped safely",
+                )
+            }
+            for (entry in entries) {
                 val entryPath = entry.decodedPath.trimEnd('/')
                 // Exact comparison only: a child literally named like the
                 // collection ("/photos/photos") must not be mistaken for it.
@@ -1952,8 +2110,11 @@ class SyncEngine(
                 val rawName = entry.fileName
                 if (rawName.isEmpty()) continue
                 if (!SafetyPaths.isSafeRelativePath(rawName)) {
-                    throw IOException(
-                        "Remote listing contains an unsafe file/folder name; sync stopped safely",
+                    val reason = unsafePathReason(rawName)
+                    throw SafetyPathException(
+                        reason,
+                        "unsafe remote file/folder name rejected (${reason.name}); " +
+                            "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
                     )
                 }
                 // Reserved engine names (trash + temp/backup prefixes) are
@@ -1974,8 +2135,11 @@ class SyncEngine(
                         else -> rawName
                     }
                     if (!SafetyPaths.isSafeSegment(logicalName)) {
-                        throw IOException(
-                            "Remote listing contains an unsafe folder name; sync stopped safely",
+                        val reason = unsafePathReason(logicalName)
+                        throw SafetyPathException(
+                            reason,
+                            "unsafe remote folder name rejected (${reason.name}); " +
+                                "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
                         )
                     }
                     if (logicalName.startsWith(".") && !rule.includeHidden) continue
@@ -2010,8 +2174,11 @@ class SyncEngine(
                         else -> WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
                     }
                     if (!SafetyPaths.isSafeSegment(logicalName)) {
-                        throw IOException(
-                            "Remote listing contains an unsafe file name; sync stopped safely",
+                        val reason = unsafePathReason(logicalName)
+                        throw SafetyPathException(
+                            reason,
+                            "unsafe remote file name rejected (${reason.name}); " +
+                                "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
                         )
                     }
                     if (logicalName.startsWith(".") && !rule.includeHidden) continue
@@ -3496,6 +3663,7 @@ class SyncEngine(
                 val backup = try {
                     moveLocalToTrash(
                         parent, existing, baseName, deps.clock.now(),
+                        root = root,
                         allowCopyFallback = true,
                     )
                 } catch (e: CancellationException) {
@@ -3715,8 +3883,9 @@ class SyncEngine(
         if (root != null && !SafetyPaths.isDescendantDocument(root.uri, node.uri)) {
             throw IOException("local trash target is outside the rule root (blocked)")
         }
-        if (node.name != null && node.name != baseName) {
-            throw IOException("local trash target name mismatch (blocked)")
+        val effectiveName = node.name ?: SafetyPaths.documentBaseName(node.uri)
+        if (effectiveName == null || effectiveName != baseName) {
+            throw IOException("local trash target name mismatch or unknown (blocked)")
         }
         val targetName = uniqueLocalTrashName(parent, baseName, nowMs)
         val before = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
@@ -4154,10 +4323,17 @@ class SyncEngine(
     }
 
     /**
-     * Applies delete-after-sync for [rule]. Uses a fresh state snapshot and
-     * re-validates the rule and server account before each deletion, so
-     * disabling/deleting/editing the rule or changing the profile while a
-     * sync is running prevents deletion.
+     * Applies delete-after-sync for [rule] using the SAME expiry cutoff time
+     * ([expiryNowMs]) and SAME state/rules snapshot ([expiryState]) that the
+     * safety brake planned against. Each deletion must also be in
+     * [plannedExpiryPaths] (the exact approved expiry target set), so records
+     * that cross the delete-after age boundary during transfers or become
+     * unprotected mid-run can never be deleted without the brake/approval.
+     *
+     * The fresh persisted state is still re-checked before each deletion to
+     * fail closed: disabling/deleting/editing the rule or changing the profile
+     * stops expiry, and if another rule NEWLY protects a document in fresh
+     * state the union of snapshot+fresh other-rule checks keeps it.
      */
     private suspend fun applyExpiry(
         rule: FolderRule,
@@ -4175,30 +4351,33 @@ class SyncEngine(
         shouldStop: () -> Boolean = { false },
         root: FsNode? = null,
         localByPath: Map<String, LocalFile> = emptyMap(),
+        expiryNowMs: Long,
+        expiryState: AppState,
+        plannedExpiryPaths: Set<String>,
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
 
-        suspend fun ruleStillValid(): Boolean {
+        suspend fun freshStateIfRuleStillValid(): AppState? {
             val state = deps.store.load()
-            val fresh = state.rules.firstOrNull { it.id == rule.id } ?: return false
-            val freshProfile = state.profiles.firstOrNull { it.id == profile.id } ?: return false
-            return fresh.enabled && fresh.deleteAfterDays == rule.deleteAfterDays &&
+            val fresh = state.rules.firstOrNull { it.id == rule.id } ?: return null
+            val freshProfile = state.profiles.firstOrNull { it.id == profile.id } ?: return null
+            val valid = fresh.enabled && fresh.deleteAfterDays == rule.deleteAfterDays &&
                 fresh.deleteAfterDays > 0 &&
                 RuleIdentity.sameIdentity(fresh, rule) &&
                 RuleOverlap.sameProfileAccount(freshProfile, profile)
+            return if (valid) state else null
         }
 
         var deleted = 0
         val removedKeys = mutableSetOf<String>()
         val tombstoneKeys = mutableSetOf<String>()
-        val now = deps.clock.now()
-        // Snapshot of records for this rule; applied atomically at the end.
-        val snapshotState = deps.store.load()
+        val now = expiryNowMs
+        // Same snapshot the safety brake planned against; applied atomically.
+        val snapshotState = expiryState
         val snapshotFilter = FileFilter.fromRule(rule)
         val records = snapshotState.syncedFiles.filter {
             it.ruleId == rule.id && !it.tombstone && EngineRules.recordBelongsToRule(it, rule, snapshotFilter)
         }
-        val freshRules = snapshotState.rules
 
         try {
         for (record in records) {
@@ -4209,7 +4388,8 @@ class SyncEngine(
             if (!SyncConstraints.isExpired(record.syncedAtEpochMs, rule.deleteAfterDays, now)) continue
             // Re-check the freshest persisted rule before every deletion:
             // disabling, deleting or editing the rule mid-run stops expiry.
-            if (!ruleStillValid()) {
+            val freshState = freshStateIfRuleStillValid()
+            if (freshState == null) {
                 messages += "${rule.name}: expiry stopped (rule was changed, disabled or deleted during the sync)"
                 break
             }
@@ -4224,7 +4404,8 @@ class SyncEngine(
 
             // Never delete/replace anything that is not the expected file.
             val baseName = record.relativePath.substringAfterLast('/')
-            if (!doc.isFile || (doc.name != null && doc.name != baseName)) {
+            val effectiveName = doc.name ?: SafetyPaths.documentBaseName(doc.uri)
+            if (!doc.isFile || effectiveName == null || effectiveName != baseName) {
                 messages += "${rule.name}: kept ${record.relativePath} (not the expected file any more)"
                 continue
             }
@@ -4246,11 +4427,21 @@ class SyncEngine(
             }
 
             val protectedThisRun = record.relativePath in protectedPaths
+            // Protect using the planning snapshot AND fresh state (union):
+            // disabling/removing another rule mid-run cannot unprotect a
+            // document that was excluded from the approved plan, while newly
+            // added protection also stays conservative.
             val blockedByOtherRule = EngineRules.otherRuleNeedsDocument(
                 record = record,
                 ruleId = rule.id,
                 synced = snapshotState.syncedFiles,
-                allRules = freshRules,
+                allRules = snapshotState.rules,
+                nowMs = now,
+            ) || EngineRules.otherRuleNeedsDocument(
+                record = record,
+                ruleId = rule.id,
+                synced = freshState.syncedFiles,
+                allRules = freshState.rules,
                 nowMs = now,
             )
             val decision = SyncConstraints.expiryDecision(
@@ -4276,6 +4467,10 @@ class SyncEngine(
                 }
                 ExpiryDecision.DELETE -> {
                     if (shouldStop()) break
+                    if (record.relativePath !in plannedExpiryPaths) {
+                        messages += "${rule.name}: kept ${record.relativePath} (not in approved expiry plan)"
+                        continue
+                    }
                     val effectiveBaselineHash =
                         record.localHash ?: migratedLocalHashes[record.relativePath]
                     val hashConfirmed = effectiveBaselineHash?.let { expected ->

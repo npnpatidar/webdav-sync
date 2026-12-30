@@ -107,6 +107,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 SyncWorker.KEY_SAFETY_RULE_ID to safetyApproval.ruleId,
                 SyncWorker.KEY_SAFETY_FINGERPRINT to safetyApproval.fingerprint,
                 SyncWorker.KEY_SAFETY_EXPIRES_AT to safetyApproval.expiresAtEpochMs,
+                SyncWorker.KEY_SAFETY_NONCE to safetyApproval.nonce,
             )
         }
         val request = OneTimeWorkRequestBuilder<SyncWorker>()

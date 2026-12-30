@@ -6,6 +6,9 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.SafetyBrake
 import com.webdavsync.sync.SafetyReason
+import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.worker.WorkerDecision
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -14,6 +17,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /** SYNC-11/SYNC-15 engine integration: safety blocks before any destructive mutation. */
 class EngineSafetyTest {
@@ -87,9 +95,19 @@ class EngineSafetyTest {
         assertEquals(recordsBefore, f.store.state.syncedFiles)
         val log = f.store.state.logs.last()
         assertEquals(LogOutcome.ERROR, log.outcome)
-        assertTrue(log.title.startsWith("Sync blocked by safety brake"))
-        assertTrue(log.message.contains("Synced") || log.message.contains("Sync blocked by safety brake"))
-        assertTrue(log.message.contains("No files were deleted"))
+        assertEquals("Sync blocked by safety brake: Rule", log.title)
+        val expectedMessage =
+            "Sync blocked by safety brake: 6 deletions (60% of 10 items) — " +
+                "exceeds the 25% limit (floor 5 operations; 6 planned)\n" +
+                "Anomaly: MASS_DELETE_PERCENT: deleteCount=6 totalCount=10 percent=60% " +
+                "maxPercent=25 maxCount=50 minCountForPercent=5 local=4 remote=10 tracked=10 " +
+                "fingerprint=${s.safetyFingerprint!!.take(16)}\n" +
+                "No synced or user files were deleted, moved or replaced by this rule and its sync " +
+                "records/baselines were left untouched. Engine temp/partial-download cleanup is deferred.\n" +
+                "To proceed, run Sync now and confirm the one-shot approval, or enable 'Allow mass deletes' " +
+                "in Edit rule for this explicit opt-out."
+        assertEquals(expectedMessage, log.message)
+        assertEquals(1, s.safetyBlockedCount)
     }
 
     @Test
@@ -110,20 +128,21 @@ class EngineSafetyTest {
         assertEquals(recordsBefore, f.store.state.syncedFiles)
 
         // Stale/wrong one-shot approval stays blocked.
-        val wrong = sync(f, SafetyApproval("r1", "wrong-fingerprint", f.now + 60_000L))
+        val wrong = sync(f, SafetyApproval("r1", "wrong-fingerprint", f.now + 60_000L, "n-wrong"))
         assertTrue(wrong.safetyBlocked)
         assertEquals(SafetyReason.APPROVAL_MISMATCH.name, wrong.safetyReason)
         assertTrue(f.remote.moveCalls.isEmpty())
 
         // Expired approval with the right fingerprint stays blocked.
         val fp = blocked.safetyFingerprint!!
-        val expired = sync(f, SafetyApproval("r1", fp, f.now - 1L))
+        val expired = sync(f, SafetyApproval("r1", fp, f.now - 1L, "n-expired"))
         assertTrue(expired.safetyBlocked)
         assertEquals(SafetyReason.APPROVAL_MISMATCH.name, expired.safetyReason)
         assertTrue(f.remote.moveCalls.isEmpty())
 
         // Matching one-shot approval runs exactly this plan.
-        val allowed = sync(f, SafetyApproval("r1", fp, f.now + 60_000L))
+        val matchingApproval = SafetyApproval("r1", fp, f.now + 60_000L, "n-allowed-once")
+        val allowed = sync(f, matchingApproval)
         assertFalse(allowed.safetyBlocked)
         assertEquals(3, f.remote.moveCalls.size)
         assertEquals(7, f.store.state.syncedFiles.size)
@@ -250,6 +269,7 @@ class EngineSafetyTest {
         val root = f.tree()
         val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
         val node = f.fs.addFile(root, "victim.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/victim.txt", "abc".toByteArray(), modified = 600L)
         val rec = f.record(
             rule, node, relativePath = "", syncedAt = f.now - 10 * day,
             remoteSize = 3, localSize = 3, localModified = 500L,
@@ -267,7 +287,8 @@ class EngineSafetyTest {
         assertTrue(f.remote.listCalls.size >= rootCallsBefore)
         assertTrue(f.remote.moveCalls.isEmpty())
         assertTrue(f.remote.deleteConditionalCalls.isEmpty())
-        assertTrue(f.remote.files.containsKey("sync/victim.txt") || f.remote.files.isEmpty())
+        assertEquals(setOf("sync/victim.txt"), f.remote.files.keys)
+        assertArrayEquals("abc".toByteArray(), f.remote.files.getValue("sync/victim.txt"))
 
         // Traversal record -> UNSAFE_PATH blocked; no local/remote mutation.
         val g = EngineFixture()
@@ -323,12 +344,23 @@ class EngineSafetyTest {
         var deletes = 0
         f.fs.beforeDelete = { deletes++ }
         val s = sync(f)
-        assertEquals(1, s.errors)
+        assertTrue("unsafe local name is a non-retryable path block", s.safetyBlocked)
+        assertEquals(SafetyReason.UNSAFE_PATH.name, s.safetyReason)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.safetyBlockedCount)
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(s, 0))
         assertTrue(f.remote.listCalls.isEmpty())
+        assertTrue(f.remote.ensuredCalls.isEmpty())
         assertTrue(f.remote.moveCalls.isEmpty())
         assertTrue(f.remote.files.isEmpty())
         assertEquals(0, deletes)
         assertTrue(bad.exists())
+        val localLog = f.store.state.logs.last()
+        assertTrue(localLog.title.startsWith("Sync blocked by safety brake"))
+        assertTrue(localLog.message.contains("unsafe", ignoreCase = true))
+        assertTrue(localLog.message.contains("Path/root safety cannot be confirmed"))
+        assertFalse(localLog.message.contains("confirm the one-shot approval"))
+        assertFalse(localLog.message.contains("run Sync now and confirm"))
 
         // Remote listing returns ".." as a file name: fails before planning/mutation.
         val g = EngineFixture()
@@ -340,12 +372,17 @@ class EngineSafetyTest {
         var deletes2 = 0
         g.fs.beforeDelete = { deletes2++ }
         val s2 = sync(g)
-        assertEquals(1, s2.errors)
+        assertTrue(s2.safetyBlocked)
+        assertEquals(SafetyReason.UNSAFE_PATH.name, s2.safetyReason)
+        assertEquals(0, s2.errors)
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(s2, 0))
+        assertTrue(g.remote.ensuredCalls.isEmpty())
         assertTrue(g.remote.moveCalls.isEmpty())
         assertTrue(g.remote.deleteConditionalCalls.isEmpty())
         assertEquals(0, deletes2)
         assertTrue(g.fs.children(root2).any { it.name == "keep.txt" && it.exists() })
         assertTrue(g.store.state.logs.last().message.contains("unsafe", ignoreCase = true))
+        assertFalse(g.store.state.logs.last().message.contains("confirm the one-shot approval"))
     }
 
     @Test
@@ -393,7 +430,7 @@ class EngineSafetyTest {
 
         // Plan changes: one of the deleted local files comes back -> now 5 planned deletions.
         val restored = f.fs.addFile(root, "f6.txt", "v6".toByteArray(), modified = 506L)
-        val changed = sync(f, SafetyApproval("r1", oldFp, f.now + 60_000L))
+        val changed = sync(f, SafetyApproval("r1", oldFp, f.now + 60_000L, "n-old-plan"))
         assertTrue(changed.safetyBlocked)
         assertEquals(SafetyReason.APPROVAL_MISMATCH.name, changed.safetyReason)
         assertEquals(5, changed.safetyDeleteCount)
@@ -403,7 +440,7 @@ class EngineSafetyTest {
         assertTrue(restored.exists())
 
         // Confirming the new plan once succeeds.
-        val approved = sync(f, SafetyApproval("r1", changed.safetyFingerprint!!, f.now + 60_000L))
+        val approved = sync(f, SafetyApproval("r1", changed.safetyFingerprint!!, f.now + 60_000L, "n-new-plan"))
         assertFalse(approved.safetyBlocked)
         assertEquals(5, f.remote.moveCalls.size)
     }
@@ -419,5 +456,539 @@ class EngineSafetyTest {
         assertEquals(0, s.errors)
         assertEquals(2, f.remote.moveCalls.size)
         // Below percent floor (2 < 5) and below count limit: not blocked.
+    }
+
+    private fun stamp(ms: Long): String =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.US)
+            .withZone(ZoneOffset.UTC)
+            .format(Instant.ofEpochMilli(ms))
+
+    @Test
+    fun expiryClockAdvancingDuringTransfersNeverDeletesUnapprovedTargets() {
+        // A: near-boundary records crossing expiry during an upload transfer are
+        // NOT part of the approved plan, so they must not be expired-deleted.
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        val nearNodes = mutableListOf<FakeLocalFs.Node>()
+        for (i in 1..5) {
+            val name = "near$i.txt"
+            val bytes = "n$i".toByteArray()
+            val local = f.fs.addFile(root, name, bytes, modified = 500L + i)
+            f.remote.addFile("sync/$name", bytes)
+            records += f.record(
+                rule, local, relativePath = name,
+                syncedAt = f.now - 7 * day + 1_000L,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            nearNodes += local
+        }
+        f.setState(listOf(rule), records)
+        f.fs.addFile(root, "trigger.txt", "t".toByteArray(), modified = 900L)
+        f.remote.beforePut = { path -> if (path == "sync/trigger.txt") f.now += 10_000L }
+        val s = sync(f)
+        assertFalse(s.safetyBlocked)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("crossing expiry during transfer must not delete unplanned files", nearNodes.all { it.exists() })
+        assertEquals(0, f.store.state.syncedFiles.count { it.tombstone })
+
+        // B: an approved exact expiry plan deletes exactly its approved targets;
+        // records that cross the boundary during transfers are NOT deleted.
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val recordsG = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        val expiredNodes = mutableListOf<FakeLocalFs.Node>()
+        val boundaryNodes = mutableListOf<FakeLocalFs.Node>()
+        for (i in 1..5) {
+            val name = "old$i.txt"
+            val bytes = "o$i".toByteArray()
+            val local = g.fs.addFile(rootG, name, bytes, modified = 400L + i)
+            g.remote.addFile("sync/$name", bytes)
+            recordsG += g.record(
+                ruleG, local, relativePath = name,
+                syncedAt = g.now - 8 * day,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 400L + i,
+            )
+            expiredNodes += local
+        }
+        for (i in 1..5) {
+            val name = "boundary$i.txt"
+            val bytes = "b$i".toByteArray()
+            val local = g.fs.addFile(rootG, name, bytes, modified = 500L + i)
+            g.remote.addFile("sync/$name", bytes)
+            recordsG += g.record(
+                ruleG, local, relativePath = name,
+                syncedAt = g.now - 7 * day + 1_000L,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            boundaryNodes += local
+        }
+        g.setState(listOf(ruleG), recordsG)
+        g.fs.addFile(rootG, "trigger.txt", "t".toByteArray(), modified = 900L)
+        val blocked = sync(g)
+        assertTrue(blocked.safetyBlocked)
+        assertEquals(SafetyReason.MASS_DELETE_PERCENT.name, blocked.safetyReason)
+        assertEquals(5, blocked.safetyDeleteCount)
+        val fp = blocked.safetyFingerprint!!
+        g.remote.beforePut = { path -> if (path == "sync/trigger.txt") g.now += 10_000L }
+        val approved = sync(g, SafetyApproval(ruleG.id, fp, g.now + 60_000L, "n-expiry-approved"))
+        assertFalse(approved.safetyBlocked)
+        assertEquals(1, approved.uploaded)
+        assertEquals(5, approved.deletedExpired)
+        assertTrue(expiredNodes.none { it.exists() })
+        assertTrue("boundary-crossing records were not approved", boundaryNodes.all { it.exists() })
+        assertEquals(5, g.store.state.syncedFiles.count { it.tombstone })
+        assertTrue(
+            g.store.state.syncedFiles.filter { !it.tombstone }
+                .map { it.relativePath }.containsAll((1..5).map { "boundary$it.txt" }),
+        )
+
+        // C: clock advancing before the brake is evaluated is captured in the
+        // same cutoff and blocks a crossing plan (count/fingerprint include them).
+        val h = EngineFixture()
+        val rootH = h.tree()
+        val ruleH = h.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val recordsH = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        val nodesH = mutableListOf<FakeLocalFs.Node>()
+        for (i in 1..10) {
+            val name = "cross$i.txt"
+            val bytes = "c$i".toByteArray()
+            val local = h.fs.addFile(rootH, name, bytes, modified = 500L + i)
+            h.remote.addFile("sync/$name", bytes)
+            recordsH += h.record(
+                ruleH, local, relativePath = name,
+                syncedAt = h.now - 7 * day + 1_000L,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            nodesH += local
+        }
+        h.setState(listOf(ruleH), recordsH)
+        h.remote.onList = { dir -> if (dir == "sync") h.now += 10_000L }
+        val blockedAtCutoff = sync(h)
+        assertTrue(blockedAtCutoff.safetyBlocked)
+        assertEquals(SafetyReason.MASS_DELETE_PERCENT.name, blockedAtCutoff.safetyReason)
+        assertEquals(10, blockedAtCutoff.safetyDeleteCount)
+        assertTrue(nodesH.all { it.exists() })
+        assertEquals(0, h.store.state.syncedFiles.count { it.tombstone })
+    }
+
+    @Test
+    fun otherRuleChangeMidRunCannotUnprotectOrDeleteBeyondApprovedExpiryPlan() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val ruleA = f.rule(id = "rA", mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val ruleB = f.rule(id = "rB", mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 0)
+        val shared = f.fs.addFile(root, "shared.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/shared.txt", "abc".toByteArray())
+        val recA = f.record(
+            ruleA, shared, relativePath = "shared.txt", syncedAt = f.now - 10 * day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        val recB = f.record(
+            ruleB, shared, relativePath = "shared.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(ruleA, ruleB), listOf(recA, recB))
+        f.fs.addFile(root, "trigger.txt", "t".toByteArray(), modified = 900L)
+        var changed = false
+        f.remote.beforePut = { path ->
+            if (path == "sync/trigger.txt") {
+                changed = true
+                // Mid-run: disable the other protecting rule and change its
+                // expiry so a fresh-state-only check would allow deletion.
+                f.store.state = f.store.state.copy(
+                    rules = listOf(ruleA, ruleB.copy(enabled = false, deleteAfterDays = 1)),
+                )
+            }
+        }
+        val s = runBlocking { f.engine.runRules(onlyRuleIds = setOf("rA")) }
+        assertFalse(s.safetyBlocked)
+        assertTrue(changed)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.deletedExpired)
+        assertTrue("planning snapshot protection must still keep the shared document", shared.exists())
+        assertTrue(f.store.state.syncedFiles.first { it.ruleId == "rA" }.tombstone.not())
+    }
+
+    @Test
+    fun blockedRuleRunHasNoRemoteDirOrTempCleanupSideEffects() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = 10_000_000_000L
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "newdir", propagateDeletions = true,
+        )
+        val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        for (i in 1..10) {
+            val name = "f$i.txt"
+            val bytes = "v$i".toByteArray()
+            val local = f.fs.addFile(root, name, bytes, modified = 500L + i)
+            f.remote.addFile("newdir/$name", bytes)
+            records += f.record(
+                rule, local, relativePath = name, syncedAt = f.now - day,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            if (i <= 6) f.fs.delete(local)
+        }
+        val staleTemp = f.fs.addFile(root, ".wds-part-oldkey", "part".toByteArray(), modified = f.now - 10 * day)
+        val staleSide = f.fs.addFile(root, ".wds-resume-oldkey", "v=1".toByteArray(), modified = f.now - 10 * day)
+        f.setState(listOf(rule), records)
+        val recordsBefore = f.store.state.syncedFiles.toList()
+
+        val blocked = sync(f)
+        assertTrue(blocked.safetyBlocked)
+        assertTrue("blocked run must not MKCOL the remote folder", f.remote.ensuredCalls.isEmpty())
+        assertTrue("blocked run must defer engine temp cleanup", staleTemp.exists() && staleSide.exists())
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertEquals(recordsBefore, f.store.state.syncedFiles)
+
+        // Once safety allows the same rule, cleanup and remote root creation run.
+        f.store.setRules(listOf(rule.copy(allowMassDeletes = true)))
+        val allowed = sync(f)
+        assertFalse(allowed.safetyBlocked)
+        assertFalse(staleTemp.exists())
+        assertFalse(staleSide.exists())
+        assertTrue("newdir" in f.remote.ensuredCalls)
+        assertEquals(6, f.remote.moveCalls.size)
+    }
+
+    @Test
+    fun replaceDownloadsAndConflictCopiesAreCountedAndBlockedBeforeMutation() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        val locals = mutableListOf<FakeLocalFs.Node>()
+        for (i in 1..6) {
+            val name = "r$i.txt"
+            val local = f.fs.addFile(root, name, "old".toByteArray(), modified = 500L + i)
+            locals += local
+            f.remote.addFile("sync/$name", "new-longer-$i".toByteArray())
+            records += f.record(
+                rule, local, relativePath = name, syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L + i,
+            )
+        }
+        f.setState(listOf(rule), records)
+        val remoteBefore = f.remote.files.mapValues { it.value.copyOf() }
+        val blockedReplace = sync(f)
+        assertTrue(blockedReplace.safetyBlocked)
+        assertEquals(6, blockedReplace.safetyDeleteCount)
+        assertEquals(0, blockedReplace.downloaded)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertTrue(locals.all { it.exists() && it.content.contentEquals("old".toByteArray()) })
+        assertEquals(records, f.store.state.syncedFiles)
+        for ((p, b) in remoteBefore) assertArrayEquals(b, f.remote.files[p])
+
+        // Conflict copies (keep-both opt-in) are destructive replacements too.
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true,
+        )
+        g.setState(listOf(ruleG))
+        for (i in 1..6) {
+            g.fs.addFile(rootG, "c$i.txt", "phone".toByteArray(), modified = 500L)
+            g.remote.addFile("sync/c$i.txt", "server-version".toByteArray(), modified = 600L)
+        }
+        val remoteG = g.remote.files.mapValues { it.value.copyOf() }
+        val blockedConflict = sync(g)
+        assertTrue(blockedConflict.safetyBlocked)
+        assertEquals(6, blockedConflict.safetyDeleteCount)
+        assertEquals(0, blockedConflict.conflicts)
+        assertTrue(g.remote.files.keys.none { it.contains(".conflict-phone-") })
+        assertTrue(g.fs.children(rootG).none { (it.name ?: "").contains(".conflict-phone-") })
+        assertTrue(g.fs.children(rootG).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertTrue(g.remote.moveCalls.isEmpty())
+        assertTrue(g.remote.putReplaceCalls.isEmpty())
+        assertEquals(remoteG.keys, g.remote.files.keys)
+        assertTrue(g.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun resolveConflictsRejectsUnsafePathsAndAllowsExplicitMultiplePaths() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val c1 = f.fs.addFile(root, "c1.txt", "one".toByteArray(), modified = 500L)
+        val c2 = f.fs.addFile(root, "c2.txt", "two".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c1.txt", "r1".toByteArray())
+        f.remote.addFile("sync/c2.txt", "r2".toByteArray())
+        f.setState(listOf(rule), emptyList())
+
+        val bad = runBlocking {
+            f.engine.resolveConflicts(
+                rule.id,
+                setOf("../escape.txt", "", "a/../c1.txt", "/abs"),
+                SyncEngine.ConflictChoice.KEEP_REMOTE,
+            )
+        }
+        assertTrue(bad.isFailure)
+        assertTrue(c1.exists() && c2.exists())
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+
+        // Explicit per-path resolution is user-confirmed and not counted by the
+        // mass-delete brake even with tiny thresholds.
+        f.store.state = f.store.state.copy(
+            settings = AppSettings(
+                massDeleteMaxPercent = 1,
+                massDeleteMaxCount = 1,
+                massDeleteMinCountForPercent = 1,
+            ),
+        )
+        val ok = runBlocking {
+            f.engine.resolveConflicts(
+                rule.id, setOf("c1.txt", "c2.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE,
+            )
+        }
+        assertEquals(2, ok.getOrThrow())
+        val remaining = f.fs.children(root).mapNotNull { it.name }
+        assertFalse("c1.txt" in remaining)
+        assertFalse("c2.txt" in remaining)
+        assertTrue(c1.exists() && c1.name!!.startsWith(".wds-trash-"))
+        assertTrue(c2.exists() && c2.name!!.startsWith(".wds-trash-"))
+        assertEquals(2, f.fs.children(root).count { (it.name ?: "").startsWith(".wds-trash-") })
+
+        val badKeepLocal = runBlocking {
+            f.engine.resolveConflicts(
+                rule.id, setOf("../escape.txt", ""), SyncEngine.ConflictChoice.KEEP_LOCAL,
+            )
+        }
+        assertTrue(badKeepLocal.isFailure)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.files.containsKey("sync/c1.txt"))
+        assertTrue(f.remote.files.containsKey("sync/c2.txt"))
+    }
+
+    @Test
+    fun blockedRunSkipsTrashRetentionSweep() {
+        val f = EngineFixture()
+        val root = f.tree()
+        f.now = 10_000_000_000L
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, trashRetentionDays = 7,
+        )
+        val oldStamp = stamp(f.now - 40 * day)
+        val oldLocal = f.fs.addFile(root, ".wds-trash-$oldStamp-old.txt", "old".toByteArray(), modified = f.now - 40 * day)
+        val oldRemote = "sync/.wds-trash/$oldStamp-old.txt"
+        f.remote.addFile(oldRemote, "old".toByteArray(), modified = f.now - 40 * day)
+        seedTracked(f, rule, root, count = 10, deleteLocalIndexes = (1..6).toSet())
+        val s = sync(f)
+        assertTrue(s.safetyBlocked)
+        assertTrue("blocked run must not sweep local trash", oldLocal.exists())
+        assertNotNull("blocked run must not sweep remote trash", f.remote.files[oldRemote])
+        assertTrue(f.remote.listCalls.none { it.contains(".wds-trash") })
+    }
+
+    @Test
+    fun proxyEmptyListingFailsClosedAndMissingWritableRootIsCreatedAfterSafety() {
+        // Partial PROPFIND without self-entry: fail closed, never treat as empty.
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "a".toByteArray(), modified = 500L)
+        f.remote.omitSelfEntry = true
+        val s = sync(f)
+        assertEquals(1, s.errors)
+        assertFalse(s.safetyBlocked)
+        assertEquals(0, s.uploaded)
+        assertTrue(f.remote.ensuredCalls.isEmpty())
+        assertTrue(f.remote.files.isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.store.state.logs.last().message.contains("missing the folder entry"))
+
+        // Missing writable remote root (404): listed as empty, created only
+        // after safety allows, then upload proceeds.
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "newdir")
+        g.setState(listOf(ruleG))
+        g.fs.addFile(rootG, "a.txt", "a".toByteArray(), modified = 500L)
+        g.remote.failList = { dir -> if (dir == "newdir") HttpStatusException(404, "not found") else null }
+        val s2 = sync(g)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.uploaded)
+        assertEquals(listOf("newdir"), g.remote.ensuredCalls)
+        assertArrayEquals("a".toByteArray(), g.remote.files["newdir/a.txt"])
+
+        // Download-only missing root still fails without MKCOL.
+        val h = EngineFixture()
+        h.tree()
+        val ruleH = h.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "missing")
+        h.setState(listOf(ruleH))
+        h.remote.failList = { dir -> if (dir == "missing") HttpStatusException(404, "not found") else null }
+        val s3 = sync(h)
+        assertEquals(1, s3.errors)
+        assertTrue(h.remote.ensuredCalls.isEmpty())
+    }
+
+    @Test
+    fun legalFilenameEdgesSyncAndUnsafeControlNameIsNonRetryablePathBlock() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", includeHidden = true)
+        f.setState(listOf(rule))
+        val names = listOf(
+            " leading.txt",
+            "trailing.txt ",
+            ".hidden",
+            "file:name.txt",
+            "100%.txt",
+            "a b.txt",
+            "日本語 😀.txt",
+        )
+        names.forEach { f.fs.addFile(root, it, "x".toByteArray(), modified = 500L) }
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(names.size, s.uploaded)
+        for (name in names) {
+            assertTrue("legal name '$name' uploaded", f.remote.files.containsKey("sync/$name"))
+        }
+
+        val g = EngineFixture()
+        val rootG = g.tree()
+        val ruleG = g.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        g.setState(listOf(ruleG))
+        val bad = g.fs.addFile(rootG, "a\u0001b", "x".toByteArray(), modified = 500L)
+        val s2 = sync(g)
+        assertTrue(s2.safetyBlocked)
+        assertEquals(SafetyReason.UNSAFE_PATH.name, s2.safetyReason)
+        assertEquals(0, s2.errors)
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(s2, 0))
+        assertTrue(bad.exists())
+        assertTrue(g.remote.ensuredCalls.isEmpty())
+        val log = g.store.state.logs.last()
+        assertTrue(log.message.contains("unsafe", ignoreCase = true))
+        assertTrue(log.message.contains("Path/root safety cannot be confirmed"))
+        assertFalse(log.message.contains("confirm the one-shot approval"))
+    }
+
+    @Test
+    fun multiRuleBlockedStopsLaterRulesAndMixedErrorsFollowRetryLogic() {
+        val f = EngineFixture()
+        val tree1 = f.tree("primary:One")
+        val tree2 = f.tree("primary:Two")
+        val tree3 = f.tree("primary:Three")
+        val safeFirst = f.rule(
+            id = "r1", name = "First", treeId = "primary:One", remotePath = "one",
+            mode = SyncMode.UPLOAD_ONLY,
+        ).copy(priority = 10)
+        val blocked = f.rule(
+            id = "r2", name = "Blocked", treeId = "primary:Two", remotePath = "two",
+            mode = SyncMode.TWO_WAY, propagateDeletions = true,
+        ).copy(priority = 5)
+        val safeLater = f.rule(
+            id = "r3", name = "Later", treeId = "primary:Three", remotePath = "three",
+            mode = SyncMode.UPLOAD_ONLY,
+        ).copy(priority = 1)
+        f.fs.addFile(tree1, "first.txt", "1".toByteArray(), modified = 500L)
+        f.fs.addFile(tree3, "later.txt", "3".toByteArray(), modified = 500L)
+        val blockedRecords = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        for (i in 1..10) {
+            val name = "f$i.txt"
+            val bytes = "v$i".toByteArray()
+            val local = f.fs.addFile(tree2, name, bytes, modified = 500L + i)
+            f.remote.addFile("two/$name", bytes)
+            blockedRecords += f.record(
+                blocked, local, relativePath = name, syncedAt = f.now - day,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            if (i <= 6) f.fs.delete(local)
+        }
+        f.setState(listOf(safeFirst, blocked, safeLater), blockedRecords)
+
+        val summary = sync(f)
+        assertTrue(summary.safetyBlocked)
+        assertEquals(1, summary.safetyBlockedCount)
+        assertEquals("r2", summary.safetyRuleId)
+        assertEquals(1, summary.uploaded)
+        assertEquals(0, summary.errors)
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(summary, 0))
+        assertTrue(f.remote.files.containsKey("one/first.txt"))
+        assertTrue("rules after the blocked rule must not run", !f.remote.files.containsKey("three/later.txt"))
+        assertTrue(f.remote.moveCalls.isEmpty())
+        val content = com.webdavsync.worker.NotificationContentBuilder.buildResult(
+            summary, hideContent = false, ruleName = null,
+        )
+        assertTrue(content.text.contains("Blocked"))
+        assertTrue(content.text.contains("for Blocked"))
+        assertTrue(content.text.contains("other rules in the same run may have completed"))
+        assertTrue(content.bigText!!.contains("Earlier rules in the same run may have completed"))
+
+        // Mixed safetyBlocked + another rule's retryable error follows retry logic.
+        val g = EngineFixture()
+        val treeG = g.tree()
+        val broken = g.rule(
+            id = "bad", name = "Broken", treeId = "primary:Test", remotePath = "bad",
+            mode = SyncMode.UPLOAD_ONLY,
+        ).copy(priority = 10, profileId = "missing-profile")
+        val blockedG = g.rule(
+            id = "blocked", name = "Blocked Two", treeId = "primary:Test", remotePath = "sync",
+            mode = SyncMode.TWO_WAY, propagateDeletions = true,
+        ).copy(priority = 5)
+        val recs = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        for (i in 1..10) {
+            val name = "g$i.txt"
+            val bytes = "g$i".toByteArray()
+            val local = g.fs.addFile(treeG, name, bytes, modified = 500L + i)
+            g.remote.addFile("sync/$name", bytes)
+            recs += g.record(
+                blockedG, local, relativePath = name, syncedAt = g.now - day,
+                remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+            )
+            if (i <= 6) g.fs.delete(local)
+        }
+        g.setState(listOf(broken, blockedG), recs)
+        val mixed = sync(g)
+        assertTrue(mixed.safetyBlocked)
+        assertEquals(0, mixed.uploaded)
+        assertEquals(1, mixed.errors)
+        assertEquals(1, mixed.safetyBlockedCount)
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(mixed, 0))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(mixed, 2))
+    }
+
+    @Test
+    fun approvedOneShotApprovalIsSingleUseAndReplayIsBlocked() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true)
+        seedTracked(f, rule, root, count = 10, deleteLocalIndexes = (1..6).toSet())
+        val blocked = sync(f)
+        assertTrue(blocked.safetyBlocked)
+        val fp = blocked.safetyFingerprint!!
+        val approval = SafetyApproval("r1", fp, f.now + 60_000L, "n-single-use")
+        // First approved run consumes the approval even though destructive
+        // moves fail, leaving the same plan pending for the next run.
+        f.remote.failMove = { _, _ -> IOException("simulated move failure") }
+        val approved = sync(f, approval)
+        assertFalse(approved.safetyBlocked)
+        assertEquals(6, approved.errors)
+        val movesAfterFirst = f.remote.moveCalls.size
+        assertEquals(6, movesAfterFirst)
+        assertTrue(f.remote.files.containsKey("sync/f1.txt"))
+
+        val replay = sync(f, approval)
+        assertTrue(replay.safetyBlocked)
+        assertEquals(SafetyReason.APPROVAL_REPLAY.name, replay.safetyReason)
+        assertEquals(movesAfterFirst, f.remote.moveCalls.size)
+        assertTrue(f.remote.files.containsKey("sync/f1.txt"))
+        val log = f.store.state.logs.last()
+        assertTrue(log.message.contains("already used"))
+        assertTrue(log.message.contains("No synced or user files were deleted"))
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(replay, 0))
     }
 }

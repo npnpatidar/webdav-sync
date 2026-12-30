@@ -21,7 +21,15 @@ enum class SafetyReason {
     MASS_DELETE_PERCENT,
     /** A one-shot approval was supplied but is stale, for another rule or another plan. */
     APPROVAL_MISMATCH,
+    /** A one-shot approval was supplied again after it was already consumed by a run. */
+    APPROVAL_REPLAY,
 }
+
+/** Non-confirmable local/remote listing path/root safety failure before planning. */
+class SafetyPathException(
+    val reason: SafetyReason,
+    val detail: String,
+) : java.io.IOException(detail)
 
 /** Kind of destructive operation counted/fingerprinted by the safety brake. */
 enum class SafetyDirection {
@@ -40,15 +48,96 @@ data class SafetyTarget(val relativePath: String, val direction: SafetyDirection
 
 /**
  * One-shot user approval for an exact destructive plan (never persisted).
- * It authorizes only [ruleId] + [fingerprint] until [expiresAtEpochMs] (inclusive).
+ * It authorizes only [ruleId] + [fingerprint] + [nonce] until
+ * [expiresAtEpochMs] (inclusive), with a bounded lifetime (at most
+ * [MAX_TTL_MS]). [nonce] is freshly generated for every user confirmation so
+ * one approval can be tracked as consumed by [SafetyApprovalRegistry].
+ *
+ * Limitation: the consumed registry is process-local (in memory). WorkManager
+ * retries reuse the same input Data, so within one process a replay is blocked
+ * as [SafetyReason.APPROVAL_REPLAY]; after a process restart the registry is
+ * empty again, but the short TTL bound still limits the approval lifetime.
  */
 data class SafetyApproval(
     val ruleId: String,
     val fingerprint: String,
     val expiresAtEpochMs: Long,
+    val nonce: String,
 ) {
     companion object {
         const val DEFAULT_TTL_MS: Long = 5L * 60L * 1000L
+        /** Hard upper bound for any approval lifetime; longer/forged values fail closed. */
+        const val MAX_TTL_MS: Long = 5L * 60L * 1000L
+        const val MAX_RULE_ID_CHARS: Int = 200
+        const val MAX_FINGERPRINT_CHARS: Int = 128
+        const val MAX_NONCE_CHARS: Int = 128
+
+        /**
+         * Strict parser/bounds check for approval values from worker input or
+         * another untrusted boundary. Rejects blank/missing nonce, oversized
+         * fields, expired approvals and lifetimes above [MAX_TTL_MS].
+         */
+        fun parse(
+            ruleId: String?,
+            fingerprint: String?,
+            expiresAtEpochMs: Long,
+            nonce: String?,
+            nowMs: Long,
+        ): SafetyApproval? {
+            val rule = ruleId?.trim().orEmpty()
+            val fp = fingerprint?.trim().orEmpty()
+            val n = nonce?.trim().orEmpty()
+            if (rule.isEmpty() || rule.length > MAX_RULE_ID_CHARS) return null
+            if (fp.isEmpty() || fp.length > MAX_FINGERPRINT_CHARS) return null
+            if (n.isEmpty() || n.length > MAX_NONCE_CHARS) return null
+            if (nowMs < 0L || expiresAtEpochMs <= 0L || expiresAtEpochMs <= nowMs) return null
+            if (expiresAtEpochMs - nowMs > MAX_TTL_MS) return null
+            return SafetyApproval(rule, fp, expiresAtEpochMs, n)
+        }
+    }
+}
+
+/**
+ * Process-local, bounded, synchronized registry of consumed one-shot approvals.
+ * Expired entries are purged before every operation; the oldest entry is
+ * evicted when the registry reaches [MAX_ENTRIES]. Consumption is only for the
+ * exact approval (rule, plan fingerprint, expiry and nonce).
+ */
+object SafetyApprovalRegistry {
+    private const val MAX_ENTRIES = 128
+    private val consumed = LinkedHashMap<String, Long>()
+
+    private fun key(approval: SafetyApproval): String =
+        "${approval.ruleId}\u0000${approval.fingerprint}\u0000${approval.expiresAtEpochMs}\u0000${approval.nonce}"
+
+    @Synchronized
+    fun isConsumed(approval: SafetyApproval, nowMs: Long): Boolean {
+        purgeLocked(nowMs)
+        return consumed.containsKey(key(approval))
+    }
+
+    /** Atomically marks [approval] consumed; false when it was already used. */
+    @Synchronized
+    fun consume(approval: SafetyApproval, nowMs: Long): Boolean {
+        purgeLocked(nowMs)
+        val k = key(approval)
+        if (consumed.containsKey(k)) return false
+        while (consumed.size >= MAX_ENTRIES) {
+            val oldest = consumed.entries.iterator()
+            if (!oldest.hasNext()) break
+            oldest.next()
+            oldest.remove()
+        }
+        consumed[k] = approval.expiresAtEpochMs
+        return true
+    }
+
+    private fun purgeLocked(nowMs: Long) {
+        val it = consumed.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (entry.value <= nowMs) it.remove()
+        }
     }
 }
 
@@ -131,7 +220,13 @@ object SafetyPaths {
     fun isRootForm(path: String): Boolean =
         path.isEmpty() || path.isBlank() || path == "." || path == "./" || path == "/"
 
-    /** True for one safe path segment (no separators, dot/dotdot, NUL/control/backslash). */
+    /**
+     * True for one safe path segment. Legal Android/server filename edge cases
+     * are preserved (leading/trailing spaces or dots, Unicode, colon, percent,
+     * internal spaces); only genuinely unsafe names are rejected: empty/blank,
+     * `.`/`..`, separators (`/` or `\` for Windows-server safety), NUL and
+     * ISO control characters.
+     */
     fun isSafeSegment(name: String): Boolean {
         if (name.isEmpty() || name.isBlank()) return false
         if (name == "." || name == "..") return false
@@ -144,7 +239,8 @@ object SafetyPaths {
      * - blank/root forms ("", ".", "./", "/") => ROOT_PROTECTED
      * - leading/trailing slash, duplicate separators, backslash, "."/".."
      *   segments, NUL/control characters => UNSAFE_PATH
-     * - otherwise null (safe).
+     * - otherwise null (safe). Leading/trailing spaces or dots, Unicode,
+     *   colon, percent and internal spaces are legal names and allowed.
      */
     fun validateRelativePath(path: String): SafetyReason? {
         if (isRootForm(path)) return SafetyReason.ROOT_PROTECTED
@@ -152,7 +248,7 @@ object SafetyPaths {
         if (path.startsWith("/") || path.endsWith("/")) return SafetyReason.UNSAFE_PATH
         if (path.contains("//") || path.contains('\\')) return SafetyReason.UNSAFE_PATH
         val segments = path.split('/')
-        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return SafetyReason.UNSAFE_PATH
+        if (segments.any { !isSafeSegment(it) }) return SafetyReason.UNSAFE_PATH
         return null
     }
 
@@ -196,10 +292,29 @@ object SafetyPaths {
         return tree.isBlank() || doc.isBlank() || doc == tree
     }
 
-    /** Fail-closed guard used by SafLocalFs.delete before touching a document. */
+    /**
+     * Best-effort basename derived from a SAF document URI's decoded document
+     * id (the last `/` segment). Used only as a fallback when a provider omits
+     * a display name; callers that need exact-name verification fail closed
+     * when this cannot prove the expected name.
+     */
+    fun documentBaseName(uri: String): String? {
+        if (uri.isBlank()) return null
+        val docId = EngineRules.docIdOf(uri)
+        if (docId.isBlank()) return null
+        return docId.substringAfterLast('/').takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Fail-closed guard used by SafLocalFs.delete/moveLocalToTrash before
+     * touching a document. A null display name is resolved via the document id
+     * basename when possible; if neither yields a nonblank safe segment the
+     * target is rejected.
+     */
     fun isSafeLocalDeleteUri(uri: String, name: String?): Boolean {
         if (isRootOrTreeUri(uri)) return false
-        if (name != null && !isSafeSegment(name)) return false
+        val effectiveName = name ?: documentBaseName(uri) ?: return false
+        if (effectiveName.isBlank() || !isSafeSegment(effectiveName)) return false
         return true
     }
 
@@ -254,6 +369,7 @@ object SafetyBrake {
         targets: List<SafetyTarget>,
         approval: SafetyApproval? = null,
         nowMs: Long = 0L,
+        approvalAlreadyConsumed: Boolean = false,
     ): SafetyDecision {
         val maxPercent = SafetyLimits.effectiveMaxPercent(rule, settings)
         val maxCount = SafetyLimits.effectiveMaxCount(rule, settings)
@@ -363,11 +479,24 @@ object SafetyBrake {
         }
 
         if (approval != null) {
-            val matches = approval.ruleId == rule.id &&
-                approval.fingerprint == fp &&
-                approval.expiresAtEpochMs > 0L &&
-                nowMs <= approval.expiresAtEpochMs
+            val nonceValid = approval.nonce.isNotBlank() &&
+                approval.nonce.length <= SafetyApproval.MAX_NONCE_CHARS
+            val ruleIdValid = approval.ruleId.isNotBlank() &&
+                approval.ruleId.length <= SafetyApproval.MAX_RULE_ID_CHARS
+            val fingerprintValid = approval.fingerprint == fp &&
+                approval.fingerprint.length <= SafetyApproval.MAX_FINGERPRINT_CHARS
+            val ttlValid = approval.expiresAtEpochMs > 0L &&
+                approval.expiresAtEpochMs >= nowMs &&
+                approval.expiresAtEpochMs - nowMs <= SafetyApproval.MAX_TTL_MS
+            val matches = ruleIdValid && approval.ruleId == rule.id &&
+                nonceValid && fingerprintValid && ttlValid
             if (matches) {
+                if (approvalAlreadyConsumed) {
+                    return blocked(
+                        SafetyReason.APPROVAL_REPLAY,
+                        "one-shot approval was already used (replay blocked); $detail",
+                    )
+                }
                 return SafetyDecision(
                     allowed = true,
                     reason = SafetyReason.ALLOWED,
@@ -383,8 +512,12 @@ object SafetyBrake {
                 )
             }
             val mismatch = when {
-                approval.ruleId != rule.id -> "approval is for another rule"
-                approval.expiresAtEpochMs <= 0L || nowMs > approval.expiresAtEpochMs -> "approval has expired"
+                !ruleIdValid || approval.ruleId != rule.id -> "approval is for another rule"
+                !nonceValid -> "approval is missing or has an invalid nonce"
+                approval.expiresAtEpochMs <= 0L || approval.expiresAtEpochMs < nowMs ->
+                    "approval has expired"
+                approval.expiresAtEpochMs - nowMs > SafetyApproval.MAX_TTL_MS ->
+                    "approval lifetime is out of bounds"
                 else -> "deletion plan changed since approval (fingerprint mismatch)"
             }
             return blocked(
@@ -401,6 +534,11 @@ object SafetyBrake {
      * that [SyncEngine.applyExpiry] would actually delete under the same
      * strict unchanged/remote-confirmed/other-rule checks. Run before any
      * mutation so expiry deletions count toward the per-run brake.
+     *
+     * Callers must pass the exact same [nowMs] cutoff and state/rules snapshot
+     * (including [otherRuleBlocked]) that execution uses later in the run, so
+     * records crossing the delete-after age boundary during transfers or
+     * other-rule edits mid-run can never become extra unapproved deletions.
      */
     fun plannedExpiryTargets(
         rule: FolderRule,

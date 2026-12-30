@@ -18,6 +18,7 @@ import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferControl
@@ -36,6 +37,7 @@ import com.webdavsync.worker.WorkerGate
 import com.webdavsync.worker.WorkerNotificationPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -272,9 +274,22 @@ class RulesAndWorkerTest {
         )
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(blocked, 0))
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(blocked, 2))
+        // Mixed safety-blocked + retryable errors must not suppress retries.
+        assertEquals(
+            WorkerDecision.Outcome.RETRY,
+            WorkerDecision.decide(blocked.copy(errors = 2), 0),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.RETRY,
+            WorkerDecision.decide(blocked.copy(errors = 2), 1),
+        )
+        assertEquals(
+            WorkerDecision.Outcome.FAILURE,
+            WorkerDecision.decide(blocked.copy(errors = 2), 2),
+        )
         assertEquals(
             WorkerDecision.Outcome.SUCCESS,
-            WorkerDecision.decide(blocked.copy(errors = 2), 0),
+            WorkerDecision.decide(blocked.copy(errors = 2, uploaded = 1), 0),
         )
         assertTrue(
             WorkerNotificationPolicy.shouldNotify(
@@ -286,6 +301,27 @@ class RulesAndWorkerTest {
         assertTrue(content.title.contains("needs attention"))
         assertTrue(content.text.contains("Blocked by safety brake"))
         assertTrue(content.actions.none { it.name == "RETRY" })
+    }
+
+    @Test
+    fun workerApprovalParserBoundsNonceFieldsAndLifetime() {
+        val now = 1_000_000L
+        val fp = "a".repeat(64)
+        val valid = SafetyApproval.parse("r1", fp, now + 60_000L, "nonce-1", now)
+        assertNotNull(valid)
+        assertEquals("r1", valid!!.ruleId)
+        assertEquals(fp, valid.fingerprint)
+        assertEquals(now + 60_000L, valid.expiresAtEpochMs)
+        assertEquals("nonce-1", valid.nonce)
+        assertNull(SafetyApproval.parse("r1", fp, now + SafetyApproval.MAX_TTL_MS + 1L, "n", now))
+        assertNull(SafetyApproval.parse("r1", fp, now, "n", now))
+        assertNull(SafetyApproval.parse("r1", fp, now - 1L, "n", now))
+        assertNull(SafetyApproval.parse("r1", fp, now + 60_000L, null, now))
+        assertNull(SafetyApproval.parse("r1", fp, now + 60_000L, "   ", now))
+        assertNull(SafetyApproval.parse("r".repeat(201), fp, now + 60_000L, "n", now))
+        assertNull(SafetyApproval.parse("r1", "f".repeat(129), now + 60_000L, "n", now))
+        assertNull(SafetyApproval.parse("r1", fp, now + 60_000L, "n".repeat(129), now))
+        assertEquals("safety_approval_nonce", SyncWorker.KEY_SAFETY_NONCE)
     }
 
     @Test

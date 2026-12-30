@@ -384,6 +384,8 @@ class FakeRemote : RemoteApi {
     var beforeGet: ((String) -> Unit)? = null
     var failList: ((String) -> Exception?)? = null
     var onList: ((String) -> Unit)? = null
+    /** Simulates a proxy/server returning a partial PROPFIND without the collection self-entry. */
+    var omitSelfEntry: Boolean = false
     var onEnsure: ((String) -> Unit)? = null
     var onMove: ((String, String) -> Unit)? = null
     /** Optional hook invoked just before a remote delete (trash sweep tests). */
@@ -422,7 +424,9 @@ class FakeRemote : RemoteApi {
         listErrors[dir]?.let { throw it }
         val prefix = if (dir.isEmpty()) "" else "$dir/"
         val entries = mutableListOf<PropfindEntry>()
-        entries += PropfindEntry(if (dir.isEmpty()) "/" else "/$dir/", -1L, isCollection = true)
+        if (!omitSelfEntry) {
+            entries += PropfindEntry(if (dir.isEmpty()) "/" else "/$dir/", -1L, isCollection = true)
+        }
         val dirs = LinkedHashSet<String>()
         for (path in files.keys) {
             if (!path.startsWith(prefix)) continue

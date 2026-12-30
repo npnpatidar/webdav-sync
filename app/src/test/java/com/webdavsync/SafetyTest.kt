@@ -9,6 +9,7 @@ import com.webdavsync.sync.Planner
 import com.webdavsync.sync.RemoteEntry
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.SafetyApproval
+import com.webdavsync.sync.SafetyApprovalRegistry
 import com.webdavsync.sync.SafetyBrake
 import com.webdavsync.sync.SafetyDirection
 import com.webdavsync.sync.SafetyLimits
@@ -18,6 +19,7 @@ import com.webdavsync.sync.SafetyTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,6 +72,37 @@ class SafetyTest {
     }
 
     @Test
+    fun pathSafetyAllowsLegalEdgeNamesIncludingSpacesDotsUnicodeColonAndPercent() {
+        val legal = listOf(
+            " leading.txt",
+            "trailing.txt ",
+            " .leading-dot",
+            "trailing-dot. ",
+            ".hidden",
+            "..double-prefix",
+            "suffix..",
+            "file:name.txt",
+            "100% done.txt",
+            "internal spaces.txt",
+            "日本語ファイル 😀.txt",
+            "a+b=c&d#e.txt",
+            "dir with space/. dotted/файл:100%.txt",
+        )
+        for (name in legal) {
+            assertNull("legal name '$name'", SafetyPaths.validateRelativePath(name))
+            if ('/' !in name) assertTrue("legal segment '$name'", SafetyPaths.isSafeSegment(name))
+        }
+        // Unsafe names remain rejected: separators, traversal, control/NUL.
+        for (bad in listOf("a\\b", "a\u0000b", "a\nb", "a\tb", "a\u007fb", ".", "..", "a/b")) {
+            assertFalse("unsafe segment '$bad'", SafetyPaths.isSafeSegment(bad))
+        }
+        for (bad in listOf("a\\b", "a\u0000b", "a\nb", "a\tb", "a\u007fb", ".", "..", "a//b", "/a")) {
+            assertTrue("unsafe path '$bad'", SafetyPaths.validateRelativePath(bad) != null)
+        }
+        assertNull("a/b is a legal multi-segment relative path", SafetyPaths.validateRelativePath("a/b"))
+    }
+
+    @Test
     fun remoteTargetMustStayStrictlyBelowRuleRoot() {
         assertNull(SafetyPaths.validateRemoteTarget("sync", "sync/a.txt"))
         assertNull(SafetyPaths.validateRemoteTarget("sync/sub", "sync/sub/deep/a.txt"))
@@ -110,6 +143,21 @@ class SafetyTest {
         assertFalse(SafetyPaths.isSafeLocalDeleteUri(child, ""))
         assertFalse(SafetyPaths.isSafeLocalDeleteUri(child, "a\u0000b"))
         assertTrue(SafetyPaths.isSafeLocalDeleteUri(child, "a.txt"))
+        // Null display names resolve safely from the document id basename.
+        assertTrue(SafetyPaths.isSafeLocalDeleteUri(child, null))
+        assertEquals("a.txt", SafetyPaths.documentBaseName(child))
+        assertFalse(
+            "null name with traversal-derived basename must fail closed",
+            SafetyPaths.isSafeLocalDeleteUri("$treeRoot/document/primary%3ATest%2F..", null),
+        )
+        assertFalse(
+            "null name with blank/unknown document id must fail closed",
+            SafetyPaths.isSafeLocalDeleteUri("content://provider/document/", null),
+        )
+        assertFalse(
+            "tree root still rejected even with null name",
+            SafetyPaths.isSafeLocalDeleteUri(treeRoot, null),
+        )
 
         assertTrue(SafetyPaths.isDescendantDocument(treeRoot, child))
         assertTrue(SafetyPaths.isDescendantDocument(rootDoc, child))
@@ -153,6 +201,26 @@ class SafetyTest {
         assertNotEquals(
             SafetyBrake.fingerprint(listOf(a, b)),
             SafetyBrake.fingerprint(listOf(a, b, SafetyTarget("c.txt", SafetyDirection.EXPIRY_LOCAL))),
+        )
+    }
+
+    @Test
+    fun fingerprintIsStableForUnicodeAndEdgeNamesAndNormalizesOrderOnly() {
+        val unicode = listOf(
+            SafetyTarget("日本語 😀.txt", SafetyDirection.LOCAL_DELETE),
+            SafetyTarget(" leading.txt", SafetyDirection.REMOTE_DELETE),
+            SafetyTarget("file:name%.txt", SafetyDirection.EXPIRY_LOCAL),
+        )
+        val reordered = listOf(unicode[2], unicode[0], unicode[1])
+        val fp = SafetyBrake.fingerprint(unicode)
+        assertEquals(fp, SafetyBrake.fingerprint(reordered))
+        assertEquals(64, fp.length)
+        assertTrue(fp.all { it in '0'..'9' || it in 'a'..'f' })
+        // Different unicode normalization/spelling changes the fingerprint.
+        assertNotEquals(fp, SafetyBrake.fingerprint(unicode + SafetyTarget("日本語 😀.tx", SafetyDirection.LOCAL_DELETE)))
+        assertNotEquals(
+            SafetyBrake.fingerprint(listOf(SafetyTarget("\u00e9.txt", SafetyDirection.LOCAL_DELETE))),
+            SafetyBrake.fingerprint(listOf(SafetyTarget("e\u0301.txt", SafetyDirection.LOCAL_DELETE))),
         )
     }
 
@@ -302,7 +370,7 @@ class SafetyTest {
                 remoteVisibleCount = 10,
                 trackedCount = 10,
                 targets = listOf(target),
-                approval = SafetyApproval("r1", SafetyBrake.fingerprint(listOf(target)), 9_999_999_999_999L),
+                approval = SafetyApproval("r1", SafetyBrake.fingerprint(listOf(target)), 9_999_999_999_999L, "nonce-bad"),
                 nowMs = 1_000L,
             )
             assertFalse("target ${target.relativePath} must remain blocked", decision.allowed)
@@ -340,7 +408,7 @@ class SafetyTest {
         assertEquals(SafetyReason.MASS_DELETE_PERCENT, blocked.reason)
         assertEquals(fp, blocked.fingerprint)
 
-        val matching = SafetyApproval("r1", fp, expiresAtEpochMs = 10_000L)
+        val matching = SafetyApproval("r1", fp, expiresAtEpochMs = 10_000L, nonce = "n1")
         val allowed = SafetyBrake.evaluate(rule(), settings, 10, 10, 10, targets, matching, nowMs = 5_000L)
         assertTrue(allowed.allowed)
         assertTrue(allowed.approvedByOneShot)
@@ -352,7 +420,7 @@ class SafetyTest {
 
         val wrongRule = SafetyBrake.evaluate(
             rule(), settings, 10, 10, 10, targets,
-            SafetyApproval("other", fp, 10_000L), nowMs = 5_000L,
+            SafetyApproval("other", fp, 10_000L, "n1"), nowMs = 5_000L,
         )
         assertFalse(wrongRule.allowed)
         assertEquals(SafetyReason.APPROVAL_MISMATCH, wrongRule.reason)
@@ -360,12 +428,64 @@ class SafetyTest {
         val changedPlan = targets + SafetyTarget("extra.txt", SafetyDirection.LOCAL_DELETE)
         val mismatched = SafetyBrake.evaluate(
             rule(), settings, 10, 10, 10, changedPlan,
-            SafetyApproval("r1", fp, 10_000L), nowMs = 5_000L,
+            SafetyApproval("r1", fp, 10_000L, "n1"), nowMs = 5_000L,
         )
         assertFalse(mismatched.allowed)
         assertEquals(SafetyReason.APPROVAL_MISMATCH, mismatched.reason)
         assertEquals(SafetyBrake.fingerprint(changedPlan), mismatched.fingerprint)
         assertTrue(mismatched.message.contains("fingerprint mismatch"))
+    }
+
+    @Test
+    fun approvalNonceReplayAndTtlBoundsFailClosed() {
+        val settings = AppSettings()
+        val targets = (1..6).map { SafetyTarget("f$it.txt", SafetyDirection.LOCAL_DELETE) }
+        val fp = SafetyBrake.fingerprint(targets)
+        val now = 5_000L
+
+        val noNonce = SafetyApproval("r1", fp, 10_000L, "")
+        val rejectedNonce = SafetyBrake.evaluate(rule(), settings, 10, 10, 10, targets, noNonce, nowMs = now)
+        assertFalse(rejectedNonce.allowed)
+        assertEquals(SafetyReason.APPROVAL_MISMATCH, rejectedNonce.reason)
+        assertTrue(rejectedNonce.message.contains("nonce"))
+
+        val approval = SafetyApproval("r1", fp, 10_000L, "n-unique")
+        val replay = SafetyBrake.evaluate(
+            rule(), settings, 10, 10, 10, targets, approval, nowMs = now,
+            approvalAlreadyConsumed = true,
+        )
+        assertFalse(replay.allowed)
+        assertEquals(SafetyReason.APPROVAL_REPLAY, replay.reason)
+        assertTrue(replay.message.contains("already used"))
+
+        // Unbounded/forged long expiry is rejected even with otherwise valid fields.
+        val tooLong = SafetyApproval("r1", fp, now + SafetyApproval.MAX_TTL_MS + 1L, "n-long")
+        val rejectedLong = SafetyBrake.evaluate(rule(), settings, 10, 10, 10, targets, tooLong, nowMs = now)
+        assertFalse(rejectedLong.allowed)
+        assertEquals(SafetyReason.APPROVAL_MISMATCH, rejectedLong.reason)
+        assertTrue(rejectedLong.message.contains("lifetime"))
+
+        // Parser enforces bounds/nonce/expiry too.
+        assertNotNull(SafetyApproval.parse("r1", fp, now + 60_000L, "n1", now))
+        assertNull(SafetyApproval.parse("r1", fp, now + SafetyApproval.MAX_TTL_MS + 1L, "n1", now))
+        assertNull(SafetyApproval.parse("r1", fp, now, "n1", now))
+        assertNull(SafetyApproval.parse("r1", fp, now - 1L, "n1", now))
+        assertNull(SafetyApproval.parse("r1", fp, now + 60_000L, "", now))
+        assertNull(SafetyApproval.parse("", fp, now + 60_000L, "n1", now))
+        assertNull(SafetyApproval.parse("r1", "", now + 60_000L, "n1", now))
+        assertNull(SafetyApproval.parse("r".repeat(201), fp, now + 60_000L, "n1", now))
+        assertNull(SafetyApproval.parse("r1", fp, now + 60_000L, "n".repeat(129), now))
+
+        // Registry consume is single-use and bounded/synchronized.
+        val fresh = SafetyApproval("r1", fp, now + 60_000L, "n-registry")
+        assertFalse(SafetyApprovalRegistry.isConsumed(fresh, now))
+        assertTrue(SafetyApprovalRegistry.consume(fresh, now))
+        assertTrue(SafetyApprovalRegistry.isConsumed(fresh, now))
+        assertFalse(SafetyApprovalRegistry.consume(fresh, now))
+        // Expired entries purge cleanly.
+        val old = SafetyApproval("r1", fp, now + 10L, "n-expire")
+        assertTrue(SafetyApprovalRegistry.consume(old, now))
+        assertFalse(SafetyApprovalRegistry.isConsumed(old, now + 11L))
     }
 
     @Test
@@ -375,13 +495,13 @@ class SafetyTest {
         val fp = SafetyBrake.fingerprint(targets)
         val expired = SafetyBrake.evaluate(
             rule(allow = false), settings, 0, 5, 5, targets,
-            SafetyApproval("r1", fp, 1L), nowMs = 2L,
+            SafetyApproval("r1", fp, 1L, "n1"), nowMs = 2L,
         )
         assertFalse(expired.allowed)
         assertEquals(SafetyReason.APPROVAL_MISMATCH, expired.reason)
         val ok = SafetyBrake.evaluate(
             rule(allow = false), settings, 0, 5, 5, targets,
-            SafetyApproval("r1", fp, 100L), nowMs = 2L,
+            SafetyApproval("r1", fp, 100L, "n1"), nowMs = 2L,
         )
         assertTrue(ok.allowed)
         assertTrue(ok.approvedByOneShot)

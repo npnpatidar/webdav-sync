@@ -2,6 +2,7 @@ package com.webdavsync.worker
 
 import com.webdavsync.data.FolderRule
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.sync.SafetyReason
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferProgressTracker
@@ -177,15 +178,24 @@ object NotificationContentBuilder {
         ruleId: String? = null,
         ruleName: String? = null,
     ): NotificationContent {
-        val safeName = if (hideContent) null else ruleName?.trim()?.takeIf { it.isNotEmpty() }
+        val rawRuleName = ruleName ?: summary.safetyRuleName
+        val safeName = if (hideContent) null else rawRuleName?.trim()?.takeIf { it.isNotEmpty() }
         val clean = summary.errors == 0 && summary.conflicts == 0 && !summary.safetyBlocked
         val baseTitle = if (clean) "WebDAV Sync finished" else "WebDAV Sync needs attention"
         val title = if (safeName != null) "$baseTitle: $safeName" else baseTitle
         val text = buildString {
             if (summary.safetyBlocked) {
                 val pct = com.webdavsync.sync.SafetyBrake.formatPercent(summary.safetyPercent)
-                append("Blocked by safety brake: ${summary.safetyDeleteCount} destructive operation(s) " +
-                    "($pct of ${summary.safetyTotalCount} items); nothing was changed")
+                val ruleLabel = if (!hideContent) {
+                    summary.safetyRuleName?.trim()?.takeIf { it.isNotEmpty() }?.let { " for $it" }.orEmpty()
+                } else {
+                    ""
+                }
+                append("Blocked by safety brake$ruleLabel: ${summary.safetyDeleteCount} destructive operation(s) " +
+                    "($pct of ${summary.safetyTotalCount} items); this rule's files were not changed")
+                val otherChanges = summary.uploaded > 0 || summary.downloaded > 0 ||
+                    summary.deletedExpired > 0 || summary.conflicts > 0
+                if (otherChanges) append("; other rules in the same run may have completed")
             } else {
                 append("Uploaded ${summary.uploaded}, downloaded ${summary.downloaded}")
             }
@@ -194,9 +204,17 @@ object NotificationContentBuilder {
             if (summary.deletedExpired > 0) append(", expired-deleted ${summary.deletedExpired}")
         }
         val hint = when {
-            summary.safetyBlocked ->
-                "Open the app to review the blocked deletions. Nothing was deleted; " +
-                    "confirm the one-shot approval or change the rule if intended."
+            summary.safetyBlocked -> {
+                val reason = summary.safetyReason
+                if (reason == SafetyReason.ROOT_PROTECTED.name || reason == SafetyReason.UNSAFE_PATH.name) {
+                    "Open the app to review the blocked path/root target. Path/root safety cannot be " +
+                        "bypassed or approved away; rename or remove the unsafe entry."
+                } else {
+                    "Open the app to review the blocked rule. This rule's files were not deleted; " +
+                        "confirm the one-shot approval or change the rule if intended. " +
+                        "Earlier rules in the same run may have completed."
+                }
+            }
             summary.errors > 0 -> REMEDIATION_HINT
             summary.conflicts > 0 -> "Open the app to review and resolve conflicts."
             else -> null
