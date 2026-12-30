@@ -41,6 +41,10 @@ data class RootCapabilityProps(
     val hasQuotaProps: Boolean,
     val quotaAvailableBytes: Long?,
     val quotaUsedBytes: Long?,
+    /** A 200 propstat contained a `supportedlock` property (even if empty). */
+    val hasSupportedLockProp: Boolean = false,
+    /** Recognized write lock scopes from `supportedlock`: "exclusive"/"shared". */
+    val supportedLockScopes: Set<String> = emptySet(),
 )
 
 /**
@@ -466,6 +470,8 @@ object PropfindParser {
         var hasQuotaProps = false
         var quotaAvailable: Long? = null
         var quotaUsed: Long? = null
+        var hasSupportedLockProp = false
+        val lockScopes = LinkedHashSet<String>()
         for (prop in okProps) {
             val resType = prop.child("resourcetype")
             if (resType != null && resType.child("collection") != null) isCollection = true
@@ -483,11 +489,27 @@ object PropfindParser {
             if (prop.child("quota-available-bytes") != null || prop.child("quota-used-bytes") != null) {
                 hasQuotaProps = true
             }
-            prop.child("quota-available-bytes")?.textValue()?.toLongOrNull()?.let {
-                if (quotaAvailable == null) quotaAvailable = it
-            }
-            prop.child("quota-used-bytes")?.textValue()?.toLongOrNull()?.let {
-                if (quotaUsed == null) quotaUsed = it
+            prop.child("quota-available-bytes")?.textValue()?.toLongOrNull()
+                ?.takeIf { it >= 0L }?.let {
+                    if (quotaAvailable == null) quotaAvailable = it
+                }
+            prop.child("quota-used-bytes")?.textValue()?.toLongOrNull()
+                ?.takeIf { it >= 0L }?.let {
+                    if (quotaUsed == null) quotaUsed = it
+                }
+            prop.child("supportedlock")?.let { supportedLock ->
+                hasSupportedLockProp = true
+                val entries = mutableListOf<Node>()
+                collectDescendants(supportedLock, "lockentry", entries)
+                for (entry in entries) {
+                    val scopeNode = entry.child("lockscope")
+                    val scope = scopeNode?.children?.firstOrNull {
+                        it.localName == "exclusive" || it.localName == "shared"
+                    }?.localName ?: continue
+                    val lockTypeNode = entry.child("locktype")
+                    val lockType = lockTypeNode?.children?.firstOrNull()?.localName ?: continue
+                    if (lockType == "write") lockScopes += scope
+                }
             }
         }
         val props = RootCapabilityProps(
@@ -498,6 +520,8 @@ object PropfindParser {
             hasQuotaProps = hasQuotaProps,
             quotaAvailableBytes = quotaAvailable,
             quotaUsedBytes = quotaUsed,
+            hasSupportedLockProp = hasSupportedLockProp,
+            supportedLockScopes = lockScopes,
         )
         return RootCapabilityResult(true, true, props, null)
     }

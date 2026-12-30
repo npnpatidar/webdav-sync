@@ -143,7 +143,24 @@ class WebDavClient(
     proxyPort: Int? = null,
     proxyUsername: String? = null,
     proxyPassword: String? = null,
+    /**
+     * Cap for the per-client global 429 cooldown in seconds (0 disables;
+     * clamped to 0..RetryAfter.MAX_SECONDS; default 60). When any request
+     * receives HTTP 429, subsequent requests on this client first wait for
+     * the Retry-After/fallback cooldown (bounded by this cap).
+     */
+    globalBackoffMaxSeconds: Long = RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
+    /** Injectable epoch-ms clock for the global 429 cooldown (JVM tests). */
+    private val backoffClockMs: () -> Long = { System.currentTimeMillis() },
+    /** Injectable sleep function for the global 429 cooldown (JVM tests). */
+    private val backoffSleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) },
 ) : RemoteApi {
+
+    private val retryTracker: RetryAfterTracker = RetryAfterTracker(
+        maxBackoffSeconds = globalBackoffMaxSeconds,
+        clockMs = backoffClockMs,
+        sleepMs = backoffSleepMs,
+    )
 
     private val effectiveRetries: Int = retries.coerceIn(MIN_RETRIES, MAX_RETRIES)
     private val effectiveConnectTimeout: Int? =
@@ -191,7 +208,11 @@ class WebDavClient(
         effectiveWriteTimeout?.let { writeTimeout(it.toLong(), TimeUnit.SECONDS) }
         if (!http2Enabled) protocols(listOf(Protocol.HTTP_1_1))
         if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
-        if (effectiveRetries > 0) addInterceptor(RetryInterceptor(effectiveRetries))
+        // Global 429 cooldown is outermost so it observes the final response
+        // of a request (including after per-request retries) and applies the
+        // cooldown before every subsequent request on this client.
+        addInterceptor(GlobalBackoffInterceptor(retryTracker))
+        if (effectiveRetries > 0) addInterceptor(RetryInterceptor(effectiveRetries, retryTracker))
         // DAV-05: proxy routing and Basic 407 proxy auth (applies to every request).
         ProxyConfig.apply(this, proxyType, proxyHost, proxyPort, proxyUsername, proxyPassword)
         // DAV-03: custom CA, client certificate and/or leaf pin (hostname checked always).
@@ -762,11 +783,33 @@ class WebDavClient(
         return RangeGetResult.Partial(body = body, start = start, endInclusive = end, total = total)
     }
 
-    override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
-        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "PUT $remoteRelativePath")
+    override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean =
+        putReplaceConditional(remoteRelativePath, body, ifMatchEtag, null, null)
+
+    /**
+     * Conditional replace PUT with optional `If` header and
+     * `If-Unmodified-Since` fallback. `If-Match` takes precedence over
+     * `If-Unmodified-Since` (validated but omitted when If-Match is sent, per
+     * RFC 9110 §13.1.4); the WebDAV `If` header is independent. All supplied
+     * values are strictly validated before any network request. DAV-07 lock
+     * hooks can pass `IfHeader.build(resourceTag, listOf(Condition.lockToken(...)))`.
+     */
+    override fun putReplaceConditional(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean {
+        val what = "PUT $remoteRelativePath"
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
-        val builder = request(url, "PUT", body).newBuilder()
-        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
+        val builder = applyConditionalHeaders(
+            request(url, "PUT", body).newBuilder(),
+            what,
+            ifMatchEtag,
+            ifUnmodifiedSinceMs,
+            ifHeader,
+        )
         executePut(builder.build()).use { resp ->
             if (resp.code == 412) return false
             if (resp.code == 207) {
@@ -778,11 +821,29 @@ class WebDavClient(
         }
     }
 
-    override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean {
-        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "DELETE $remoteRelativePath")
+    override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean =
+        deleteRemoteConditional(remoteRelativePath, ifMatchEtag, null, null)
+
+    /**
+     * Conditional DELETE with optional `If` header and
+     * `If-Unmodified-Since` fallback (If-Match precedence; all inputs are
+     * validated before any request). Returns false on 412.
+     */
+    override fun deleteRemoteConditional(
+        remoteRelativePath: String,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean {
+        val what = "DELETE $remoteRelativePath"
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
-        val builder = request(url, "DELETE", null).newBuilder()
-        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
+        val builder = applyConditionalHeaders(
+            request(url, "DELETE", null).newBuilder(),
+            what,
+            ifMatchEtag,
+            ifUnmodifiedSinceMs,
+            ifHeader,
+        )
         client.newCall(builder.build()).execute().use { resp ->
             if (resp.code == 412) return false
             if (resp.code == 207) {
@@ -805,14 +866,34 @@ class WebDavClient(
      * is parsed per-resource (all 2xx -> true, any failure -> IOException with
      * statuses); all other statuses throw mapped errors.
      */
-    override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean {
-        val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "MOVE $fromRelative")
+    override fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String?): Boolean =
+        moveRemoteConditional(fromRelative, toRelative, ifMatchEtag, null, null)
+
+    /**
+     * Conditional MOVE (same Destination/Overwrite: F semantics as
+     * [moveRemote]) with optional `If` header and `If-Unmodified-Since`
+     * fallback. If-Match takes precedence over If-Unmodified-Since; all
+     * supplied conditions are validated before any request. Not retried.
+     */
+    override fun moveRemoteConditional(
+        fromRelative: String,
+        toRelative: String,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean {
+        val what = "MOVE $fromRelative"
         val fromUrl = WebDavPaths.joinUrl(normalizedBase, fromRelative)
         val destination = WebDavPaths.joinUrl(normalizedBase, toRelative)
-        val builder = request(fromUrl, "MOVE", null).newBuilder()
-            .header("Destination", destination)
-            .header("Overwrite", "F")
-        if (sentIfMatch != null) builder.header("If-Match", sentIfMatch)
+        val builder = applyConditionalHeaders(
+            request(fromUrl, "MOVE", null).newBuilder()
+                .header("Destination", destination)
+                .header("Overwrite", "F"),
+            what,
+            ifMatchEtag,
+            ifUnmodifiedSinceMs,
+            ifHeader,
+        )
         client.newCall(builder.build()).execute().use { resp ->
             return when (resp.code) {
                 201, 204 -> true
@@ -825,6 +906,64 @@ class WebDavClient(
             }
         }
     }
+
+    /**
+     * WebDAV COPY with an absolute, URL-encoded Destination. [overwrite]
+     * defaults to false (`Overwrite: F`) for data safety so an existing
+     * destination is never silently replaced; pass true for `Overwrite: T`.
+     * Optional `If`/`If-Match`/`If-Unmodified-Since` conditions are validated
+     * before any request (If-Match takes precedence over If-Unmodified-Since).
+     * 201/204 succeed; 412 (precondition/destination exists with Overwrite F)
+     * and 409 (missing parent/conflict) return false; 207 is parsed strictly
+     * per-resource (all 2xx -> true, any failure -> IOException with capped
+     * detail); 423/424/507/all other statuses throw mapped errors. Like MOVE,
+     * COPY is deliberately not retried. DAV-07 lock hooks can pass
+     * `IfHeader.build(...)` as [ifHeader].
+     */
+    override fun copyRemote(
+        fromRelative: String,
+        toRelative: String,
+        overwrite: Boolean,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean {
+        val what = "COPY $fromRelative"
+        val fromUrl = WebDavPaths.joinUrl(normalizedBase, fromRelative)
+        val destination = WebDavPaths.joinUrl(normalizedBase, toRelative)
+        val builder = applyConditionalHeaders(
+            request(fromUrl, "COPY", null).newBuilder()
+                .header("Destination", destination)
+                .header("Overwrite", if (overwrite) "T" else "F"),
+            what,
+            ifMatchEtag,
+            ifUnmodifiedSinceMs,
+            ifHeader,
+        )
+        client.newCall(builder.build()).execute().use { resp ->
+            return when (resp.code) {
+                201, 204 -> true
+                412, 409 -> false
+                207 -> {
+                    requireMultiStatusSuccess(resp, "COPY", fromRelative)
+                    true
+                }
+                else -> throw httpFailure("COPY", fromRelative, resp.code, retryAfter(resp))
+            }
+        }
+    }
+
+    /** Alias matching the WebDAV method name; see [copyRemote]. */
+    fun copy(
+        fromRelative: String,
+        toRelative: String,
+        overwrite: Boolean = false,
+        ifMatchEtag: String? = null,
+        ifUnmodifiedSinceMs: Long? = null,
+        ifHeader: String? = null,
+    ): Boolean = copyRemote(
+        fromRelative, toRelative, overwrite, ifMatchEtag, ifUnmodifiedSinceMs, ifHeader,
+    )
 
     /**
      * DAV-01 capability probe: OPTIONS on the base collection plus a root
@@ -992,6 +1131,23 @@ class WebDavClient(
         }
         val etagSupported = if (props == null) null else etagStrength != null
         val supportedReports = props?.supportedReports ?: emptySet()
+        val supportedLockScopes = props?.supportedLockScopes ?: emptySet()
+        if (props != null) {
+            if (supportedLockScopes.isNotEmpty()) {
+                notes += "supportedlock advertises write lock scope(s): " +
+                    supportedLockScopes.sorted().joinToString(", ")
+            } else if (props.hasSupportedLockProp) {
+                notes += "supportedlock property did not contain a recognized write lock entry."
+            }
+            if ("sync-collection" in supportedReports) {
+                notes += "sync-collection is advertised in supported-report-set; " +
+                    "the probe does not issue a REPORT request."
+            }
+        }
+        // No safe generic non-mutating discovery exists for partial PUT or
+        // generic digest/checksum support; keep null (unknown) and explain.
+        notes += "Partial PUT capability is unknown (not safely discoverable)."
+        notes += "Digest/checksum capability is unknown (no standard WebDAV advertisement probed)."
 
         return ServerCapabilities(
             davClasses = davClasses,
@@ -1004,7 +1160,8 @@ class WebDavClient(
             etagSupported = etagSupported,
             etagStrength = etagStrength,
             syncCollectionSupported = "sync-collection" in supportedReports,
-            lockSupported = 2 in davClasses || "LOCK" in allowedMethods,
+            lockSupported = 2 in davClasses || "LOCK" in allowedMethods || supportedLockScopes.isNotEmpty(),
+            unlockSupported = "UNLOCK" in allowedMethods,
             copySupported = "COPY" in allowedMethods,
             moveSupported = "MOVE" in allowedMethods,
             mkcolSupported = "MKCOL" in allowedMethods,
@@ -1014,6 +1171,8 @@ class WebDavClient(
             quotaAvailableBytes = props?.quotaAvailableBytes,
             quotaUsedBytes = props?.quotaUsedBytes,
             checksumSupported = null,
+            digestChecksumSupported = null,
+            partialPutSupported = null,
             supportedReports = supportedReports,
             notes = notes,
             errors = errors,
@@ -1117,7 +1276,7 @@ class WebDavClient(
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val CAPABILITY_PROPFIND_BODY =
-            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
 
@@ -1225,6 +1384,62 @@ class WebDavClient(
             val weak = ifMatchEtag.startsWith("W/") && isStrongEntityTag(ifMatchEtag.substring(2))
             if (!strong && !weak) throw IOException("$what: invalid If-Match entity-tag")
             return ifMatchEtag
+        }
+
+        /**
+         * Validates an `If` header value. Null omits the header; malformed,
+         * overlong, control-character (CR/LF) or empty values are rejected
+         * before any request.
+         */
+        private fun requireValidIfHeader(ifHeader: String?, what: String): String? {
+            if (ifHeader == null) return null
+            return try {
+                DavConditional.validateIfHeader(ifHeader)
+            } catch (e: IllegalArgumentException) {
+                throw IOException("$what: invalid If header (${e.message ?: "malformed"})")
+            }
+        }
+
+        /**
+         * Formats/validates an `If-Unmodified-Since` timestamp as an
+         * IMF-fixdate GMT string. Null omits the header; invalid/out-of-range
+         * timestamps are rejected before any request.
+         */
+        private fun requireValidIfUnmodifiedSince(epochMs: Long?, what: String): String? {
+            if (epochMs == null) return null
+            return try {
+                HttpDates.requireFormatGmt(epochMs, what)
+            } catch (e: IllegalArgumentException) {
+                throw IOException(e.message ?: "$what: invalid If-Unmodified-Since date")
+            }
+        }
+
+        /**
+         * Applies WebDAV/HTTP conditional headers to a mutation request.
+         * Precedence: If-Match wins over If-Unmodified-Since (both are
+         * validated; the date is omitted when If-Match is present per RFC 9110
+         * §13.1.4). The WebDAV `If` header is independent and sent in addition.
+         * DAV-07 future lock support should build `If` values with
+         * [IfHeader.build]/[DavConditional]. Not yet auto-wired into the sync
+         * engine (DAV-13/DAV-07 integration hooks only).
+         */
+        private fun applyConditionalHeaders(
+            builder: Request.Builder,
+            what: String,
+            ifMatchEtag: String?,
+            ifUnmodifiedSinceMs: Long?,
+            ifHeader: String?,
+        ): Request.Builder {
+            val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, what)
+            val sentDate = requireValidIfUnmodifiedSince(ifUnmodifiedSinceMs, what)
+            val sentIf = requireValidIfHeader(ifHeader, what)
+            if (sentIfMatch != null) {
+                builder.header("If-Match", sentIfMatch)
+            } else if (sentDate != null) {
+                builder.header("If-Unmodified-Since", sentDate)
+            }
+            if (sentIf != null) builder.header("If", sentIf)
+            return builder
         }
 
         private fun parseDigestParams(input: String): Map<String, String> {
@@ -1344,11 +1559,33 @@ class WebDavClient(
     }
 
     /**
+     * Global 429 cooldown: before applying the request, wait for any cooldown
+     * recorded by an earlier 429; after the response, record a 429 cooldown
+     * from Retry-After (or the bounded fallback) for subsequent requests on
+     * this client. Per-request retry sleeps remain capped at 2 s.
+     */
+    private class GlobalBackoffInterceptor(private val tracker: RetryAfterTracker) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            tracker.awaitCooldown()
+            val response = chain.proceed(chain.request())
+            tracker.onHttpResponse(response.code, response.header("Retry-After"))
+            return response
+        }
+    }
+
+    /**
      * Bounded retry for idempotent requests (network errors and 429/502/503/504).
      * Retry-After is capped at 2 seconds per retry (documented limitation in
      * [RetryAfter]; hostile/far-future headers never stall syncs for long).
+     * The global 429 cooldown in [GlobalBackoffInterceptor] applies to
+     * subsequent requests on the client, bounded by its own cap (default 60 s).
+     * Responses processed by this retry loop also record every 429 (not just
+     * the final attempt) in the tracker.
      */
-    private class RetryInterceptor(private val maxAttempts: Int) : Interceptor {
+    private class RetryInterceptor(
+        private val maxAttempts: Int,
+        private val retryTracker: RetryAfterTracker,
+    ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val method = request.method
@@ -1361,6 +1598,12 @@ class WebDavClient(
                 try {
                     response = chain.proceed(request)
                     val code = response.code
+                    // Record every 429 (including one handled by an in-request
+                    // retry) so subsequent requests on this client honour the
+                    // global cooldown even when this call ultimately succeeds.
+                    if (code == 429) {
+                        retryTracker.onHttpResponse(code, response.header("Retry-After"))
+                    }
                     val retryable = code == 429 || code == 502 || code == 503 || code == 504
                     if (!retryable || attempt >= maxAttempts) return response
                     val delay = RetryAfter.parseSeconds(response.header("Retry-After"))
@@ -1538,9 +1781,31 @@ interface RemoteApi {
         ifMatchEtag: String?,
         onProgress: (Long) -> Unit,
     ): Boolean = putReplace(remoteRelativePath, body.withProgressCallback(onProgress), ifMatchEtag)
+    /**
+     * Conditional replace PUT with optional WebDAV `If` header and
+     * `If-Unmodified-Since` fallback (DAV-10/DAV-07 hook). Default delegates
+     * to [putReplace] so existing fakes keep working.
+     */
+    fun putReplaceConditional(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean = putReplace(remoteRelativePath, body, ifMatchEtag)
     /** Conditional DELETE; returns false on 412 precondition failure. */
     fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean =
         deleteRemote(remoteRelativePath)
+    /**
+     * Conditional DELETE with optional WebDAV `If` header and
+     * `If-Unmodified-Since` fallback. Default delegates to the two-arg method.
+     */
+    fun deleteRemoteConditional(
+        remoteRelativePath: String,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean = deleteRemoteConditional(remoteRelativePath, ifMatchEtag)
     /**
      * WebDAV MOVE of a remote file (used to move deletions into the hidden
      * trash collection). Returns true only on 201/204, false when the server
@@ -1548,6 +1813,32 @@ interface RemoteApi {
      * errors for all other statuses (including 207/200).
      */
     fun moveRemote(fromRelative: String, toRelative: String, ifMatchEtag: String? = null): Boolean = false
+    /**
+     * Conditional MOVE with optional WebDAV `If` header and
+     * `If-Unmodified-Since` fallback. Default delegates to [moveRemote].
+     */
+    fun moveRemoteConditional(
+        fromRelative: String,
+        toRelative: String,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): Boolean = moveRemote(fromRelative, toRelative, ifMatchEtag)
+    /**
+     * WebDAV COPY with Destination derived from the base URL and encoded
+     * relative path. `overwrite` defaults to false (`Overwrite: F`, data-safe:
+     * never replace an existing destination unless explicitly requested).
+     * Supports optional `If`/`If-Match`/`If-Unmodified-Since` conditions.
+     * Default throws (unsupported) so existing fakes keep compiling.
+     */
+    fun copyRemote(
+        fromRelative: String,
+        toRelative: String,
+        overwrite: Boolean = false,
+        ifMatchEtag: String? = null,
+        ifUnmodifiedSinceMs: Long? = null,
+        ifHeader: String? = null,
+    ): Boolean = throw IOException("copy not supported by this remote implementation")
     /**
      * Optional capability probe (DAV-01). Default null keeps existing remote
      * fakes/implementations compiling; [WebDavClient] returns a full report.

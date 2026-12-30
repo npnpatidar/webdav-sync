@@ -131,6 +131,84 @@ class ServerSettingsUiHelpersTest {
     }
 
     @Test
+    fun capabilitySummaryIncludesDeepCapabilitiesAndShareTextIsSafe() {
+        val caps = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("PROPFIND", "PUT", "DELETE", "COPY", "LOCK", "UNLOCK"),
+            serverHeader = "SabreDAV/4.7.0\r\nX-Injected: yes",
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            etagSupported = true,
+            etagStrength = EtagStrength.STRONG,
+            syncCollectionSupported = true,
+            lockSupported = true,
+            unlockSupported = true,
+            copySupported = true,
+            moveSupported = false,
+            quotaSupported = true,
+            quotaAvailableBytes = 1024L,
+            partialPutSupported = null,
+            digestChecksumSupported = null,
+            supportedReports = setOf("sync-collection"),
+        )
+        val summary = ServerSettingsUi.capabilitySummary(caps)
+        val flat = summary.sections.flatMap { it.lines }
+        assertTrue(flat.any { it.contains("Partial PUT: Unknown") })
+        assertTrue(flat.any { it.contains("Digest/checksum: Unknown") })
+        assertTrue(flat.any { it.contains("UNLOCK: Supported") })
+        assertTrue(flat.any { it.contains("COPY + MOVE: Not both advertised") })
+        assertTrue(summary.recommendations.any { it.contains("MOVE") })
+        assertFalse(summary.recommendations.any { it.contains("weak/missing ETag") })
+
+        val share = ServerSettingsUi.buildShareText(
+            caps,
+            serverName = "My NAS\nInjected",
+            probedAtEpochMs = 1_700_000_000_000L,
+        )
+        assertTrue(share.startsWith("WebDAV server capability report"))
+        assertTrue(share.contains("Server: My NAS Injected"))
+        assertTrue(share.contains("Last probed:"))
+        assertTrue(share.contains("WebDAV methods"))
+        assertTrue(share.contains("Recommended actions"))
+        assertTrue(share.contains("Partial PUT: Unknown"))
+        assertTrue(share.contains("SabreDAV/4.7.0 X-Injected: yes"))
+        assertFalse(share.contains('\r'))
+        assertTrue(share.lines().none { it.any { ch -> ch.isISOControl() } })
+        assertTrue(share.lines().none { it.trim() == "Injected" })
+        // Capability metadata only: no credentials/account fields are accepted.
+        assertFalse(share.contains("password", ignoreCase = true))
+        assertFalse(share.contains("Authorization", ignoreCase = true))
+        assertFalse(share.contains("alice"))
+        assertFalse(share.contains("s3cret"))
+        assertEquals(share, ServerSettingsUi.capabilityReportClipboardText(
+            caps,
+            serverName = "My NAS\nInjected",
+            probedAtEpochMs = 1_700_000_000_000L,
+        ))
+        assertEquals(share, ServerSettingsUi.capabilityReportShareText(
+            caps,
+            serverName = "My NAS\nInjected",
+            probedAtEpochMs = 1_700_000_000_000L,
+        ))
+
+        val missing = ServerCapabilities(propfindRootOk = true, depth0Supported = true)
+        val missingRecs = ServerSettingsUi.recommendedActions(missing)
+        assertTrue(missingRecs.any { it.contains("locking") })
+        assertTrue(missingRecs.any { it.contains("COPY") })
+        assertTrue(missingRecs.any { it.contains("MOVE") })
+
+        val huge = ServerCapabilities(
+            serverHeader = "X".repeat(5000) + "\nY",
+            notes = List(50) { "note $it " + "z".repeat(500) },
+        )
+        val hugeShare = ServerSettingsUi.buildShareText(huge, serverName = "n".repeat(500))
+        assertTrue(hugeShare.length <= ServerSettingsUi.MAX_REPORT_TOTAL_CHARS)
+        assertTrue(hugeShare.endsWith("…"))
+        assertFalse(hugeShare.contains('\r'))
+    }
+
+    @Test
     fun capabilityReportLinesAreCappedAndSanitized() {
         val huge = List(50) { i -> "line$i " + "x".repeat(600) + "\nINJECT" }
         val capped = ServerSettingsUi.capReportLines(huge)

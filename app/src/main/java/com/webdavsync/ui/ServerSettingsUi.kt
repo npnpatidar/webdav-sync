@@ -163,6 +163,7 @@ object ServerSettingsUi {
     const val MAX_REPORT_LINES = 20
     const val MAX_REPORT_LINE_CHARS = 400
     const val MAX_REPORT_TOTAL_CHARS = 4096
+    const val MAX_SHARE_SERVER_NAME_CHARS = 160
 
     fun capabilitySummary(caps: ServerCapabilities): CapabilitySummary {
         val sections = mutableListOf<CapabilitySection>()
@@ -244,11 +245,29 @@ object ServerSettingsUi {
             "WebDAV methods",
             listOf(
                 "LOCK: ${yesNo(caps.lockSupported)}",
+                "UNLOCK: ${yesNo(caps.unlockSupported)}",
                 "COPY: ${yesNo(caps.copySupported)}",
                 "MOVE: ${yesNo(caps.moveSupported)}",
+                "COPY + MOVE: ${if (caps.copyMoveSupported) "Supported" else "Not both advertised"}",
                 "MKCOL: ${yesNo(caps.mkcolSupported)}",
                 "PUT: ${yesNo(caps.putSupported)}",
                 "DELETE: ${yesNo(caps.deleteSupported)}",
+            ),
+        )
+
+        sections += CapabilitySection(
+            "Advanced capabilities",
+            listOf(
+                "Partial PUT: " + when (caps.partialPutSupported) {
+                    true -> "Supported"
+                    false -> "Not advertised"
+                    null -> "Unknown (not safely discoverable)"
+                },
+                "Digest/checksum: " + when (caps.digestChecksumSupported) {
+                    true -> "Supported"
+                    false -> "Not advertised"
+                    null -> "Unknown (no standard advertisement probed)"
+                },
             ),
         )
 
@@ -302,10 +321,84 @@ object ServerSettingsUi {
                     "this is supported but can be slower on large folders.",
             )
         }
+        if (!caps.lockSupported) {
+            add(
+                "The server does not advertise locking. Concurrent-change protection relies on " +
+                    "ETag conditional requests.",
+            )
+        }
+        if (!caps.copySupported) {
+            add("The server does not advertise COPY; server-side copy/duplicate actions may be unavailable.")
+        }
+        if (!caps.moveSupported) {
+            add("The server does not advertise MOVE; moving files to remote trash may be unavailable.")
+        }
         if (caps.errors.isNotEmpty()) {
             add("The capability probe reported errors. Review the Errors section before syncing.")
         }
     }
+
+    /**
+     * Pure share/copy text builder for the capability report. Contains only
+     * capability metadata and recommendations; it never includes credentials,
+     * Base URL or username (only the optional caller-supplied display
+     * [serverName] is included, so pass a non-sensitive name). Server-controlled
+     * fields are sanitized and the whole text is bounded.
+     */
+    fun buildShareText(
+        caps: ServerCapabilities,
+        serverName: String? = null,
+        probedAtEpochMs: Long? = null,
+    ): String {
+        val summary = capabilitySummary(caps)
+        val out = StringBuilder()
+        out.appendLine("WebDAV server capability report")
+        if (!serverName.isNullOrBlank()) {
+            out.appendLine("Server: ${sanitizeShareLine(serverName).take(MAX_SHARE_SERVER_NAME_CHARS)}")
+        }
+        probedAtEpochMs?.let { out.appendLine("Last probed: ${formatEpoch(it)}") }
+        for (section in summary.sections) {
+            out.appendLine()
+            out.appendLine(sanitizeShareLine(section.title).take(MAX_REPORT_LINE_CHARS))
+            for (line in section.lines) {
+                out.appendLine(sanitizeShareLine(line).take(MAX_REPORT_LINE_CHARS))
+            }
+        }
+        if (summary.recommendations.isNotEmpty()) {
+            out.appendLine()
+            out.appendLine("Recommended actions")
+            for (action in summary.recommendations) {
+                out.appendLine("• ${sanitizeShareLine(action).take(MAX_REPORT_LINE_CHARS)}")
+            }
+        }
+        val text = out.toString().trimEnd()
+        return if (text.length <= MAX_REPORT_TOTAL_CHARS) {
+            text
+        } else {
+            text.take(MAX_REPORT_TOTAL_CHARS - 1) + "…"
+        }
+    }
+
+    /** Alias for clipboard copy actions; see [buildShareText]. */
+    fun capabilityReportClipboardText(
+        caps: ServerCapabilities,
+        serverName: String? = null,
+        probedAtEpochMs: Long? = null,
+    ): String = capabilityReportShareText(caps, serverName, probedAtEpochMs)
+
+    /** Alias for share actions; see [buildShareText]. */
+    fun capabilityReportShareText(
+        caps: ServerCapabilities,
+        serverName: String? = null,
+        probedAtEpochMs: Long? = null,
+    ): String = buildShareText(caps, serverName, probedAtEpochMs)
+
+    private fun sanitizeShareLine(raw: String): String =
+        raw.replace('\r', ' ').replace('\n', ' ')
+            .map { ch -> if (ch.isISOControl()) ' ' else ch }
+            .joinToString("")
+            .replace(Regex("\\s+"), " ")
+            .trim()
 
     fun yesNo(value: Boolean): String = if (value) "Supported" else "Not advertised"
 
