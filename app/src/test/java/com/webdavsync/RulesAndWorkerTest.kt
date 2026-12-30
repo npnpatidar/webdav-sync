@@ -11,6 +11,7 @@ import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.EngineRules
 import com.webdavsync.sync.MimeTypes
 import com.webdavsync.sync.RuleConditions
@@ -19,6 +20,7 @@ import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferControl
 import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.NotificationAction
@@ -1446,6 +1448,46 @@ class RulesAndWorkerTest {
         )
         assertFalse(noControlEvenWithSource.requestCancel)
         assertTrue(noControlEvenWithSource.cancelRetryWork)
+    }
+
+    @Test
+    fun pausedCardCancelPlanDismissesNotificationAndUsesSafeRetryGuard() {
+        val absent = NotificationActionRouter.decidePausedCardCancel(
+            activeState = null,
+            activeSource = null,
+        )
+        assertTrue(absent.dismissPausedNotification)
+        assertTrue(absent.cancelRetryWork)
+
+        val retainedPausedRetry = NotificationActionRouter.decidePausedCardCancel(
+            activeState = null,
+            activeSource = TransferSource.RETRY,
+        )
+        assertTrue(retainedPausedRetry.dismissPausedNotification)
+        assertTrue("no active retry worker -> pending retry work may be cancelled", retainedPausedRetry.cancelRetryWork)
+
+        // Same safe guard as receiver: an actively running retry worker must
+        // never have its unique work cancelled (cooperative cancel only).
+        val activeRetry = NotificationActionRouter.decidePausedCardCancel(
+            activeState = TransferState.RUNNING,
+            activeSource = TransferSource.RETRY,
+        )
+        assertTrue(activeRetry.dismissPausedNotification)
+        assertFalse(activeRetry.cancelRetryWork)
+    }
+
+    @Test
+    fun activeTransferControlReleaseIfOwnerNeverReleasesOtherRun() {
+        ActiveTransferControl.clearAll()
+        val first = TransferControl()
+        val second = TransferControl()
+        assertTrue(ActiveTransferControl.registerIfAbsent(first, TransferSource.RETRY))
+        assertFalse(ActiveTransferControl.releaseIfOwner(second))
+        assertEquals(first, ActiveTransferControl.current())
+        assertTrue(ActiveTransferControl.releaseIfOwner(first))
+        assertNull(ActiveTransferControl.current())
+        assertFalse(ActiveTransferControl.releaseIfOwner(first))
+        ActiveTransferControl.clearAll()
     }
 
     @Test

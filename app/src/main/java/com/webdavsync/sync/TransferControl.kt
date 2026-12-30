@@ -194,6 +194,19 @@ object ActiveTransferControl {
         }
     }
 
+    /**
+     * Clears the registry only if [control] is still the active control and
+     * reports whether it was actually released (owner check for workers).
+     */
+    fun releaseIfOwner(control: TransferControl): Boolean = synchronized(lock) {
+        if (current?.control === control) {
+            current = null
+            true
+        } else {
+            false
+        }
+    }
+
     fun clearAll() {
         synchronized(lock) { current = null }
     }

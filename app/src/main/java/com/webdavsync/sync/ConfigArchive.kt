@@ -135,6 +135,19 @@ data class ArchiveMetadata(
     val secretIncluded: Boolean,
 )
 
+/**
+ * Decrypted, fully validated archive contents before they are merged with the
+ * local state. Splitting decryption from [ConfigArchive.mergeArchive] lets the
+ * UI run the slow KDF/decrypt work off the main thread (and cancellably) while
+ * applying the merge against the FRESH persisted state in one atomic store
+ * transaction.
+ */
+data class OpenedConfigArchive(
+    val importedState: ConfigState,
+    val secrets: ImportedSecrets,
+    val metadata: ArchiveMetadata,
+)
+
 enum class ImportMode { REPLACE, MERGE }
 
 /** Collision handling for [ImportMode.MERGE]. No policy overwrites silently. */
@@ -503,18 +516,67 @@ object ConfigArchive {
         return archiveJson.encodeToString(ArchiveEnvelope.serializer(), envelope)
     }
 
+    /**
+     * Decrypts and validates a JSON archive string without merging it into any
+     * local state. Pure: no state is mutated. Use [mergeArchive] with the
+     * freshest persisted state immediately before applying.
+     */
+    fun openArchive(
+        archive: String,
+        passphrase: String,
+    ): OpenedConfigArchive {
+        if (archive.length > MAX_ARCHIVE_BYTES || utf8ByteLengthExceeds(archive, MAX_ARCHIVE_BYTES)) {
+            throw oversizedArchive()
+        }
+        return openArchiveText(archive, passphrase)
+    }
+
+    /** Decrypts and validates a UTF-8 archive byte array. Pure: no state is mutated. */
+    fun openArchive(
+        archive: ByteArray,
+        passphrase: String,
+    ): OpenedConfigArchive {
+        if (archive.size > MAX_ARCHIVE_BYTES) throw oversizedArchive()
+        val text = decodeUtf8Strict(archive) ?: throw malformedArchive()
+        return openArchiveText(text, passphrase)
+    }
+
+    /**
+     * Resolves [opened] against [existing] using [options]. Pure: no state is
+     * mutated. REPLACE ignores existing state; MERGE validates and merges with
+     * the supplied state, so callers passing freshly loaded state cannot
+     * overwrite concurrent record updates.
+     */
+    fun mergeArchive(
+        opened: OpenedConfigArchive,
+        existing: ConfigState? = null,
+        options: ImportOptions = ImportOptions(),
+    ): ImportResult = when (options.mode) {
+        ImportMode.REPLACE -> {
+            validateState(opened.importedState, rejectDeviceBoundSecrets = true)
+            ImportResult(
+                state = opened.importedState,
+                secrets = opened.secrets,
+                metadata = opened.metadata,
+                mode = ImportMode.REPLACE,
+            )
+        }
+        ImportMode.MERGE -> merge(
+            existing = existing ?: ConfigState(),
+            imported = opened.importedState,
+            importedSecrets = opened.secrets,
+            metadata = opened.metadata,
+            conflictPolicy = options.conflictPolicy,
+        )
+    }
+
     /** Imports a JSON archive string. Pure: no state is mutated. */
     fun importArchive(
         archive: String,
         passphrase: String,
         existing: ConfigState? = null,
         options: ImportOptions = ImportOptions(),
-    ): ImportResult {
-        if (archive.length > MAX_ARCHIVE_BYTES || utf8ByteLengthExceeds(archive, MAX_ARCHIVE_BYTES)) {
-            throw oversizedArchive()
-        }
-        return importArchiveText(archive, passphrase, existing, options)
-    }
+    ): ImportResult = mergeArchive(openArchive(archive, passphrase), existing, options)
 
     /** Imports a UTF-8 archive byte array. Pure: no state is mutated. */
     fun importArchive(
@@ -522,18 +584,12 @@ object ConfigArchive {
         passphrase: String,
         existing: ConfigState? = null,
         options: ImportOptions = ImportOptions(),
-    ): ImportResult {
-        if (archive.size > MAX_ARCHIVE_BYTES) throw oversizedArchive()
-        val text = decodeUtf8Strict(archive) ?: throw malformedArchive()
-        return importArchiveText(text, passphrase, existing, options)
-    }
+    ): ImportResult = mergeArchive(openArchive(archive, passphrase), existing, options)
 
-    private fun importArchiveText(
+    private fun openArchiveText(
         archive: String,
         passphrase: String,
-        existing: ConfigState?,
-        options: ImportOptions,
-    ): ImportResult {
+    ): OpenedConfigArchive {
         val normalizedPassphrase = validatePassphrase(passphrase)
         if (!hasUniqueJsonKeys(archive)) throw malformedArchive()
         val envelope = try {
@@ -648,24 +704,11 @@ object ConfigArchive {
             secretIncluded = !allImportedSecrets.isEmpty(),
         )
 
-        return when (options.mode) {
-            ImportMode.REPLACE -> {
-                validateState(importedState, rejectDeviceBoundSecrets = true)
-                ImportResult(
-                    state = importedState,
-                    secrets = allImportedSecrets,
-                    metadata = metadata,
-                    mode = ImportMode.REPLACE,
-                )
-            }
-            ImportMode.MERGE -> merge(
-                existing = existing ?: ConfigState(),
-                imported = importedState,
-                importedSecrets = allImportedSecrets,
-                metadata = metadata,
-                conflictPolicy = options.conflictPolicy,
-            )
-        }
+        return OpenedConfigArchive(
+            importedState = importedState,
+            secrets = allImportedSecrets,
+            metadata = metadata,
+        )
     }
 
     private fun merge(

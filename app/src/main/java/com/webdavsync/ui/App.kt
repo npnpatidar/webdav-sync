@@ -177,10 +177,15 @@ import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
+import com.webdavsync.sync.ActiveTransfer
+import com.webdavsync.sync.ActiveTransferSnapshot
 import com.webdavsync.sync.CertificateInfo
 import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.ExtensionFilter
 import com.webdavsync.sync.FileFilter
+import com.webdavsync.sync.ImportMode
+import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.MergeConflictPolicy
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
@@ -189,11 +194,14 @@ import com.webdavsync.sync.ServerSecretContexts
 import com.webdavsync.sync.ServerSecretResolver
 import com.webdavsync.sync.SyncEngine
 import com.webdavsync.sync.TlsCertificates
+import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavPaths
 import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.ui.theme.WebDavSyncTheme
+import com.webdavsync.worker.NotificationActionRouter
+import com.webdavsync.worker.NotificationHelper
 import com.webdavsync.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -394,6 +402,30 @@ fun WebDavSyncApp() {
     val launchDebugBundlePicker: (String) -> Boolean = remember(debugExportPicker) {
         { fileName -> runCatching { debugExportPicker.launch(fileName) }.isSuccess }
     }
+    // Activity-scoped SEC-02 configuration backup operations + SAF launchers
+    // also live outside the lock gate so pending archives and picker results
+    // survive rotation, locking and unlocking (bytes stay in memory).
+    val configArchiveVm: ConfigArchiveViewModel = viewModel()
+    val configExportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(ConfigArchiveUi.CONFIG_MIME_TYPE),
+    ) { uri ->
+        configArchiveVm.onExportPickerResult(context.applicationContext, uri)
+    }
+    val configImportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        configArchiveVm.onImportPickerResult(context.applicationContext, uri)
+    }
+    val launchConfigExportPicker: (String) -> Boolean = remember(configExportPicker) {
+        { fileName -> runCatching { configExportPicker.launch(fileName) }.isSuccess }
+    }
+    val launchConfigImportPicker: () -> Boolean = remember(configImportPicker) {
+        {
+            runCatching {
+                configImportPicker.launch(arrayOf(ConfigArchiveUi.CONFIG_MIME_TYPE))
+            }.isSuccess
+        }
+    }
 
     CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
         WebDavSyncTheme(darkTheme = darkTheme) {
@@ -441,6 +473,9 @@ fun WebDavSyncApp() {
                 else -> WebDavSyncAppContent(
                     debugExportVm = debugExportVm,
                     launchDebugBundlePicker = launchDebugBundlePicker,
+                    configArchiveVm = configArchiveVm,
+                    launchConfigExportPicker = launchConfigExportPicker,
+                    launchConfigImportPicker = launchConfigImportPicker,
                 )
             }
         }
@@ -577,12 +612,19 @@ private fun AppLockScreen(
 private fun WebDavSyncAppContent(
     debugExportVm: DebugBundleExportViewModel,
     launchDebugBundlePicker: (String) -> Boolean,
+    configArchiveVm: ConfigArchiveViewModel,
+    launchConfigExportPicker: (String) -> Boolean,
+    launchConfigImportPicker: () -> Boolean,
 ) {
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
     val syncVm: SyncViewModel = viewModel()
     val busy by syncVm.busy.collectAsStateWithLifecycle()
+    val activeTransfer by ActiveTransfer.state.collectAsStateWithLifecycle(
+        initialValue = ActiveTransfer.current(),
+    )
+    val syncActive = busy || activeTransfer?.let { it.control != null && it.isActive } == true
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
     var statusEvent by remember { mutableStateOf<StatusEvent?>(null) }
     var statusSeq by remember { mutableLongStateOf(0L) }
@@ -661,6 +703,27 @@ private fun WebDavSyncAppContent(
         }
     }
     val onSyncNow: () -> Unit = { syncVm.syncNow() }
+    val onPauseTransfer: () -> Unit = { syncVm.pauseActiveTransfer() }
+    val onResumeTransfer: () -> Unit = {
+        if (!syncVm.resumeActiveTransfer()) syncVm.syncNow()
+    }
+    val onCancelTransfer: () -> Unit = {
+        if (!syncVm.cancelActiveTransfer()) {
+            val source = activeTransfer?.source
+            if (syncVm.clearPausedTransfer()) {
+                val plan = NotificationActionRouter.decidePausedCardCancel(
+                    activeState = null,
+                    activeSource = source,
+                )
+                if (plan.dismissPausedNotification) {
+                    NotificationHelper.cancelPaused(context)
+                }
+                if (plan.cancelRetryWork) {
+                    runCatching { SyncScheduler.cancelRetry(context) }
+                }
+            }
+        }
+    }
 
     fun navigateTo(dest: Screen) {
         if (dest == screen) return
@@ -703,7 +766,11 @@ private fun WebDavSyncAppContent(
                             Screen.HOME -> HomeScreen(
                                 state = loaded,
                                 busy = busy,
+                                activeTransfer = activeTransfer,
                                 onSyncNow = onSyncNow,
+                                onPauseTransfer = onPauseTransfer,
+                                onResumeTransfer = onResumeTransfer,
+                                onCancelTransfer = onCancelTransfer,
                                 onOpenTab = { navigateTo(it) },
                                 onAcknowledgeReset = {
                                     scope.launch { runCatching { store.acknowledgeStoreReset() } }
@@ -724,10 +791,14 @@ private fun WebDavSyncAppContent(
                             )
                             Screen.SETTINGS -> SettingsScreen(
                                 store = store, state = loaded, scope = scope, busy = busy,
+                                syncActive = syncActive,
                                 onChanged = {}, setStatus = { setStatus(it) },
                                 onFormOpenChange = { formOpen = it },
                                 debugExportVm = debugExportVm,
                                 launchDebugBundlePicker = launchDebugBundlePicker,
+                                configArchiveVm = configArchiveVm,
+                                launchConfigExportPicker = launchConfigExportPicker,
+                                launchConfigImportPicker = launchConfigImportPicker,
                             )
                             Screen.LOGS -> LogsScreen(
                                 store = store, state = loaded, scope = scope, onChanged = {},
@@ -1093,16 +1164,18 @@ private fun rememberPreparedRedactionContext(state: AppState): SecurityUi.Redact
         state.syncedFiles,
         state.logs,
     ) { SecurityUi.redactionSnapshot(state) }
-    var readyContext by remember(snapshot) {
-        mutableStateOf<SecurityUi.RedactionUiContext?>(null)
-    }
+    val cache = remember { mutableStateOf(SecurityUi.RedactionContextCacheState()) }
     LaunchedEffect(snapshot) {
         val built = withContext(Dispatchers.Default) {
             SecurityUi.redactionContext(snapshot).also { it.warmUp() }
         }
-        readyContext = built
+        cache.value = cache.value.updated(snapshot, built)
     }
-    return readyContext
+    // Keep the previous ready context during log/synced rebuilds so the
+    // dashboard card does not flicker/disappear; drop immediately on changed
+    // profile/rule dictionaries or redaction level so stale/weaker redaction
+    // is never used for new state.
+    return cache.value.usableContextFor(snapshot)
 }
 
 @Composable
@@ -1231,13 +1304,37 @@ private fun EmptyState(
 private fun HomeScreen(
     state: AppState,
     busy: Boolean,
+    activeTransfer: ActiveTransferSnapshot?,
     onSyncNow: () -> Unit,
+    onPauseTransfer: () -> Unit,
+    onResumeTransfer: () -> Unit,
+    onCancelTransfer: () -> Unit,
     onOpenTab: (Screen) -> Unit,
     onAcknowledgeReset: () -> Unit,
 ) {
     val enabledRules = state.rules.count { it.enabled }
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
     val privacyContext = rememberPreparedRedactionContext(state)
+    val activeRuleId = activeTransfer?.progress?.ruleId
+    val activeLog = remember(state.logs, activeRuleId) {
+        activeRuleId?.let { SyncPresentation.latestLogForRule(state.logs, it) }
+            ?: SyncPresentation.latestLog(state.logs)
+    }
+    val activeModel = remember(
+        activeTransfer,
+        privacyContext,
+        activeLog?.id,
+        activeLog?.message,
+        state.settings.logRedactionLevel,
+    ) {
+        when {
+            activeTransfer == null -> TransferUi.TransferCardModel.HIDDEN
+            privacyContext == null &&
+                SecurityUi.parseRedactionLevel(state.settings.logRedactionLevel) != LogRedactionLevel.NONE ->
+                TransferUi.TransferCardModel.HIDDEN
+            else -> TransferUi.cardModel(activeTransfer, privacyContext, activeLog?.message)
+        }
+    }
     val rawNeededLogs = remember(state.logs, state.rules) {
         val byId = LinkedHashMap<String, com.webdavsync.data.SyncLogEntry>()
         for (log in SyncPresentation.latestLogs(state.logs, 3)) byId[log.id] = log
@@ -1277,6 +1374,18 @@ private fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
+        // Active transfer dashboard (manual, scheduled and retry runs).
+        if (activeModel.visible) {
+            item(key = "active-transfer") {
+                ActiveTransferCard(
+                    model = activeModel,
+                    onPause = onPauseTransfer,
+                    onResume = onResumeTransfer,
+                    onCancel = onCancelTransfer,
+                )
+            }
+        }
+
         // Hero / readiness card
         item(key = "hero") {
             Card(
@@ -1596,6 +1705,165 @@ private fun HomeScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActiveTransferCard(
+    model: TransferUi.TransferCardModel,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    if (!model.visible) return
+    var detailsExpanded by remember(model.title, model.errorDetails) { mutableStateOf(false) }
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        model.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Text(
+                        "${model.phaseLabel} · ${model.sourceLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+                model.errorsLabel?.let { errors ->
+                    Text(
+                        errors,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            Text(
+                model.statusText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            if (model.currentPath != null && model.currentPath != model.statusText) {
+                Text(
+                    model.currentPath,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val queueAndFiles = listOfNotNull(model.queueLabel, model.filesLabel)
+            if (queueAndFiles.isNotEmpty()) {
+                Text(
+                    queueAndFiles.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            if (model.progressBar.determinate && model.progressBar.max > 0L) {
+                LinearProgressIndicator(
+                    progress = {
+                        (model.progressBar.current.toFloat() / model.progressBar.max.toFloat())
+                            .coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics {
+                            stateDescription = model.percentLabel?.let { "$it complete" } ?: "In progress"
+                        },
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            val metrics = listOfNotNull(model.percentLabel, model.bytesLabel)
+            if (metrics.isNotEmpty()) {
+                Text(
+                    metrics.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            val speedAndEta = listOfNotNull(model.speedLabel, model.etaLabel)
+            if (speedAndEta.isNotEmpty()) {
+                Text(
+                    speedAndEta.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            if (model.errorDetails.isNotEmpty()) {
+                TextButton(
+                    onClick = { detailsExpanded = !detailsExpanded },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (detailsExpanded) "Hide details" else "Show details")
+                }
+                if (detailsExpanded) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        model.errorDetails.forEach { line ->
+                            Text(
+                                line,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+            if (model.paused && model.resumeStartsNewRun) {
+                Text(
+                    "The paused run stopped at a safe file boundary. Resume starts a new sync run.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (model.canPause) {
+                    Button(
+                        onClick = onPause,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Pause") }
+                }
+                if (model.canResume) {
+                    Button(
+                        onClick = onResume,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Resume") }
+                }
+                if (model.canCancel) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Cancel") }
                 }
             }
         }
@@ -4370,6 +4638,7 @@ internal object FormPreservation {
         val appLockTimeoutSeconds: Int = 60,
         val appLockOnScreenOff: Boolean = false,
         val logRedactionLevel: String = "NONE",
+        val hideNotificationContent: Boolean = false,
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -4385,7 +4654,32 @@ internal object FormPreservation {
         appLockTimeoutSeconds = settings.appLockTimeoutSeconds,
         appLockOnScreenOff = settings.appLockOnScreenOff,
         logRedactionLevel = SecurityUi.redactionLevelName(settings),
+        hideNotificationContent = settings.hideNotificationContent,
     )
+
+    /**
+     * Decides whether a change in persisted settings came from outside the
+     * Settings form (for example a configuration import) and must rebase the
+     * drafts/baseline. A normal own-save emission matches the already-rebased
+     * baseline and does nothing (no loops); unchanged lastSeen values do
+     * nothing; an external change reports whether local edits were discarded
+     * so the UI can notify the user safely.
+     */
+    data class ExternalSettingsRebase(
+        val rebase: Boolean,
+        val discardedEdits: Boolean,
+    )
+
+    fun reconcileExternalSettingsChange(
+        persistedSettings: AppSettings,
+        lastSeenPersistedSettings: AppSettings,
+        formBaseline: AppSettings,
+        formDirty: Boolean,
+    ): ExternalSettingsRebase = when {
+        persistedSettings == lastSeenPersistedSettings -> ExternalSettingsRebase(false, false)
+        persistedSettings == formBaseline -> ExternalSettingsRebase(false, false)
+        else -> ExternalSettingsRebase(rebase = true, discardedEdits = formDirty)
+    }
 
     /** Dirty comparison against canonical saved settings only. */
     fun isSettingsFormDirty(state: SettingsFormState, baseline: AppSettings): Boolean =
@@ -4400,7 +4694,8 @@ internal object FormPreservation {
             state.appLockTimeoutSeconds != baseline.appLockTimeoutSeconds ||
             state.appLockOnScreenOff != baseline.appLockOnScreenOff ||
             SecurityUi.parseRedactionLevel(state.logRedactionLevel) !=
-            SecurityUi.parseRedactionLevel(baseline.logRedactionLevel)
+            SecurityUi.parseRedactionLevel(baseline.logRedactionLevel) ||
+            state.hideNotificationContent != baseline.hideNotificationContent
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -4540,6 +4835,7 @@ internal object FormPreservation {
         appLockTimeoutSeconds: Int = existing.appLockTimeoutSeconds,
         appLockOnScreenOff: Boolean = existing.appLockOnScreenOff,
         logRedactionLevel: String = existing.logRedactionLevel,
+        hideNotificationContent: Boolean = existing.hideNotificationContent,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -4557,6 +4853,7 @@ internal object FormPreservation {
         appLockTimeoutSeconds = appLockTimeoutSeconds,
         appLockOnScreenOff = appLockOnScreenOff,
         logRedactionLevel = logRedactionLevel,
+        hideNotificationContent = hideNotificationContent,
     )
 
     /**
@@ -7472,11 +7769,15 @@ private fun SettingsScreen(
     state: AppState,
     scope: CoroutineScope,
     busy: Boolean,
+    syncActive: Boolean,
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
     onFormOpenChange: (Boolean) -> Unit,
     debugExportVm: DebugBundleExportViewModel,
     launchDebugBundlePicker: (String) -> Boolean,
+    configArchiveVm: ConfigArchiveViewModel,
+    launchConfigExportPicker: (String) -> Boolean,
+    launchConfigImportPicker: () -> Boolean,
 ) {
     val context = LocalContext.current
     val settings = state.settings
@@ -7492,6 +7793,9 @@ private fun SettingsScreen(
     var logRedactionLevelName by rememberSaveable {
         mutableStateOf(SecurityUi.redactionLevelName(settings))
     }
+    var hideNotificationContent by rememberSaveable {
+        mutableStateOf(settings.hideNotificationContent)
+    }
     var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
     val screenLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(screenLifecycleOwner, context) {
@@ -7501,13 +7805,14 @@ private fun SettingsScreen(
         screenLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { screenLifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    // Immediately rebase against the just-saved canonical settings before the
-    // DataStore flow emission arrives, so normalized raw input is not dirty.
-    var rebasedSettings by remember { mutableStateOf<AppSettings?>(null) }
-    LaunchedEffect(settings) {
-        if (rebasedSettings == settings) rebasedSettings = null
-    }
-    val baselineSettings = rebasedSettings ?: settings
+    // Baseline/rebased settings survive our own save immediately, and an
+    // external settings update (for example a configuration import) rebases
+    // the form drafts/baseline to the persisted values instead of leaving
+    // stale fields that could overwrite the imported configuration.
+    var formBaselineSettings by remember { mutableStateOf(settings) }
+    var lastSeenPersistedSettings by remember { mutableStateOf(settings) }
+    var externalSettingsNotice by remember { mutableStateOf<String?>(null) }
+    val baselineSettings = formBaselineSettings
     val baselineScheduleDraft = remember(baselineSettings) { ScheduleFormUi.fromSpec(baselineSettings.scheduleSpec, 0) }
     val baselineConditionDraft = remember(baselineSettings) { ConditionFormUi.draftFromSettings(baselineSettings) }
     var scheduleDraft by rememberSaveable(stateSaver = ScheduleDraftSaver) {
@@ -7550,6 +7855,7 @@ private fun SettingsScreen(
             appLockTimeoutSeconds = appLockTimeoutSeconds,
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = logRedactionLevelName,
+            hideNotificationContent = hideNotificationContent,
         ),
         baselineSettings,
     )
@@ -7572,6 +7878,7 @@ private fun SettingsScreen(
             appLockTimeoutSeconds = appLockTimeoutSeconds,
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = redactionLevel.name,
+            hideNotificationContent = hideNotificationContent,
         )
     } else {
         null
@@ -7604,6 +7911,53 @@ private fun SettingsScreen(
         val consumed = debugExportVm.consumeMessage() ?: return@LaunchedEffect
         setStatus(consumed)
     }
+    // SEC-02 encrypted configuration backup state (pending crypto/SAF work is
+    // held by the Activity-scoped ConfigArchiveViewModel).
+    val configExportState by configArchiveVm.export.collectAsStateWithLifecycle()
+    val configImportState by configArchiveVm.import.collectAsStateWithLifecycle()
+    var configExportSubmitError by rememberSaveable { mutableStateOf<String?>(null) }
+    var configImportSubmitError by rememberSaveable { mutableStateOf<String?>(null) }
+    var configPassphrase by remember { mutableStateOf("") }
+    var configPassphraseConfirm by remember { mutableStateOf("") }
+    var configIncludeSecrets by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(configExportState.message) {
+        if (configExportState.message == null) return@LaunchedEffect
+        val consumed = configArchiveVm.consumeExportMessage() ?: return@LaunchedEffect
+        setStatus(consumed)
+        if (configExportState.phase == ConfigArchiveUi.ExportPhase.IDLE) {
+            configPassphrase = ""
+            configPassphraseConfirm = ""
+        }
+    }
+    LaunchedEffect(configImportState.message) {
+        if (configImportState.message == null) return@LaunchedEffect
+        val consumed = configArchiveVm.consumeImportMessage() ?: return@LaunchedEffect
+        if (configImportState.phase == ConfigArchiveUi.ImportPhase.READY) {
+            configImportSubmitError = consumed
+        } else {
+            // Keep read/apply failures visible across rotation (saveable) in
+            // the backup card; success/cancel messages are transient status.
+            val isSuccess = configImportState.summary != null
+            configImportSubmitError = if (isSuccess ||
+                consumed == ConfigArchiveUi.IMPORT_CANCELLED_MESSAGE
+            ) {
+                null
+            } else {
+                consumed
+            }
+            setStatus(consumed)
+        }
+    }
+    LaunchedEffect(configExportState.phase) {
+        if (configExportState.phase == ConfigArchiveUi.ExportPhase.AWAITING_LOCATION) {
+            val fileName = configArchiveVm.beginExportPickerLaunch()
+            if (fileName != null) {
+                if (!launchConfigExportPicker(fileName)) {
+                    configArchiveVm.onExportPickerLaunchFailed()
+                }
+            }
+        }
+    }
 
     fun requestNotificationsIfNeeded(scheduleActive: Boolean) {
         if (scheduleActive && Build.VERSION.SDK_INT >= 33 &&
@@ -7616,7 +7970,8 @@ private fun SettingsScreen(
 
     fun applyCanonicalFormState(target: AppSettings) {
         val canonical = FormPreservation.settingsFormState(target)
-        rebasedSettings = target
+        formBaselineSettings = target
+        externalSettingsNotice = null
         scheduleHours = canonical.scheduleHours
         networkMode = canonical.networkMode
         chargingOnly = canonical.chargingOnly
@@ -7628,10 +7983,12 @@ private fun SettingsScreen(
         appLockTimeoutSeconds = canonical.appLockTimeoutSeconds
         appLockOnScreenOff = canonical.appLockOnScreenOff
         logRedactionLevelName = canonical.logRedactionLevel
+        hideNotificationContent = canonical.hideNotificationContent
     }
 
     fun resetDraft() {
         val base = baselineSettings
+        externalSettingsNotice = null
         scheduleHours = base.scheduleHours
         networkMode = base.networkMode
         chargingOnly = base.chargingOnly
@@ -7643,6 +8000,30 @@ private fun SettingsScreen(
         appLockTimeoutSeconds = base.appLockTimeoutSeconds
         appLockOnScreenOff = base.appLockOnScreenOff
         logRedactionLevelName = SecurityUi.redactionLevelName(base)
+        hideNotificationContent = base.hideNotificationContent
+    }
+
+    LaunchedEffect(settings) {
+        if (settings == lastSeenPersistedSettings) return@LaunchedEffect
+        val previousPersisted = lastSeenPersistedSettings
+        lastSeenPersistedSettings = settings
+        val decision = FormPreservation.reconcileExternalSettingsChange(
+            persistedSettings = settings,
+            lastSeenPersistedSettings = previousPersisted,
+            formBaseline = baselineSettings,
+            formDirty = dirty,
+        )
+        if (decision.rebase) {
+            applyCanonicalFormState(settings)
+            externalSettingsNotice = if (decision.discardedEdits) {
+                "Settings were updated by an imported configuration. Your unsaved settings edits were discarded."
+            } else {
+                "Settings were updated by an imported configuration."
+            }
+            if (decision.discardedEdits) {
+                setStatus("Settings were updated by an imported configuration; unsaved edits were discarded.")
+            }
+        }
     }
 
     fun saveSettings(onComplete: () -> Unit = {}) {
@@ -7689,6 +8070,9 @@ private fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            externalSettingsNotice?.let { notice ->
+                WarningCard(notice, isError = false)
+            }
             // Appearance card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -7870,6 +8254,15 @@ private fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(4.dp))
+                    SwitchRow(
+                        title = "Hide notification content",
+                        subtitle = "Hides rule names, file paths and error text in sync notifications; " +
+                            "counts and status remain visible.",
+                        checked = hideNotificationContent,
+                        enabled = !saving,
+                        onCheckedChange = { hideNotificationContent = it },
+                    )
+                    Spacer(Modifier.height(4.dp))
                     Text("Debug bundle", style = MaterialTheme.typography.titleSmall)
                     Text(
                         "Save a sanitized JSON file with app/device information, a safe settings summary, " +
@@ -7957,6 +8350,174 @@ private fun SettingsScreen(
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
+                }
+            }
+
+            // Configuration backup (SEC-02) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                val exportBusy = configExportState.busy
+                val importBusy = configImportState.busy
+                val backupBusy = exportBusy || importBusy
+                val backupDisabled = backupBusy || saving || syncActive
+                val exportProgress = ConfigArchiveUi.exportProgressLabel(configExportState.phase)
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Configuration backup",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "Export servers, folder rules, settings and sync records into a passphrase-encrypted " +
+                            "archive, or import one onto this device. Logs are never included. Device-bound " +
+                            "secrets are stripped unless you choose to include them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (syncActive) {
+                        Text(
+                            "Wait for the active sync to finish before exporting or importing configuration.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                    Text("Export configuration", style = MaterialTheme.typography.titleSmall)
+                    Field(
+                        "Archive passphrase (min ${com.webdavsync.sync.ConfigArchive.MIN_PASSPHRASE_CHARS} characters)",
+                        configPassphrase,
+                        password = true,
+                        enabled = !backupDisabled,
+                        isError = configExportSubmitError != null,
+                        supportingText = configExportSubmitError ?: ConfigArchiveUi.PASSPHRASE_HELP,
+                    ) {
+                        configPassphrase = it
+                        if (configExportSubmitError != null) configExportSubmitError = null
+                    }
+                    Field(
+                        "Confirm passphrase",
+                        configPassphraseConfirm,
+                        password = true,
+                        enabled = !backupDisabled,
+                        isError = configExportSubmitError != null && configPassphraseConfirm.isNotEmpty(),
+                    ) {
+                        configPassphraseConfirm = it
+                        if (configExportSubmitError != null) configExportSubmitError = null
+                    }
+                    SwitchRow(
+                        title = "Include saved secrets",
+                        subtitle = ConfigArchiveUi.INCLUDE_SECRETS_DESCRIPTION,
+                        checked = configIncludeSecrets,
+                        enabled = !backupDisabled,
+                        onCheckedChange = { configIncludeSecrets = it },
+                    )
+                    if (exportBusy) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                exportProgress ?: "Exporting configuration…",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                        if (configExportState.phase == ConfigArchiveUi.ExportPhase.ENCRYPTING ||
+                            configExportState.phase == ConfigArchiveUi.ExportPhase.AWAITING_LOCATION
+                        ) {
+                            TextButton(
+                                enabled = true,
+                                onClick = {
+                                    configPassphrase = ""
+                                    configPassphraseConfirm = ""
+                                    configExportSubmitError = null
+                                    configArchiveVm.cancelExport()
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("Cancel export") }
+                        }
+                    }
+                    Button(
+                        enabled = !backupDisabled,
+                        onClick = {
+                            val validation = ConfigArchiveUi.validateNewPassphrase(
+                                configPassphrase,
+                                configPassphraseConfirm,
+                            )
+                            if (validation != null) {
+                                configExportSubmitError = validation
+                            } else {
+                                val passphrase = configPassphrase
+                                val includeSecrets = configIncludeSecrets
+                                configPassphrase = ""
+                                configPassphraseConfirm = ""
+                                configExportSubmitError = null
+                                configArchiveVm.startExport(
+                                    appState = state,
+                                    passphrase = passphrase,
+                                    includeSecrets = includeSecrets,
+                                    nowMs = System.currentTimeMillis(),
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Export encrypted configuration")
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("Import configuration", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Choose an encrypted configuration archive, then enter its passphrase and choose " +
+                            "Merge or Replace. Imported secrets are re-encrypted with this device's Keystore; " +
+                            "unreadable entries are skipped with warnings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (configImportState.phase == ConfigArchiveUi.ImportPhase.READING) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "Reading configuration file…",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        enabled = !backupDisabled,
+                        onClick = {
+                            configImportSubmitError = null
+                            if (!launchConfigImportPicker()) {
+                                setStatus(ConfigArchiveUi.PICKER_ERROR_MESSAGE)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Choose configuration archive to import…")
+                    }
+                    if (!configImportState.dialogVisible && configImportSubmitError != null) {
+                        Text(
+                            configImportSubmitError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                    Text(
+                        ConfigArchiveUi.SECRETS_NOT_INCLUDED_NOTE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
 
@@ -8392,6 +8953,14 @@ private fun SettingsScreen(
                                 SecurityUi.parseRedactionLevel(c.logRedactionLevel),
                             ),
                         )
+                        SettingsSummaryRow(
+                            "Notification privacy",
+                            if (c.hideNotificationContent) {
+                                "Hide rule names, paths and error text"
+                            } else {
+                                "Show notification details"
+                            },
+                        )
                     }
                     Text(
                         "The next scheduled run uses these settings immediately. " +
@@ -8457,6 +9026,277 @@ private fun SettingsScreen(
             },
         )
     }
+
+    val pendingImport = configImportState.pending
+    if (configImportState.dialogVisible && pendingImport != null) {
+        val importApplying = configImportState.phase == ConfigArchiveUi.ImportPhase.APPLYING
+        ConfigImportDialog(
+            pending = pendingImport,
+            importing = configImportState.phase == ConfigArchiveUi.ImportPhase.IMPORTING ||
+                importApplying,
+            applying = importApplying,
+            serverError = configImportSubmitError,
+            onClearError = { configImportSubmitError = null },
+            onCancel = {
+                configImportSubmitError = null
+                configArchiveVm.cancelImport()
+            },
+            onStart = { passphrase, mode, conflictPolicy ->
+                configImportSubmitError = null
+                val accepted = configArchiveVm.startImport(passphrase, mode, conflictPolicy)
+                if (accepted) {
+                    configPassphrase = ""
+                    configPassphraseConfirm = ""
+                }
+                accepted
+            },
+        )
+    }
+    configImportState.summary?.let { summary ->
+        ConfigArchiveSummaryDialog(
+            title = "Configuration imported",
+            lines = summary.lines(),
+            onDismiss = { configArchiveVm.dismissImportSummary() },
+        )
+    }
+    configExportState.summary?.let { summary ->
+        ConfigArchiveSummaryDialog(
+            title = "Configuration exported",
+            lines = summary.lines(),
+            onDismiss = { configArchiveVm.dismissExportSummary() },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConfigImportDialog(
+    pending: ConfigArchiveUi.PendingConfigImport,
+    importing: Boolean,
+    applying: Boolean,
+    serverError: String?,
+    onClearError: () -> Unit,
+    onCancel: () -> Unit,
+    onStart: (String, ImportMode, MergeConflictPolicy) -> Boolean,
+) {
+    var passphrase by remember { mutableStateOf("") }
+    var mode by rememberSaveable { mutableStateOf(ConfigArchiveUi.DEFAULT_IMPORT_MODE) }
+    var conflictPolicy by rememberSaveable { mutableStateOf(ConfigArchiveUi.DEFAULT_CONFLICT_POLICY) }
+    var localError by remember { mutableStateOf<String?>(null) }
+    var showConfirm by remember { mutableStateOf(false) }
+    val shownError = localError ?: serverError
+
+    fun beginImport() {
+        if (onStart(passphrase, mode, conflictPolicy)) {
+            passphrase = ""
+            localError = null
+            onClearError()
+        }
+    }
+
+    fun submit() {
+        val validation = ConfigArchiveUi.validateImportPassphrase(passphrase)
+        if (validation != null) {
+            localError = validation
+            return
+        }
+        localError = null
+        if (ConfigArchiveUi.requiresExplicitConfirmation(mode, conflictPolicy)) {
+            showConfirm = true
+        } else {
+            beginImport()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!importing) onCancel() },
+        icon = {
+            Icon(
+                Icons.Filled.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = { Text("Import configuration") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("File: ${pending.displayLabel}", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Importing replaces or merges saved servers, folder rules, settings and sync records. " +
+                        "Logs are not in the archive and are kept. Imported secrets are encrypted with this " +
+                        "device's Keystore.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Field(
+                    "Archive passphrase",
+                    passphrase,
+                    password = true,
+                    enabled = !importing,
+                    isError = shownError != null,
+                    supportingText = shownError,
+                ) {
+                    passphrase = it
+                    localError = null
+                    if (serverError != null) onClearError()
+                }
+                Text("Import mode", style = MaterialTheme.typography.titleSmall)
+                Column(Modifier.selectableGroup()) {
+                    listOf(ImportMode.MERGE, ImportMode.REPLACE).forEach { option ->
+                        SelectableRow(
+                            title = ConfigArchiveUi.importModeLabel(option),
+                            subtitle = ConfigArchiveUi.importModeDescription(option),
+                            selected = mode == option,
+                            enabled = !importing,
+                            onClick = {
+                                mode = option
+                                if (option != ImportMode.MERGE) {
+                                    conflictPolicy = ConfigArchiveUi.DEFAULT_CONFLICT_POLICY
+                                }
+                                localError = null
+                            },
+                        )
+                    }
+                }
+                if (ConfigArchiveUi.conflictPolicyApplies(mode)) {
+                    Text("If a server or folder rule already exists", style = MaterialTheme.typography.titleSmall)
+                    Column(Modifier.selectableGroup()) {
+                        listOf(
+                            MergeConflictPolicy.FAIL,
+                            MergeConflictPolicy.SKIP_EXISTING,
+                            MergeConflictPolicy.REPLACE_EXISTING,
+                        ).forEach { policy ->
+                            SelectableRow(
+                                title = ConfigArchiveUi.conflictPolicyLabel(policy),
+                                subtitle = ConfigArchiveUi.conflictPolicyDescription(policy),
+                                selected = conflictPolicy == policy,
+                                enabled = !importing,
+                                onClick = {
+                                    conflictPolicy = policy
+                                    localError = null
+                                },
+                            )
+                        }
+                    }
+                }
+                ConfigArchiveUi.confirmationMessage(mode, conflictPolicy)?.let { message ->
+                    WarningCard(message)
+                }
+                if (importing) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (applying) {
+                                "Saving imported configuration…"
+                            } else {
+                                "Decrypting and importing configuration…"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !importing,
+                onClick = { submit() },
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(
+                    when {
+                        applying -> "Saving…"
+                        importing -> "Importing…"
+                        else -> "Import configuration"
+                    },
+                )
+            }
+        },
+        dismissButton = {
+            // Applying is non-cancellable: hide Stop/Cancel in that phase.
+            if (!applying) {
+                TextButton(
+                    enabled = true,
+                    onClick = onCancel,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (importing) "Stop import" else "Cancel") }
+            }
+        },
+    )
+
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = {
+                Text(
+                    ConfigArchiveUi.confirmationTitle(mode, conflictPolicy) ?: "Confirm import",
+                )
+            },
+            text = { Text(ConfigArchiveUi.confirmationMessage(mode, conflictPolicy).orEmpty()) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirm = false
+                        beginImport()
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(
+                        if (mode == ImportMode.REPLACE) "Replace configuration" else "Merge and replace",
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("Keep editing") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ConfigArchiveSummaryDialog(
+    title: String,
+    lines: List<String>,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                Icons.Filled.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = { Text(title) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                lines.forEach { line ->
+                    Text(line, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text("Close")
+            }
+        },
+    )
 }
 
 @Composable

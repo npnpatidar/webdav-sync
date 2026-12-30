@@ -70,6 +70,28 @@ object NotificationActionRouter {
             cancelRetryWork = !activeRetryWorker,
         )
     }
+
+    /**
+     * Pure plan for cancelling a retained paused card from the in-app
+     * dashboard. Always dismisses the paused notification and uses the same
+     * safe retry-work guard as notification Cancel (never cancel a running
+     * retry worker's unique work; cancel pending retry work otherwise).
+     */
+    data class PausedCardCancelPlan(
+        val dismissPausedNotification: Boolean,
+        val cancelRetryWork: Boolean,
+    )
+
+    fun decidePausedCardCancel(
+        activeState: TransferState? = null,
+        activeSource: TransferSource? = null,
+    ): PausedCardCancelPlan {
+        val plan = decideCancel(activeState = activeState, activeSource = activeSource)
+        return PausedCardCancelPlan(
+            dismissPausedNotification = true,
+            cancelRetryWork = plan.cancelRetryWork,
+        )
+    }
 }
 
 /**

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.webdavsync.crypto.KeystoreCrypto
+import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.WebDavUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -252,6 +253,46 @@ class Store(context: Context) : SyncStore {
             prefs[Keys.synced] = StateCodec.encodeSynced(next)
         }
         return result
+    }
+
+    /**
+     * Atomically applies a complete configuration snapshot (settings,
+     * profiles, rules AND synced records) in ONE DataStore edit/transaction.
+     * The transform receives the FRESHEST persisted configuration read inside
+     * the transaction, so a merge performed there cannot overwrite concurrent
+     * worker record updates. Logs, lastSeenLogId, corrupt backups and
+     * storeReset are never touched; corrupt raw collections are backed up
+     * before replacement like every other collection save. If [transform]
+     * throws, the edit is aborted and nothing is written.
+     */
+    suspend fun <T : Any> applyConfigImport(
+        transform: (ConfigState) -> Pair<ConfigState, T>,
+    ): T {
+        var outcome: T? = null
+        dataStore.edit { prefs ->
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val settings = StateCodec.decodeSettings(prefs[Keys.settings])
+            val synced = StateCodec.decodeSynced(prefs[Keys.synced])
+            if (!profiles.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            if (!rules.ok) prefs[Keys.backupKeyOf(Keys.rules)] = prefs[Keys.rules] ?: ""
+            if (!settings.ok) prefs[Keys.backupKeyOf(Keys.settings)] = prefs[Keys.settings] ?: ""
+            if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+            val fresh = ConfigState(
+                profiles = profiles.value,
+                rules = rules.value,
+                settings = settings.value,
+                syncedFiles = synced.value,
+            )
+            val (next, result) = transform(fresh)
+            prefs[Keys.profiles] = StateCodec.encodeProfiles(next.profiles)
+            prefs[Keys.rules] = StateCodec.encodeRules(next.rules)
+            prefs[Keys.settings] = StateCodec.encodeSettings(next.settings)
+            prefs[Keys.synced] = StateCodec.encodeSynced(next.syncedFiles)
+            outcome = result
+        }
+        @Suppress("UNCHECKED_CAST")
+        return outcome as T
     }
 
     /**

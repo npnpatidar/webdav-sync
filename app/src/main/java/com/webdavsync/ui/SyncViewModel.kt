@@ -10,12 +10,27 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.webdavsync.crypto.KeystoreCrypto
+import com.webdavsync.data.AppState
 import com.webdavsync.data.Store
+import com.webdavsync.sync.ConfigArchive
+import com.webdavsync.sync.ConfigArchiveException
+import com.webdavsync.sync.ImportMode
+import com.webdavsync.sync.MergeConflictPolicy
+import com.webdavsync.sync.OpenedConfigArchive
+import com.webdavsync.sync.toConfigState
+import com.webdavsync.sync.ActiveTransfer
+import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.SyncWorker
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
@@ -87,6 +102,45 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     /** Called by the UI after showing [message] so it is not shown twice. */
     fun clearMessage() {
         _message.value = null
+    }
+
+    /** Requests cooperative pause of the active run, if one is still owned. */
+    fun pauseActiveTransfer(): Boolean {
+        val run = ActiveTransferControl.currentRun() ?: return false
+        if (run.control.isCancelled || run.control.isPaused) return false
+        if (run.control.state != TransferState.IDLE && run.control.state != TransferState.RUNNING) {
+            return false
+        }
+        run.control.requestPause()
+        return true
+    }
+
+    /** Resumes an active paused run; returns false when paused state is past run. */
+    fun resumeActiveTransfer(): Boolean {
+        val run = ActiveTransferControl.currentRun() ?: return false
+        if (run.control.state != TransferState.PAUSED) return false
+        run.control.requestResume()
+        return true
+    }
+
+    /** Requests cooperative cancel of the active run, if one is registered. */
+    fun cancelActiveTransfer(): Boolean {
+        val run = ActiveTransferControl.currentRun() ?: return false
+        if (run.control.isCancelled) return false
+        run.control.requestCancel()
+        return true
+    }
+
+    /**
+     * Dismisses a retained paused card when no worker control is active.
+     * Returns true when a retained snapshot was actually cleared so the caller
+     * can also dismiss its paused notification and cancel pending retry work.
+     */
+    fun clearPausedTransfer(): Boolean {
+        if (ActiveTransferControl.currentRun() != null) return false
+        val hadSnapshot = ActiveTransfer.current() != null
+        ActiveTransfer.clear()
+        return hadSnapshot
     }
 
     private suspend fun resultMessage(): String {
@@ -233,6 +287,663 @@ class DebugBundleExportViewModel(application: Application) : AndroidViewModel(ap
     fun clearMessage() {
         synchronized(stateLock) {
             publish(SecurityUi.clearDebugBundleExportMessage(currentState()))
+        }
+    }
+}
+
+
+/**
+ * Activity-scoped SEC-02 encrypted configuration export/import operations.
+ * Survives rotation and lock-gate disposal: prepared archive bytes and picked
+ * import bytes stay in memory (never in saved state), slow PBKDF2 encryption
+ * and decryption run off the main thread, and SAF results are routed back by
+ * the root Activity launchers. Passphrases are never stored in state fields,
+ * logs or messages; the UI clears its visible passphrase fields on completion
+ * or cancel.
+ *
+ * Every async operation owns a generation token. Starting increments the
+ * state generation, cancel invalidates the token and increments generation,
+ * and stale coroutine completions/errors are ignored unless their token is
+ * still current. Import has a non-cancellable APPLYING phase in which the
+ * fresh-state merge and single atomic config write happen; Stop/Cancel is
+ * disabled and ignored in that phase.
+ */
+class ConfigArchiveViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val store = Store(appContext)
+    private val stateLock = Any()
+
+    private val _export = MutableStateFlow(ConfigArchiveUi.ConfigExportState())
+    val export: StateFlow<ConfigArchiveUi.ConfigExportState> = _export.asStateFlow()
+
+    private val _import = MutableStateFlow(ConfigArchiveUi.ConfigImportState())
+    val import: StateFlow<ConfigArchiveUi.ConfigImportState> = _import.asStateFlow()
+
+    @Volatile
+    private var exportJob: Job? = null
+
+    @Volatile
+    private var importJob: Job? = null
+
+    /** Current coroutine-owning token, or null when no job may mutate state. */
+    private var exportToken: Long? = null
+    private var importToken: Long? = null
+
+    private fun currentExportTokenLocked(token: Long): Boolean =
+        exportToken == token && _export.value.generation == token
+
+    private fun currentImportTokenLocked(token: Long): Boolean =
+        importToken == token && _import.value.generation == token
+
+    private fun isSyncActive(): Boolean {
+        if (ActiveTransferControl.currentRun() != null) return true
+        val snapshot = ActiveTransfer.current() ?: return false
+        return snapshot.control != null && snapshot.isActive && !snapshot.cancelled
+    }
+
+    private data class PreparedImport(
+        val opened: OpenedConfigArchive,
+        val preEncrypted: ConfigArchiveUi.PreEncryptedSecrets,
+    )
+
+    private class ImportSyncActiveException : Exception()
+
+    /**
+     * Starts encrypting [appState]'s configuration off the main thread. The
+     * passphrase is captured only by this coroutine (never stored in state or
+     * logged). On success the pending archive awaits the SAF create-document
+     * picker; warnings/errors are secret-free.
+     */
+    fun startExport(
+        appState: AppState,
+        passphrase: String,
+        includeSecrets: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val configState = appState.toConfigState()
+        if (isSyncActive()) {
+            synchronized(stateLock) {
+                if (_export.value.phase == ConfigArchiveUi.ExportPhase.IDLE) {
+                    _export.value = _export.value.copy(
+                        message = ConfigArchiveUi.EXPORT_SYNC_ACTIVE_MESSAGE,
+                    )
+                }
+            }
+            return
+        }
+        var token = 0L
+        val started = synchronized(stateLock) {
+            val (next, ok) = ConfigArchiveUi.startConfigExport(_export.value)
+            if (!ok) return@synchronized false
+            _export.value = next
+            token = next.generation
+            exportToken = token
+            true
+        }
+        if (!started) return
+        val appVersion = com.webdavsync.BuildConfig.VERSION_NAME
+        var passphraseRef: String? = passphrase
+        exportJob = viewModelScope.launch {
+            try {
+                val (archiveBytes, summary) = withContext(Dispatchers.IO) {
+                    val coroutineCtx = currentCoroutineContext()
+                    coroutineCtx.ensureActive()
+                    val collection = if (includeSecrets) {
+                        ConfigArchiveUi.collectSecretsForExport(
+                            state = configState,
+                            decrypt = { encoded, context ->
+                                KeystoreCrypto.decrypt(encoded, context)
+                            },
+                            checkCancelled = { coroutineCtx.ensureActive() },
+                        )
+                    } else {
+                        null
+                    }
+                    coroutineCtx.ensureActive()
+                    val archive = ConfigArchive.export(
+                        state = configState,
+                        passphrase = passphraseRef ?: throw IllegalStateException("Missing passphrase."),
+                        includeSecrets = includeSecrets,
+                        secrets = collection?.secrets,
+                        createdAtEpochMs = nowMs,
+                        appVersion = appVersion,
+                    )
+                    passphraseRef = null
+                    coroutineCtx.ensureActive()
+                    archive.toByteArray(Charsets.UTF_8) to
+                        ConfigArchiveUi.summarizeExport(configState, includeSecrets, collection)
+                }
+                passphraseRef = null
+                ensureActive()
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(token)) {
+                        _export.value = ConfigArchiveUi.finishConfigExportEncryption(
+                            _export.value,
+                            archiveBytes,
+                            nowMs,
+                            summary,
+                            expectedGeneration = token,
+                        )
+                        exportToken = null
+                    }
+                }
+            } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(token)) {
+                        _export.value = ConfigArchiveUi.cancelConfigExport(
+                            _export.value,
+                            expectedGeneration = token,
+                        )
+                        exportToken = null
+                    }
+                }
+                throw e
+            } catch (e: ConfigArchiveException) {
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(token)) {
+                        _export.value = ConfigArchiveUi.failConfigExport(
+                            _export.value,
+                            ConfigArchiveUi.archiveErrorMessage(e),
+                            expectedGeneration = token,
+                        )
+                        exportToken = null
+                    }
+                }
+            } catch (_: Exception) {
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(token)) {
+                        _export.value = ConfigArchiveUi.failConfigExport(
+                            _export.value,
+                            ConfigArchiveUi.EXPORT_FAILED_MESSAGE,
+                            expectedGeneration = token,
+                        )
+                        exportToken = null
+                    }
+                }
+            } finally {
+                passphraseRef = null
+            }
+        }
+    }
+
+    /** Cancels an in-progress encryption and clears the pending archive. */
+    fun cancelExport() {
+        var job: Job? = null
+        synchronized(stateLock) {
+            val current = _export.value
+            if (current.phase == ConfigArchiveUi.ExportPhase.ENCRYPTING ||
+                current.phase == ConfigArchiveUi.ExportPhase.AWAITING_LOCATION
+            ) {
+                exportToken = null
+                _export.value = ConfigArchiveUi.cancelConfigExport(current)
+                job = exportJob
+            }
+        }
+        job?.cancel()
+    }
+
+    /**
+     * Claims the pending archive for picker launch (transitioning out of
+     * AWAITING_LOCATION so rotation cannot reopen the picker twice). Returns
+     * the suggested filename, or null when nothing is awaiting a location.
+     */
+    fun beginExportPickerLaunch(): String? = synchronized(stateLock) {
+        val (fileName, next) = ConfigArchiveUi.beginConfigExportPickerLaunch(_export.value)
+        if (fileName != null) _export.value = next
+        fileName
+    }
+
+    fun onExportPickerLaunchFailed() {
+        synchronized(stateLock) {
+            val current = _export.value
+            if (current.phase == ConfigArchiveUi.ExportPhase.AWAITING_LOCATION ||
+                current.phase == ConfigArchiveUi.ExportPhase.PICKER_OPEN
+            ) {
+                _export.value = ConfigArchiveUi.failConfigExport(
+                    current,
+                    ConfigArchiveUi.PICKER_ERROR_MESSAGE,
+                    expectedGeneration = current.generation,
+                )
+            }
+        }
+    }
+
+    /** Handles the SAF CreateDocument result; writes archive bytes on IO. */
+    fun onExportPickerResult(context: Context, uri: Uri?) {
+        val targetUri = uri
+        if (targetUri == null) {
+            synchronized(stateLock) {
+                val current = _export.value
+                if (current.phase == ConfigArchiveUi.ExportPhase.PICKER_OPEN) {
+                    _export.value = ConfigArchiveUi.cancelConfigExport(
+                        current,
+                        expectedGeneration = current.generation,
+                    )
+                }
+            }
+            return
+        }
+        var written: ConfigArchiveUi.PendingConfigExport? = null
+        var token = 0L
+        synchronized(stateLock) {
+            val current = _export.value
+            if (current.phase != ConfigArchiveUi.ExportPhase.PICKER_OPEN) return
+            val (pending, next) = ConfigArchiveUi.beginConfigExportWrite(current)
+            _export.value = next
+            written = pending
+            token = next.generation
+            exportToken = token
+        }
+        val pending = written ?: return
+        val writeToken = token
+        exportJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val output = context.applicationContext.contentResolver
+                        .openOutputStream(targetUri, "wt")
+                        ?: throw IOException("Could not open the selected file.")
+                    output.use { it.write(pending.bytes) }
+                }
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(writeToken)) {
+                        _export.value = ConfigArchiveUi.configExportWriteSucceeded(
+                            _export.value,
+                            pending,
+                            expectedGeneration = writeToken,
+                        )
+                        exportToken = null
+                    }
+                }
+            } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(writeToken)) {
+                        _export.value = ConfigArchiveUi.configExportWriteCancelled(
+                            _export.value,
+                            pending,
+                            expectedGeneration = writeToken,
+                        )
+                        exportToken = null
+                    }
+                }
+                throw e
+            } catch (_: Exception) {
+                synchronized(stateLock) {
+                    if (currentExportTokenLocked(writeToken)) {
+                        _export.value = ConfigArchiveUi.configExportWriteFailed(
+                            _export.value,
+                            pending,
+                            expectedGeneration = writeToken,
+                        )
+                        exportToken = null
+                    }
+                }
+            }
+        }
+    }
+
+    /** Consumes the one-shot export message so rotation does not replay it. */
+    fun consumeExportMessage(): String? = synchronized(stateLock) {
+        val consumed = _export.value.message
+        _export.value = ConfigArchiveUi.clearExportMessage(_export.value)
+        consumed
+    }
+
+    fun dismissExportSummary() {
+        synchronized(stateLock) {
+            _export.value = ConfigArchiveUi.dismissExportSummary(_export.value)
+        }
+    }
+
+    /**
+     * Handles the SAF OpenDocument result: reads at most 16 MiB off the main
+     * thread into a pending import, then the UI prompts for passphrase/mode.
+     */
+    fun onImportPickerResult(context: Context, uri: Uri?) {
+        val targetUri = uri
+        if (targetUri == null) {
+            synchronized(stateLock) {
+                if (_import.value.phase == ConfigArchiveUi.ImportPhase.IDLE) {
+                    _import.value = ConfigArchiveUi.cancelConfigImport(_import.value)
+                }
+            }
+            return
+        }
+        if (isSyncActive()) {
+            synchronized(stateLock) {
+                if (_import.value.phase == ConfigArchiveUi.ImportPhase.IDLE) {
+                    _import.value = _import.value.copy(
+                        message = ConfigArchiveUi.IMPORT_SYNC_ACTIVE_MESSAGE,
+                    )
+                }
+            }
+            return
+        }
+        var token = 0L
+        val started = synchronized(stateLock) {
+            val (next, ok) = ConfigArchiveUi.startConfigImportRead(_import.value)
+            if (!ok) return@synchronized false
+            _import.value = next
+            token = next.generation
+            importToken = token
+            true
+        }
+        if (!started) return
+        importJob = viewModelScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    val input = context.applicationContext.contentResolver.openInputStream(targetUri)
+                        ?: throw IOException("Could not open the selected file.")
+                    input.use { ConfigArchiveUi.readArchiveBounded(it) }
+                }
+                val displayName = ConfigArchiveUi.defaultDisplayName(targetUri.toString())
+                ensureActive()
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.finishConfigImportRead(
+                            _import.value,
+                            bytes,
+                            displayName,
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+            } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.cancelConfigImport(
+                            _import.value,
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+                throw e
+            } catch (e: ConfigArchiveException) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.failConfigImportRead(
+                            _import.value,
+                            ConfigArchiveUi.archiveErrorMessage(e),
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+            } catch (_: Exception) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.failConfigImportRead(
+                            _import.value,
+                            ConfigArchiveUi.IMPORT_READ_ERROR_MESSAGE,
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates the passphrase and starts decrypting/importing the pending
+     * archive off the main thread. The cancellable phase only decrypts and
+     * pre-encrypts archive secrets; the non-cancellable APPLYING phase merges
+     * against fresh persisted state inside ONE atomic DataStore transaction
+     * (rechecking that no sync is active) and reschedules after success.
+     * Secret re-encryption failures are applied without plaintext plus
+     * warnings, never silently.
+     */
+    fun startImport(
+        passphrase: String,
+        mode: ImportMode,
+        conflictPolicy: MergeConflictPolicy,
+    ): Boolean {
+        val validation = ConfigArchiveUi.validateImportPassphrase(passphrase)
+        if (validation != null) {
+            synchronized(stateLock) {
+                val current = _import.value
+                if (current.dialogVisible) _import.value = current.copy(message = validation)
+            }
+            return false
+        }
+        if (isSyncActive()) {
+            synchronized(stateLock) {
+                val current = _import.value
+                if (current.dialogVisible) {
+                    _import.value = current.copy(message = ConfigArchiveUi.IMPORT_SYNC_ACTIVE_MESSAGE)
+                }
+            }
+            return false
+        }
+        var pendingBytes: ByteArray? = null
+        var token = 0L
+        synchronized(stateLock) {
+            val current = _import.value
+            pendingBytes = current.pending?.bytes
+            val (next, ok) = ConfigArchiveUi.startConfigImportApply(current)
+            if (!ok) return false
+            _import.value = next
+            token = next.generation
+            importToken = token
+        }
+        val archiveBytes = pendingBytes
+        if (archiveBytes == null) {
+            synchronized(stateLock) {
+                if (currentImportTokenLocked(token)) {
+                    importToken = null
+                    _import.value = ConfigArchiveUi.cancelConfigImport(
+                        _import.value,
+                        expectedGeneration = token,
+                    )
+                }
+            }
+            return false
+        }
+        val options = ConfigArchiveUi.optionsFor(mode, conflictPolicy)
+        var passphraseRef: String? = passphrase
+        importJob = viewModelScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    val coroutineCtx = currentCoroutineContext()
+                    coroutineCtx.ensureActive()
+                    val opened = ConfigArchive.openArchive(
+                        archive = archiveBytes,
+                        passphrase = passphraseRef ?: throw IllegalStateException("Missing passphrase."),
+                    )
+                    passphraseRef = null
+                    coroutineCtx.ensureActive()
+                    val preEncrypted = ConfigArchiveUi.preEncryptImportedSecrets(
+                        secrets = opened.secrets,
+                        encrypt = { plain, context -> KeystoreCrypto.encrypt(plain, context) },
+                        checkCancelled = { coroutineCtx.ensureActive() },
+                    )
+                    coroutineCtx.ensureActive()
+                    PreparedImport(opened, preEncrypted)
+                }
+                passphraseRef = null
+                ensureActive()
+
+                var proceed = false
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token) &&
+                        _import.value.phase == ConfigArchiveUi.ImportPhase.IMPORTING
+                    ) {
+                        if (isSyncActive()) {
+                            _import.value = ConfigArchiveUi.failConfigImportApply(
+                                _import.value,
+                                ConfigArchiveUi.IMPORT_SYNC_ACTIVE_MESSAGE,
+                                expectedGeneration = token,
+                            )
+                            importToken = null
+                        } else {
+                            val (applying, applyingStarted) = ConfigArchiveUi.beginConfigImportApplying(
+                                _import.value,
+                                expectedGeneration = token,
+                            )
+                            if (applyingStarted) {
+                                _import.value = applying
+                                proceed = true
+                            } else {
+                                importToken = null
+                            }
+                        }
+                    }
+                }
+                if (!proceed) return@launch
+
+                withContext(NonCancellable) applyBlock@{
+                    val applied: ConfigArchiveUi.ImportApplyResult = try {
+                        withContext(Dispatchers.IO) {
+                            if (isSyncActive()) throw ImportSyncActiveException()
+                            store.applyConfigImport { fresh ->
+                                if (isSyncActive()) throw ImportSyncActiveException()
+                                val merged = ConfigArchiveUi.mergeAndApplyImportedConfig(
+                                    freshExisting = fresh,
+                                    opened = prepared.opened,
+                                    options = options,
+                                    preEncrypted = prepared.preEncrypted,
+                                )
+                                merged.reencrypted.state to merged
+                            }
+                        }
+                    } catch (_: ImportSyncActiveException) {
+                        synchronized(stateLock) {
+                            if (currentImportTokenLocked(token)) {
+                                _import.value = ConfigArchiveUi.failConfigImportApply(
+                                    _import.value,
+                                    ConfigArchiveUi.IMPORT_SYNC_ACTIVE_MESSAGE,
+                                    expectedGeneration = token,
+                                )
+                                importToken = null
+                            }
+                        }
+                        return@applyBlock
+                    } catch (e: ConfigArchiveException) {
+                        synchronized(stateLock) {
+                            if (currentImportTokenLocked(token)) {
+                                _import.value = ConfigArchiveUi.failConfigImportApply(
+                                    _import.value,
+                                    ConfigArchiveUi.archiveErrorMessage(e),
+                                    expectedGeneration = token,
+                                )
+                                importToken = null
+                            }
+                        }
+                        return@applyBlock
+                    } catch (_: Exception) {
+                        synchronized(stateLock) {
+                            if (currentImportTokenLocked(token)) {
+                                _import.value = ConfigArchiveUi.failConfigImportApply(
+                                    _import.value,
+                                    ConfigArchiveUi.IMPORT_FAILED_MESSAGE,
+                                    expectedGeneration = token,
+                                )
+                                importToken = null
+                            }
+                        }
+                        return@applyBlock
+                    }
+                    runCatching {
+                        SyncScheduler.schedule(
+                            appContext,
+                            applied.reencrypted.state.settings,
+                            applied.reencrypted.state.rules,
+                        )
+                    }
+                    val summary = ConfigArchiveUi.summarizeImport(
+                        applied.result,
+                        applied.reencrypted,
+                        conflictPolicy,
+                    )
+                    synchronized(stateLock) {
+                        if (currentImportTokenLocked(token)) {
+                            _import.value = ConfigArchiveUi.finishConfigImportApply(
+                                _import.value,
+                                summary,
+                                expectedGeneration = token,
+                            )
+                            importToken = null
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token) &&
+                        _import.value.phase != ConfigArchiveUi.ImportPhase.APPLYING
+                    ) {
+                        _import.value = ConfigArchiveUi.cancelConfigImport(
+                            _import.value,
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+                throw e
+            } catch (e: ConfigArchiveException) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.failConfigImportApply(
+                            _import.value,
+                            ConfigArchiveUi.archiveErrorMessage(e),
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+            } catch (_: Exception) {
+                synchronized(stateLock) {
+                    if (currentImportTokenLocked(token)) {
+                        _import.value = ConfigArchiveUi.failConfigImportApply(
+                            _import.value,
+                            ConfigArchiveUi.IMPORT_FAILED_MESSAGE,
+                            expectedGeneration = token,
+                        )
+                        importToken = null
+                    }
+                }
+            } finally {
+                passphraseRef = null
+            }
+        }
+        return true
+    }
+
+    /**
+     * Cancels a read/decrypt import or closes the passphrase dialog (clears
+     * pending). Ignored during the non-cancellable APPLYING phase.
+     */
+    fun cancelImport() {
+        var job: Job? = null
+        synchronized(stateLock) {
+            val current = _import.value
+            if (current.phase == ConfigArchiveUi.ImportPhase.APPLYING) return
+            if (current.phase == ConfigArchiveUi.ImportPhase.READING ||
+                current.phase == ConfigArchiveUi.ImportPhase.IMPORTING
+            ) {
+                importToken = null
+                job = importJob
+            }
+            if (current.phase == ConfigArchiveUi.ImportPhase.READY ||
+                current.phase == ConfigArchiveUi.ImportPhase.READING ||
+                current.phase == ConfigArchiveUi.ImportPhase.IMPORTING
+            ) {
+                _import.value = ConfigArchiveUi.cancelConfigImport(current)
+            }
+        }
+        job?.cancel()
+    }
+
+    fun consumeImportMessage(): String? = synchronized(stateLock) {
+        val consumed = _import.value.message
+        _import.value = ConfigArchiveUi.clearImportMessage(_import.value)
+        consumed
+    }
+
+    fun dismissImportSummary() {
+        synchronized(stateLock) {
+            _import.value = ConfigArchiveUi.dismissImportSummary(_import.value)
         }
     }
 }
