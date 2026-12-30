@@ -210,12 +210,20 @@ object SyncScheduler {
      */
     data class RetryWorkPolicy(
         val manualInput: Boolean = true,
+        val retryInput: Boolean = true,
         val requireNetworkConnected: Boolean = true,
         val requiresCharging: Boolean = false,
         val requiresStorageNotLow: Boolean = true,
     )
 
     val RETRY_WORK_POLICY = RetryWorkPolicy()
+
+    /** Pure input flags for the notification Retry/Resume worker. */
+    fun retryInputFlags(policy: RetryWorkPolicy = RETRY_WORK_POLICY): Map<String, Boolean> =
+        mapOf(
+            SyncWorker.KEY_MANUAL to policy.manualInput,
+            SyncWorker.KEY_RETRY to policy.retryInput,
+        )
 
     /**
      * Enqueues an immediate one-time worker for notification Retry/Resume
@@ -237,7 +245,12 @@ object SyncScheduler {
             .setRequiresStorageNotLow(policy.requiresStorageNotLow)
             .build()
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setInputData(workDataOf(SyncWorker.KEY_MANUAL to policy.manualInput))
+            .setInputData(
+                workDataOf(
+                    SyncWorker.KEY_MANUAL to policy.manualInput,
+                    SyncWorker.KEY_RETRY to policy.retryInput,
+                ),
+            )
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
             .build()

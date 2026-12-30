@@ -6,6 +6,7 @@ import android.content.Intent
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.Store
 import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.TransferState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +46,30 @@ object NotificationActionRouter {
         NotificationAction.RETRY -> Effect.ENQUEUE_IMMEDIATE
         NotificationAction.CONFLICT_REVIEW -> Effect.NONE
     }
+
+    /**
+     * Pure Cancel plan: an active retry worker must only receive a cooperative
+     * [com.webdavsync.sync.TransferControl.requestCancel] so it reaches the
+     * safe file boundary and returns Result.success. Cancelling its unique
+     * WorkManager work would cancel the coroutine mid-transfer and log a
+     * system-stop failure. Pending retry work is still cancelled for active
+     * periodic/manual runs and when no run is active.
+     */
+    data class CancelPlan(
+        val requestCancel: Boolean,
+        val cancelRetryWork: Boolean,
+    )
+
+    fun decideCancel(
+        activeState: TransferState?,
+        activeSource: TransferSource? = null,
+    ): CancelPlan {
+        val activeRetryWorker = activeState != null && activeSource == TransferSource.RETRY
+        return CancelPlan(
+            requestCancel = activeState != null,
+            cancelRetryWork = !activeRetryWorker,
+        )
+    }
 }
 
 /**
@@ -59,7 +84,8 @@ class SyncNotificationActionReceiver : BroadcastReceiver() {
         val appContext = context?.applicationContext ?: return
         val action = NotificationAction.fromWire(intent?.action) ?: return
         try {
-            val active = ActiveTransferControl.current()
+            val activeRun = ActiveTransferControl.currentRun()
+            val active = activeRun?.control
             val effect = NotificationActionRouter.decide(
                 action = action,
                 activeState = active?.state,
@@ -77,14 +103,20 @@ class SyncNotificationActionReceiver : BroadcastReceiver() {
                     enqueueImmediate(appContext)
                 }
                 NotificationActionRouter.Effect.CANCEL_ACTIVE -> {
+                    val plan = NotificationActionRouter.decideCancel(
+                        activeState = active?.state,
+                        activeSource = activeRun?.source,
+                    )
                     // Keep the cancel request and progress notification removal
                     // under the same lock as the worker's progress posts so no
                     // stale progress update can appear after cancel.
                     NotificationHelper.withProgressActionLock {
-                        active?.requestCancel()
+                        if (plan.requestCancel) active?.requestCancel()
                         NotificationHelper.cancelProgress(appContext)
                     }
-                    runCatching { SyncScheduler.cancelRetry(appContext) }
+                    if (plan.cancelRetryWork) {
+                        runCatching { SyncScheduler.cancelRetry(appContext) }
+                    }
                 }
                 NotificationActionRouter.Effect.NONE -> Unit
             }

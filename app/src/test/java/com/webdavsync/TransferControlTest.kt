@@ -2,6 +2,7 @@ package com.webdavsync
 
 import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.TransferControl
+import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.TransferState
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -204,20 +205,36 @@ class TransferControlTest {
         val first = TransferControl()
         val second = TransferControl()
         assertNull(ActiveTransferControl.current())
-        assertTrue(ActiveTransferControl.registerIfAbsent(first))
+        assertNull(ActiveTransferControl.currentRun())
+        assertTrue(ActiveTransferControl.registerIfAbsent(first, TransferSource.RETRY))
         assertSame(first, ActiveTransferControl.current())
-        assertFalse(ActiveTransferControl.registerIfAbsent(second))
+        assertEquals(TransferSource.RETRY, ActiveTransferControl.currentRun()?.source)
+        assertFalse(ActiveTransferControl.registerIfAbsent(second, TransferSource.PERIODIC))
         assertSame(first, ActiveTransferControl.current())
+        assertEquals(TransferSource.RETRY, ActiveTransferControl.currentRun()?.source)
         ActiveTransferControl.clear(second)
         assertSame(first, ActiveTransferControl.current())
+        assertEquals(TransferSource.RETRY, ActiveTransferControl.currentRun()?.source)
         ActiveTransferControl.clear(first)
         assertNull(ActiveTransferControl.current())
-        assertTrue(ActiveTransferControl.registerIfAbsent(second))
+        assertNull(ActiveTransferControl.currentRun())
+        assertTrue(ActiveTransferControl.registerIfAbsent(second, TransferSource.MANUAL))
         assertSame(second, ActiveTransferControl.current())
-        ActiveTransferControl.register(first)
+        assertEquals(TransferSource.MANUAL, ActiveTransferControl.currentRun()?.source)
+        ActiveTransferControl.register(first, TransferSource.PERIODIC)
         assertSame(first, ActiveTransferControl.current())
+        assertEquals(TransferSource.PERIODIC, ActiveTransferControl.currentRun()?.source)
         ActiveTransferControl.clearAll()
         assertNull(ActiveTransferControl.current())
+        assertNull(ActiveTransferControl.currentRun())
+    }
+
+    @Test
+    fun transferSourceDerivesRetryOverManualAndDefaultsToPeriodic() {
+        assertEquals(TransferSource.RETRY, TransferSource.fromWorkerFlags(manual = true, retry = true))
+        assertEquals(TransferSource.RETRY, TransferSource.fromWorkerFlags(manual = false, retry = true))
+        assertEquals(TransferSource.MANUAL, TransferSource.fromWorkerFlags(manual = true, retry = false))
+        assertEquals(TransferSource.PERIODIC, TransferSource.fromWorkerFlags(manual = false, retry = false))
     }
 
     @Test

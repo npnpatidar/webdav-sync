@@ -29,6 +29,7 @@ import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferControl
 import com.webdavsync.sync.TransferProgressTracker
+import com.webdavsync.sync.TransferSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -191,6 +192,8 @@ class SyncWorker(
         // Manual "Sync now" (user-initiated) bypasses battery/network gates;
         // scheduled runs enforce them.
         val manual = inputData.getBoolean(KEY_MANUAL, false)
+        val retry = inputData.getBoolean(KEY_RETRY, false)
+        val source = TransferSource.fromWorkerFlags(manual = manual, retry = retry)
 
         var eligibleIds: Set<String>? = null
         var eligibleOrder: List<String>? = null
@@ -295,7 +298,7 @@ class SyncWorker(
         // Register before foreground setup and engine start so notification
         // Pause/Cancel actions can find the control immediately; beginRun only
         // promotes IDLE -> RUNNING, preserving an early cancel.
-        registered.set(ActiveTransferControl.registerIfAbsent(control))
+        registered.set(ActiveTransferControl.registerIfAbsent(control, source))
         if (registered.get()) NotificationHelper.cancelPaused(applicationContext)
         try {
             setForeground(createForegroundInfo(initialContent))
@@ -520,6 +523,7 @@ class SyncWorker(
 
     companion object {
         const val KEY_MANUAL = "manual"
+        const val KEY_RETRY = "retry"
         const val CHANNEL_ID = NotificationContentBuilder.PROGRESS_CHANNEL_ID
         const val STATUS_CHANNEL_ID = NotificationContentBuilder.RESULT_CHANNEL_ID
         const val NOTIFICATION_ID = NotificationContentBuilder.PROGRESS_NOTIFICATION_ID

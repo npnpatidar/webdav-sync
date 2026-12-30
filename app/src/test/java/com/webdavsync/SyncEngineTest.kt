@@ -9,6 +9,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineDeps
 import com.webdavsync.sync.FileFilter
+import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerGate
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.RangeGetResult
@@ -18,6 +19,7 @@ import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferControl
 import com.webdavsync.sync.TransferProgressTracker
+import com.webdavsync.sync.TransferState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -2014,6 +2016,48 @@ class SyncEngineTest {
         assertEquals("Sync cancelled: Rule", log.title)
         assertTrue(log.message.contains("Cancelled at a safe file boundary"))
         assertEquals(SyncPhase.CANCELLED, tracker.latest().phase)
+    }
+
+    @Test
+    fun earlyCancelBeforeEngineRunIsPreservedAndLoggedCooperatively() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "aaa".toByteArray(), modified = 500L)
+        val control = TransferControl()
+        // Cancel requested after worker registration but before engine beginRun.
+        control.requestCancel()
+        val summary = runBlocking { SyncEngine(f.deps, null, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertFalse(summary.paused)
+        assertEquals(0, summary.uploaded)
+        assertTrue(f.remote.files.isEmpty())
+        val logs = f.store.state.logs
+        assertTrue(logs.any { it.title == "Sync cancelled" && it.outcome == LogOutcome.SUCCESS && it.success })
+        assertFalse(logs.any { it.title.contains("stopped by the system") })
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(summary, runAttemptCount = 0))
+        assertEquals(TransferState.CANCELLED, control.state)
+    }
+
+    @Test
+    fun cooperativeCancelDuringDownloadLogsCancelledAndReturnsSuccessBoundary() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        val control = TransferControl()
+        f.remote.beforeGet = { path -> if (path == "sync/a.txt") control.requestCancel() }
+        val summary = runBlocking { SyncEngine(f.deps, null, control).runAll() }
+        assertTrue(summary.cancelled)
+        assertEquals(1, summary.downloaded)
+        assertEquals(0, summary.errors)
+        val log = f.store.state.logs.single()
+        assertEquals("Sync cancelled: Rule", log.title)
+        assertEquals(LogOutcome.SUCCESS, log.outcome)
+        assertFalse(log.title.contains("stopped by the system"))
+        assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(summary, runAttemptCount = 2))
     }
 
     @Test

@@ -19,6 +19,7 @@ import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.NotificationAction
 import com.webdavsync.worker.NotificationActionRouter
@@ -1249,10 +1250,20 @@ class RulesAndWorkerTest {
     fun retryWorkPolicyUsesManualBypassAndImmediateConstraints() {
         val policy = SyncScheduler.RETRY_WORK_POLICY
         assertEquals("manual", SyncWorker.KEY_MANUAL)
+        assertEquals("retry", SyncWorker.KEY_RETRY)
         assertTrue(policy.manualInput)
+        assertTrue(policy.retryInput)
         assertTrue("retry must not require UNMETERED", policy.requireNetworkConnected)
         assertFalse("retry must not require charging", policy.requiresCharging)
         assertTrue(policy.requiresStorageNotLow)
+        assertEquals(
+            mapOf(SyncWorker.KEY_MANUAL to true, SyncWorker.KEY_RETRY to true),
+            SyncScheduler.retryInputFlags(policy),
+        )
+        assertEquals(
+            TransferSource.RETRY,
+            TransferSource.fromWorkerFlags(policy.manualInput, policy.retryInput),
+        )
 
         // Manual/retry bypasses the scheduled gate entirely; scheduled runs use it.
         assertFalse(WorkerGate.requiresScheduleGate(manual = true))
@@ -1389,6 +1400,67 @@ class RulesAndWorkerTest {
         assertEquals(
             NotificationActionRouter.Effect.NONE,
             NotificationActionRouter.decide(NotificationAction.CONFLICT_REVIEW, TransferState.RUNNING),
+        )
+    }
+
+    @Test
+    fun notificationCancelActionPreservesRunningRetryWorkerCooperatively() {
+        // Active retry: cooperative cancel only; WorkManager work is NOT cancelled
+        // (cancelUniqueWork would abort the running coroutine mid-transfer).
+        val retryRunning = NotificationActionRouter.decideCancel(
+            activeState = TransferState.RUNNING,
+            activeSource = TransferSource.RETRY,
+        )
+        assertTrue(retryRunning.requestCancel)
+        assertFalse(retryRunning.cancelRetryWork)
+        val retryPaused = NotificationActionRouter.decideCancel(
+            activeState = TransferState.PAUSED,
+            activeSource = TransferSource.RETRY,
+        )
+        assertTrue(retryPaused.requestCancel)
+        assertFalse(retryPaused.cancelRetryWork)
+        val retryAlreadyCancelled = NotificationActionRouter.decideCancel(
+            activeState = TransferState.CANCELLED,
+            activeSource = TransferSource.RETRY,
+        )
+        assertTrue(retryAlreadyCancelled.requestCancel)
+        assertFalse(retryAlreadyCancelled.cancelRetryWork)
+
+        // Active periodic/manual run: cooperative cancel + pending retry work cancel.
+        for (source in listOf(TransferSource.PERIODIC, TransferSource.MANUAL)) {
+            val plan = NotificationActionRouter.decideCancel(
+                activeState = TransferState.RUNNING,
+                activeSource = source,
+            )
+            assertTrue("active $source should request cancel", plan.requestCancel)
+            assertTrue("active $source may cancel pending retry work", plan.cancelRetryWork)
+        }
+
+        // No active run: no control to cancel, but pending retry work is cancelled.
+        val absent = NotificationActionRouter.decideCancel(activeState = null, activeSource = null)
+        assertFalse(absent.requestCancel)
+        assertTrue(absent.cancelRetryWork)
+        val noControlEvenWithSource = NotificationActionRouter.decideCancel(
+            activeState = null,
+            activeSource = TransferSource.RETRY,
+        )
+        assertFalse(noControlEvenWithSource.requestCancel)
+        assertTrue(noControlEvenWithSource.cancelRetryWork)
+    }
+
+    @Test
+    fun cooperativeCancelOutcomeIsSuccessNotSystemStop() {
+        // Cancelled summary maps to SUCCESS even after retries/errors; no
+        // system-stop failure path is triggered for cooperative cancel.
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(RunSummary(cancelled = true, errors = 3), runAttemptCount = 2),
+        )
+        assertFalse(
+            WorkerNotificationPolicy.shouldNotify(
+                listOf(rule("global")),
+                RunSummary(cancelled = true, errors = 1),
+            ),
         )
     }
 

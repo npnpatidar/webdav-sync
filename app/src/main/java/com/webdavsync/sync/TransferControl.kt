@@ -8,6 +8,21 @@ import kotlin.coroutines.resume
 /** Pure JVM, thread-safe pause/resume/cancel control for one sync run. */
 enum class TransferState { IDLE, RUNNING, PAUSED, CANCELLED }
 
+/** Which worker entry point owns a run (used for notification Cancel routing). */
+enum class TransferSource {
+    PERIODIC,
+    MANUAL,
+    RETRY;
+
+    companion object {
+        fun fromWorkerFlags(manual: Boolean, retry: Boolean): TransferSource = when {
+            retry -> RETRY
+            manual -> MANUAL
+            else -> PERIODIC
+        }
+    }
+}
+
 /**
  * Thread-safe transfer control (XFER-02 foundation). Pause and cancel are
  * cooperative: the engine checks the state at safe file boundaries, so an
@@ -151,27 +166,31 @@ class TransferControl {
  * actions with no active run safely see null.
  */
 object ActiveTransferControl {
+    data class ActiveRun(val control: TransferControl, val source: TransferSource)
+
     private val lock = Any()
     @Volatile
-    private var current: TransferControl? = null
+    private var current: ActiveRun? = null
 
-    fun current(): TransferControl? = synchronized(lock) { current }
+    fun current(): TransferControl? = synchronized(lock) { current?.control }
+
+    fun currentRun(): ActiveRun? = synchronized(lock) { current }
 
     /** Registers [control] only when no other run is active. Returns true on success. */
-    fun registerIfAbsent(control: TransferControl): Boolean = synchronized(lock) {
+    fun registerIfAbsent(control: TransferControl, source: TransferSource): Boolean = synchronized(lock) {
         if (current != null) return false
-        current = control
+        current = ActiveRun(control, source)
         true
     }
 
-    fun register(control: TransferControl) {
-        synchronized(lock) { current = control }
+    fun register(control: TransferControl, source: TransferSource) {
+        synchronized(lock) { current = ActiveRun(control, source) }
     }
 
     /** Clears the registry only when [control] is still the active control. */
     fun clear(control: TransferControl) {
         synchronized(lock) {
-            if (current === control) current = null
+            if (current?.control === control) current = null
         }
     }
 
