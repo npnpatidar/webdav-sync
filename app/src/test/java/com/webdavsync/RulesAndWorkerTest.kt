@@ -1,12 +1,15 @@
 package com.webdavsync
 
 import com.webdavsync.data.AppSettings
+import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.EngineRules
 import com.webdavsync.sync.MimeTypes
@@ -14,6 +17,8 @@ import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.RunSummary
+import com.webdavsync.worker.ScheduleReschedule
+import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.WorkerDecision
 import com.webdavsync.worker.WorkerDeferrals
 import com.webdavsync.worker.WorkerGate
@@ -22,6 +27,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneOffset
 
 class RulesAndWorkerTest {
 
@@ -336,6 +342,7 @@ class RulesAndWorkerTest {
             perFolderConditions = true,
             scheduleHours = 4,
             networkMode = NetworkMode.WIFI_ONLY,
+            syncOnRoaming = true,
         )
         val settings = AppSettings(scheduleHours = 0)
         val blocked = listOf(
@@ -373,6 +380,7 @@ class RulesAndWorkerTest {
             perFolderConditions = true,
             scheduleHours = 4,
             networkMode = NetworkMode.WIFI_ONLY,
+            syncOnRoaming = true,
         )
         val mobile = RuleConditions.NetworkSnapshot(connected = true, unmetered = false)
         val deferredLog = SyncLogEntry(
@@ -431,5 +439,538 @@ class RulesAndWorkerTest {
         )
         assertFalse(notDueGate.hasEligible)
         assertTrue(notDueGate.blocked.isEmpty())
+    }
+
+    // ---- schedule/condition fields: identity, priority, diagnostics, scheduler ----
+
+    @Test
+    fun ruleIdentityIgnoresSchedulePriorityAndConditionFlags() {
+        val base = rule()
+        val changed = base.copy(
+            scheduleSpec = ScheduleSpec(
+                intervalMinutes = 15,
+                weekdays = setOf(1, 3, 5),
+                windows = listOf(TimeWindow(9 * 60, 17 * 60)),
+                cron = null,
+                skipIfRecentMinutes = 30,
+            ),
+            priority = 7,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 500,
+        )
+        assertTrue(RuleIdentity.sameIdentity(base, changed))
+        assertTrue(
+            RuleIdentity.sameIdentity(
+                base.copy(perFolderConditions = true, scheduleHours = 4),
+                base.copy(perFolderConditions = false, scheduleHours = 0),
+            ),
+        )
+    }
+
+    @Test
+    fun workerGateOrdersEligibleRulesByPriorityDescendingThenStoredOrder() {
+        val now = 100_000_000_000L
+        val rules = listOf(
+            rule("r1").copy(priority = 0),
+            rule("r2").copy(priority = 5),
+            rule("r3").copy(priority = 5),
+            rule("r4").copy(priority = -2),
+            rule("off").copy(priority = 10, enabled = false),
+        )
+        val gate = WorkerGate.evaluate(
+            rules = rules,
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 1),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertEquals(setOf("r1", "r2", "r3", "r4"), gate.eligibleRuleIds)
+        assertEquals(listOf("r2", "r3", "r1", "r4"), gate.orderedEligibleRuleIds)
+    }
+
+    @Test
+    fun workerGateClampsCorruptPriorityAndPreservesTieStability() {
+        val now = 100_000_000_000L
+        val rules = listOf(
+            rule("low").copy(priority = -100),
+            rule("midA").copy(priority = 0),
+            rule("highA").copy(priority = 100),
+            rule("midB").copy(priority = 0),
+            rule("highB").copy(priority = 50),
+        )
+        val gate = WorkerGate.evaluate(
+            rules = rules,
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 1),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        // 100 and 50 clamp to 10 -> stored order highA, highB; mid ties keep
+        // stored order; -100 clamps to -10 and runs last.
+        assertEquals(listOf("highA", "highB", "midA", "midB", "low"), gate.orderedEligibleRuleIds)
+        assertTrue(
+            com.webdavsync.sync.ScheduleEvaluator.validatePriority(100).isNotEmpty(),
+        )
+    }
+
+    @Test
+    fun workerGateBlocksOnlyTransientDeferralStatusesAndExcludesRoutineScheduleStates() {
+        // Monday 2026-01-05 11:00 UTC.
+        val now = java.time.ZonedDateTime.of(2026, 1, 5, 11, 0, 0, 0, ZoneOffset.UTC)
+            .toInstant().toEpochMilli()
+        val minute = 60_000L
+        fun perFolder(id: String) = rule(id).copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+        )
+        val vpnRule = perFolder("vpn").copy(allowVpn = false)
+        val powerRule = perFolder("power").copy(pauseInPowerSave = true)
+        val thermalRule = perFolder("thermal").copy(pauseOnThermalStress = true)
+        val speedRule = perFolder("speed").copy(minNetworkSpeedKbps = 1000)
+        val batteryRule = perFolder("battery").copy(chargingOnly = true)
+        val windowRule = perFolder("window").copy(
+            scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(9 * 60, 10 * 60))),
+        )
+        val weekdayRule = perFolder("weekday").copy(
+            scheduleSpec = ScheduleSpec(weekdays = setOf(2)),
+        )
+        val skipRule = perFolder("skip").copy(
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15, skipIfRecentMinutes = 60),
+        )
+        val invalidRule = perFolder("invalid").copy(
+            scheduleSpec = ScheduleSpec(cron = "not a cron"),
+        )
+        val notDueRule = perFolder("notDue").copy(
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val logs = listOf(
+            SyncLogEntry(
+                "s1", now - 10 * minute, "Sync: Rule skip", "done", true,
+                LogOutcome.SUCCESS, "skip",
+            ),
+            SyncLogEntry(
+                "s2", now - 5 * minute, "Sync: Rule notDue", "done", true,
+                LogOutcome.SUCCESS, "notDue",
+            ),
+        )
+        val settings = AppSettings(scheduleHours = 0)
+        val network = RuleConditions.NetworkSnapshot(
+            connected = true,
+            unmetered = true,
+            vpn = true,
+            powerSave = true,
+            thermalStatus = 2,
+            networkSpeedKbps = 500,
+        )
+        val gate = WorkerGate.evaluate(
+            rules = listOf(
+                vpnRule, powerRule, thermalRule, speedRule, batteryRule, windowRule,
+                weekdayRule, skipRule, invalidRule, notDueRule,
+            ),
+            logs = logs,
+            settings = settings,
+            batteryPercent = 80,
+            charging = false,
+            network = network,
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertFalse(gate.hasEligible)
+        val blockedById = gate.blocked.associate { (rule, status) -> rule.id to status }
+        assertEquals(RuleConditions.Status.VPN, blockedById["vpn"])
+        assertEquals(RuleConditions.Status.POWER_SAVE, blockedById["power"])
+        assertEquals(RuleConditions.Status.THERMAL, blockedById["thermal"])
+        assertEquals(RuleConditions.Status.SPEED, blockedById["speed"])
+        assertEquals(RuleConditions.Status.BATTERY, blockedById["battery"])
+        // Routine schedule states and invalid schedules are NOT retryable blocks.
+        for (id in listOf("window", "weekday", "skip", "invalid", "notDue")) {
+            assertFalse("$id must not be blocked", blockedById.containsKey(id))
+        }
+
+        val notices = WorkerDeferrals.notices(gate.blocked, settings, runAttemptCount = 0)
+        val summary = notices.first()
+        assertNull(summary.ruleId)
+        assertTrue(summary.message.contains("VPN"))
+        assertTrue(summary.message.contains("battery saver"))
+        assertTrue(summary.message.contains("thermal"))
+        assertTrue(summary.message.contains("kbps"))
+        assertFalse(summary.message.contains("outside schedule window"))
+        assertFalse(summary.message.contains("invalid schedule"))
+        assertEquals(gate.blocked.size + 1, notices.size)
+        assertTrue(
+            RuleConditions.describeStatus(RuleConditions.Status.INVALID_SCHEDULE, invalidRule, settings)!!
+                .contains("invalid schedule"),
+        )
+    }
+
+    @Test
+    fun routineScheduleStatesProduceSuccessWithoutBlockedOrDeferredLogs() {
+        val now = java.time.ZonedDateTime.of(2026, 1, 5, 11, 0, 0, 0, ZoneOffset.UTC)
+            .toInstant().toEpochMilli()
+        val minute = 60_000L
+        fun perFolder(id: String) = rule(id).copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+        )
+        val rules = listOf(
+            perFolder("window").copy(scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(540, 600)))),
+            perFolder("weekday").copy(scheduleSpec = ScheduleSpec(weekdays = setOf(2))),
+            perFolder("skip").copy(scheduleSpec = ScheduleSpec(intervalMinutes = 15, skipIfRecentMinutes = 60)),
+            perFolder("invalid").copy(scheduleSpec = ScheduleSpec(cron = "bad")),
+            perFolder("notDue").copy(scheduleSpec = ScheduleSpec(intervalMinutes = 15)),
+        )
+        val logs = listOf(
+            SyncLogEntry("s1", now - 10 * minute, "done", "done", true, LogOutcome.SUCCESS, "skip"),
+            SyncLogEntry("s2", now - 5 * minute, "done", "done", true, LogOutcome.SUCCESS, "notDue"),
+        )
+        val gate = WorkerGate.evaluate(
+            rules = rules,
+            logs = logs,
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertFalse(gate.hasEligible)
+        assertTrue(gate.blocked.isEmpty())
+        assertTrue(WorkerDeferrals.notices(gate.blocked, AppSettings(scheduleHours = 0), 0).isEmpty())
+        // Worker path: no eligible and blocked empty -> Result.success(), no log writes.
+        assertTrue(gate.blocked.all { RuleConditions.isDeferralStatus(it.second) })
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.SCHEDULE_WINDOW))
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.SCHEDULE_WEEKDAY))
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.SKIP_RECENT))
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.INVALID_SCHEDULE))
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.NOT_DUE))
+        assertFalse(RuleConditions.isDeferralStatus(RuleConditions.Status.MANUAL_ONLY))
+    }
+
+    @Test
+    fun mixedEligibleAndBlockedRulesRunEligibleWithoutDeferralFlood() {
+        val now = 100_000_000_000L
+        val eligible = rule("eligible").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+        )
+        val blocked = rule("blocked").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+        )
+        val gate = WorkerGate.evaluate(
+            rules = listOf(eligible, blocked),
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = RuleConditions.NetworkSnapshot(connected = true, unmetered = true),
+            nowMs = now,
+            zone = ZoneOffset.UTC,
+        )
+        assertTrue(gate.hasEligible)
+        assertEquals(listOf("eligible"), gate.orderedEligibleRuleIds)
+        assertEquals(setOf("eligible"), gate.eligibleRuleIds)
+        assertTrue(gate.blocked.isEmpty())
+    }
+
+    @Test
+    fun schedulerRelaxationAndWorkerMeteredChecksAreConsistent() {
+        val wifiRule = rule("wifi").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.WIFI_ONLY,
+            allowEthernet = true,
+        )
+        val anyRule = rule("any").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+        )
+        // Only WIFI_ONLY sources: WorkManager requires UNMETERED.
+        assertFalse(
+            SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(wifiRule)).requireNetworkConnected,
+        )
+        // Any ANY_NETWORK source relaxes WorkManager to CONNECTED, but the
+        // worker still enforces WIFI_ONLY's unmetered requirement per rule.
+        val mixedPlan = SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(wifiRule, anyRule))
+        assertTrue(mixedPlan.requireNetworkConnected)
+        val meteredEthernet = RuleConditions.NetworkSnapshot(
+            connected = true, ethernet = true, unmetered = false, metered = true,
+        )
+        val gate = WorkerGate.evaluate(
+            rules = listOf(wifiRule, anyRule),
+            logs = emptyList(),
+            settings = AppSettings(scheduleHours = 0),
+            batteryPercent = 80,
+            charging = false,
+            network = meteredEthernet,
+            nowMs = 100_000_000_000L,
+            zone = ZoneOffset.UTC,
+        )
+        assertTrue(gate.hasEligible)
+        assertEquals(setOf("any"), gate.eligibleRuleIds)
+        assertEquals(listOf("any"), gate.orderedEligibleRuleIds)
+    }
+
+    @Test
+    fun schedulerPlanComputesMinimumIntervalAndConstraintsFromLegacyAndSpecs() {
+        val legacyGlobal = AppSettings(
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+        )
+        val p1 = SyncScheduler.plan(legacyGlobal, emptyList())
+        assertTrue(p1.scheduled)
+        assertEquals(240, p1.intervalMinutes)
+        assertTrue(p1.requireNetworkConnected)
+        assertTrue(p1.requiresCharging)
+
+        // Spec governs instead of scheduleHours for its scope.
+        val specGlobal = AppSettings(
+            scheduleHours = 1,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val p2 = SyncScheduler.plan(specGlobal, emptyList())
+        assertEquals(15, p2.intervalMinutes)
+        assertFalse(p2.requireNetworkConnected)
+        assertFalse(p2.requiresCharging)
+
+        // Per-folder minimum wins; cron/window-only specs tick at the 15-min floor.
+        val perFolder = rule("short").copy(perFolderConditions = true, scheduleHours = 2)
+        assertEquals(120, SyncScheduler.plan(AppSettings(scheduleHours = 12), listOf(perFolder)).intervalMinutes)
+        assertEquals(
+            15,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 12),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(cron = "*/15 * * * *"))),
+            ).intervalMinutes,
+        )
+        assertEquals(
+            15,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(windows = listOf(TimeWindow(540, 600))))),
+            ).intervalMinutes,
+        )
+        // A per-folder spec interval overrides its legacy scheduleHours.
+        assertEquals(
+            60,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleHours = 1, scheduleSpec = ScheduleSpec(intervalMinutes = 60))),
+            ).intervalMinutes,
+        )
+        // Disabled rules do not schedule; constraints relax when any source allows.
+        val disabled = perFolder.copy(id = "off", enabled = false, scheduleSpec = ScheduleSpec(intervalMinutes = 15))
+        val p3 = SyncScheduler.plan(AppSettings(scheduleHours = 12), listOf(disabled))
+        assertEquals(720, p3.intervalMinutes)
+        val relaxed = rule("any").copy(
+            perFolderConditions = true,
+            scheduleHours = 4,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = false,
+        )
+        val p4 = SyncScheduler.plan(
+            AppSettings(scheduleHours = 12, networkMode = NetworkMode.WIFI_ONLY, chargingOnly = true),
+            listOf(relaxed),
+        )
+        assertEquals(240, p4.intervalMinutes)
+        assertTrue(p4.requireNetworkConnected)
+        assertFalse(p4.requiresCharging)
+
+        // Invalid specs are not scheduled.
+        assertFalse(
+            SyncScheduler.plan(
+                AppSettings(scheduleSpec = ScheduleSpec(cron = "bad")),
+                emptyList(),
+            ).scheduled,
+        )
+        assertFalse(
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0),
+                listOf(perFolder.copy(scheduleSpec = ScheduleSpec(intervalMinutes = 5))),
+            ).scheduled,
+        )
+        assertFalse(SyncScheduler.plan(AppSettings(), emptyList()).scheduled)
+    }
+
+    @Test
+    fun schedulerCalendarRestrictionsUseBoundedTickAndIntervalOnlyUsesInterval() {
+        val windowed = rule("windowed").copy(
+            perFolderConditions = true,
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(
+                intervalMinutes = 1440,
+                windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+            ),
+        )
+        // 24h interval + 09:00-10:00 window must tick every 15 min (bounded),
+        // otherwise fixed periodic phase could permanently miss the window.
+        assertEquals(
+            15,
+            SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(windowed)).intervalMinutes,
+        )
+        val monday = rule("monday").copy(
+            perFolderConditions = true,
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 10080, weekdays = setOf(1)),
+        )
+        assertEquals(
+            15,
+            SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(monday)).intervalMinutes,
+        )
+        val intervalOnly = rule("interval").copy(
+            perFolderConditions = true,
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 60),
+        )
+        // Interval-only with no calendar restrictions may use the full interval.
+        assertEquals(
+            60,
+            SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(intervalOnly)).intervalMinutes,
+        )
+        assertEquals(
+            60,
+            SyncScheduler.plan(
+                AppSettings(scheduleHours = 0, scheduleSpec = ScheduleSpec(intervalMinutes = 60)),
+                emptyList(),
+            ).intervalMinutes,
+        )
+        // Min across mixed global/per-folder sources.
+        val globalHourly = AppSettings(
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 120),
+        )
+        assertEquals(
+            60,
+            SyncScheduler.plan(globalHourly, listOf(intervalOnly)).intervalMinutes,
+        )
+        assertEquals(
+            15,
+            SyncScheduler.plan(globalHourly, listOf(windowed)).intervalMinutes,
+        )
+    }
+
+    @Test
+    fun schedulerLegacyIntervalUsesLongMathAndClampsCorruptValues() {
+        assertEquals(
+            180,
+            SyncScheduler.plan(AppSettings(scheduleHours = 3), emptyList()).intervalMinutes,
+        )
+        val huge = SyncScheduler.plan(AppSettings(scheduleHours = Int.MAX_VALUE), emptyList())
+        assertTrue(huge.scheduled)
+        assertEquals(SyncScheduler.MAX_PERIODIC_INTERVAL_MINUTES, huge.intervalMinutes)
+        assertTrue(huge.intervalMinutes > 0)
+        // Negative/zero legacy scheduleHours is manual-only (not scheduled).
+        assertFalse(SyncScheduler.plan(AppSettings(scheduleHours = Int.MIN_VALUE), emptyList()).scheduled)
+        assertFalse(SyncScheduler.plan(AppSettings(scheduleHours = 0), emptyList()).scheduled)
+        // Per-folder corrupt scheduleHours also clamps safely.
+        val hugeRule = rule("huge").copy(perFolderConditions = true, scheduleHours = Int.MAX_VALUE)
+        val plan = SyncScheduler.plan(AppSettings(scheduleHours = 0), listOf(hugeRule))
+        assertTrue(plan.scheduled)
+        assertEquals(SyncScheduler.MAX_PERIODIC_INTERVAL_MINUTES, plan.intervalMinutes)
+    }
+
+    @Test
+    fun rescheduleReceiverActionFilterAndCatchUpDecisionCoverBootPackageTimeAndTimezone() {
+        assertTrue(ScheduleReschedule.shouldReschedule(ScheduleReschedule.ACTION_BOOT_COMPLETED))
+        assertTrue(ScheduleReschedule.shouldReschedule(ScheduleReschedule.ACTION_MY_PACKAGE_REPLACED))
+        assertTrue(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_SET"))
+        assertTrue(ScheduleReschedule.shouldReschedule("android.intent.action.TIMEZONE_CHANGED"))
+        // Unused TIME_CHANGED alias was removed; manifest action is TIME_SET.
+        assertFalse(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_CHANGED"))
+        assertFalse(ScheduleReschedule.shouldReschedule(null))
+        assertFalse(ScheduleReschedule.shouldReschedule(""))
+        assertFalse(ScheduleReschedule.shouldReschedule("android.intent.action.TIME_TICK"))
+        assertFalse(ScheduleReschedule.shouldReschedule("com.example.UNRELATED"))
+
+        // Transient/corrupt load failure skips update (must NOT cancel work).
+        assertFalse(ScheduleReschedule.decide(null).updateSchedule)
+        val corruptSettings = ScheduleReschedule.decide(AppState(corruptKeys = listOf("settings")))
+        assertFalse(corruptSettings.updateSchedule)
+        assertFalse(corruptSettings.catchUp)
+        val corruptRules = ScheduleReschedule.decide(AppState(corruptKeys = listOf("folder rules")))
+        assertFalse(corruptRules.updateSchedule)
+        val reset = ScheduleReschedule.decide(AppState(storeReset = true))
+        assertFalse(reset.updateSchedule)
+
+        // Valid manual-only/empty state updates schedule (cancels) without catch-up.
+        val emptyDecision = ScheduleReschedule.decide(AppState())
+        assertTrue(emptyDecision.updateSchedule)
+        assertFalse(emptyDecision.catchUp)
+
+        // Valid scheduled state updates periodic AND enqueues one immediate catch-up.
+        val scheduled = ScheduleReschedule.decide(
+            AppState(settings = AppSettings(scheduleHours = 4)),
+        )
+        assertTrue(scheduled.updateSchedule)
+        assertTrue(scheduled.catchUp)
+        val perFolderScheduled = ScheduleReschedule.decide(
+            AppState(
+                rules = listOf(
+                    rule("r").copy(
+                        perFolderConditions = true,
+                        scheduleHours = 0,
+                        scheduleSpec = ScheduleSpec(cron = "0 9 * * *"),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(perFolderScheduled.updateSchedule)
+        assertTrue(perFolderScheduled.catchUp)
+        assertTrue(SyncScheduler.CATCH_UP_WORK_NAME != SyncScheduler.PERIODIC_WORK_NAME)
+    }
+
+    @Test
+    fun schedulerPlanReflectsRuleToggleAndDeleteForImmediateReschedule() {
+        val enabled = rule("short").copy(
+            perFolderConditions = true,
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val manualOnly = AppSettings(scheduleHours = 0)
+        // Enabling a shorter per-folder schedule activates periodic work.
+        val activePlan = SyncScheduler.plan(manualOnly, listOf(enabled))
+        assertTrue(activePlan.scheduled)
+        assertEquals(15, activePlan.intervalMinutes)
+        assertTrue(ScheduleReschedule.decide(AppState(settings = manualOnly, rules = listOf(enabled))).catchUp)
+
+        // Disabling that rule leaves no scheduled source -> cancel work, no catch-up.
+        val disabled = enabled.copy(enabled = false)
+        val disabledPlan = SyncScheduler.plan(manualOnly, listOf(disabled))
+        assertFalse(disabledPlan.scheduled)
+        val disabledDecision = ScheduleReschedule.decide(AppState(settings = manualOnly, rules = listOf(disabled)))
+        assertTrue(disabledDecision.updateSchedule)
+        assertFalse(disabledDecision.catchUp)
+
+        // Re-enabling restores the schedule.
+        val reenabledPlan = SyncScheduler.plan(manualOnly, listOf(disabled.copy(enabled = true)))
+        assertTrue(reenabledPlan.scheduled)
+        assertEquals(15, reenabledPlan.intervalMinutes)
+
+        // Deleting the only rule (empty rule list) cancels the schedule.
+        assertFalse(SyncScheduler.plan(manualOnly, emptyList()).scheduled)
+        assertFalse(ScheduleReschedule.decide(AppState(settings = manualOnly, rules = emptyList())).catchUp)
+
+        // Toggling a rule can also change interval/constraints immediately.
+        val globalHourly = AppSettings(scheduleHours = 1)
+        val longer = enabled.copy(scheduleHours = 3, scheduleSpec = null)
+        assertEquals(60, SyncScheduler.plan(globalHourly, listOf(longer)).intervalMinutes)
+        assertEquals(180, SyncScheduler.plan(manualOnly, listOf(longer)).intervalMinutes)
     }
 }

@@ -10,6 +10,54 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
 enum class WebDavAuth { BASIC, DIGEST }
 
+/**
+ * One same-day local-time-of-day window. Minutes are counted from local
+ * midnight in the runtime timezone; the range is half-open [start, end):
+ * start is inclusive and end is exclusive (1440 = midnight at the end of
+ * the day). Overnight ranges must be split into two windows.
+ */
+@Serializable
+data class TimeWindow(
+    /** Inclusive start minute-of-day, 0..1439. */
+    val startMinute: Int = 0,
+    /** Exclusive end minute-of-day, 1..1440. */
+    val endMinute: Int = 1440,
+)
+
+/**
+ * Flexible schedule (AUTO-02). Every absent component is unconstrained:
+ * empty [weekdays] means every day, empty [windows] means all day, and no
+ * [cron]/[intervalMinutes] means "any time the calendar/windows allow".
+ * A non-null ScheduleSpec governs its scope instead of legacy scheduleHours
+ * (per-folder rule when perFolderConditions is true, otherwise global
+ * settings). All wall-clock fields are interpreted in the device's current
+ * local timezone; DST gaps are skipped and ambiguous fall-back times fire
+ * once at the earlier offset (see ScheduleEvaluator).
+ */
+@Serializable
+data class ScheduleSpec(
+    /** Minimum minutes between actual runs, 15..10080; null = no minimum. */
+    val intervalMinutes: Int? = null,
+    /** ISO day-of-week, 1=Mon..7=Sun; empty = every day. */
+    val weekdays: Set<Int> = emptySet(),
+    /** Local time-of-day windows; empty = all day. A time must fall in at least one. */
+    val windows: List<TimeWindow> = emptyList(),
+    /**
+     * Optional 5-field cron expression: `minute hour day-of-month month day-of-week`
+     * (`*`, lists, ranges, steps; numeric only; DOW 0/7 = Sunday, 1 = Monday).
+     * Day-of-month/day-of-week follow Vixie cron star-flag semantics: a field
+     * has the star flag when its raw text starts with `*` (so both `*` and
+     * `star/2`). If neither field has the star flag (both explicit) a date matches
+     * when either matches (OR); if either has the star flag both must match
+     * (AND, e.g. `0 9 star/2 * 1` = odd day-of-month AND Monday). The cron fields
+     * are additional local-time constraints combined with [weekdays] and
+     * [windows]; cron matching is at minute precision.
+     */
+    val cron: String? = null,
+    /** Skip a scheduled run when the last actual run was within N minutes, 1..10080; null = off. */
+    val skipIfRecentMinutes: Int? = null,
+)
+
 @Serializable
 data class ServerProfile(
     val id: String,
@@ -198,6 +246,34 @@ data class FolderRule(
     val modifiedAfterEpochMs: Long? = null,
     /** Inclusive upper bound for last-modified time (epoch ms); unknown mtimes fail active bounds. */
     val modifiedBeforeEpochMs: Long? = null,
+    /**
+     * Flexible per-folder schedule (AUTO-02). Used only when [perFolderConditions]
+     * is true; when non-null it governs this rule's schedule instead of
+     * [scheduleHours]. Null preserves the legacy [scheduleHours] semantics.
+     * When [perFolderConditions] is false the global settings schedule
+     * (`settings.scheduleSpec` if set, else `settings.scheduleHours`) applies.
+     */
+    val scheduleSpec: ScheduleSpec? = null,
+    /**
+     * Scheduling priority, -10..10 (default 0; validated by
+     * ScheduleEvaluator.validatePriority; engine/worker ordering clamps corrupt
+     * out-of-range values deterministically). Eligible rules run in descending
+     * priority, ties preserving the stored rule order. Scheduling-only field:
+     * it does not affect rule identity or synced records.
+     */
+    val priority: Int = 0,
+    /** Allow Ethernet under WIFI_ONLY (treated like unmetered); used when perFolderConditions. */
+    val allowEthernet: Boolean = true,
+    /** Allow USB transport under WIFI_ONLY (API 31+); used when perFolderConditions. */
+    val allowUsb: Boolean = true,
+    /** Allow scheduled runs while a VPN transport is active (false = defer). */
+    val allowVpn: Boolean = true,
+    /** Defer scheduled runs while the system battery saver is enabled. */
+    val pauseInPowerSave: Boolean = false,
+    /** Defer scheduled runs while thermal status >= RuleConditions.THERMAL_MODERATE. */
+    val pauseOnThermalStress: Boolean = false,
+    /** Minimum downstream link speed in kbps (0 = off; unknown speed does not defer). */
+    val minNetworkSpeedKbps: Int = 0,
 )
 
 @Serializable
@@ -210,6 +286,15 @@ data class AppSettings(
     val minBatteryPercent: Int = 0,
     /** App appearance preference. */
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    /** Global flexible schedule; when non-null it governs global-scope rules instead of scheduleHours. */
+    val scheduleSpec: ScheduleSpec? = null,
+    /** Global condition fields (used for rules with perFolderConditions = false). */
+    val allowEthernet: Boolean = true,
+    val allowUsb: Boolean = true,
+    val allowVpn: Boolean = true,
+    val pauseInPowerSave: Boolean = false,
+    val pauseOnThermalStress: Boolean = false,
+    val minNetworkSpeedKbps: Int = 0,
 )
 
 @Serializable

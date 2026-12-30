@@ -5,11 +5,13 @@ import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.NetworkMode
+import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.StateCodec
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.ThemeMode
+import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.RuleIdentity
@@ -19,6 +21,7 @@ import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.WebDavUrl
+import com.webdavsync.ui.FormPreservation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -468,5 +471,177 @@ class WebDavUrlAndCodecTest {
             modifiedAfterEpochMs = null, modifiedBeforeEpochMs = null,
             enabled = old.enabled,
         ).copy(id = old.id, name = old.name), old)
+    }
+
+    @Test
+    fun scheduleSpecPriorityAndExpandedConditionsRoundTripWithLegacyDefaults() {
+        val spec = ScheduleSpec(
+            intervalMinutes = 30,
+            weekdays = setOf(1, 2, 3, 4, 5),
+            windows = listOf(TimeWindow(9 * 60, 17 * 60), TimeWindow(20 * 60, 22 * 60)),
+            cron = null,
+            skipIfRecentMinutes = 60,
+        )
+        val cronSpec = ScheduleSpec(cron = "*/15 9-17 * * 1-5", windows = listOf(TimeWindow(9 * 60, 18 * 60)))
+        val rule = FolderRule(
+            id = "r1", profileId = "p1", name = "Scheduled",
+            localTreeUri = "content://tree/x", localLabel = "X", remotePath = "sync",
+            perFolderConditions = true,
+            scheduleSpec = spec,
+            priority = 7,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 500,
+        )
+        val decodedRule = StateCodec.decodeRules(StateCodec.encodeRules(listOf(rule)))
+        assertTrue(decodedRule.ok)
+        assertEquals(rule, decodedRule.value.single())
+        assertEquals(spec, decodedRule.value.single().scheduleSpec)
+        assertEquals(7, decodedRule.value.single().priority)
+
+        val cronRule = rule.copy(scheduleSpec = cronSpec, priority = -10)
+        val decodedCron = StateCodec.decodeRules(StateCodec.encodeRules(listOf(cronRule)))
+        assertTrue(decodedCron.ok)
+        assertEquals(cronRule, decodedCron.value.single())
+        assertEquals(cronSpec, decodedCron.value.single().scheduleSpec)
+
+        val settings = AppSettings(
+            scheduleSpec = spec,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 750,
+        )
+        val decodedSettings = StateCodec.decodeSettings(StateCodec.encodeSettings(settings))
+        assertTrue(decodedSettings.ok)
+        assertEquals(settings, decodedSettings.value)
+        assertEquals(spec, decodedSettings.value.scheduleSpec)
+
+        // Legacy JSON without the new fields keeps safe defaults.
+        val legacyRule = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacyRule.ok)
+        val oldRule = legacyRule.value.single()
+        assertNull(oldRule.scheduleSpec)
+        assertEquals(0, oldRule.priority)
+        assertTrue(oldRule.allowEthernet)
+        assertTrue(oldRule.allowUsb)
+        assertTrue(oldRule.allowVpn)
+        assertFalse(oldRule.pauseInPowerSave)
+        assertFalse(oldRule.pauseOnThermalStress)
+        assertEquals(0, oldRule.minNetworkSpeedKbps)
+
+        val legacySettings = StateCodec.decodeSettings(
+            """{"scheduleHours":4,"networkMode":"ANY_NETWORK","chargingOnly":false,"minBatteryPercent":20}""",
+        )
+        assertTrue(legacySettings.ok)
+        val oldSettings = legacySettings.value
+        assertNull(oldSettings.scheduleSpec)
+        assertTrue(oldSettings.allowEthernet)
+        assertTrue(oldSettings.allowUsb)
+        assertTrue(oldSettings.allowVpn)
+        assertFalse(oldSettings.pauseInPowerSave)
+        assertFalse(oldSettings.pauseOnThermalStress)
+        assertEquals(0, oldSettings.minNetworkSpeedKbps)
+        assertTrue(RuleIdentity.sameIdentity(rule, rule.copy(
+            scheduleSpec = null,
+            priority = 0,
+            allowEthernet = true,
+            allowUsb = true,
+            allowVpn = true,
+            pauseInPowerSave = false,
+            pauseOnThermalStress = false,
+            minNetworkSpeedKbps = 0,
+        )))
+    }
+
+    @Test
+    fun formPreservationKeepsNewSettingsAndRuleFieldsOnSave() {
+        val spec = ScheduleSpec(
+            intervalMinutes = 1440,
+            weekdays = setOf(1, 3),
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+            cron = null,
+            skipIfRecentMinutes = 30,
+        )
+        val existingSettings = AppSettings(
+            scheduleHours = 4,
+            networkMode = NetworkMode.WIFI_ONLY,
+            chargingOnly = false,
+            minBatteryPercent = 20,
+            themeMode = ThemeMode.DARK,
+            scheduleSpec = spec,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 750,
+        )
+        val savedSettings = FormPreservation.preserveSettings(
+            existing = existingSettings,
+            scheduleHours = 12,
+            networkMode = NetworkMode.ANY_NETWORK,
+            chargingOnly = true,
+            minBatteryPercent = 40,
+            themeMode = ThemeMode.LIGHT,
+        )
+        // UI-edited legacy fields change; new flexible/condition fields survive.
+        assertEquals(12, savedSettings.scheduleHours)
+        assertEquals(NetworkMode.ANY_NETWORK, savedSettings.networkMode)
+        assertTrue(savedSettings.chargingOnly)
+        assertEquals(40, savedSettings.minBatteryPercent)
+        assertEquals(ThemeMode.LIGHT, savedSettings.themeMode)
+        assertEquals(spec, savedSettings.scheduleSpec)
+        assertFalse(savedSettings.allowEthernet)
+        assertFalse(savedSettings.allowUsb)
+        assertFalse(savedSettings.allowVpn)
+        assertTrue(savedSettings.pauseInPowerSave)
+        assertTrue(savedSettings.pauseOnThermalStress)
+        assertEquals(750, savedSettings.minNetworkSpeedKbps)
+
+        val existingRule = FolderRule(
+            id = "r1", profileId = "p1", name = "Old", localTreeUri = "content://tree/x",
+            localLabel = "X", remotePath = "sync",
+            scheduleSpec = spec,
+            priority = 7,
+            allowEthernet = false,
+            allowUsb = false,
+            allowVpn = false,
+            pauseInPowerSave = true,
+            pauseOnThermalStress = true,
+            minNetworkSpeedKbps = 500,
+        )
+        val editedCandidate = existingRule.copy(
+            name = "New",
+            scheduleHours = 6,
+            scheduleSpec = null,
+            priority = 0,
+            allowEthernet = true,
+            allowUsb = true,
+            allowVpn = true,
+            pauseInPowerSave = false,
+            pauseOnThermalStress = false,
+            minNetworkSpeedKbps = 0,
+        )
+        val savedRule = FormPreservation.preserveRuleSchedulingFields(editedCandidate, existingRule)
+        assertEquals("New", savedRule.name)
+        assertEquals(6, savedRule.scheduleHours)
+        assertEquals(spec, savedRule.scheduleSpec)
+        assertEquals(7, savedRule.priority)
+        assertFalse(savedRule.allowEthernet)
+        assertFalse(savedRule.allowUsb)
+        assertFalse(savedRule.allowVpn)
+        assertTrue(savedRule.pauseInPowerSave)
+        assertTrue(savedRule.pauseOnThermalStress)
+        assertEquals(500, savedRule.minNetworkSpeedKbps)
+        // New rule (no existing) keeps its candidate defaults.
+        assertEquals(editedCandidate, FormPreservation.preserveRuleSchedulingFields(editedCandidate, null))
     }
 }

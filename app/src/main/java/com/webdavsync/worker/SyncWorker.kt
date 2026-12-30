@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
@@ -25,6 +26,7 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.RuleConditions
+import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
@@ -32,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.time.ZoneId
 
 /** Pure worker result mapping (unit-testable on the JVM). */
 object WorkerDecision {
@@ -59,6 +62,8 @@ object WorkerGate {
     data class Decision(
         val eligibleRuleIds: Set<String>,
         val blocked: List<Pair<FolderRule, RuleConditions.Status>>,
+        /** Eligible ids ordered by priority descending, ties in stored rule order. */
+        val orderedEligibleRuleIds: List<String> = eligibleRuleIds.toList(),
     ) {
         val hasEligible: Boolean get() = eligibleRuleIds.isNotEmpty()
     }
@@ -71,10 +76,11 @@ object WorkerGate {
         charging: Boolean,
         network: RuleConditions.NetworkSnapshot,
         nowMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
     ): Decision {
-        val lastRuns = RuleConditions.latestRunByRule(logs)
-        val statuses = rules.filter { it.enabled }.associateWith { rule ->
-            RuleConditions.status(
+        val lastRuns = RuleConditions.latestRunByRule(logs, nowMs)
+        val evaluated = rules.filter { it.enabled }.map { rule ->
+            rule to RuleConditions.status(
                 rule = rule,
                 settings = settings,
                 lastRunAtMs = lastRuns[rule.id],
@@ -82,18 +88,28 @@ object WorkerGate {
                 batteryPercent = batteryPercent,
                 charging = charging,
                 network = network,
+                zone = zone,
             )
         }
-        val eligible = statuses.filterValues { it == RuleConditions.Status.ELIGIBLE }
-            .keys.map { it.id }.toSet()
+        val orderedEligible = evaluated.withIndex()
+            .filter { it.value.second == RuleConditions.Status.ELIGIBLE }
+            .sortedWith(
+                compareByDescending<IndexedValue<Pair<FolderRule, RuleConditions.Status>>> {
+                    ScheduleEvaluator.effectivePriority(it.value.first.priority)
+                }.thenBy { it.index },
+            )
+            .map { it.value.first.id }
+        val eligible = orderedEligible.toSet()
+        // Only genuine transient deferrals (NETWORK/VPN/BATTERY/POWER_SAVE/
+        // THERMAL/SPEED) block/retry/log DEFERRED. Routine schedule states and
+        // INVALID_SCHEDULE are excluded by isDeferralStatus, so a tick with no
+        // eligible rules returns success with no log/backoff churn.
         val blocked = if (eligible.isEmpty()) {
-            statuses.filterValues {
-                it == RuleConditions.Status.NETWORK || it == RuleConditions.Status.BATTERY
-            }.map { (rule, status) -> rule to status }
+            evaluated.filter { (_, status) -> RuleConditions.isDeferralStatus(status) }
         } else {
             emptyList()
         }
-        return Decision(eligible, blocked)
+        return Decision(eligible, blocked, orderedEligible)
     }
 }
 
@@ -170,6 +186,7 @@ class SyncWorker(
         val manual = inputData.getBoolean(KEY_MANUAL, false)
 
         var eligibleIds: Set<String>? = null
+        var eligibleOrder: List<String>? = null
         if (!manual) {
             val battery = readBattery()
             val network = readNetworkSnapshot()
@@ -186,7 +203,11 @@ class SyncWorker(
             if (!gate.hasEligible) {
                 val blocked = gate.blocked
                 if (blocked.isEmpty()) {
-                    // Nothing due (per-folder not-yet-due or manual-only rules).
+                    // Nothing due: routine waiting states (NOT_DUE, windows,
+                    // weekdays, skip-recent), manual-only, or invalid schedule.
+                    // Return success without DEFERRED logs/backoff churn; an
+                    // invalid schedule stays diagnosable via RuleConditions
+                    // describeStatus/validation errors rather than log floods.
                     return Result.success()
                 }
                 val decision = WorkerDecision.decideDeferred(runAttemptCount)
@@ -211,6 +232,7 @@ class SyncWorker(
                 }
             }
             eligibleIds = gate.eligibleRuleIds
+            eligibleOrder = gate.orderedEligibleRuleIds
         }
 
         ensureChannels()
@@ -242,7 +264,7 @@ class SyncWorker(
         }
 
         return try {
-            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds)
+            val summary = SyncEngine(applicationContext, store).runRules(eligibleIds, eligibleOrder)
             if (!manual) notifyResult(store, summary)
             when (WorkerDecision.decide(summary, runAttemptCount)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success()
@@ -367,11 +389,28 @@ class SyncWorker(
             val caps = cm.getNetworkCapabilities(network)
                 ?: return RuleConditions.NetworkSnapshot(connected = false)
             val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val usb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)
+            } else {
+                false
+            }
             val unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val roaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
             } else {
                 false
+            }
+            val speedKbps = runCatching { caps.linkDownstreamBandwidthKbps }
+                .getOrNull()
+                ?.takeIf { it > 0 }
+            val powerManager = applicationContext.getSystemService(PowerManager::class.java)
+            val powerSave = runCatching { powerManager?.isPowerSaveMode ?: false }.getOrDefault(false)
+            val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { powerManager?.currentThermalStatus ?: 0 }.getOrDefault(0)
+            } else {
+                0
             }
             val wifiName = if (wifi) {
                 runCatching {
@@ -390,11 +429,20 @@ class SyncWorker(
             } else {
                 null
             }
+            // metered mirrors !unmetered so WIFI_ONLY's conservative
+            // (unmetered && !metered) check is coherent with capabilities.
             RuleConditions.NetworkSnapshot(
                 connected = true,
                 unmetered = unmetered,
                 wifiName = wifiName,
                 roaming = roaming,
+                ethernet = ethernet,
+                vpn = vpn,
+                metered = !unmetered,
+                usb = usb,
+                networkSpeedKbps = speedKbps,
+                powerSave = powerSave,
+                thermalStatus = thermalStatus,
             )
         }.getOrDefault(RuleConditions.NetworkSnapshot(connected = false))
     }
