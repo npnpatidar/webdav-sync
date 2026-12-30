@@ -1,6 +1,10 @@
 package com.webdavsync
 
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.StateCodec
 import com.webdavsync.sync.EtagStrength
+import com.webdavsync.sync.RetryAfterTracker
+import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.WebDavClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -13,7 +17,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class ServerCapabilitiesTest {
 
@@ -82,8 +89,10 @@ class ServerCapabilitiesTest {
         assertEquals(EtagStrength.STRONG, caps.etagStrength)
         assertTrue(caps.syncCollectionSupported)
         assertTrue(caps.lockSupported)
+        assertTrue(caps.unlockSupported)
         assertTrue(caps.copySupported)
         assertTrue(caps.moveSupported)
+        assertTrue(caps.copyMoveSupported)
         assertTrue(caps.mkcolSupported)
         assertTrue(caps.deleteSupported)
         assertTrue(caps.putSupported)
@@ -92,6 +101,11 @@ class ServerCapabilitiesTest {
         assertEquals(250L, caps.quotaUsedBytes)
         assertEquals(setOf("sync-collection"), caps.supportedReports)
         assertNull(caps.checksumSupported)
+        assertNull(caps.digestChecksumSupported)
+        assertNull(caps.partialPutSupported)
+        assertTrue(caps.notes.any { it.contains("Partial PUT") })
+        assertTrue(caps.notes.any { it.contains("Digest/checksum") })
+        assertTrue(caps.notes.any { it.contains("sync-collection is advertised") })
         assertTrue(caps.errors.isEmpty())
 
         assertEquals(2, server.requestCount)
@@ -106,6 +120,7 @@ class ServerCapabilitiesTest {
         assertEquals("0", propfind.getHeader("Depth"))
         val body = propfind.body.readUtf8()
         assertTrue(body.contains("supported-report-set"))
+        assertTrue(body.contains("supportedlock"))
         assertTrue(body.contains("quota-available-bytes"))
         assertTrue(body.contains("getetag"))
     }
@@ -288,5 +303,230 @@ class ServerCapabilitiesTest {
         assertNotNull(caps.errors)
         assertTrue(caps.errors.isNotEmpty())
         assertTrue(caps.errors.any { it.contains("OPTIONS /:") })
+    }
+
+    @Test
+    fun supportedLockAndAllowUnlockDriveDeepCapabilities() {
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("DAV", "1")
+                .addHeader("Allow", "OPTIONS, PROPFIND, COPY, UNLOCK"),
+        )
+        server.enqueue(
+            rootMultistatus(
+                "<d:resourcetype><d:collection/></d:resourcetype>" +
+                    "<d:supportedlock><d:lockentry>" +
+                    "<d:lockscope><d:shared/></d:lockscope>" +
+                    "<d:locktype><d:write/></d:locktype>" +
+                    "</d:lockentry></d:supportedlock>" +
+                    "<d:quota-available-bytes>42</d:quota-available-bytes>" +
+                    "<d:quota-used-bytes>oops</d:quota-used-bytes>",
+            ),
+        )
+        val caps = client.probeCapabilities()
+        assertEquals(setOf(1), caps.davClasses)
+        assertTrue(caps.lockSupported)
+        assertTrue(caps.unlockSupported)
+        assertTrue(caps.copySupported)
+        assertFalse(caps.moveSupported)
+        assertFalse(caps.copyMoveSupported)
+        assertTrue(caps.quotaSupported)
+        assertEquals(42L, caps.quotaAvailableBytes)
+        assertNull(caps.quotaUsedBytes)
+        assertNull(caps.digestChecksumSupported)
+        assertNull(caps.partialPutSupported)
+        assertTrue(caps.notes.any { it.contains("supportedlock advertises") && it.contains("shared") })
+        assertTrue(caps.errors.isEmpty())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun malformedOrMissingDeepPropsAreHandledFailSafe() {
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("DAV", "1")
+                .addHeader("Allow", "OPTIONS, PROPFIND"),
+        )
+        server.enqueue(
+            rootMultistatus(
+                "<d:resourcetype><d:collection/></d:resourcetype>" +
+                    "<d:supportedlock><d:lockentry>" +
+                    "<d:lockscope><d:unknown/></d:lockscope>" +
+                    "<d:locktype><d:write/></d:locktype>" +
+                    "</d:lockentry></d:supportedlock>" +
+                    "<d:quota-available-bytes>bad</d:quota-available-bytes>",
+            ),
+        )
+        val caps = client.probeCapabilities()
+        assertFalse(caps.lockSupported)
+        assertFalse(caps.unlockSupported)
+        assertFalse(caps.copySupported)
+        assertFalse(caps.moveSupported)
+        assertTrue(caps.quotaSupported)
+        assertNull(caps.quotaAvailableBytes)
+        assertNull(caps.quotaUsedBytes)
+        assertTrue(caps.notes.any { it.contains("did not contain a recognized write lock entry") })
+        assertTrue(caps.errors.isEmpty())
+
+        server.enqueue(optionsOk())
+        server.enqueue(rootMultistatus("<d:resourcetype><d:collection/></d:resourcetype>"))
+        val minimal = client.probeCapabilities()
+        assertFalse(minimal.lockSupported)
+        assertFalse(minimal.quotaSupported)
+        assertNull(minimal.quotaAvailableBytes)
+        assertTrue(minimal.notes.none { it.contains("supportedlock advertises") })
+    }
+
+    @Test
+    fun depthOneFallbackStillParsesDeepProperties() {
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("DAV", "1, 2")
+                .addHeader("Allow", "OPTIONS, PROPFIND, COPY, MOVE, LOCK, UNLOCK"),
+        )
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(
+            rootMultistatus(
+                "<d:resourcetype><d:collection/></d:resourcetype>" +
+                    "<d:supported-report-set><d:supported-report><d:report>" +
+                    "<d:sync-collection/></d:report></d:supported-report></d:supported-report-set>" +
+                    "<d:supportedlock><d:lockentry>" +
+                    "<d:lockscope><d:exclusive/></d:lockscope>" +
+                    "<d:locktype><d:write/></d:locktype>" +
+                    "</d:lockentry></d:supportedlock>" +
+                    "<d:quota-available-bytes>99</d:quota-available-bytes>",
+            ),
+        )
+        val caps = client.probeCapabilities()
+        assertFalse(caps.depth0Supported)
+        assertTrue(caps.depth1Supported)
+        assertTrue(caps.propfindRootOk)
+        assertTrue(caps.syncCollectionSupported)
+        assertTrue(caps.lockSupported)
+        assertTrue(caps.unlockSupported)
+        assertTrue(caps.copyMoveSupported)
+        assertTrue(caps.quotaSupported)
+        assertEquals(99L, caps.quotaAvailableBytes)
+        assertTrue(caps.notes.any { it.contains("Depth 1 works") })
+        assertTrue(caps.notes.any { it.contains("exclusive") })
+        assertTrue(caps.errors.isEmpty())
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun newCapabilityFieldsRoundTripAndLegacyCapabilityJsonDefaults() {
+        val report = ServerCapabilities(
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            lockSupported = true,
+            unlockSupported = true,
+            copySupported = true,
+            moveSupported = true,
+            partialPutSupported = false,
+            digestChecksumSupported = true,
+            supportedReports = setOf("sync-collection"),
+        )
+        val profile = ServerProfile(
+            id = "p1",
+            name = "NAS",
+            baseUrl = "https://nas.local/dav",
+            username = "me",
+            encryptedPassword = "enc",
+            lastCapabilities = report,
+            lastCapabilitiesAtEpochMs = 1_700_000_000_000L,
+        )
+        val roundTripped = StateCodec.decodeProfiles(StateCodec.encodeProfiles(listOf(profile)))
+        assertTrue(roundTripped.ok)
+        assertEquals(profile, roundTripped.value.single())
+        assertEquals(report, roundTripped.value.single().lastCapabilities)
+
+        val legacy = StateCodec.decodeProfiles(
+            """[{"id":"p2","name":"Old","baseUrl":"https://h/dav","username":"u","encryptedPassword":"e","lastCapabilities":{"propfindRootOk":true,"copySupported":true}}]""",
+        )
+        assertTrue(legacy.ok)
+        val caps = legacy.value.single().lastCapabilities!!
+        assertTrue(caps.propfindRootOk)
+        assertTrue(caps.copySupported)
+        assertFalse(caps.unlockSupported)
+        assertFalse(caps.moveSupported)
+        assertFalse(caps.copyMoveSupported)
+        assertNull(caps.partialPutSupported)
+        assertNull(caps.digestChecksumSupported)
+        assertTrue(caps.supportedReports.isEmpty())
+    }
+
+    @Test
+    fun probe429RecordsCooldownAndRespectsItForNextProbeRequest() {
+        var mono = 1_700_000_000_000L
+        var wall = mono
+        val sleeps = mutableListOf<Long>()
+        val cooldownClient = WebDavClient(
+            server.url("/dav/").toString(), "u", "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { mono },
+            backoffWallClockMs = { wall },
+            backoffSleepMs = { ms -> sleeps += ms; mono += ms; wall += ms },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2"))
+        server.enqueue(rootMultistatus("<d:resourcetype><d:collection/></d:resourcetype>"))
+
+        val caps = cooldownClient.probeCapabilities()
+
+        assertTrue(caps.errors.any { it.contains("rate limited (429)") })
+        assertTrue(caps.propfindRootOk)
+        assertTrue(caps.depth0Supported)
+        assertEquals(2_000L, sleeps.sum())
+        assertTrue(sleeps.all { it <= RetryAfterTracker.WAIT_CHUNK_MS })
+        assertEquals(2, server.requestCount)
+        assertEquals("OPTIONS", takeRequest().method)
+        assertEquals("PROPFIND", takeRequest().method)
+
+        // Cooldown was observed by the probe and has expired in fake time.
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "3"))
+        assertEquals(com.webdavsync.sync.HeadResult.Size(3), cooldownClient.head("x.bin"))
+        assertEquals(2_000L, sleeps.sum())
+        assertEquals(3, server.requestCount)
+        takeRequest()
+    }
+
+    @Test
+    fun probeCooldownWaitIsCancellablePromptly() {
+        val entered = CountDownLatch(1)
+        val cooldownClient = WebDavClient(
+            server.url("/dav/").toString(), "u", "p",
+            globalBackoffMaxSeconds = 30L,
+            backoffSleepMs = { ms ->
+                entered.countDown()
+                Thread.sleep(ms)
+            },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (cooldownClient.head("a.bin") as com.webdavsync.sync.HeadResult.Failed).code)
+        assertEquals(1, server.requestCount)
+
+        val result = AtomicReference<ServerCapabilities?>()
+        val failure = AtomicReference<Throwable?>()
+        val probeThread = Thread {
+            try {
+                result.set(cooldownClient.probeCapabilities())
+            } catch (e: Throwable) {
+                failure.set(e)
+            }
+        }.also { it.start() }
+        assertTrue("probe did not enter cooldown wait", entered.await(2, TimeUnit.SECONDS))
+        val start = System.nanoTime()
+        probeThread.interrupt()
+        probeThread.join(2_000)
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000L
+        assertFalse("probe blocked in cooldown", probeThread.isAlive)
+        assertTrue("probe cancel latency ${elapsedMs}ms", elapsedMs < 1_500L)
+        assertNull(result.get())
+        assertTrue(
+            "expected cancellation, got ${failure.get()}",
+            failure.get() is CancellationException,
+        )
+        assertEquals(1, server.requestCount)
+        takeRequest()
     }
 }

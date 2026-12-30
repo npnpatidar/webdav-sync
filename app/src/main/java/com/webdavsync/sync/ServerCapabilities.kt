@@ -38,8 +38,10 @@ data class ServerCapabilities(
     val etagStrength: EtagStrength? = null,
     /** `supported-report-set` advertises the DAV `sync-collection` report. */
     val syncCollectionSupported: Boolean = false,
-    /** DAV class 2 or an advertised `LOCK` method. */
+    /** DAV class 2 or an advertised `LOCK` method (or `supportedlock` entries). */
     val lockSupported: Boolean = false,
+    /** `UNLOCK` advertised in `Allow`. */
+    val unlockSupported: Boolean = false,
     /** `COPY` advertised in `Allow`. */
     val copySupported: Boolean = false,
     /** `MOVE` advertised in `Allow`. */
@@ -58,10 +60,24 @@ data class ServerCapabilities(
     val quotaUsedBytes: Long? = null,
     /** Not probed yet; null = unknown (checksum advertisement is server-specific). */
     val checksumSupported: Boolean? = null,
+    /**
+     * Digest/checksum support: null = unknown. There is no standard WebDAV
+     * property that safely advertises generic digest/checksum support, so the
+     * probe deliberately reports unknown rather than guessing.
+     */
+    val digestChecksumSupported: Boolean? = null,
+    /**
+     * Partial PUT (Content-Range/PATCH) support: null = unknown. No safe
+     * generic non-mutating discovery exists, so the probe stays conservative.
+     */
+    val partialPutSupported: Boolean? = null,
     /** Lowercased report names advertised in `supported-report-set`. */
     val supportedReports: Set<String> = emptySet(),
     /** Informational observations (fallbacks, inferred values, missing headers). */
     val notes: List<String> = emptyList(),
     /** Non-fatal probe failures (HTTP errors, redirects, malformed responses). */
     val errors: List<String> = emptyList(),
-)
+) {
+    /** True when both COPY and MOVE are advertised. */
+    val copyMoveSupported: Boolean get() = copySupported && moveSupported
+}

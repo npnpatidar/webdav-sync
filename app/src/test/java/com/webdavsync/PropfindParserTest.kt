@@ -337,8 +337,88 @@ class PropfindParserTest {
         assertTrue(props.hasQuotaProps)
         assertEquals(1234L, props.quotaAvailableBytes)
         assertEquals(5678L, props.quotaUsedBytes)
+        assertFalse(props.hasSupportedLockProp)
+        assertTrue(props.supportedLockScopes.isEmpty())
         assertNull(PropfindParser.parseRootCapabilityProps(xml, "/dav/missing"))
         assertNull(PropfindParser.parseRootCapabilityProps("<html/>", null))
+    }
+
+    @Test
+    fun rootCapabilityPropsParseSupportedLockAndFailSafeMalformedProps() {
+        val xml = """
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/root/</d:href>
+                <d:propstat><d:prop>
+                  <d:resourcetype><d:collection/></d:resourcetype>
+                  <d:supportedlock>
+                    <d:lockentry>
+                      <d:lockscope><d:exclusive/></d:lockscope>
+                      <d:locktype><d:write/></d:locktype>
+                    </d:lockentry>
+                    <d:lockentry>
+                      <d:lockscope><d:shared/></d:lockscope>
+                      <d:locktype><d:write/></d:locktype>
+                    </d:lockentry>
+                    <d:lockentry>
+                      <d:lockscope><d:exclusive/></d:lockscope>
+                    </d:lockentry>
+                    <d:lockentry>
+                      <d:lockscope><d:unknown/></d:lockscope>
+                      <d:locktype><d:write/></d:locktype>
+                    </d:lockentry>
+                  </d:supportedlock>
+                  <d:quota-available-bytes>not-a-number</d:quota-available-bytes>
+                  <d:quota-used-bytes>123</d:quota-used-bytes>
+                </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+                <d:propstat><d:prop><d:supportedlock/></d:prop>
+                  <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+              </d:response>
+            </d:multistatus>
+        """.trimIndent()
+        val props = PropfindParser.parseRootCapabilityProps(xml, "/dav/root")!!
+        assertTrue(props.hasSupportedLockProp)
+        assertEquals(setOf("exclusive", "shared"), props.supportedLockScopes)
+        assertTrue(props.hasQuotaProps)
+        assertNull(props.quotaAvailableBytes)
+        assertEquals(123L, props.quotaUsedBytes)
+
+        val emptyLock = PropfindParser.parseRootCapabilityProps(
+            """<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href>
+                <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>
+                <d:supportedlock/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+            </d:response></d:multistatus>""",
+            "/dav",
+        )!!
+        assertTrue(emptyLock.hasSupportedLockProp)
+        assertTrue(emptyLock.supportedLockScopes.isEmpty())
+
+        // Only a 200 propstat contributes supportedlock entries.
+        val failedLock = PropfindParser.parseRootCapabilityProps(
+            """<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href>
+                <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+                <d:propstat><d:prop><d:supportedlock><d:lockentry>
+                <d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype>
+                </d:lockentry></d:supportedlock></d:prop>
+                <d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>
+            </d:response></d:multistatus>""",
+            "/dav",
+        )!!
+        assertFalse(failedLock.hasSupportedLockProp)
+        assertTrue(failedLock.supportedLockScopes.isEmpty())
+
+        val negativeQuota = PropfindParser.parseRootCapabilityProps(
+            """<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href>
+                <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>
+                <d:quota-available-bytes>-5</d:quota-available-bytes>
+                <d:quota-used-bytes>-1</d:quota-used-bytes></d:prop>
+                <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+            </d:response></d:multistatus>""",
+            "/dav",
+        )!!
+        assertTrue(negativeQuota.hasQuotaProps)
+        assertNull(negativeQuota.quotaAvailableBytes)
+        assertNull(negativeQuota.quotaUsedBytes)
     }
 }
 

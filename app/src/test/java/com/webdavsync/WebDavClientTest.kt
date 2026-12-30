@@ -616,12 +616,15 @@ class WebDavClientTest {
         assertTrue(e.message!!.contains("rate limited"))
         assertTrue(e.message!!.contains("30s"))
 
+        // A 429 records a global cooldown on this client for subsequent
+        // requests; use a fresh client to keep testing status mapping only.
+        val fresh = WebDavClient(server.url("/dav/").toString(), "alice", "s3cret")
         server.enqueue(MockResponse().setResponseCode(503))
-        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        e = assertThrowsIo { fresh.put("a.txt", "x".toRequestBody(null)) }
         assertTrue(e.message!!.contains("maintenance"))
 
         server.enqueue(MockResponse().setResponseCode(409))
-        e = assertThrowsIo { client.put("a.txt", "x".toRequestBody(null)) }
+        e = assertThrowsIo { fresh.put("a.txt", "x".toRequestBody(null)) }
         assertTrue(e.message!!.contains("conflict"))
     }
 
@@ -1353,13 +1356,16 @@ class WebDavClientTest {
         assertTrue(e.message!!.contains("17s"))
         server.takeRequest()
 
+        // A 429 records a global cooldown; use a fresh client for the
+        // remaining non-rate-limit status mapping assertions.
+        val fresh = WebDavClient(server.url("/dav/").toString(), "alice", "s3cret")
         server.enqueue(MockResponse().setResponseCode(500))
-        e = assertThrowsIo { client.openGetRange("a.bin", 3, null, "\"r1\"") }
+        e = assertThrowsIo { fresh.openGetRange("a.bin", 3, null, "\"r1\"") }
         assertEquals(500, (e as HttpStatusException).code)
         assertEquals("GET", server.takeRequest().method)
 
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere"))
-        e = assertThrowsIo { client.openGetRange("a.bin", 3, null, "\"r1\"") }
+        e = assertThrowsIo { fresh.openGetRange("a.bin", 3, null, "\"r1\"") }
         val redirect = e as HttpStatusException
         assertEquals(302, redirect.code)
         assertTrue(e.message!!.contains("302"))

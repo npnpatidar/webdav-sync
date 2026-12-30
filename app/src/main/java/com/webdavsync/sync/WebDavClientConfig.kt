@@ -16,6 +16,12 @@ data class WebDavClientConfig(
     val auth: WebDavAuth = WebDavAuth.BASIC,
     /** Total attempts incl. first (1..10; default 2). */
     val maxRequestAttempts: Int = DEFAULT_MAX_REQUEST_ATTEMPTS,
+    /**
+     * Per-client global HTTP 429 cooldown cap in seconds (0 disables;
+     * clamped to 0..RetryAfter.MAX_SECONDS; default 60). Cooldown state is
+     * process-memory only, per client, and not persisted.
+     */
+    val globalBackoffMaxSeconds: Long = RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
     val pinnedCertSha256: String = "",
     val connectTimeoutSeconds: Int = WebDavClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
     val readTimeoutSeconds: Int = WebDavClient.DEFAULT_READ_TIMEOUT_SECONDS,
@@ -42,6 +48,7 @@ data class WebDavClientConfig(
         // (0/1 = single attempt, 2..10 = total attempts). Passing clamped
         // maxRequestAttempts (>=1) gives exact total-attempt semantics.
         retries = maxRequestAttempts.coerceIn(MIN_REQUEST_ATTEMPTS, MAX_REQUEST_ATTEMPTS),
+        globalBackoffMaxSeconds = globalBackoffMaxSeconds,
         pinnedCertSha256 = pinnedCertSha256,
         connectTimeoutSeconds = connectTimeoutSeconds,
         readTimeoutSeconds = readTimeoutSeconds,

@@ -1,9 +1,13 @@
 package com.webdavsync
 
+import com.webdavsync.sync.DavConditional.Condition
 import com.webdavsync.sync.HeadResult
+import com.webdavsync.sync.HttpDates
 import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.IfHeader
 import com.webdavsync.sync.RetryAfter
 import com.webdavsync.sync.WebDavClient
+import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavPaths
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -22,12 +26,19 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class WebDavTransportAndStatusTest {
 
@@ -288,7 +299,11 @@ class WebDavTransportAndStatusTest {
 
     @Test
     fun statusMappingExplains413423424507And429WithHttpDateRetryAfter() {
-        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        // This test maps status messages only; disable the global 429 cooldown
+        // so the later requests after a far-future Retry-After do not wait.
+        val client = WebDavClient(
+            server.url("/dav/").toString(), "u", "p", globalBackoffMaxSeconds = 0,
+        )
         val body = "x".toRequestBody(null)
         val future = httpDate(System.currentTimeMillis() + 60_000L)
 
@@ -511,6 +526,549 @@ class WebDavTransportAndStatusTest {
         assertEquals(8, server.requestCount)
     }
 
+    // ---- DAV-10 conditional mutation, COPY and global 429 backoff -----------
+
+    @Test
+    fun copyRemoteSendsDestinationOverwriteAndMapsStatuses() {
+        val base = server.url("/dav/").toString().trimEnd('/')
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        val body = "x".toRequestBody(null)
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.copyRemote("a b.txt", "copy/c d.txt"))
+        val first = takeRequest()
+        assertEquals("COPY", first.method)
+        assertEquals("/dav/a%20b.txt", first.path)
+        assertEquals("$base/copy/c%20d.txt", first.getHeader("Destination"))
+        assertEquals("F", first.getHeader("Overwrite"))
+        assertNull(first.getHeader("If-Match"))
+        assertNull(first.getHeader("If-Unmodified-Since"))
+        assertNull(first.getHeader("If"))
+        assertEquals("identity", first.getHeader("Accept-Encoding"))
+        assertTrue(first.getHeader("Authorization")!!.startsWith("Basic "))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(client.copy("x.txt", "y.txt", overwrite = true))
+        val overwrite = takeRequest()
+        assertEquals("T", overwrite.getHeader("Overwrite"))
+        assertEquals("$base/y.txt", overwrite.getHeader("Destination"))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(client.copyRemote("x.txt", "y.txt"))
+        assertEquals("F", takeRequest().getHeader("Overwrite"))
+
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertFalse(client.copyRemote("a.txt", "b.txt"))
+        takeRequest()
+        server.enqueue(MockResponse().setResponseCode(409))
+        assertFalse(client.copyRemote("a.txt", "b.txt"))
+        takeRequest()
+
+        for ((code, snippet) in listOf(
+            423 to "locked",
+            424 to "failed dependency",
+            507 to "insufficient storage",
+        )) {
+            server.enqueue(MockResponse().setResponseCode(code))
+            val e = assertThrows(IOException::class.java) {
+                client.copyRemote("a.txt", "b.txt")
+            }
+            assertTrue(e is HttpStatusException)
+            assertEquals(code, (e as HttpStatusException).code)
+            assertTrue("code $code message: ${e.message}", e.message!!.contains(snippet))
+            takeRequest()
+        }
+
+        server.enqueue(MockResponse().setResponseCode(200))
+        val notCopy = assertThrows(IOException::class.java) {
+            client.copyRemote("a.txt", "b.txt")
+        }
+        assertTrue(notCopy.message!!.contains("COPY"))
+        assertTrue(notCopy.message!!.contains("HTTP 200"))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/other"))
+        val redirect = assertThrows(IOException::class.java) {
+            client.copyRemote("a.txt", "b.txt")
+        }
+        assertTrue(redirect.message!!.contains("302"))
+        assertEquals("COPY", takeRequest().method)
+        assertEquals(10, server.requestCount)
+    }
+
+    @Test
+    fun copyRemote207MultiStatusStrictOutcomeAndCappedDetail() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "204 No Content"),
+                statusResponse("/dav/b.txt", "201 Created"),
+            ),
+        )
+        assertTrue(client.copyRemote("a.txt", "b.txt"))
+        assertEquals("COPY", takeRequest().method)
+
+        server.enqueue(
+            multistatus(
+                statusResponse("/dav/a.txt", "204 No Content"),
+                statusResponse("/dav/dest.txt", "423 Locked"),
+                statusResponse("/dav/other.txt", "424 Failed Dependency"),
+            ),
+        )
+        val mixed = assertThrows(IOException::class.java) { client.copyRemote("a.txt", "dest.txt") }
+        assertTrue(mixed.message!!.contains("COPY a.txt"))
+        assertTrue(mixed.message!!.contains("partial failure (207)"))
+        assertTrue(mixed.message!!.contains("/dav/dest.txt: HTTP 423 Locked"))
+        assertTrue(mixed.message!!.contains("/dav/other.txt: HTTP 424 Failed Dependency"))
+        takeRequest()
+
+        server.enqueue(xml("<html>broken</html>"))
+        val malformed = assertThrows(IOException::class.java) { client.copyRemote("a.txt", "b.txt") }
+        assertTrue(malformed.message!!.contains("COPY a.txt"))
+        assertTrue(malformed.message!!.contains("HTTP 207"))
+        takeRequest()
+
+        server.enqueue(xml("""<d:multistatus xmlns:d="DAV:"/>"""))
+        val empty = assertThrows(IOException::class.java) { client.copyRemote("a.txt", "b.txt") }
+        assertTrue(empty.message!!.contains("no resource statuses"))
+        takeRequest()
+
+        val failures = (1..12).joinToString("") { index ->
+            statusResponse("/dav/f$index.txt", "423 Locked " + "r".repeat(300))
+        }
+        server.enqueue(xml("""<d:multistatus xmlns:d="DAV:">$failures</d:multistatus>"""))
+        val capped = assertThrows(IOException::class.java) { client.copyRemote("a.txt", "b.txt") }
+        val msg = capped.message!!
+        assertTrue(msg.contains("COPY a.txt"))
+        assertTrue(msg.contains("more failure(s)"))
+        assertTrue(
+            "message too long: ${msg.length}",
+            msg.length <= WebDavClient.MAX_MULTISTATUS_DETAIL_CHARS + 200,
+        )
+        takeRequest()
+        assertEquals(5, server.requestCount)
+    }
+
+    @Test
+    fun conditionalMutationHeadersUseIfUnmodifiedSinceAndRespectPrecedence() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        val dateMs = 784111777000L
+        val gmt = "Sun, 06 Nov 1994 08:49:37 GMT"
+        val body = "new".toRequestBody(null)
+        val lock = "opaquelocktoken:tok-1"
+        val ifValue = IfHeader.build(null, listOf(Condition.lockToken(lock)))
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.putReplaceConditional("a.txt", body, null, dateMs, null))
+        val put = takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals(gmt, put.getHeader("If-Unmodified-Since"))
+        assertNull(put.getHeader("If-Match"))
+        assertNull(put.getHeader("If"))
+
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertFalse(client.deleteRemoteConditional("a.txt", null, dateMs, null))
+        val del = takeRequest()
+        assertEquals("DELETE", del.method)
+        assertEquals(gmt, del.getHeader("If-Unmodified-Since"))
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.moveRemoteConditional("a.txt", "b.txt", null, dateMs, null))
+        val move = takeRequest()
+        assertEquals("MOVE", move.method)
+        assertEquals(gmt, move.getHeader("If-Unmodified-Since"))
+        assertEquals("F", move.getHeader("Overwrite"))
+
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(client.copyRemote("a.txt", "c.txt", false, null, dateMs, ifValue))
+        val copy = takeRequest()
+        assertEquals("COPY", copy.method)
+        assertEquals(gmt, copy.getHeader("If-Unmodified-Since"))
+        assertEquals("(<$lock>)", copy.getHeader("If"))
+        assertEquals("F", copy.getHeader("Overwrite"))
+
+        // If-Match takes precedence over If-Unmodified-Since; the WebDAV If
+        // header is still sent alongside it.
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(
+            client.putReplaceConditional("a.txt", body, "\"e1\"", dateMs, ifValue),
+        )
+        val precedence = takeRequest()
+        assertEquals("\"e1\"", precedence.getHeader("If-Match"))
+        assertNull(precedence.getHeader("If-Unmodified-Since"))
+        assertEquals("(<$lock>)", precedence.getHeader("If"))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(client.deleteRemoteConditional("a.txt", "\"e2\"", dateMs, ifValue))
+        val deletePrecedence = takeRequest()
+        assertEquals("\"e2\"", deletePrecedence.getHeader("If-Match"))
+        assertNull(deletePrecedence.getHeader("If-Unmodified-Since"))
+        assertEquals("(<$lock>)", deletePrecedence.getHeader("If"))
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun invalidConditionalInputsAreRejectedBeforeAnyNetworkRequest() {
+        val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
+        val body = "x".toRequestBody(null)
+        val invalidIfValues = listOf(
+            "(\"e1\")\r\nX-Evil: 1",
+            "(\"e1\")\n",
+            "bad",
+            "",
+            "(<opaquelocktoken:has space>)",
+        )
+        for (bad in invalidIfValues) {
+            val put = assertThrows(IOException::class.java) {
+                client.putReplaceConditional("a.txt", body, null, null, bad)
+            }
+            assertTrue("put If($bad): ${put.message}", put.message!!.contains("If"))
+            val del = assertThrows(IOException::class.java) {
+                client.deleteRemoteConditional("a.txt", null, null, bad)
+            }
+            assertTrue("delete If($bad): ${del.message}", del.message!!.contains("If"))
+            val move = assertThrows(IOException::class.java) {
+                client.moveRemoteConditional("a.txt", "b.txt", null, null, bad)
+            }
+            assertTrue("move If($bad): ${move.message}", move.message!!.contains("If"))
+            val copy = assertThrows(IOException::class.java) {
+                client.copyRemote("a.txt", "b.txt", false, null, null, bad)
+            }
+            assertTrue("copy If($bad): ${copy.message}", copy.message!!.contains("If"))
+        }
+        for (badDate in listOf(Long.MIN_VALUE, Long.MAX_VALUE)) {
+            val put = assertThrows(IOException::class.java) {
+                client.putReplaceConditional("a.txt", body, null, badDate, null)
+            }
+            assertTrue(put.message!!.contains("If-Unmodified-Since"))
+            // Invalid date is rejected even when If-Match would take precedence.
+            val precedence = assertThrows(IOException::class.java) {
+                client.putReplaceConditional("a.txt", body, "\"e1\"", badDate, null)
+            }
+            assertTrue(precedence.message!!.contains("If-Unmodified-Since"))
+            val del = assertThrows(IOException::class.java) {
+                client.deleteRemoteConditional("a.txt", null, badDate, null)
+            }
+            assertTrue(del.message!!.contains("If-Unmodified-Since"))
+            val move = assertThrows(IOException::class.java) {
+                client.moveRemoteConditional("a.txt", "b.txt", null, badDate, null)
+            }
+            assertTrue(move.message!!.contains("If-Unmodified-Since"))
+            val copy = assertThrows(IOException::class.java) {
+                client.copyRemote("a.txt", "b.txt", false, null, badDate, null)
+            }
+            assertTrue(copy.message!!.contains("If-Unmodified-Since"))
+        }
+        // Invalid If-Match values still reject before network too.
+        val ifMatch = assertThrows(IOException::class.java) {
+            client.copyRemote("a.txt", "b.txt", false, "bad", null, null)
+        }
+        assertTrue(ifMatch.message!!.contains("If-Match"))
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun global429BackoffWaitsForSubsequentRequestsWithCapDefaultAndHttpDate() {
+        val url = server.url("/dav/").toString()
+
+        // Delta-seconds Retry-After capped by globalBackoffMaxSeconds.
+        var now = 1_700_000_000_000L
+        val sleeps = mutableListOf<Long>()
+        val client = WebDavClient(
+            url, "u", "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { now },
+            backoffWallClockMs = { now },
+            backoffSleepMs = { ms -> sleeps += ms; now += ms },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (client.head("a.bin") as HeadResult.Failed).code)
+        assertTrue(sleeps.isEmpty())
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "3"))
+        val before = now
+        assertEquals(HeadResult.Size(3), client.head("b.bin"))
+        assertEquals(5_000L, sleeps.sum())
+        assertTrue(sleeps.all { it <= com.webdavsync.sync.RetryAfterTracker.WAIT_CHUNK_MS })
+        assertEquals(before + 5_000L, now)
+        assertEquals(2, server.requestCount)
+        takeRequest()
+        takeRequest()
+
+        // Missing Retry-After uses the bounded default (1s).
+        var now2 = 1_700_000_000_000L
+        val sleeps2 = mutableListOf<Long>()
+        val client2 = WebDavClient(
+            url, "u", "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { now2 },
+            backoffWallClockMs = { now2 },
+            backoffSleepMs = { ms -> sleeps2 += ms; now2 += ms },
+        )
+        server.enqueue(MockResponse().setResponseCode(429))
+        assertEquals(429, (client2.head("c.bin") as HeadResult.Failed).code)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "4"))
+        assertEquals(HeadResult.Size(4), client2.head("d.bin"))
+        assertEquals(1_000L, sleeps2.sum())
+        assertTrue(sleeps2.all { it <= com.webdavsync.sync.RetryAfterTracker.WAIT_CHUNK_MS })
+        takeRequest()
+        takeRequest()
+
+        // Future HTTP-date Retry-After is honoured up to the cap.
+        var now3 = 1_700_000_000_000L
+        val sleeps3 = mutableListOf<Long>()
+        val client3 = WebDavClient(
+            url, "u", "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { now3 },
+            backoffWallClockMs = { now3 },
+            backoffSleepMs = { ms -> sleeps3 += ms; now3 += ms },
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(429)
+                .setHeader("Retry-After", HttpDates.formatGmt(now3 + 10_000L)!!),
+        )
+        assertEquals(429, (client3.head("e.bin") as HeadResult.Failed).code)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "5"))
+        assertEquals(HeadResult.Size(5), client3.head("f.bin"))
+        assertEquals(5_000L, sleeps3.sum())
+        assertTrue(sleeps3.all { it <= com.webdavsync.sync.RetryAfterTracker.WAIT_CHUNK_MS })
+        takeRequest()
+        takeRequest()
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun global429BackoffPastDateIsImmediateAndCooldownIsPerClient() {
+        val url = server.url("/dav/").toString()
+        var now = 1_700_000_000_000L
+        val sleeps = mutableListOf<Long>()
+        val client = WebDavClient(
+            url, "u", "p",
+            backoffClockMs = { now },
+            backoffWallClockMs = { now },
+            backoffSleepMs = { ms -> sleeps += ms; now += ms },
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(429)
+                .setHeader("Retry-After", HttpDates.formatGmt(now - 10_000L)!!),
+        )
+        assertEquals(429, (client.head("a.bin") as HeadResult.Failed).code)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "6"))
+        assertEquals(HeadResult.Size(6), client.head("b.bin"))
+        assertTrue(sleeps.isEmpty())
+        takeRequest()
+        takeRequest()
+
+        // A 429 on one client does not start a cooldown on another client.
+        val sleepsA = mutableListOf<Long>()
+        val sleepsB = mutableListOf<Long>()
+        var clockA = 1_700_000_000_000L
+        var clockB = 1_700_000_000_000L
+        val clientA = WebDavClient(
+            url, "u", "p",
+            backoffClockMs = { clockA },
+            backoffWallClockMs = { clockA },
+            backoffSleepMs = { ms -> sleepsA += ms; clockA += ms },
+        )
+        val clientB = WebDavClient(
+            url, "u", "p",
+            backoffClockMs = { clockB },
+            backoffWallClockMs = { clockB },
+            backoffSleepMs = { ms -> sleepsB += ms; clockB += ms },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (clientA.head("c.bin") as HeadResult.Failed).code)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "7"))
+        assertEquals(HeadResult.Size(7), clientB.head("d.bin"))
+        assertTrue(sleepsA.isEmpty())
+        assertTrue(sleepsB.isEmpty())
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "8"))
+        assertEquals(HeadResult.Size(8), clientA.head("e.bin"))
+        assertEquals(30_000L, sleepsA.sum())
+        assertTrue(sleepsA.all { it <= com.webdavsync.sync.RetryAfterTracker.WAIT_CHUNK_MS })
+        takeRequest()
+        takeRequest()
+        takeRequest()
+        assertEquals(5, server.requestCount)
+    }
+
+    @Test
+    fun copyRemoteEncodesBasePathUnicodeTraversalRootAndDoubleSlashDestination() {
+        val origin = server.url("/").toString().trimEnd('/')
+        val encodedBase = WebDavPaths.joinUrl(origin, "dav/José")
+        val baseClient = WebDavClient("$encodedBase/", "u", "p")
+        server.enqueue(MockResponse().setResponseCode(201))
+        assertTrue(
+            baseClient.copyRemote(
+                "src/../a b+file.txt",
+                "dest//café/../😀 file.txt",
+            ),
+        )
+        val req = takeRequest()
+        assertEquals("COPY", req.method)
+        assertEquals("/dav/Jos%C3%A9/src/a%20b%2Bfile.txt", req.path)
+        assertEquals(
+            "$origin/dav/Jos%C3%A9/dest/caf%C3%A9/%F0%9F%98%80%20file.txt",
+            req.getHeader("Destination"),
+        )
+        assertEquals("F", req.getHeader("Overwrite"))
+
+        val rootClient = WebDavClient(server.url("/").toString(), "u", "p")
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(
+            rootClient.copyRemote(
+                "//root//./a😀.txt",
+                "//folder//../b c.txt",
+                overwrite = true,
+            ),
+        )
+        val rootReq = takeRequest()
+        assertEquals("/root/a%F0%9F%98%80.txt", rootReq.path)
+        assertEquals("$origin/folder/b%20c.txt", rootReq.getHeader("Destination"))
+        assertEquals("T", rootReq.getHeader("Overwrite"))
+
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(rootClient.copyRemote("b c.txt", "/"))
+        val destRoot = takeRequest()
+        assertEquals("/b%20c.txt", destRoot.path)
+        assertEquals(origin, destRoot.getHeader("Destination"))
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun conditionalPutWithExpect417RetriesOnceWithoutExpectKeepingConditions() {
+        val raw = ConditionalExpect417Server()
+        try {
+            val client = WebDavClient(
+                raw.baseUrl,
+                "u", "p",
+                expectContinue = true,
+                connectTimeoutSeconds = 5,
+                readTimeoutSeconds = 5,
+            )
+            val lockToken = "opaquelocktoken:cond-1"
+            val ifValue = IfHeader.build(null, listOf(Condition.lockToken(lockToken)))
+            assertTrue(
+                client.putReplaceConditional(
+                    "a b.txt",
+                    "hello".toRequestBody("text/plain".toMediaType()),
+                    "\"e1\"",
+                    null,
+                    ifValue,
+                ),
+            )
+            val requests = raw.awaitRequests(2)
+            assertEquals(2, requests.size)
+            assertEquals("PUT", requests[0].method)
+            assertEquals("/dav/a%20b.txt", requests[0].path)
+            assertEquals("100-continue", requests[0].headers["expect"])
+            assertEquals("\"e1\"", requests[0].headers["if-match"])
+            assertEquals("(<$lockToken>)", requests[0].headers["if"])
+            assertNull(requests[1].headers["expect"])
+            assertEquals("PUT", requests[1].method)
+            assertEquals("/dav/a%20b.txt", requests[1].path)
+            assertEquals("\"e1\"", requests[1].headers["if-match"])
+            assertEquals("(<$lockToken>)", requests[1].headers["if"])
+            assertEquals("hello", requests[1].body)
+            assertEquals(0, raw.firstConnectionBodyBytes)
+        } finally {
+            raw.close()
+        }
+    }
+
+    @Test
+    fun copyIsNotRetriedEvenWhenRetriesConfigured() {
+        val retrying = WebDavClient(
+            server.url("/dav/").toString(),
+            "u", "p",
+            retries = 3,
+            globalBackoffMaxSeconds = 0L,
+        )
+        server.enqueue(MockResponse().setResponseCode(503))
+        val transient = assertThrows(IOException::class.java) {
+            retrying.copyRemote("a.txt", "b.txt")
+        }
+        assertEquals(503, (transient as HttpStatusException).code)
+        assertEquals(1, server.requestCount)
+        assertEquals("COPY", takeRequest().method)
+
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+        val limited = assertThrows(IOException::class.java) {
+            retrying.copyRemote("a.txt", "b.txt")
+        }
+        assertEquals(429, (limited as HttpStatusException).code)
+        assertEquals(2, server.requestCount)
+        assertEquals("COPY", takeRequest().method)
+    }
+
+    @Test
+    fun global429CooldownCallCancelIsPrompt() {
+        val entered = CountDownLatch(1)
+        val client = WebDavClient(
+            server.url("/dav/").toString(), "u", "p",
+            globalBackoffMaxSeconds = 30L,
+            backoffSleepMs = { ms ->
+                entered.countDown()
+                Thread.sleep(ms)
+            },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (client.head("a.bin") as HeadResult.Failed).code)
+        assertEquals(1, server.requestCount)
+        val call = okHttpOf(client).newCall(
+            okhttp3.Request.Builder().url(server.url("/dav/b.bin")).build(),
+        )
+        val failure = AtomicReference<Throwable?>()
+        val done = CountDownLatch(1)
+        val thread = Thread {
+            try {
+                call.execute().use { }
+            } catch (e: Throwable) {
+                failure.set(e)
+            } finally {
+                done.countDown()
+            }
+        }.also { it.start() }
+        assertTrue("cooldown wait did not start", entered.await(2, TimeUnit.SECONDS))
+        val start = System.nanoTime()
+        call.cancel()
+        assertTrue("call cancel blocked in cooldown", done.await(2, TimeUnit.SECONDS))
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000L
+        assertTrue("cancel latency ${elapsedMs}ms", elapsedMs < 1_500L)
+        val error = failure.get()
+        assertTrue("expected IOException, got $error", error is IOException)
+        assertTrue(
+            "expected canceled message, got ${error?.message}",
+            error!!.message!!.contains("Canceled", ignoreCase = true),
+        )
+        assertEquals(1, server.requestCount)
+        takeRequest()
+    }
+
+    @Test
+    fun clientConfigGlobalBackoffMaxSecondsIsWired() {
+        val config = WebDavClientConfig(
+            baseUrl = server.url("/dav/").toString(),
+            username = "u",
+            password = "p",
+            maxRequestAttempts = 1,
+            globalBackoffMaxSeconds = 0L,
+        )
+        assertEquals(0L, config.globalBackoffMaxSeconds)
+        val client = config.create()
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (client.head("a.bin") as HeadResult.Failed).code)
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "2"))
+        val start = System.nanoTime()
+        assertEquals(HeadResult.Size(2), client.head("b.bin"))
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000L
+        assertTrue("cooldown not disabled via config: ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertEquals(2, server.requestCount)
+        takeRequest()
+        takeRequest()
+    }
+
     @Test
     fun rootPrefixMultipleSlashesAndLongNamesEncodeOnce() {
         val client = WebDavClient(server.url("/dav/").toString(), "u", "p")
@@ -522,4 +1080,134 @@ class WebDavTransportAndStatusTest {
         assertFalse(req.path!!.contains("%25"))
         assertFalse(req.path!!.contains("//"))
     }
+
+    private data class CapturedConditionalPut(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val body: String,
+    )
+
+    private class ConditionalExpect417Server : java.io.Closeable {
+        private val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        private val requests = CopyOnWriteArrayList<CapturedConditionalPut>()
+        @Volatile
+        private var closed = false
+        @Volatile
+        var firstConnectionBodyBytes: Int = 0
+            private set
+        val baseUrl: String = "http://127.0.0.1:${serverSocket.localPort}/dav/"
+        private val thread = Thread {
+            while (!closed) {
+                val socket = try {
+                    serverSocket.accept()
+                } catch (_: SocketException) {
+                    break
+                } catch (_: Exception) {
+                    continue
+                }
+                try {
+                    socket.soTimeout = 5_000
+                    val input = socket.getInputStream().buffered()
+                    val headerText = readHeaders(input) ?: continue
+                    val lines = headerText.split("\r\n").filter { it.isNotEmpty() }
+                    val requestLine = lines.first().split(" ")
+                    val headers = lines.drop(1).mapNotNull { line ->
+                        val colon = line.indexOf(':')
+                        if (colon < 0) {
+                            null
+                        } else {
+                            line.substring(0, colon).trim().lowercase(Locale.US) to
+                                line.substring(colon + 1).trim()
+                        }
+                    }.toMap()
+                    val requestIndex = requests.size
+                    if (requestIndex == 0) {
+                        socket.soTimeout = 150
+                        val captured = ByteArrayOutputStream()
+                        try {
+                            val first = input.read()
+                            if (first >= 0) {
+                                captured.write(first)
+                                while (true) {
+                                    val available = input.available()
+                                    if (available > 0) {
+                                        val buf = ByteArray(available)
+                                        val n = input.read(buf, 0, available)
+                                        if (n <= 0) break
+                                        captured.write(buf, 0, n)
+                                    } else {
+                                        val b = input.read()
+                                        if (b < 0) break
+                                        captured.write(b)
+                                    }
+                                }
+                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            // Expected: no body before 100 Continue/417.
+                        }
+                        socket.soTimeout = 5_000
+                        firstConnectionBodyBytes = captured.size()
+                        requests += CapturedConditionalPut(
+                            requestLine[0], requestLine[1], headers, "",
+                        )
+                        socket.getOutputStream().write(
+                            ("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1),
+                        )
+                        socket.getOutputStream().flush()
+                        continue
+                    }
+                    val length = headers["content-length"]?.toIntOrNull() ?: 0
+                    val body = if (length > 0) {
+                        input.readNBytes(length).toString(Charsets.UTF_8)
+                    } else {
+                        ""
+                    }
+                    requests += CapturedConditionalPut(
+                        requestLine[0], requestLine[1], headers, body,
+                    )
+                    socket.getOutputStream().write(
+                        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.ISO_8859_1),
+                    )
+                    socket.getOutputStream().flush()
+                } catch (_: Exception) {
+                    // Keep serving.
+                } finally {
+                    runCatching { socket.close() }
+                }
+            }
+        }.also { it.isDaemon = true; it.start() }
+
+        fun awaitRequests(count: Int): List<CapturedConditionalPut> {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (requests.size < count && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue("expected $count requests, got ${requests.size}", requests.size >= count)
+            return requests.toList()
+        }
+
+        override fun close() {
+            closed = true
+            runCatching { serverSocket.close() }
+            thread.join(2_000)
+        }
+
+        private fun readHeaders(input: java.io.BufferedInputStream): String? {
+            val out = ByteArrayOutputStream()
+            var state = 0
+            while (state < 4) {
+                val b = input.read()
+                if (b < 0) return if (out.size() == 0) null else out.toString("ISO-8859-1")
+                out.write(b)
+                state = when {
+                    b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                    b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                    else -> 0
+                }
+            }
+            return out.toString("ISO-8859-1")
+        }
+    }
+
 }
