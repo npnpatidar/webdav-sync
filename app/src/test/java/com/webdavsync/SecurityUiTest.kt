@@ -171,11 +171,24 @@ class SecurityUiTest {
         assertTrue(ctx.filePaths.contains("docs/Report.pdf"))
         assertTrue(ctx.filePaths.contains("TaxReturn.pdf"))
         assertTrue(ctx.filePaths.contains("content://doc/1"))
+        // Rule folder metadata (raw, decoded and display components) and the
+        // non-root profile base-URL path are part of the state-derived paths.
+        assertTrue(ctx.filePaths.contains("DCIM"))
+        assertTrue(ctx.filePaths.contains("content://tree/primary%3ADCIM"))
+        assertTrue(ctx.filePaths.contains("content://tree/primary:DCIM"))
+        assertTrue(ctx.filePaths.contains("photos/2026"))
+        assertTrue(ctx.filePaths.contains("/remote.php/dav/files/alice_cloud"))
+        assertTrue(ctx.filePaths.none { it == "alice_cloud" })
         assertTrue(ctx.knownSecrets.contains("ENC_PASS_CIPHER"))
         assertTrue(ctx.knownSecrets.contains("ENC_RULE_CIPHER"))
         assertTrue(ctx.knownSecrets.contains("ENC_PROXY_CIPHER"))
         // Plaintext is never derived/decrypted from the encrypted blob.
         assertFalse(ctx.knownSecrets.any { it == "s3cretPass" || it == "hunter2" })
+        // Context is reusable and matcher warm-up is idempotent.
+        ctx.warmUp()
+        val once = SecurityUi.redactLogsForDisplay(state().logs, ctx)
+        val twice = SecurityUi.redactLogsForDisplay(state().logs, ctx)
+        assertEquals(once, twice)
     }
 
     @Test
@@ -214,13 +227,93 @@ class SecurityUiTest {
         assertFalse(msg.contains("Report.pdf"))
         assertFalse(msg.contains("TaxReturn.pdf"))
         assertTrue(msg.contains("<path:"))
-        // PATHS keeps host, rule name, username and SSID.
+        // PATHS keeps host, username and SSID. Rule name "Photos Backup"
+        // collides with the rule's remotePath segment "photos" at this level
+        // (conservative dictionary over-redaction, matching LogRedaction's
+        // existing path-segment behavior); "Backup" remains visible.
         assertTrue(msg.contains("dav.example.com"))
         assertTrue(msg.contains("alice_cloud"))
         assertTrue(msg.contains("HomeWiFi"))
-        assertEquals("Sync: Photos Backup", redacted.title)
+        assertTrue(redacted.title.startsWith("Sync: "))
+        assertTrue(redacted.title.endsWith(" Backup"))
+        assertTrue(Regex("""<path:[0-9a-f]{12}>""").containsMatchIn(redacted.title))
         assertEquals("r1", redacted.ruleId)
         assertTrue(redacted.conflicts.single().relativePath.startsWith("<path:"))
+    }
+
+    @Test
+    fun pathsLevelKeepsRuleAndProfileNamesWhenTheyDoNotCollideWithPathSegments() {
+        val base = state("PATHS")
+        val nonColliding = base.copy(
+            rules = base.rules.map {
+                it.copy(name = "Family Archive", remotePath = "travel/2025")
+            },
+            logs = base.logs.map {
+                it.copy(title = "Sync: Family Archive", message = it.message + "\nFamily Archive on Home NAS")
+            },
+        )
+        val redacted = SecurityUi.redactLogsForDisplay(nonColliding).single()
+        assertEquals("Sync: Family Archive", redacted.title)
+        assertTrue(redacted.message.contains("Family Archive"))
+        assertTrue(redacted.message.contains("Home NAS"))
+        assertTrue(redacted.message.contains("dav.example.com"))
+        assertTrue(redacted.message.contains("alice_cloud"))
+        assertTrue(redacted.message.contains("HomeWiFi"))
+        // Path metadata from the rule is still hidden.
+        assertFalse(redacted.message.contains("travel/2025"))
+        assertFalse(redacted.message.contains("2025"))
+    }
+
+    @Test
+    fun pathsLevelHidesUnsyncedFailedRunPathsAndRuleFolderMetadata() {
+        val base = state("PATHS")
+        val failed = base.copy(
+            syncedFiles = base.syncedFiles.drop(1), // failed-run file not recorded as synced
+            logs = listOf(
+                SyncLogEntry(
+                    id = "failed-1",
+                    timestampEpochMs = 2000L,
+                    title = "Sync: Photos Backup",
+                    message = """
+                        Failed upload photos/2026/new-unsynced.jpg from /sdcard/Download/private/notes.txt
+                        Folder list failed for DCIM at content://tree/primary%3ADCIM (decoded content://tree/primary:DCIM)
+                        Remote path photos/2026 standalone report.pdf and IMG_1234.JPG
+                        Windows C:\Users\Alice\Documents\secret.txt and file:///storage/emulated/0/Documents/Report.pdf
+                        Profile base path /remote.php/dav/files/alice_cloud user alice_cloud host dav.example.com
+                    """.trimIndent(),
+                    success = false,
+                    outcome = LogOutcome.ERROR,
+                    ruleId = "r1",
+                ),
+            ),
+        )
+        val msg = SecurityUi.redactLogsForDisplay(failed).single().message
+        for (hidden in listOf(
+            "new-unsynced.jpg",
+            "photos/2026",
+            "/sdcard/Download/private/notes.txt",
+            "notes.txt",
+            "DCIM",
+            "primary%3ADCIM",
+            "primary:DCIM",
+            "report.pdf",
+            "IMG_1234.JPG",
+            "C:\\Users\\Alice\\Documents\\secret.txt",
+            "secret.txt",
+            "file:///storage/emulated/0/Documents/Report.pdf",
+            "/remote.php/dav/files/alice_cloud",
+        )) {
+            assertFalse("leaked $hidden: $msg", msg.contains(hidden, ignoreCase = true))
+        }
+        assertTrue(msg.contains("<path:"))
+        // Still-visible PATHS values and secrets remain handled.
+        assertTrue(msg.contains("dav.example.com"))
+        assertTrue(msg.contains("alice_cloud"))
+        assertFalse(msg.contains("s3cretPass"))
+        assertEquals(
+            msg,
+            SecurityUi.redactTextForDisplay(msg, SecurityUi.redactionContext(failed)),
+        )
     }
 
     @Test
@@ -290,12 +383,22 @@ class SecurityUiTest {
                 query = "path:",
             ).size,
         )
+        // The colliding remotePath segment hides "Photos" in the title too;
+        // the still-visible part of the title matches search.
+        assertEquals(
+            0,
+            SyncPresentation.filterLogsForDisplay(
+                state,
+                filter = SyncPresentation.LogFilter.ALL,
+                query = "Photos",
+            ).size,
+        )
         assertEquals(
             1,
             SyncPresentation.filterLogsForDisplay(
                 state,
                 filter = SyncPresentation.LogFilter.ALL,
-                query = "Photos",
+                query = "Backup",
             ).size,
         )
         // Outcome/rule filters still use the original outcome/rule id.

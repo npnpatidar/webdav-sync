@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -370,4 +371,105 @@ class DebugBundleExportTest {
         assertTrue((root["logs"] as JsonArray).isEmpty())
         assertTrue(root["settings"]!!.jsonObject.containsKey("logRedactionLevel"))
     }
+
+    @Test
+    fun forcedPathsBundleHidesUnsyncedFailedRunPathsAndRuleFolderMetadata() {
+        val base = realisticState("PATHS")
+        val profile = base.profiles.single().copy(
+            baseUrl = "https://dav.example.com/private/rootpath",
+        )
+        val rule = base.rules.single().copy(
+            localLabel = "My Private Folder",
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3AMyPrivateFolder",
+            remotePath = "secret-remote/2027",
+        )
+        val failedLog = SyncLogEntry(
+            id = "failed-unsynced",
+            timestampEpochMs = nowMs,
+            title = "Sync: My Private Folder",
+            message = """
+                Failed upload secret-remote/2027/unsynced-notes.docx
+                Folder list failed for My Private Folder at content://com.android.externalstorage.documents/tree/primary%3AMyPrivateFolder
+                Remote secret-remote/2027 standalone failed-preview.png
+                Base URL https://dav.example.com/private/rootpath and local /sdcard/Download/unsynced-sheet.xlsx
+            """.trimIndent(),
+            success = false,
+            outcome = LogOutcome.ERROR,
+            ruleId = "r1",
+        )
+        // Rule folder metadata exists only on the rule (no synced records).
+        val state = base.copy(
+            profiles = listOf(profile),
+            rules = listOf(rule),
+            syncedFiles = emptyList(),
+            logs = listOf(failedLog),
+        )
+        val input = inputFor(state, LogRedactionLevel.NONE)
+        val bundle = DiagnosticsBundle.build(input)
+        val root = parse(bundle)
+        assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
+        assertAbsent(
+            bundle,
+            listOf(
+                "My Private Folder",
+                "MyPrivateFolder",
+                "primary%3AMyPrivateFolder",
+                "content://com.android.externalstorage.documents",
+                "secret-remote/2027",
+                "unsynced-notes.docx",
+                "failed-preview.png",
+                "private/rootpath",
+                "/sdcard/Download/unsynced-sheet.xlsx",
+                "unsynced-sheet.xlsx",
+            ),
+        )
+        assertTrue(bundle.contains("<path:"))
+    }
+
+    @Test
+    fun pendingDebugBundleValidationBoundsSizeAndCopiesBytes() {
+        val state = realisticState("PATHS")
+        val bytes = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.PATHS))
+            .toByteArray(Charsets.UTF_8)
+        val pending = SecurityUi.preparePendingDebugBundle(
+            LogRedactionLevel.PATHS,
+            bytes,
+            nowMs,
+        )!!
+        assertEquals("PATHS", pending.levelName)
+        assertEquals(LogRedactionLevel.PATHS, pending.level)
+        assertEquals(DiagnosticsBundle.fileName(nowMs), pending.fileName)
+        assertEquals(nowMs, pending.createdAtEpochMs)
+        assertEquals(bytes.size, pending.sizeBytes)
+        assertTrue(pending.bytes.contentEquals(bytes))
+
+        // Defensive copy: mutating the caller buffer does not alter pending.
+        val mutable = bytes.copyOf()
+        val pending2 = SecurityUi.preparePendingDebugBundle(
+            LogRedactionLevel.STRICT,
+            mutable,
+            nowMs + 1,
+        )!!
+        mutable[0] = 0
+        assertFalse(pending2.bytes[0].toInt() == 0)
+        assertFalse(pending.bytes.contentEquals(mutable))
+
+        // Empty and oversized payloads are rejected (bounded, no Bundle risk).
+        assertNull(SecurityUi.preparePendingDebugBundle(LogRedactionLevel.PATHS, ByteArray(0), nowMs))
+        assertNull(
+            SecurityUi.preparePendingDebugBundle(
+                LogRedactionLevel.PATHS,
+                ByteArray(DiagnosticsBundle.MAX_BUNDLE_BYTES + 1),
+                nowMs,
+            ),
+        )
+        assertTrue(
+            SecurityUi.preparePendingDebugBundle(
+                LogRedactionLevel.PATHS,
+                ByteArray(DiagnosticsBundle.MAX_BUNDLE_BYTES) { ' '.code.toByte() },
+                nowMs,
+            ) != null,
+        )
+    }
+
 }

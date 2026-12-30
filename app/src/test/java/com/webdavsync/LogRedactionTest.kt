@@ -1752,4 +1752,158 @@ class LogRedactionTest {
         )
     }
 
+
+    @Test
+    fun genericPathHeuristicRedactsUnsyncedPathsFilenamesUrisWindowsAndUnicode() {
+        val text = """
+            Failed upload photos/2026/new.jpg and nested a/b/c
+            Absolute /sdcard/Download/private/notes.txt and key path=/sdcard/key/secret.bin
+            Folder link content://com.android.externalstorage.documents/tree/primary%3ADCIM and file:///storage/emulated/0/Documents/Report.pdf
+            Windows C:\Users\Alice\Documents\secret.txt and UNC \\server\share\private.txt
+            Standalone report.pdf IMG_1234.JPG archive.tar.gz
+            Unicode 📁/фото/кот.jpg and spaced docs/My Report.pdf
+        """.trimIndent()
+        val out = redactText(text, LogRedactionLevel.PATHS)
+        for (hidden in listOf(
+            "photos/2026/new.jpg",
+            "new.jpg",
+            "a/b/c",
+            "/sdcard/Download/private/notes.txt",
+            "notes.txt",
+            "/sdcard/key/secret.bin",
+            "secret.bin",
+            "content://com.android.externalstorage.documents/tree/primary%3ADCIM",
+            "primary%3ADCIM",
+            "DCIM",
+            "file:///storage/emulated/0/Documents/Report.pdf",
+            "/storage/emulated/0/Documents/Report.pdf",
+            "Report.pdf",
+            "C:\\Users\\Alice\\Documents\\secret.txt",
+            "secret.txt",
+            "\\\\server\\share\\private.txt",
+            "private.txt",
+            "report.pdf",
+            "IMG_1234.JPG",
+            "archive.tar.gz",
+            "📁/фото/кот.jpg",
+            "кот.jpg",
+            "docs/My Report.pdf",
+            "My Report.pdf",
+        )) {
+            assertFalse("leaked $hidden: $out", out.contains(hidden, ignoreCase = true))
+        }
+        assertTrue(pathPlaceholder.containsMatchIn(out))
+        assertTrue(out.contains("path=<path:"))
+        assertTrue(out.contains("Failed upload"))
+        assertTrue(out.contains("Standalone"))
+        assertEquals(out, redactText(out, LogRedactionLevel.PATHS))
+
+        // Local content/file URIs are whole-path placeholders at PATHS and
+        // redactUrl is idempotent on the resulting placeholder.
+        val contentOut = redactUrl(
+            "content://tree/primary%3ADCIM",
+            LogRedactionLevel.PATHS,
+        )
+        assertTrue(pathPlaceholder.matches(contentOut))
+        assertFalse(contentOut.contains("DCIM"))
+        assertEquals(contentOut, redactUrl(contentOut, LogRedactionLevel.PATHS))
+        val fileOut = redactUrl(
+            "file:///storage/emulated/0/Documents/Report.pdf",
+            LogRedactionLevel.PATHS,
+        )
+        assertTrue(pathPlaceholder.matches(fileOut))
+        assertFalse(fileOut.contains("Report.pdf"))
+        assertEquals(fileOut, redactUrl(fileOut, LogRedactionLevel.PATHS))
+
+        // Same value hashes stably; distinct values differ.
+        val repeated = redactText("report.pdf vs report.pdf vs other.txt", LogRedactionLevel.PATHS)
+        val found = pathPlaceholder.findAll(repeated).map { it.value }.toList()
+        assertEquals(3, found.size)
+        assertEquals(found[0], found[1])
+        assertNotEquals(found[0], found[2])
+
+        // NONE never applies the generic path heuristic (only secret redaction).
+        val normal = "Uploaded photos/2026/new.jpg and report.pdf from dav.example.com or and/or" +
+            " password=hunter2"
+        val none = redactText(normal, LogRedactionLevel.NONE)
+        assertTrue(none.contains("photos/2026/new.jpg"))
+        assertTrue(none.contains("report.pdf"))
+        assertTrue(none.contains("dav.example.com"))
+        assertTrue(none.contains("and/or"))
+        assertFalse(none.contains("hunter2"))
+
+        // PATHS preserves prose and bare hosts/domains that only look like names.
+        val prose = "Host dav.example.com and/or ordinary words, e.g. U.S.A. today."
+        assertEquals(prose, redactText(prose, LogRedactionLevel.PATHS))
+    }
+
+    @Test
+    fun preparedRedactorMatchesBatchHelpersAndGenericHeuristicIsLinear() {
+        val secrets = listOf("hunter2")
+        val paths = listOf("/storage/emulated/0/Documents/Report.pdf", "SecretDir/unique-conflict.txt")
+        val ruleNames = listOf("Photos")
+        val profileNames = listOf("Home NAS")
+        val sensitive = listOf("HomeWiFi")
+        val text = "Failed photos/2026/new.jpg and report.pdf password=hunter2 " +
+            "Authorization: Bearer abcdefghijklmnop1234567890"
+        val prepared = LogRedaction.prepare(
+            LogRedactionLevel.PATHS,
+            knownSecrets = secrets,
+            ruleNames = ruleNames,
+            profileNames = profileNames,
+            filePaths = paths,
+            sensitiveValues = sensitive,
+        )
+        val expectedText = redactText(
+            text,
+            LogRedactionLevel.PATHS,
+            knownSecrets = secrets,
+            ruleNames = ruleNames,
+            profileNames = profileNames,
+            filePaths = paths,
+            sensitiveValues = sensitive,
+        )
+        val actualText = prepared.redactText(text)
+        assertEquals(expectedText, actualText)
+        assertFalse(actualText.contains("hunter2"))
+        assertFalse(actualText.contains("new.jpg"))
+        assertFalse(actualText.contains("report.pdf"))
+        assertTrue(actualText.contains("<path:"))
+        assertEquals(actualText, prepared.redactText(actualText))
+
+        val entries = listOf(
+            SyncLogEntry(
+                id = "l1",
+                timestampEpochMs = 1L,
+                title = "Sync: Photos",
+                message = "Conflict SecretDir/unique-conflict.txt and unsynced/run/failed.jpg",
+                success = false,
+                outcome = "CONFLICTS",
+                ruleId = "r1",
+                conflicts = listOf(ConflictInfo("SecretDir/unique-conflict.txt", 1L, 2L)),
+            ),
+        )
+        val expectedEntries = redactEntries(
+            entries,
+            LogRedactionLevel.PATHS,
+            knownSecrets = secrets,
+            ruleNames = ruleNames,
+            profileNames = profileNames,
+            filePaths = paths,
+            sensitiveValues = sensitive,
+        )
+        assertEquals(expectedEntries, prepared.redactEntries(entries))
+        assertTrue(prepared.redactEntries(emptyList()).isEmpty())
+
+        // Large path-like input is handled linearly/bounded with no leaks.
+        val payload = "a/b/c ".repeat(40_000)
+        val startNs = System.nanoTime()
+        val out = redactText(payload, LogRedactionLevel.PATHS)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+        assertTrue("generic path scan took ${elapsedMs}ms", elapsedMs < 3000)
+        assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+        assertFalse(out.contains("a/b/c"))
+        assertNoUnmatchedSurrogates(out)
+    }
+
 }

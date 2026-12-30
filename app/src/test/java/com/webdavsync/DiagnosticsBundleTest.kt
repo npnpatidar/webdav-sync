@@ -829,4 +829,50 @@ class DiagnosticsBundleTest {
         }
     }
 
+
+    @Test
+    fun genericPathHeuristicRedactsUnsyncedPathsAndNamesAtPaths() {
+        val message = """
+            Failed upload photos/2026/new.jpg and report.pdf
+            Folder list failed at content://tree/primary%3ADCIM
+            Windows C:\Users\Alice\Documents\secret.txt and /sdcard/Download/notes.txt
+            Spaced docs/My Report.pdf and unicode 📁/фото/кот.jpg
+        """.trimIndent()
+        val input = baseInput().copy(
+            filePaths = emptyList(),
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-generic-paths",
+                    timestampEpochMs = 2L,
+                    title = "Sync failed",
+                    message = message,
+                    success = false,
+                    outcome = "ERROR",
+                ),
+            ),
+            extraNotes = listOf("note content://tree/primary%3ADCIM and backup.tar.gz"),
+            redactionLevel = LogRedactionLevel.PATHS,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        parse(bundle)
+        assertNoSecrets(bundle, listOf(
+            "photos/2026/new.jpg",
+            "new.jpg",
+            "report.pdf",
+            "DCIM",
+            "primary%3ADCIM",
+            "content://tree/primary%3ADCIM",
+            "backup.tar.gz",
+            "C:\\Users\\Alice\\Documents\\secret.txt",
+            "secret.txt",
+            "/sdcard/Download/notes.txt",
+            "notes.txt",
+            "docs/My Report.pdf",
+            "My Report.pdf",
+            "📁/фото/кот.jpg",
+            "кот.jpg",
+        ))
+        assertTrue(bundle.contains("<path:"))
+    }
+
 }

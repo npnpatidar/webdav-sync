@@ -11,6 +11,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.TimeWindow
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.ui.ScheduleFormUi
+import com.webdavsync.ui.SecurityUi
 import com.webdavsync.ui.SyncHealth
 import com.webdavsync.ui.SyncPresentation
 import org.junit.Assert.assertEquals
@@ -1089,4 +1090,56 @@ class SyncPresentationTest {
         assertFalse(strict.message.contains("alice@example.com"))
         assertTrue(strict.title.contains("<name:"))
     }
+
+    @Test
+    fun displayRedactionUsesStateContextForRuleFolderMetadataAndUnsyncedPaths() {
+        val baseLog = SyncLogEntry(
+            id = "l-failed",
+            timestampEpochMs = 20L,
+            title = "Sync: Photos",
+            message = "Failed upload photos/2026/unsynced.jpg in DCIM " +
+                "content://tree/primary%3ADCIM remote photos/2026 on dav.example.com " +
+                "for alice; password=hunter2",
+            success = false,
+            outcome = LogOutcome.ERROR,
+            ruleId = "r1",
+        )
+        val state = com.webdavsync.data.AppState(
+            profiles = listOf(
+                com.webdavsync.data.ServerProfile(
+                    "p1", "Home", "https://dav.example.com/dav/files/alice", "alice", "ENC",
+                ),
+            ),
+            rules = listOf(
+                rule("r1", "Photos").copy(
+                    localLabel = "DCIM",
+                    localTreeUri = "content://tree/primary%3ADCIM",
+                    remotePath = "photos/2026",
+                ),
+            ),
+            syncedFiles = emptyList(),
+            logs = listOf(baseLog),
+            settings = AppSettings(logRedactionLevel = "PATHS"),
+        )
+        val shown = SyncPresentation.redactLogsForDisplay(state).single()
+        for (hidden in listOf(
+            "unsynced.jpg",
+            "photos/2026",
+            "DCIM",
+            "primary%3ADCIM",
+            "primary:DCIM",
+            "hunter2",
+        )) {
+            assertFalse("leaked $hidden: ${shown.message}", shown.message.contains(hidden))
+        }
+        assertTrue(shown.message.contains("<path:"))
+        assertTrue(shown.message.contains("dav.example.com"))
+        assertTrue(shown.message.contains("alice"))
+        // Prepared context warm-up does not change output and is idempotent.
+        val context = SecurityUi.redactionContext(state)
+        context.warmUp()
+        assertEquals(shown, SecurityUi.redactLogForDisplay(baseLog, context))
+        assertEquals(shown.message, SecurityUi.redactTextForDisplay(shown.message, context))
+    }
+
 }

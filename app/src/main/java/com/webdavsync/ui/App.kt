@@ -118,6 +118,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -259,6 +260,18 @@ private fun isDeviceSecure(context: Context): Boolean {
 private fun createDeviceCredentialIntent(keyguard: KeyguardManager?): Intent? =
     keyguard?.createConfirmDeviceCredentialIntent(null, "Unlock WebDAV Sync")
 
+/** Opens the system security settings page, falling back to main Settings. */
+private fun openSystemSecuritySettings(context: Context): Boolean {
+    val securityResolvable = runCatching {
+        context.packageManager.resolveActivity(Intent(SecurityUi.SECURITY_SETTINGS_ACTION), 0) != null
+    }.getOrDefault(false)
+    for (action in SecurityUi.securitySettingsActions(securityResolvable)) {
+        val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(intent) }.isSuccess) return true
+    }
+    return false
+}
+
 private fun currentDeviceInfo(): SecurityUi.DeviceInfo = SecurityUi.DeviceInfo(
     androidVersion = Build.VERSION.RELEASE ?: "",
     deviceModel = listOfNotNull(
@@ -369,6 +382,19 @@ fun WebDavSyncApp() {
     val gateController = controller.onSettingsChanged(lockSettings, gateNow)
     val gateLocked = state != null && gateController.requiresUnlock(gateNow)
 
+    // Activity-scoped pending debug-bundle export + SAF launcher live outside
+    // the lock gate so a prepared bundle and picker result survive rotation,
+    // locking and unlocking (no composable-local loss / no large Bundle).
+    val debugExportVm: DebugBundleExportViewModel = viewModel()
+    val debugExportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        debugExportVm.onPickerResult(context.applicationContext, uri)
+    }
+    val launchDebugBundlePicker: (String) -> Boolean = remember(debugExportPicker) {
+        { fileName -> runCatching { debugExportPicker.launch(fileName) }.isSuccess }
+    }
+
     CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
         WebDavSyncTheme(darkTheme = darkTheme) {
             when {
@@ -376,6 +402,11 @@ fun WebDavSyncApp() {
                 gateLocked -> AppLockScreen(
                     controller = gateController,
                     errorMessage = lockError,
+                    onOpenSecuritySettings = {
+                        if (!openSystemSecuritySettings(context)) {
+                            lockError = "Could not open system security settings."
+                        }
+                    },
                     onUnlock = unlock@{
                         val now = monotonicNowMs()
                         val keyguard = runCatching {
@@ -407,7 +438,10 @@ fun WebDavSyncApp() {
                         }
                     },
                 )
-                else -> WebDavSyncAppContent()
+                else -> WebDavSyncAppContent(
+                    debugExportVm = debugExportVm,
+                    launchDebugBundlePicker = launchDebugBundlePicker,
+                )
             }
         }
     }
@@ -438,8 +472,13 @@ private fun AppLockLoadingScreen() {
 private fun AppLockScreen(
     controller: AppLockController,
     errorMessage: String?,
+    onOpenSecuritySettings: () -> Unit,
     onUnlock: () -> Unit,
 ) {
+    val gateState = SecurityUi.appLockGateState(
+        deviceSecure = controller.deviceSecure,
+        configValid = controller.settings.validate().valid,
+    )
     // Consume back while locked so the gate cannot be dismissed/left open.
     BackHandler(enabled = true) { }
     Surface(
@@ -476,14 +515,15 @@ private fun AppLockScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (!controller.deviceSecure) {
+                gateState.guidance?.let { guidance ->
                     Text(
-                        SecurityUi.DEVICE_INSECURE_GUIDANCE + ".",
+                        guidance,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
-                } else {
+                }
+                if (gateState.showUnlock) {
                     Button(
                         onClick = onUnlock,
                         modifier = Modifier
@@ -497,6 +537,16 @@ private fun AppLockScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Unlock")
+                    }
+                }
+                if (gateState.showSettingsShortcut) {
+                    OutlinedButton(
+                        onClick = onOpenSecuritySettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(SecurityUi.OPEN_SECURITY_SETTINGS_LABEL)
                     }
                 }
                 val shownError = errorMessage ?: if (controller.failedAttempts > 0) {
@@ -524,7 +574,10 @@ private fun AppLockScreen(
 }
 
 @Composable
-private fun WebDavSyncAppContent() {
+private fun WebDavSyncAppContent(
+    debugExportVm: DebugBundleExportViewModel,
+    launchDebugBundlePicker: (String) -> Boolean,
+) {
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
@@ -673,6 +726,8 @@ private fun WebDavSyncAppContent() {
                                 store = store, state = loaded, scope = scope, busy = busy,
                                 onChanged = {}, setStatus = { setStatus(it) },
                                 onFormOpenChange = { formOpen = it },
+                                debugExportVm = debugExportVm,
+                                launchDebugBundlePicker = launchDebugBundlePicker,
                             )
                             Screen.LOGS -> LogsScreen(
                                 store = store, state = loaded, scope = scope, onChanged = {},
@@ -1018,6 +1073,32 @@ private fun AccountFooter(state: AppState?, onClick: () -> Unit) {
 
 // ---------------------------------------------------------------- Home
 
+/**
+ * Builds the state-derived redaction context once per relevant state and
+ * compiles its matchers off the main thread. Screens render a safe loading
+ * placeholder until [SecurityUi.RedactionUiContext] is ready rather than
+ * touching persistent state-derived regex compilation during composition.
+ */
+@Composable
+private fun rememberPreparedRedactionContext(state: AppState): SecurityUi.RedactionUiContext? {
+    val conflictPaths = remember(state.logs) {
+        state.logs.flatMap { entry -> entry.conflicts.map { it.relativePath } }.distinct()
+    }
+    val context = remember(
+        state.profiles,
+        state.rules,
+        state.settings.logRedactionLevel,
+        state.syncedFiles,
+        conflictPaths,
+    ) { SecurityUi.redactionContext(state) }
+    var ready by remember(context) { mutableStateOf(false) }
+    LaunchedEffect(context) {
+        withContext(Dispatchers.Default) { context.warmUp() }
+        ready = true
+    }
+    return if (ready) context else null
+}
+
 @Composable
 private fun StatusChip(
     text: String,
@@ -1150,11 +1231,25 @@ private fun HomeScreen(
 ) {
     val enabledRules = state.rules.count { it.enabled }
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
-    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
-        SecurityUi.redactionContext(state)
+    val privacyContext = rememberPreparedRedactionContext(state)
+    val rawNeededLogs = remember(state.logs, state.rules) {
+        val byId = LinkedHashMap<String, com.webdavsync.data.SyncLogEntry>()
+        for (log in SyncPresentation.latestLogs(state.logs, 3)) byId[log.id] = log
+        for (rule in state.rules.take(3)) {
+            SyncPresentation.latestLogForRule(state.logs, rule.id)?.let { byId.putIfAbsent(it.id, it) }
+        }
+        byId.values.toList()
     }
-    val displayLogs = remember(state.logs, privacyContext) {
-        SecurityUi.redactLogsForDisplay(state.logs, privacyContext)
+    // Redact only the needed Home slice (latest 3 + one last-run per shown
+    // folder), batched once with the prepared matchers.
+    val redactedNeededLogs = remember(rawNeededLogs, privacyContext) {
+        privacyContext?.let { SecurityUi.redactLogsForDisplay(rawNeededLogs, it) }
+    }
+    val redactedLogsById = remember(redactedNeededLogs) {
+        redactedNeededLogs?.associateBy { it.id }.orEmpty()
+    }
+    val displayActivityLogs = remember(state.logs, redactedLogsById) {
+        SyncPresentation.latestLogs(state.logs, 3).mapNotNull { redactedLogsById[it.id] }
     }
     val scheduleText = if (workerTickMinutes == null) {
         "Manual only · tap Sync now"
@@ -1420,9 +1515,7 @@ private fun HomeScreen(
             items(state.rules.take(3), key = { "home-rule-${it.id}" }) { rule ->
                 val profileName = state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "?"
                 val lastRun = SyncPresentation.latestLogForRule(state.logs, rule.id)
-                val displayLastRun = lastRun?.let {
-                    SecurityUi.redactLogForDisplay(it, privacyContext)
-                }
+                val displayLastRun = lastRun?.let { redactedLogsById[it.id] }
                 val healthSummary = SyncPresentation.ruleHealthSummary(
                     rule = rule,
                     logs = state.logs,
@@ -1462,8 +1555,16 @@ private fun HomeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        } else if (redactedNeededLogs == null) {
+            item(key = "activity-loading") {
+                Text(
+                    "Preparing activity…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         } else {
-            items(SyncPresentation.latestLogs(displayLogs, 3), key = { "home-log-${it.id}" }) { log ->
+            items(displayActivityLogs, key = { "home-log-${it.id}" }) { log ->
                 Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         if (log.success) Icons.Filled.CheckCircle else Icons.Filled.Warning,
@@ -3492,8 +3593,16 @@ private fun FoldersScreen(
 ) {
     val context = LocalContext.current
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
-    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
-        SecurityUi.redactionContext(state)
+    val privacyContext = rememberPreparedRedactionContext(state)
+    val rawRuleLastRuns = remember(state.rules, state.logs) {
+        state.rules.mapNotNull { rule -> SyncPresentation.latestLogForRule(state.logs, rule.id) }
+            .distinctBy { it.id }
+    }
+    val redactedRuleLastRuns = remember(rawRuleLastRuns, privacyContext) {
+        privacyContext?.let { SecurityUi.redactLogsForDisplay(rawRuleLastRuns, it) }
+    }
+    val redactedRuleLogsById = remember(redactedRuleLastRuns) {
+        redactedRuleLastRuns?.associateBy { it.id }.orEmpty()
     }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
@@ -3624,9 +3733,7 @@ private fun FoldersScreen(
                         val profileName =
                             state.profiles.firstOrNull { it.id == rule.profileId }?.name ?: "(missing server)"
                         val lastRun = SyncPresentation.latestLogForRule(state.logs, rule.id)
-                        val displayLastRun = lastRun?.let {
-                            SecurityUi.redactLogForDisplay(it, privacyContext)
-                        }
+                        val displayLastRun = lastRun?.let { redactedRuleLogsById[it.id] }
                         val nowMs = System.currentTimeMillis()
                         val healthSummary = SyncPresentation.ruleHealthSummary(
                             rule = rule,
@@ -3798,7 +3905,7 @@ private fun FoldersScreen(
     // Read-only inspector sheet: primary tap on a rule opens status/activity/
     // rules here; editing stays behind the explicit "Edit rule" action.
     val inspected = state.rules.firstOrNull { it.id == inspectingId }
-    if (inspected != null && !formOpen) {
+    if (inspected != null && !formOpen && privacyContext != null) {
         val profileName = state.profiles.firstOrNull { it.id == inspected.profileId }?.name ?: "(missing server)"
         FolderInspectorSheet(
             rule = inspected,
@@ -7362,6 +7469,8 @@ private fun SettingsScreen(
     onChanged: () -> Unit,
     setStatus: (String) -> Unit,
     onFormOpenChange: (Boolean) -> Unit,
+    debugExportVm: DebugBundleExportViewModel,
+    launchDebugBundlePicker: (String) -> Boolean,
 ) {
     val context = LocalContext.current
     val settings = state.settings
@@ -7372,7 +7481,7 @@ private fun SettingsScreen(
     var minBatteryText by rememberSaveable { mutableStateOf(settings.minBatteryPercent.toString()) }
     var themeMode by rememberSaveable { mutableStateOf(settings.themeMode) }
     var appLockEnabled by rememberSaveable { mutableStateOf(settings.appLockEnabled) }
-    var appLockTimeoutSeconds by rememberSaveable { mutableStateOf(settings.appLockTimeoutSeconds) }
+    var appLockTimeoutSeconds by rememberSaveable { mutableIntStateOf(settings.appLockTimeoutSeconds) }
     var appLockOnScreenOff by rememberSaveable { mutableStateOf(settings.appLockOnScreenOff) }
     var logRedactionLevelName by rememberSaveable {
         mutableStateOf(SecurityUi.redactionLevelName(settings))
@@ -7479,44 +7588,11 @@ private fun SettingsScreen(
             },
         )
     }
-    var bundleExporting by remember { mutableStateOf(false) }
-    var bundleMessage by remember { mutableStateOf<String?>(null) }
-    var pendingExport by remember {
-        mutableStateOf<Pair<com.webdavsync.sync.LogRedactionLevel, ByteArray>?>(null)
-    }
-    val createBundleDocument = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri: Uri? ->
-        val prepared = pendingExport
-        pendingExport = null
-        if (uri == null || prepared == null) {
-            bundleExporting = false
-            val msg = "Debug bundle export cancelled."
-            bundleMessage = msg
-            setStatus(msg)
-        } else {
-            val (level, bytes) = prepared
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        val output = context.contentResolver.openOutputStream(uri, "wt")
-                            ?: throw IOException("Could not open the selected file.")
-                        output.use { it.write(bytes) }
-                    }
-                    val msg = "Debug bundle exported with ${level.name} redaction."
-                    bundleMessage = msg
-                    setStatus(msg)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    val msg = "Could not save the debug bundle. Check the chosen location and try again."
-                    bundleMessage = msg
-                    setStatus(msg)
-                } finally {
-                    bundleExporting = false
-                }
-            }
-        }
+    var bundlePreparing by remember { mutableStateOf(false) }
+    val bundleExporting by debugExportVm.exporting.collectAsStateWithLifecycle()
+    val bundleMessage by debugExportVm.message.collectAsStateWithLifecycle()
+    LaunchedEffect(bundleMessage) {
+        bundleMessage?.let { setStatus(it) }
     }
 
     fun requestNotificationsIfNeeded(scheduleActive: Boolean) {
@@ -7794,11 +7870,11 @@ private fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Button(
-                        enabled = !saving && !bundleExporting,
+                        enabled = !saving && !bundleExporting && !bundlePreparing,
                         onClick = {
-                            if (bundleExporting) return@Button
-                            bundleExporting = true
-                            bundleMessage = null
+                            if (bundleExporting || bundlePreparing) return@Button
+                            bundlePreparing = true
+                            debugExportVm.clearMessage()
                             val snapshot = state
                             val nowMs = System.currentTimeMillis()
                             val configuredLevel = SecurityUi.parseRedactionLevel(
@@ -7819,24 +7895,31 @@ private fun SettingsScreen(
                                         input.redactionLevel to bytes
                                     }
                                 }
+                                bundlePreparing = false
                                 prepared.onSuccess { result ->
-                                    pendingExport = result
-                                    val launched = runCatching {
-                                        createBundleDocument.launch(DiagnosticsBundle.fileName(nowMs))
-                                    }.isSuccess
+                                    val stored = debugExportVm.preparePending(
+                                        result.first,
+                                        result.second,
+                                        nowMs,
+                                    )
+                                    if (!stored) {
+                                        debugExportVm.cancelPending("Could not build the debug bundle.")
+                                        setStatus("Could not build the debug bundle.")
+                                        return@onSuccess
+                                    }
+                                    val launched = launchDebugBundlePicker(
+                                        DiagnosticsBundle.fileName(nowMs),
+                                    )
                                     if (!launched) {
-                                        pendingExport = null
-                                        bundleExporting = false
-                                        val msg = "Could not open the file picker for the debug bundle."
-                                        bundleMessage = msg
-                                        setStatus(msg)
+                                        debugExportVm.cancelPending(
+                                            "Could not open the file picker for the debug bundle.",
+                                        )
+                                        setStatus("Could not open the file picker for the debug bundle.")
                                     }
                                 }.onFailure { error ->
                                     if (error is CancellationException) throw error
-                                    bundleExporting = false
-                                    val msg = "Could not build the debug bundle."
-                                    bundleMessage = msg
-                                    setStatus(msg)
+                                    debugExportVm.cancelPending("Could not build the debug bundle.")
+                                    setStatus("Could not build the debug bundle.")
                                 }
                             }
                         },
@@ -7844,7 +7927,7 @@ private fun SettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
                     ) {
-                        if (bundleExporting) {
+                        if (bundleExporting || bundlePreparing) {
                             CircularProgressIndicator(
                                 Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
@@ -8485,8 +8568,19 @@ private fun LogsScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var pageSize by rememberSaveable { mutableStateOf(LOG_PAGE_SIZE) }
     var confirmClear by remember { mutableStateOf(false) }
-    val privacyContext = remember(state.profiles, state.rules, state.settings, state.syncedFiles) {
-        SecurityUi.redactionContext(state)
+    val privacyContext = rememberPreparedRedactionContext(state)
+    if (privacyContext == null) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text("Preparing logs…")
+            }
+        }
+        return
     }
     val displayLogs = remember(state.logs, privacyContext) {
         SecurityUi.redactLogsForDisplay(state.logs, privacyContext)

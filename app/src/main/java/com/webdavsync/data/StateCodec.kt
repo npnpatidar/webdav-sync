@@ -83,6 +83,12 @@ object StateCodec {
      * logRedactionLevel values become PATHS (privacy fail-closed, preserving
      * every other setting) instead of failing the whole settings blob.
      * Missing fields keep the legacy defaults (app lock off, redaction NONE).
+     *
+     * Persisted app-lock timeout values that are non-numeric/overflow or not in
+     * [com.webdavsync.sync.AppLockPolicy.ALLOWED_TIMEOUT_SECONDS] are normalized
+     * to the safe default 60 on decode so a corrupt/legacy value cannot lock
+     * the user out permanently; programmatic invalid values still fail closed
+     * in the pure policy until validated/re-saved.
      */
     fun decodeSettings(raw: String?): Decoded<AppSettings> {
         if (raw == null) return Decoded(AppSettings(), ok = true)
@@ -113,10 +119,13 @@ object StateCodec {
             }
         }
 
-        // Corrupt non-boolean app-lock flags fail closed: enabled=true (valid
-        // default timeout/method so the device credential gate can still be
-        // satisfied and the user can fix settings) rather than silently
-        // disabling the lock. screen-off flag falls back to false.
+        // Corrupt non-boolean app-lock flags fail closed: enabled=true rather
+        // than silently disabling the lock. The lock screen always offers a
+        // system security-settings shortcut to establish a device credential;
+        // the timeout is normalized below to a valid default so persisted
+        // corrupt/out-of-range values cannot cause an unrecoverable fail-closed
+        // lockout (the pure policy still fails closed for invalid programmatic
+        // values). screen-off flag falls back to false.
         val enabledKey = "appLockEnabled"
         val enabledRaw = copy[enabledKey]
         if (enabledRaw != null) {
@@ -133,7 +142,9 @@ object StateCodec {
         if (timeoutRaw != null) {
             val primitive = timeoutRaw as? JsonPrimitive
             val parsed = primitive?.takeIf { !it.isString }?.content?.toIntOrNull()
-            if (parsed == null) {
+            val allowed = parsed != null &&
+                parsed in com.webdavsync.sync.AppLockPolicy.ALLOWED_TIMEOUT_SECONDS
+            if (!allowed) {
                 copy[timeoutKey] = JsonPrimitive(60)
                 changed = true
             }

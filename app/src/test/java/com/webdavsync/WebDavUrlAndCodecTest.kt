@@ -23,6 +23,7 @@ import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.ui.AppLockController
 import com.webdavsync.ui.FormPreservation
+import com.webdavsync.ui.SecurityUi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -705,13 +706,50 @@ class WebDavUrlAndCodecTest {
         assertEquals(60, corruptFlags.value.appLockTimeoutSeconds)
         assertFalse(corruptFlags.value.appLockOnScreenOff)
 
-        // An out-of-range persisted timeout stays raw so policy fails closed.
+        // Out-of-range/non-allowed persisted timeouts normalize to the safe
+        // default 60 on decode so corrupt/legacy values cannot cause an
+        // unrecoverable fail-closed lockout; programmatic invalid values still
+        // fail closed in AppLockPolicy (see AppLockUiTest).
         val invalidTimeout = StateCodec.decodeSettings(
             """{"appLockEnabled":true,"appLockTimeoutSeconds":45}""",
         )
         assertTrue(invalidTimeout.ok)
-        assertEquals(45, invalidTimeout.value.appLockTimeoutSeconds)
-        assertTrue(AppLockController.fromAppSettings(invalidTimeout.value).requiresUnlock(0L))
+        assertEquals(60, invalidTimeout.value.appLockTimeoutSeconds)
+        assertTrue(SecurityUi.toAppLockSettings(invalidTimeout.value).isValid())
+        val coldLocked = AppLockController.fromAppSettings(invalidTimeout.value)
+        assertTrue(coldLocked.requiresUnlock(0L))
+        val unlocked = coldLocked.onAuthResult(true, 1000L)
+        assertFalse(unlocked.requiresUnlock(1000L))
+        for ((rawTimeout, expected) in listOf(
+            "-1" to 60,
+            "45" to 60,
+            "90" to 60,
+            "2147483648" to 60,
+            "999999999999999999999999999999" to 60,
+            "0" to 0,
+            "15" to 15,
+            "300" to 300,
+        )) {
+            val decoded = StateCodec.decodeSettings(
+                """{"scheduleHours":5,"appLockEnabled":true,"appLockOnScreenOff":true,"appLockTimeoutSeconds":$rawTimeout}""",
+            )
+            assertTrue("$rawTimeout should decode", decoded.ok)
+            assertEquals("timeout $rawTimeout", expected, decoded.value.appLockTimeoutSeconds)
+            assertEquals(5, decoded.value.scheduleHours)
+            assertTrue(decoded.value.appLockEnabled)
+            assertTrue(decoded.value.appLockOnScreenOff)
+        }
+        // Programmatic invalid values still fail closed in the pure policy.
+        val programmaticInvalid = SecurityUi.toAppLockSettings(
+            AppSettings(appLockEnabled = true, appLockTimeoutSeconds = 45),
+        )
+        assertFalse(programmaticInvalid.isValid())
+        assertTrue(
+            AppLockController(
+                settings = programmaticInvalid,
+                state = com.webdavsync.sync.AppLockPolicy.initial(programmaticInvalid),
+            ).requiresUnlock(0L),
+        )
 
         // Still corrupt JSON falls back to defaults with ok=false.
         val corrupt = StateCodec.decodeSettings("{not json")

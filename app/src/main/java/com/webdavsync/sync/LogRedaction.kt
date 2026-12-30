@@ -23,6 +23,20 @@ import java.util.Locale
  *   placeholders, and URL queries are replaced with `<redacted>`. URL hosts are
  *   kept; short path segments are matched with boundaries so they do not rewrite
  *   words or URL hosts (e.g. a `dav` segment does not alter `dav.example.com`).
+ *   In addition to dictionaries supplied from app state, a bounded linear
+ *   heuristic redacts path-like tokens not present in the dictionary:
+ *   absolute Unix paths (`/sdcard/...`), Windows drive/UNC paths, relative
+ *   paths with at least three components or a filename extension (e.g.
+ *   `photos/2026/new.jpg`, `a/b/c`), content/file URIs whose paths were not
+ *   already handled by URL redaction, and standalone filenames with common
+ *   extensions (`report.pdf`, `IMG_1234.JPG`). This is intentionally
+ *   conservative and may over-redact prose tokens that look like paths or
+ *   filenames (for example numeric date-like `a/b/c` tokens or dotted names
+ *   ending in a known file extension); ordinary two-component words such as
+ *   `and/or` and unknown dotted names such as domain hosts are kept. Filenames
+ *   with spaces are combined only for short, bounded sequences ending in a
+ *   path separator or known extension. At [NONE] this heuristic is disabled so
+ *   normal text is never over-redacted beyond secret removal.
  * - [STRICT]: as [PATHS] plus URLs become `<url:xxxxxxxxxxxx>`, rule/profile
  *   names and [sensitiveValues][redactText] (usernames, SSIDs, server
  *   addresses) become `<name:xxxxxxxxxxxx>`, bare e-mail addresses become
@@ -395,6 +409,55 @@ object LogRedaction {
         return redactEntryWithContext(entry, level, context)
     }
 
+    /**
+     * A state-derived redaction session with secret and literal matchers built
+     * once and reused for many texts/entries. UI code should remember one of
+     * these per relevant persisted state (or construct it off the main thread)
+     * instead of rebuilding matchers for every recomposition/entry.
+     */
+    class PreparedRedactor internal constructor(
+        private val context: RedactionContext,
+    ) {
+        fun redactText(text: String): String = redactTextWithContext(text, context)
+
+        fun redactEntry(entry: SyncLogEntry): SyncLogEntry =
+            redactEntryWithContext(entry, context.level, context)
+
+        /**
+         * Batch-redacts entries with the already-built matchers. Conflict paths
+         * should already be part of the prepared file-path dictionary (the
+         * state-derived UI context includes them); entries are still redacted
+         * correctly when they are not, using the generic path heuristic.
+         */
+        fun redactEntries(entries: List<SyncLogEntry>): List<SyncLogEntry> {
+            if (entries.isEmpty()) return entries
+            return entries.map { entry -> redactEntryWithContext(entry, context.level, context) }
+        }
+    }
+
+    /**
+     * Builds a reusable [PreparedRedactor] from the same arguments as
+     * [redactText]. Matcher compilation happens here, once, rather than on
+     * every text/entry/list call.
+     */
+    fun prepare(
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): PreparedRedactor = PreparedRedactor(
+        buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            filePaths,
+            sensitiveValues,
+        ),
+    )
+
     private fun redactEntryWithContext(
         entry: SyncLogEntry,
         level: LogRedactionLevel,
@@ -447,6 +510,13 @@ object LogRedaction {
         val literalMatcher = context.literalMatcher
         if (literalMatcher != null) {
             out = mapOutsidePlaceholders(out) { chunk -> literalMatcher.apply(chunk) }
+        }
+
+        // 4b. Generic path/name heuristic at PATHS/STRICT for path-like tokens
+        //     that were not in the state-derived dictionaries (for example an
+        //     unsynced file from a failed run). This is linear and bounded.
+        if (context.level != LogRedactionLevel.NONE) {
+            out = redactGenericPaths(out)
         }
 
         // 5. STRICT: addresses/identities that were not supplied explicitly.
@@ -1341,7 +1411,7 @@ object LogRedaction {
 
     // -- Contexts ----------------------------------------------------------
 
-    private class RedactionContext(
+    internal class RedactionContext(
         val level: LogRedactionLevel,
         val secretMatcher: SecretMatcher?,
         val literalMatcher: LiteralMatcher?,
@@ -1378,9 +1448,25 @@ object LogRedaction {
         level: LogRedactionLevel,
         depth: Int = 0,
     ): String {
+        // Complete placeholders are protected at every level (idempotent
+        // re-redaction of already-sanitized URLs/paths).
+        if (FULL_PLACEHOLDER.matches(raw)) return raw
         if (level == LogRedactionLevel.STRICT) {
             if (URL_PLACEHOLDER.matches(raw)) return raw
             return "<url:${shortHash(raw)}>"
+        }
+
+        // Local content/file URIs are paths rather than network URLs: hide the
+        // whole URI (including provider authority/root names) as a path
+        // placeholder at PATHS.
+        val localSchemeIdx = raw.indexOf("://")
+        if (level == LogRedactionLevel.PATHS && localSchemeIdx > 0) {
+            val localScheme = raw.substring(0, localSchemeIdx)
+            if (localScheme.equals("content", ignoreCase = true) ||
+                localScheme.equals("file", ignoreCase = true)
+            ) {
+                return "<path:${shortHash(raw)}>"
+            }
         }
 
         val schemeIdx = raw.indexOf("://")
@@ -2019,7 +2105,7 @@ object LogRedaction {
         )
     }
 
-    private class SecretMatcher(val variants: List<String>) {
+    internal class SecretMatcher(val variants: List<String>) {
         private val regex: Regex = Regex(
             variants.joinToString("|") { Regex.escape(it) },
             RegexOption.IGNORE_CASE,
@@ -2160,6 +2246,14 @@ object LogRedaction {
             if (!byLower.containsKey(key)) byLower[key] = placeholder
         }
 
+        // Paths/URLs sometimes embed a username/host/SSID that the user chose
+        // to keep visible at PATHS; do not let a derived path segment turn one
+        // of those sensitive-but-PATHS-visible values into a hidden token.
+        val sensitiveLower = sensitiveValues
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.length >= 2 }
+            .toSet()
+
         if (level == LogRedactionLevel.PATHS || level == LogRedactionLevel.STRICT) {
             for (rawPath in filePaths) {
                 val path = rawPath.trim()
@@ -2171,6 +2265,7 @@ object LogRedaction {
                 for (segment in segments) {
                     val trimmed = segment.trim()
                     if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") continue
+                    if (trimmed.lowercase(Locale.ROOT) in sensitiveLower) continue
                     add(trimmed, "<path:${shortHash(trimmed)}>")
                 }
             }
@@ -2193,7 +2288,7 @@ object LogRedaction {
         return LiteralMatcher(byLower)
     }
 
-    private class LiteralMatcher(private val byLower: Map<String, String>) {
+    internal class LiteralMatcher(private val byLower: Map<String, String>) {
         private val shortKeys: Set<String> =
             byLower.keys.filter { it.length <= SHORT_LITERAL_MAX_CHARS }.toSet()
 
@@ -2243,6 +2338,255 @@ object LogRedaction {
             }
             return prefix.indexOf('/', authorityStart) < 0
         }
+    }
+
+    // -- Generic path/name heuristic (PATHS/STRICT) -------------------------
+
+    /**
+     * Common file extensions for standalone filename detection. Deliberately
+     * excludes TLD-like suffixes (`com`, `net`, `org`, `local`, ...) so bare
+     * domains/hosts remain visible at PATHS and are handled at STRICT.
+     */
+    private val GENERIC_FILE_EXTENSIONS: Set<String> = setOf(
+        "7z", "aac", "ai", "apk", "asc", "avi", "azw3", "bak", "bat", "bin",
+        "bmp", "bz2", "c", "cer", "cfg", "conf", "cp", "cpp", "crdownload",
+        "crt", "cs", "css", "csv", "db", "der", "dll", "doc", "docx", "dump",
+        "eml", "eps", "epub", "exe", "flac", "flv", "gif", "gpg", "gz", "hash",
+        "heic", "heif", "htm", "html", "ico", "ics", "img", "ini", "ipa", "iso",
+        "java", "jpeg", "jpg", "js", "json", "jsonl", "jks", "key", "keystore",
+        "kt", "lock", "log", "m4a", "m4v", "md", "mkv", "mobi", "mov", "mp3",
+        "mp4", "msg", "odp", "ods", "odt", "ogg", "opus", "p12", "part", "pdf",
+        "pem", "pfx", "png", "ppt", "pptx", "properties", "psd", "py", "rar",
+        "raw", "rtf", "sha256", "sh", "sig", "so", "sql", "sqlite", "sqlite3",
+        "svg", "tar", "tgz", "tif", "tiff", "tmp", "toml", "ts", "tsv", "txt",
+        "vcf", "wav", "webm", "webp", "wma", "wmv", "xls", "xlsx", "xml", "xz",
+        "yaml", "yml", "zip", "zst",
+    )
+
+    private const val MAX_SPACE_JOIN_TOKENS = 4
+    private const val MAX_GENERIC_PATH_CHARS = 512
+
+    private fun redactGenericPaths(text: String): String {
+        if (text.isEmpty()) return text
+        return mapOutsidePlaceholders(text) { chunk -> redactGenericPathsChunk(chunk) }
+    }
+
+    private fun isGenericTokenDelimiter(c: Char): Boolean =
+        c.isWhitespace() || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' ||
+            c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+
+    private fun isGenericTrailingPunctuation(c: Char): Boolean =
+        c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ']' ||
+            c == '}' || c == '>' || c == ')'
+
+    private fun trimGenericTokenEnd(text: String, start: Int, end: Int): Int {
+        var e = end
+        while (e > start && isGenericTrailingPunctuation(text[e - 1])) e--
+        return e
+    }
+
+    /**
+     * Redacts generic path-like / filename tokens in [chunk] linearly. Tokens
+     * are delimiter-separated spans; bounded single-space lookahead joins
+     * filename words such as `docs/My Report.pdf` only when the following token
+     * is itself path-like or ends in a known file extension.
+     */
+    private fun redactGenericPathsChunk(chunk: String): String {
+        val length = chunk.length
+        val out = StringBuilder(length)
+        var last = 0
+        var i = 0
+        while (i < length) {
+            if (isGenericTokenDelimiter(chunk[i])) {
+                i++
+                continue
+            }
+            val tokenStart = i
+            while (i < length && !isGenericTokenDelimiter(chunk[i])) i++
+            val tokenEnd = i
+            // Do not treat XML/HTML tag names or closing-tag tokens
+            // (`</password>`, `<file.txt>`) as paths/filenames.
+            if ((tokenStart > 0 && chunk[tokenStart - 1] == '<') ||
+                (tokenEnd < length && chunk[tokenEnd] == '>')
+            ) {
+                continue
+            }
+            var coreEnd = trimGenericTokenEnd(chunk, tokenStart, tokenEnd)
+            if (coreEnd <= tokenStart) continue
+            var outputEnd = tokenEnd
+
+            // If the token might be the start of a path containing spaces, try
+            // bounded lookahead over a few single-space-separated tokens.
+            val baseCore = chunk.substring(tokenStart, coreEnd)
+            if (baseCore.length <= MAX_GENERIC_PATH_CHARS &&
+                mayStartSpaceJoinedPath(baseCore)
+            ) {
+                var scanPos = tokenEnd
+                var joinedCoreEnd = coreEnd
+                var joinedOutputEnd = tokenEnd
+                var joinedCount = 0
+                while (joinedCount < MAX_SPACE_JOIN_TOKENS) {
+                    if (scanPos >= length || chunk[scanPos] != ' ') break
+                    val nextStart = scanPos + 1
+                    if (nextStart >= length || isGenericTokenDelimiter(chunk[nextStart])) break
+                    var nextEnd = nextStart
+                    while (nextEnd < length && !isGenericTokenDelimiter(chunk[nextEnd])) nextEnd++
+                    val nextCoreEnd = trimGenericTokenEnd(chunk, nextStart, nextEnd)
+                    if (nextCoreEnd <= nextStart) break
+                    if (nextCoreEnd - tokenStart > MAX_GENERIC_PATH_CHARS) break
+                    val currentCore = chunk.substring(tokenStart, joinedCoreEnd)
+                    val nextCore = chunk.substring(nextStart, nextCoreEnd)
+                    if (!isSpaceJoinContinuation(currentCore, nextCore)) break
+                    joinedCoreEnd = nextCoreEnd
+                    joinedOutputEnd = nextEnd
+                    scanPos = nextEnd
+                    joinedCount++
+                }
+                if (joinedCount > 0) {
+                    val joined = chunk.substring(tokenStart, joinedCoreEnd)
+                    if (looksLikeGenericPath(joined) || isStandaloneGenericFilename(joined)) {
+                        coreEnd = joinedCoreEnd
+                        outputEnd = joinedOutputEnd
+                    }
+                }
+            }
+
+            val candidate = chunk.substring(tokenStart, coreEnd)
+            val replacement = redactGenericPathCandidate(candidate)
+            if (replacement != null) {
+                out.append(chunk, last, tokenStart)
+                out.append(replacement)
+                out.append(chunk, coreEnd, outputEnd)
+                last = outputEnd
+                i = outputEnd
+            } else {
+                // If a joined candidate failed, continue with the original
+                // token span only so following tokens are still inspected.
+                i = tokenEnd
+            }
+        }
+        if (last == 0 && i <= length && out.isEmpty()) {
+            // Fast path: no replacement and no appended prefix.
+            return chunk
+        }
+        out.append(chunk, last, length)
+        return out.toString()
+    }
+
+    private fun mayStartSpaceJoinedPath(token: String): Boolean {
+        if (token.length < 2) return false
+        if (token.contains("://") || token.startsWith("//")) return false
+        if (token.any { it == '/' || it == '\\' }) return true
+        return isWindowsDrivePrefix(token)
+    }
+
+    private fun isWindowsDrivePrefix(token: String): Boolean =
+        token.length >= 3 && token[0].isAsciiLetter() && token[1] == ':' &&
+            (token[2] == '\\' || token[2] == '/')
+
+    private fun isSpaceJoinContinuation(current: String, next: String): Boolean {
+        if (next.isEmpty() || next.length > MAX_GENERIC_PATH_CHARS) return false
+        if (next.contains("://") || next.startsWith("//")) return false
+        if (next.any { it == '/' || it == '\\' }) return true
+        return isStandaloneGenericFilename(next)
+    }
+
+    private fun looksLikeGenericPath(token: String): Boolean {
+        if (token.length < 2) return false
+        if (token.contains("://") || token.startsWith("//")) return false
+        if (token.contains('=') || token.contains('@')) return false
+        if (isWindowsDrivePrefix(token)) return true
+        if (token.startsWith("\\\\")) {
+            return token.indexOf('\\', 2) > 2
+        }
+        if (token.startsWith("/")) {
+            return token.any { it != '/' && it != '\\' && it != '.' }
+        }
+        if (token.any { it == '/' || it == '\\' }) {
+            val separator = if (token.contains('\\')) '\\' else '/'
+            val altSeparator = if (separator == '\\') '/' else '\\'
+            val parts = token.split(separator, altSeparator).filter { it.isNotEmpty() }
+            val meaningful = parts.filter { it != "." && it != ".." && it != "~" }
+            if (meaningful.isEmpty()) return false
+            if (token.startsWith("./") || token.startsWith("../") || token.startsWith("~/")) {
+                return true
+            }
+            if (meaningful.size >= 3) return true
+            if (meaningful.size == 2) {
+                val lastPart = meaningful.last()
+                if (isStandaloneGenericFilename(lastPart)) return true
+                if (meaningful.any { part -> part.length in 2..4 && part.all { it in '0'..'9' } }) {
+                    return true
+                }
+                if (token.endsWith("/") || token.endsWith("\\")) return true
+            }
+            if (meaningful.size == 1 &&
+                (token.endsWith("/") || token.endsWith("\\")) &&
+                meaningful[0].length >= 2
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isStandaloneGenericFilename(token: String): Boolean {
+        if (token.length < 3 || token.length > 255) return false
+        if (token.indexOf('@') >= 0 || token.indexOf(':') >= 0) return false
+        if (token.any { it == '/' || it == '\\' || it == '=' || it == '?' || it == '&' }) return false
+        val dot = token.lastIndexOf('.')
+        if (dot <= 0 || dot >= token.length - 1) return false
+        val extension = token.substring(dot + 1).lowercase(Locale.ROOT)
+        if (extension !in GENERIC_FILE_EXTENSIONS) return false
+        val base = token.substring(0, dot)
+        if (base.isEmpty() || base.none { it.isLetterOrDigit() }) return false
+        return true
+    }
+
+    /**
+     * Returns a replacement for [token] when it is a generic path/filename, or
+     * null to leave it untouched. Supports `key=/path` prefixes by preserving
+     * the key. Stable hash: identical token text yields the same
+     * `<path:hash>` placeholder (idempotent because placeholders are protected).
+     */
+    private fun redactGenericPathCandidate(token: String): String? {
+        if (token.length < 2 || token.contains('<') || token.contains('>')) return null
+        if (token.contains("://") || token.startsWith("//")) return null
+
+        val eq = token.indexOf('=')
+        if (eq > 0 && eq < token.length - 1 && isGenericKeyPrefix(token.substring(0, eq))) {
+            val rest = token.substring(eq + 1)
+            if (!rest.contains('=')) {
+                val redactedRest = redactGenericPathCandidate(rest)
+                if (redactedRest != null) return token.substring(0, eq + 1) + redactedRest
+            }
+        }
+        // `key:/path` (but not Windows `C:\...` or scheme `x://...`).
+        val colon = token.indexOf(':')
+        if (colon > 0 && colon < token.length - 1 && !isWindowsDrivePrefix(token) &&
+            isGenericKeyPrefix(token.substring(0, colon)) &&
+            token.getOrNull(colon + 1)?.let { it == '/' || it == '\\' } == true
+        ) {
+            val rest = token.substring(colon + 1)
+            val redactedRest = redactGenericPathCandidate(rest)
+            if (redactedRest != null) return token.substring(0, colon + 1) + redactedRest
+        }
+
+        return if (looksLikeGenericPath(token) || isStandaloneGenericFilename(token)) {
+            "<path:${shortHash(token)}>"
+        } else {
+            null
+        }
+    }
+
+    private fun isGenericKeyPrefix(prefix: String): Boolean {
+        if (prefix.isEmpty() || prefix.length > 32) return false
+        for (c in prefix) {
+            if (!(c.isAsciiLetter() || c in '0'..'9' || c == '_' || c == '-' || c == '.')) {
+                return false
+            }
+        }
+        return true
     }
 
     // -- Input/output bounds -----------------------------------------------

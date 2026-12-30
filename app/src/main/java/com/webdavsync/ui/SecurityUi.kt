@@ -7,6 +7,7 @@ import com.webdavsync.sync.AppLockPolicy
 import com.webdavsync.sync.AppLockSettings
 import com.webdavsync.sync.AppLockState
 import com.webdavsync.sync.DebugBundleInput
+import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.LockMethod
 import com.webdavsync.sync.LogRedaction
 import com.webdavsync.sync.LogRedactionLevel
@@ -27,6 +28,62 @@ object SecurityUi {
 
     const val DEVICE_CREDENTIAL_METHOD_LABEL: String =
         "Device screen lock (PIN, pattern, password or biometric)"
+
+    /** Android system intent action strings (kept here so helpers are JVM-testable). */
+    const val SECURITY_SETTINGS_ACTION: String = "android.settings.SECURITY_SETTINGS"
+    const val APP_SETTINGS_ACTION: String = "android.settings.SETTINGS"
+
+    /** Button label for the system security-settings shortcut on the lock gate. */
+    const val OPEN_SECURITY_SETTINGS_LABEL: String = "Open security settings"
+
+    /** Clear guidance when the persisted/programmatic app-lock config is invalid. */
+    const val INVALID_APP_LOCK_CONFIG_GUIDANCE: String =
+        "App lock configuration is invalid, so the app stays locked for safety. " +
+            "Set up a device screen lock in system settings, then re-open the app and save valid app lock settings."
+
+    /**
+     * Ordered Android system-settings actions to try: the security settings
+     * page when resolvable, falling back to the main Settings screen.
+     */
+    fun securitySettingsActions(securitySettingsResolvable: Boolean): List<String> =
+        if (securitySettingsResolvable) {
+            listOf(SECURITY_SETTINGS_ACTION, APP_SETTINGS_ACTION)
+        } else {
+            listOf(APP_SETTINGS_ACTION)
+        }
+
+    data class AppLockGateState(
+        val showUnlock: Boolean,
+        val guidance: String?,
+        val showSettingsShortcut: Boolean,
+    )
+
+    /**
+     * Pure UI mode for the lock gate. Insecure devices and fail-closed invalid
+     * configurations never show a bypass/unlock shortcut that could succeed;
+     * they show clear guidance plus a shortcut to system security settings.
+     */
+    fun appLockGateState(deviceSecure: Boolean, configValid: Boolean): AppLockGateState = when {
+        !configValid -> AppLockGateState(
+            showUnlock = false,
+            guidance = if (deviceSecure) {
+                INVALID_APP_LOCK_CONFIG_GUIDANCE
+            } else {
+                "$INVALID_APP_LOCK_CONFIG_GUIDANCE $DEVICE_INSECURE_GUIDANCE."
+            },
+            showSettingsShortcut = true,
+        )
+        !deviceSecure -> AppLockGateState(
+            showUnlock = false,
+            guidance = "$DEVICE_INSECURE_GUIDANCE.",
+            showSettingsShortcut = true,
+        )
+        else -> AppLockGateState(
+            showUnlock = true,
+            guidance = null,
+            showSettingsShortcut = false,
+        )
+    }
 
     const val APP_LOCK_DESCRIPTION: String =
         "Uses your device screen lock (PIN, pattern, password or biometric) through Android's " +
@@ -117,9 +174,10 @@ object SecurityUi {
                 "private key blocks and URL credentials. File paths, URLs, rule/profile names, " +
                 "hosts and usernames stay visible in logs."
         LogRedactionLevel.PATHS ->
-            "Also hides file and folder paths and file names with stable placeholders. URLs keep " +
-                "their host but lose the path and query; rule/profile names, hosts and usernames " +
-                "stay visible."
+            "Also hides file and folder paths and file names with stable placeholders, including " +
+                "a conservative heuristic for path-like tokens and filenames not in saved state. " +
+                "URLs keep their host but lose the path and query; rule/profile names, hosts and " +
+                "usernames stay visible."
         LogRedactionLevel.STRICT ->
             "Also hides URLs and hosts, rule and profile names, usernames, Wi-Fi names, e-mail " +
                 "addresses and bare IP/domain addresses with placeholders."
@@ -127,10 +185,13 @@ object SecurityUi {
 
     const val REDACTION_LIMITS_NOTE: String =
         "Redaction applies to logs shown in the app and to exported debug bundles. Secrets are " +
-            "always removed even at None. Placeholders are unkeyed hashes, not encryption, and " +
-            "only protect text that was actually logged in a recognised form; very large logs or " +
-            "bundles are truncated. Log search matches the redacted text shown on screen. Debug " +
-            "bundle export always uses at least Paths redaction."
+            "always removed even at None. Paths also uses a conservative heuristic for path-like " +
+            "tokens and common file extensions, so ordinary text that resembles a path or filename " +
+            "may be over-redacted (a deliberate privacy trade-off); arbitrary folder/display names " +
+            "without an extension are only hidden when known from saved rules/state. Placeholders " +
+            "are unkeyed hashes, not encryption, and only protect text that was actually logged in " +
+            "a recognised form; very large logs or bundles are truncated. Log search matches the " +
+            "redacted text shown on screen. Debug bundle export always uses at least Paths redaction."
 
     /**
      * Parses the persisted String redaction level. Missing/blank (legacy)
@@ -158,7 +219,14 @@ object SecurityUi {
 
     // ---- State-derived redaction context ---------------------------------
 
-    /** Immutable context reused for lists/details/export so dictionaries are built once per state. */
+    /**
+     * Immutable, state-derived context reused for lists/details/export so
+     * dictionaries and compiled matchers are built once per relevant state
+     * (not per recomposition/entry). Call [warmUp] off the main thread to
+     * compile matchers before the first redaction call on large state.
+     * [level] controls only redaction; the dictionaries themselves are derived
+     * from persisted profiles/rules/synced records/log conflicts.
+     */
     data class RedactionUiContext(
         val level: LogRedactionLevel,
         val knownSecrets: List<String>,
@@ -166,16 +234,38 @@ object SecurityUi {
         val profileNames: List<String>,
         val filePaths: List<String>,
         val sensitiveValues: List<String>,
-    )
+    ) {
+        private val preparedRedactor: LogRedaction.PreparedRedactor by lazy(LazyThreadSafetyMode.NONE) {
+            LogRedaction.prepare(
+                level = level,
+                knownSecrets = knownSecrets,
+                ruleNames = ruleNames,
+                profileNames = profileNames,
+                filePaths = filePaths,
+                sensitiveValues = sensitiveValues,
+            )
+        }
+
+        internal fun redactor(): LogRedaction.PreparedRedactor = preparedRedactor
+
+        /** Compiles secret/literal matchers now (safe to call on Dispatchers.Default). */
+        fun warmUp() {
+            preparedRedactor
+        }
+    }
 
     /**
-     * Builds the redaction dictionaries from persisted app state without
-     * decrypting any stored Keystore ciphertext. Encrypted password /
+     * Builds the state-derived redaction dictionaries from persisted app state
+     * without decrypting any stored Keystore ciphertext. Encrypted password /
      * passphrase / client-certificate blobs are treated as known secrets;
      * usernames, server/proxy hosts and allowed Wi-Fi SSIDs are sensitive
-     * values; record paths/folder labels and rule/profile names are included
-     * for path/name placeholders. Structural redaction protects plaintext
-     * passwords/headers in log text even if not decrypted here.
+     * values (hidden at STRICT). Path dictionaries cover synced record paths
+     * and URIs, rule folder labels/tree URIs/remote paths (raw, decoded and
+     * path components), non-root profile base-URL paths, log conflict paths and
+     * rule/profile names for path/name placeholders. Structural redaction and
+     * the generic PATHS heuristic protect plaintext paths/secrets in log text
+     * even if not present in persisted state. The context is purely derived
+     * from [AppState]; it performs no I/O and decrypts nothing.
      */
     fun redactionContext(
         state: AppState,
@@ -192,6 +282,36 @@ object SecurityUi {
             if (!trimmed.isNullOrEmpty()) target.add(trimmed)
         }
 
+        fun addPathVariants(raw: String?) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.length < 2) return
+            add(filePaths, trimmed)
+            val decoded = decodePercentTolerant(trimmed)
+            if (decoded != trimmed) add(filePaths, decoded)
+            for (source in listOf(trimmed, decoded)) {
+                val normalized = source.replace('\\', '/')
+                if (normalized != source) add(filePaths, normalized)
+                val schemePath = pathPortionOfUrl(normalized)
+                if (schemePath != null && schemePath.length >= 2) add(filePaths, schemePath)
+            }
+            // Add decoded display names such as the folder name after a SAF
+            // document-id colon (`primary:DCIM` -> `DCIM`) without adding
+            // common/sensitive path segments (e.g. a username in a base URL
+            // path) to the literal dictionary.
+            val decodedNormalized = decoded.replace('\\', '/')
+            for (part in decodedNormalized.split('/')) {
+                val segment = part.trim()
+                if (segment.length < 2 || segment == "." || segment == "..") continue
+                if (segment.length >= 2 && segment[0].isLetter() && segment[1] == ':') {
+                    val rest = segment.substring(2).trim()
+                    if (rest.length >= 2) add(filePaths, rest)
+                } else if (segment.contains(':')) {
+                    val tail = segment.substringAfterLast(':').trim()
+                    if (tail.length >= 2) add(filePaths, tail)
+                }
+            }
+        }
+
         for (profile in state.profiles) {
             add(profileNames, profile.name)
             add(secrets, profile.encryptedPassword)
@@ -202,18 +322,31 @@ object SecurityUi {
             add(sensitiveValues, profile.proxyUsername)
             add(sensitiveValues, hostOf(profile.baseUrl))
             add(sensitiveValues, profile.proxyHost)
+            addPathVariants(baseUrlPath(profile.baseUrl))
         }
         for (rule in state.rules) {
             add(ruleNames, rule.name)
             add(secrets, rule.encryptedPassphrase)
+            add(filePaths, rule.localLabel)
+            addPathVariants(rule.localTreeUri)
+            addPathVariants(rule.remotePath)
             for (wifi in rule.allowedWifiNames) add(sensitiveValues, wifi)
+            // Rule profile names are already added for every profile above;
+            // keep an explicit association so rules stay covered even if a
+            // profile list is partially loaded.
+            state.profiles.firstOrNull { it.id == rule.profileId }?.let {
+                add(profileNames, it.name)
+            }
         }
         for (record in state.syncedFiles) {
-            add(filePaths, record.relativePath)
-            add(filePaths, record.localUri)
+            addPathVariants(record.relativePath)
+            addPathVariants(record.localUri)
             if (record.localUri.startsWith("file://", ignoreCase = true)) {
                 add(filePaths, record.localUri.substring("file://".length))
             }
+        }
+        for (entry in state.logs) {
+            for (conflict in entry.conflicts) addPathVariants(conflict.relativePath)
         }
 
         return RedactionUiContext(
@@ -232,39 +365,15 @@ object SecurityUi {
     fun redactLogsForDisplay(
         logs: List<SyncLogEntry>,
         context: RedactionUiContext,
-    ): List<SyncLogEntry> = LogRedaction.redactEntries(
-        entries = logs,
-        level = context.level,
-        knownSecrets = context.knownSecrets,
-        ruleNames = context.ruleNames,
-        profileNames = context.profileNames,
-        filePaths = context.filePaths,
-        sensitiveValues = context.sensitiveValues,
-    )
+    ): List<SyncLogEntry> = context.redactor().redactEntries(logs)
 
     fun redactLogForDisplay(
         log: SyncLogEntry,
         context: RedactionUiContext,
-    ): SyncLogEntry = LogRedaction.redactEntry(
-        entry = log,
-        level = context.level,
-        knownSecrets = context.knownSecrets,
-        ruleNames = context.ruleNames,
-        profileNames = context.profileNames,
-        filePaths = context.filePaths,
-        sensitiveValues = context.sensitiveValues,
-    )
+    ): SyncLogEntry = context.redactor().redactEntry(log)
 
     fun redactTextForDisplay(text: String, context: RedactionUiContext): String =
-        LogRedaction.redactText(
-            text = text,
-            level = context.level,
-            knownSecrets = context.knownSecrets,
-            ruleNames = context.ruleNames,
-            profileNames = context.profileNames,
-            filePaths = context.filePaths,
-            sensitiveValues = context.sensitiveValues,
-        )
+        context.redactor().redactText(text)
 
     fun redactLogsForDisplay(state: AppState, logs: List<SyncLogEntry> = state.logs): List<SyncLogEntry> =
         redactLogsForDisplay(logs, redactionContext(state))
@@ -348,6 +457,95 @@ object SecurityUi {
             extraNotes = extraNotes,
             generatedAtEpochMs = nowMs,
         )
+    }
+
+    /** Decodes valid `%XX` escapes (no `+`-as-space) while keeping invalid escapes. */
+    private fun decodePercentTolerant(value: String): String {
+        if (!value.contains('%')) return value
+        val out = StringBuilder(value.length)
+        val bytes = java.io.ByteArrayOutputStream()
+        fun flush() {
+            if (bytes.size() > 0) {
+                out.append(String(bytes.toByteArray(), java.nio.charset.StandardCharsets.UTF_8))
+                bytes.reset()
+            }
+        }
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length &&
+                isHexChar(value[i + 1]) && isHexChar(value[i + 2])
+            ) {
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                bytes.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                flush()
+                out.append(c)
+                i++
+            }
+        }
+        flush()
+        return out.toString()
+    }
+
+    private fun isHexChar(c: Char): Boolean =
+        c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F'
+
+    /** Returns the `/...` path portion of an absolute scheme URL, or null. */
+    private fun pathPortionOfUrl(text: String): String? {
+        val schemeIdx = text.indexOf("://")
+        if (schemeIdx <= 0) return null
+        val afterScheme = text.substring(schemeIdx + 3)
+        val slash = afterScheme.indexOf('/')
+        if (slash < 0) return null
+        val path = afterScheme.substring(slash)
+        return path.takeIf { it.length >= 2 && it != "/" }
+    }
+
+    /** Non-root path portion of a profile base URL (raw/encoded), or null. */
+    private fun baseUrlPath(raw: String?): String? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val uri = runCatching { URI(text) }.getOrNull()
+        val rawPath = uri?.rawPath
+        if (!rawPath.isNullOrBlank() && rawPath != "/") return rawPath
+        val path = uri?.path
+        if (!path.isNullOrBlank() && path != "/") return path
+        val manual = pathPortionOfUrl(text)
+        return manual?.takeIf { it != "/" }
+    }
+
+    /**
+     * Validates/builds a bounded pending debug-bundle payload that can be held
+     * across rotation/lock disposal in an Activity-scoped ViewModel without
+     * exceeding the exporter's own bundle cap.
+     */
+    fun preparePendingDebugBundle(
+        level: LogRedactionLevel,
+        bytes: ByteArray,
+        nowMs: Long,
+    ): PendingDebugBundle? {
+        if (bytes.isEmpty() || bytes.size > DiagnosticsBundle.MAX_BUNDLE_BYTES) return null
+        val fileName = DiagnosticsBundle.fileName(nowMs)
+        if (fileName.isBlank()) return null
+        return PendingDebugBundle(
+            levelName = level.name,
+            bytes = bytes.copyOf(),
+            fileName = fileName,
+            createdAtEpochMs = nowMs,
+        )
+    }
+
+    data class PendingDebugBundle(
+        val levelName: String,
+        val bytes: ByteArray,
+        val fileName: String,
+        val createdAtEpochMs: Long,
+    ) {
+        val sizeBytes: Int get() = bytes.size
+        val level: LogRedactionLevel get() = parseRedactionLevel(levelName)
     }
 
     private fun hostOf(raw: String?): String? {

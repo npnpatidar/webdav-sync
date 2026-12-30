@@ -94,6 +94,62 @@ class AppLockUiTest {
     }
 
     @Test
+    fun securitySettingsShortcutSelectsSecurityWithFallbackToSettings() {
+        assertEquals(
+            "android.settings.SECURITY_SETTINGS",
+            SecurityUi.SECURITY_SETTINGS_ACTION,
+        )
+        assertEquals("android.settings.SETTINGS", SecurityUi.APP_SETTINGS_ACTION)
+        assertEquals(
+            listOf(
+                SecurityUi.SECURITY_SETTINGS_ACTION,
+                SecurityUi.APP_SETTINGS_ACTION,
+            ),
+            SecurityUi.securitySettingsActions(securitySettingsResolvable = true),
+        )
+        assertEquals(
+            listOf(SecurityUi.APP_SETTINGS_ACTION),
+            SecurityUi.securitySettingsActions(securitySettingsResolvable = false),
+        )
+        assertTrue(SecurityUi.OPEN_SECURITY_SETTINGS_LABEL.contains("security", ignoreCase = true))
+    }
+
+    @Test
+    fun lockGateGuidanceOffersSettingsShortcutAndNeverBypassesFailClosedStates() {
+        val ready = SecurityUi.appLockGateState(deviceSecure = true, configValid = true)
+        assertTrue(ready.showUnlock)
+        assertNull(ready.guidance)
+        assertFalse(ready.showSettingsShortcut)
+
+        val insecure = SecurityUi.appLockGateState(deviceSecure = false, configValid = true)
+        assertFalse(insecure.showUnlock)
+        assertTrue(insecure.showSettingsShortcut)
+        assertTrue(insecure.guidance!!.contains("screen PIN"))
+        assertTrue(insecure.guidance!!.contains("system settings"))
+
+        val invalid = SecurityUi.appLockGateState(deviceSecure = true, configValid = false)
+        assertFalse(invalid.showUnlock)
+        assertTrue(invalid.showSettingsShortcut)
+        assertTrue(invalid.guidance!!.contains("invalid", ignoreCase = true))
+        assertTrue(invalid.guidance!!.contains("stays locked"))
+
+        val bothInsecureAndInvalid = SecurityUi.appLockGateState(
+            deviceSecure = false,
+            configValid = false,
+        )
+        assertFalse(bothInsecureAndInvalid.showUnlock)
+        assertTrue(bothInsecureAndInvalid.showSettingsShortcut)
+        assertTrue(bothInsecureAndInvalid.guidance!!.contains("invalid", ignoreCase = true))
+        assertTrue(bothInsecureAndInvalid.guidance!!.contains("screen PIN"))
+
+        // Policy still refuses to unlock programmatic invalid configs even
+        // after a successful credential callback (no bypass in controller).
+        val invalidController = controller(enabledAppSettings(timeout = 45))
+        val afterAuth = invalidController.onAuthResult(true, 1000L)
+        assertTrue(afterAuth.requiresUnlock(1000L))
+    }
+
+    @Test
     fun coldStartIsLockedWhenEnabledAndUnlockedWhenDisabled() {
         val locked = controller()
         assertTrue(locked.enabled)

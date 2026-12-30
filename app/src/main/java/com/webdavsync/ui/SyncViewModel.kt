@@ -1,6 +1,8 @@
 package com.webdavsync.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
@@ -11,11 +13,15 @@ import androidx.work.workDataOf
 import com.webdavsync.data.Store
 import com.webdavsync.worker.SyncScheduler
 import com.webdavsync.worker.SyncWorker
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Owns manual "Sync now" runs. The sync itself runs as a unique foreground
@@ -100,5 +106,82 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         const val MANUAL_WORK_NAME = "webdav-sync-manual"
         private const val MANUAL_TAG = "manual-sync"
+    }
+}
+
+
+/**
+ * Activity-scoped holder for a prepared SEC-04/UX-05 debug bundle export.
+ * Survives configuration changes and lock-gate disposal (rotation, locking
+ * and unlocking, or returning from the document picker behind the lock gate):
+ * the bounded JSON bytes stay in memory instead of being lost with a
+ * composable's state or risking a TransactionTooLargeException in saved state.
+ * The pending payload is cleared after a successful write, picker cancel, or
+ * write error; the result message is retained until the UI replaces it.
+ */
+class DebugBundleExportViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val _pending = MutableStateFlow<SecurityUi.PendingDebugBundle?>(null)
+    val pending: StateFlow<SecurityUi.PendingDebugBundle?> = _pending.asStateFlow()
+
+    private val _exporting = MutableStateFlow(false)
+    val exporting: StateFlow<Boolean> = _exporting.asStateFlow()
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    /** Stores a validated, bounded payload and marks export in progress. */
+    fun preparePending(
+        level: com.webdavsync.sync.LogRedactionLevel,
+        bytes: ByteArray,
+        nowMs: Long,
+    ): Boolean {
+        val pending = SecurityUi.preparePendingDebugBundle(level, bytes, nowMs) ?: return false
+        _pending.value = pending
+        _message.value = null
+        _exporting.value = true
+        return true
+    }
+
+    fun cancelPending(message: String = "Debug bundle export cancelled.") {
+        _pending.value = null
+        _exporting.value = false
+        _message.value = message
+    }
+
+    /**
+     * Handles the SAF create-document result. Writes on the ViewModel's scope
+     * so rotation/config changes during the write do not cancel it; the
+     * caller passes an application context.
+     */
+    fun onPickerResult(context: Context, uri: Uri?) {
+        val prepared = _pending.value
+        if (uri == null || prepared == null) {
+            cancelPending()
+            return
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val output = context.contentResolver.openOutputStream(uri, "wt")
+                        ?: throw IOException("Could not open the selected file.")
+                    output.use { it.write(prepared.bytes) }
+                }
+                _pending.value = null
+                _message.value = "Debug bundle exported with ${prepared.level.name} redaction."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _pending.value = null
+                _message.value =
+                    "Could not save the debug bundle. Check the chosen location and try again."
+            } finally {
+                _exporting.value = false
+            }
+        }
+    }
+
+    fun clearMessage() {
+        _message.value = null
     }
 }
