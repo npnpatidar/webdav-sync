@@ -527,12 +527,13 @@ Refined into two layers:
   prepare overwrite/concurrent validation/write success/error/cancel/message
   clear, one-shot `consumeMessage` wired, SAF write on viewModelScope+IO app
   context, pending cleanup on success/cancel/error, no bundle content logged;
-  export uses saved settings not unsaved drafts. Limits: redaction applies to
-  in-app logs + exported bundles only; notifications are counts-only/no log
-  text already (no content-hiding option yet); no sync metrics/structured
-  transfer events/log retention/archive/debug import UI, no process-death
-  pending export durability, no Compose/instrumented tests; `SyncViewModel
-  .consumeMessage` no direct unit test (UI wiring/clear helper tested);
+  export uses saved settings not unsaved drafts. limits: log redaction applies to
+  in-app logs + exported bundles; Phase 4 adds notification content privacy
+  backend (`hideNotificationContent`, see R12) but the UI toggle is pending;
+  no sync metrics/structured transfer events/log retention/archive/debug
+  import UI, no process-death pending export durability, no Compose/
+  instrumented tests; `SyncViewModel.consumeMessage` no direct unit test (UI
+  wiring/clear helper tested);
   unkeyed 12-hex pseudonyms with offline-dictionary risk documented;
   anchored path/URL tails up to 4 continuation tokens/2048 URL chars, generic
   path 512 chars, standalone filename max 2 continuations/3 words with case
@@ -585,6 +586,130 @@ Refined into two layers:
   recovery via clearing app data/reinstall/system settings (persisted invalid
   timeout normalized so only programmatic/in-memory invalid remains).
 
+## R11. Encrypted configuration export/import engine (v0.7 Phase 4, SEC-02 partial/done-with-limits engine)
+- Pure JVM `sync/ConfigArchive.kt` (no UI/SAF integration yet).
+  `ConfigState(profiles, rules, settings, syncedFiles)` + `AppState.toConfigState`;
+  `ConfigSecrets` optional plaintext export secrets; separate `ImportedSecrets`;
+  `ConfigArchive.export(state, passphrase, includeSecrets=false, secrets=...,
+  createdAtEpochMs, appVersion)`; `importArchive(archive, passphrase,
+  existing?, ImportOptions(REPLACE|MERGE, FAIL|SKIP_EXISTING|
+  REPLACE_EXISTING))`; `ImportResult(state, secrets, metadata, mode,
+  skippedRuleIds?, warnings...)`; `ConfigArchiveException` secret-free cause
+  null.
+- **Format:** `webdav-sync-config` formatVersion 1 payloadSchemaVersion 1;
+  KDF PBKDF2WithHmacSHA256 export 310,000 iterations, import bounds
+  210,000..310,000, random 16-byte salt; AES-256-GCM random 12-byte nonce
+  128-bit tag; length-prefixed AAD binds format/version/schema/KDF alg/salt/
+  iters/cipher/nonce/timestamp/appVersion; strict JSON/base64/UTF-8 with
+  duplicate JSON keys rejected in envelope and authenticated payload
+  including nested/escaped-equivalent keys (bounded linear scanner depth
+  256). Caps: archive 16 MiB, payload 8 MiB, passphrase max 1024, appVersion
+  64 ASCII printable, profiles 200, rules 1000, records 50k, list 1024,
+  schedule windows 256, field caps IDs/names/URLs/paths/secrets/P12. Wrong
+  passphrase and tamper share generic `DECRYPT_FAILED`; header errors are
+  specific/secret-free; redacting `toString` on secrets/payload; payload
+  buffers zeroed in finally/early size checks/best-effort key cleanup;
+  immutable-String zeroization limitation documented.
+- **Passphrase & secrets:** non-blank min 8 chars max 1024 (raw and
+  NFC-normalized lengths capped), NFC-normalised on export/import so NFC/NFD
+  interoperate; no weak-pass archives (unreleased). Device-bound Keystore
+  ciphertexts stripped by default on export (`encryptedPassword`,
+  `encryptedClientP12`, `encryptedClientCertPassword`,
+  `encryptedProxyPassword`, `encryptedPassphrase`); imported payload rejects
+  non-empty Keystore-bound fields. `includeSecrets=true` embeds plaintext
+  secrets only inside the encrypted payload; imported secrets returned
+  separately for UI Keystore re-encryption contexts `profile:<id>:password`,
+  `profile:<id>:client-p12`, `profile:<id>:client-cert-password`,
+  `profile:<id>:proxy-password`, `rule:<id>:passphrase`.
+- **Validation parity & merge semantics:** import validates with runtime
+  `FileFilter.validate` (regex ≤256+compile, glob limits/blanks, size/date
+  bounds), `ScheduleEvaluator.validate` (window start<end, cron syntax/
+  semantic, weekday/window, interval/skip bounds), `RuleOverlap.conflictsWith`
+  on enabled rules archive/REPLACE/MERGE/cross-overlap (disabled and
+  disjoint-extension same-root allowed), plus ID/ref/duplicate/dangling
+  validation. REPLACE restores exact archive state (empty archive → default
+  settings/empty); MERGE keeps existing settings with conflict policies FAIL
+  default/SKIP_EXISTING/REPLACE_EXISTING. SKIP_EXISTING on profile account
+  mismatch (base URL/username via `RuleOverlap.sameProfileAccount`) skips
+  imported rules/records/secrets with `skippedRuleIds` + id-free warnings;
+  same-account attach allowed. REPLACE_EXISTING rule with omitted imported
+  records clears existing records for that rule id (forces rescan); replaced
+  profile changed account clears old rule records; skipped retain existing
+  records/secrets; imported secrets only added/replaced; pure/no partial
+  mutation.
+- **Included/excluded:** profiles, rules, settings, synced records including
+  tombstones and sync metadata; excluded physical SAF/remote trash folders,
+  resume sidecars, logs, corruption markers/`lastSeenLogId`/`storeReset`.
+  Limits: engine only — no UI/SAF export/import, KDF progress, secret
+  re-encryption wiring, schema migration (v1 only), trash/sidecar/log
+  archive, per-field selective export beyond secrets, passphrase String
+  memory limitation, strict validation of legacy/corrupt settings
+  (`logRedactionLevel` enum strict vs StateCodec normalization); P2 doc notes
+  raw+normalized passphrase length cap wording, minor account-mismatch isolation test gap, internal test-seam validation-failure zeroing note, char-vs-byte payload precheck note; `REVIEW.md` §20.
+
+## R12. Transfer progress/controls, rich notifications and notification content privacy (v0.7 Phase 4, XFER-02/03/ARCH-03/AUTO-07 partial/done-with-limits backend, SEC-04 partial)
+- **Progress (XFER-03 foundation):** `sync/TransferProgress.kt` `SyncPhase`
+  IDLE/SCANNING/UPLOADING/DOWNLOADING/CONFLICT/DELETING/DONE/PAUSED/CANCELLED;
+  `SyncProgressSnapshot` rule/queue index/name/path/files/bytes totals/current
+  file/avg speed/ETA/errors/completion/updated; `TransferProgressTracker`
+  injected clock ≤1/s throttle + immediate terminal, paused time excluded
+  from speed, unknown/zero totals no misleading ETA/no divide, monotonic
+  clamping across replay/encrypted, actual completed/bytes in report
+  (`markDone` preserves actuals not planned totals), overflow saturation,
+  `forNotification(hideContent)` strips ruleId/name/path,
+  `markStoppedBetweenRules` next-rule snapshot, listener exceptions
+  swallowed.
+- **Controls/engine (XFER-02/ARCH-03 foundation):** `sync/TransferControl.kt`
+  `TransferState` IDLE/RUNNING/PAUSED/CANCELLED, `TransferSource`,
+  `TransferControl` thread-safe atomic transitions (cancel terminal/
+  idempotent wins; resume after cancel ignored; early pause/cancel preserved
+  through `beginRun`; listeners/waiters outside lock; owner-checked cleanup),
+  process-local `ActiveTransferControl` registry with source tracking. Engine
+  optional tracker/control preserves signatures; plan totals from plan
+  actions; per-file start/bytes/complete/fail; pause/cancel only at safe file
+  boundaries (in-flight file finishes; no mid-PUT/GET abort); blocker checks
+  around scanning/listing/hashing/planning/action loops/between conflict-copy
+  upload→canonical download/inside expiry and local/remote trash sweep before
+  destructive deletes; completed records persist `NonCancellable`; stopped
+  runs defer expiry/sweep preserve records/baselines/protect planned paths;
+  stopped rule logs SUCCESS boundary messages/app-level between rules;
+  `RunSummary.paused/cancelled`; `WorkerDecision` paused/cancelled SUCCESS;
+  conflict double-fail fixed; deletion phase DELETING; callback safety.
+  `WebDavClient` `putWithProgress`/`putReplaceWithProgress`/
+  `openGetRangeWithProgress` default no-op overloads streaming without
+  buffering, replay monotonic, encrypted ciphertext mapped onto plaintext
+  total; existing behavior preserved.
+- **Notifications/actions (AUTO-07 backend/worker):**
+  `worker/NotificationContent.kt`/`NotificationHelper.kt`/
+  `SyncNotificationActionReceiver.kt` (exported=false manifest receiver,
+  explicit immutable PendingIntents, action allowlist no extras safe when
+  process absent); channels `background_sync` low progress + `sync_status`
+  default; foreground indeterminate→determinate bar bytes/files/speed/ETA/
+  current file/rule unless hidden; actions Pause/Cancel running, Resume/Cancel
+  paused, Pause/Resume/Cancel/Review/Retry routing; completion summary
+  counts/errors/generic remediation; conflict Review opens MainActivity;
+  Retry/Resume enqueues one-time unique `webdav-sync-retry` KEEP manual
+  `KEY_MANUAL=true` + `KEY_RETRY=true` with CONNECTED/storage-not-low/
+  no-charging constraints bypassing schedule/conditions so resumed/error/
+  manual-only rules sync; Cancel active retry worker requests cooperative
+  cancel only (no WorkManager cancel abort), Cancel active periodic/manual or
+  no active also cancels pending retry work; paused/result notification IDs/
+  stale IDs; cancel flicker prevention; existing per-rule notify flags
+  preserved. Limits: per-rule result notifications remain app-level aggregate
+  (`RunSummary` aggregate; per-rule group/id helpers implemented/tested
+  unused); pause state process-local/no process-death recovery; Resume starts
+  fresh immediate worker; rules sequential; Android receiver/helper/
+  WorkManager integration pure-tested only (no Compose/device tests); UI
+  dashboard/queue UX-01, notification privacy UI toggle, per-file pause
+  pending; no crash journal/worker pool.
+- **Notification content privacy (SEC-04 backend; UI toggle pending):**
+  `AppSettings.hideNotificationContent=false` new field; StateCodec legacy/
+  roundtrip; corrupt non-boolean fails closed true preserving others; corrupt
+  whole settings JSON fallback `AppSettings(hideNotificationContent=true)`
+  with ok=false while missing/legacy settings default false;
+  `NotificationContentBuilder`/`TransferProgressTracker.forNotification`
+  hides rule names/paths/error text keeping counts/status when true.
+
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
   reliable change events). "Insta-sync" = manual immediate run.
@@ -598,53 +723,59 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.7 Phase 3c security UI/integration merged locally at `d629a1c` on 2026-12-30 on Phase 3 docs `e23e95e`; branch `feature/v1-webdav-sync` 4 ahead; `origin/main` still `e23e95e`; pending docs commit/push/CI; main live-rclone verification passed (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): 947 total = 946 passed + 1 rclone skip, 0 failures/errors, 49 suites; worktree XML 947 total = 942 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 49 suites; final closure verification of `d629a1c` complete: no P0/P1 (P2 notes: `SyncViewModel.consumeMessage` no direct unit test though UI wiring/clear helper tested; generic path heuristic bounded/conservative over-redaction limits; prepared over-bound conflict chunks cost scales; no Compose/instrumented tests); version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
+## Status (v0.7 Phase 4 backends merged locally at `5b1729a` on 2026-12-30 on Phase 3c docs `f74e841`; branch `feature/v1-webdav-sync` 7 ahead; `origin/main` still `f74e841`; pending docs commit/push/CI; main live-rclone verification on `5b1729a` passed (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): 1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites; worktree XML `/tmp/opencode/wt/v07-transfer-fix2`: 1054 total = 1049 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 52 suites; config archive delta verification complete no P0/P1; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
 
-Implemented: all R1–R10 above, plus **v0.7 Phase 3c security UI/integration**
-at `d629a1c` (`f8af5d3` feature: app-lock gate/settings, log privacy
-controls/display redaction, debug bundle export; `0836f9c` review fixes:
-generic path redaction, app-lock recovery/normalization, export state;
-`d260a6f` fix2: spaced/delimited paths + export transitions; `d629a1c` fix3:
-full spaced/delimited path spans), linear on Phase 3 docs `e23e95e`:
-- **SEC-01 Done-with-limits**: see R10; device credential only, no in-app
-  PIN/androidx.biometric library, no lockout/audit/per-profile audit,
-  notification/widget gating, no Compose/device instrumentation tests
-  (Intent/Keyguard/SAF wiring compile/inspection only), recovery from
-  invalid in-memory config via clear app data/reinstall/system settings;
-  `FLAG_SECURE` baseline.
-- **SEC-04 Done-with-limits (display+export; notifications still out)**:
-  redaction controls/display/export as in R9; notifications content
-  counts-only/no log text already, no content-hiding option, no sync
-  metrics/structured transfer events/log retention/archive, no Compose/
-  instrumented tests.
-- **UX-05 Partial updated**: Settings “Privacy & diagnostics” SAF debug
-  bundle export, Activity-scoped in-memory export state (not process-death
-  durable), one-shot status, no import/archive/retention UI.
-- **UX-11 Partial updated**: app-lock/device-credential guidance/security-
-  settings shortcut + redaction/export limits notes.
-- **Files**: new `ui/SecurityUi.kt`; changed `data/Models.kt`,
-  `data/StateCodec.kt`, `sync/LogRedaction.kt`, `ui/App.kt`,
-  `ui/SyncPresentation.kt`, `ui/SyncViewModel.kt`.
-- **Tests**: worktree `/tmp/opencode/wt/v07-security-ui-fix2` XML
-  `app/build/test-results/testDebugUnitTest`: **947 total = 942 passed + 5
-  `LiveWebDavTest` skipped, 0 failures/errors, 49 suites**; +55 tests/+3
-  suites vs Phase 3 892/46 (+39 new-suite +16 changed-suite): new
-  `AppLockUiTest` 16, `SecurityUiTest` 13, `DebugBundleExportTest` 10;
-  changed `LogRedactionTest` 48→58, `DiagnosticsBundleTest` 20→22,
-  `SyncPresentationTest` 27→29, `WebDavUrlAndCodecTest` 19→21; intermediate
-  feature 924/49, fixes 934, fix2 943, fix3 947; lint debug+release clean (6
-  pre-existing hints); debug+androidTest APKs built. **Main live-rclone
-  verification on `d629a1c` passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**.
-- **Review**: 3 specialist reviews of `f8af5d3` (no P0; P1s PATHS path
-  leaks/generic path misses + invalid persisted timeout lockout/unrecoverable
-  recovery, plus P2s); fixes in `0836f9c`/`d260a6f`/`d629a1c`; multiple
-  focused delta re-reviews; **final closure verification of `d629a1c`
-  complete: no P0/P1** (P2 notes: `SyncViewModel.consumeMessage` no direct
-  unit test though UI wiring/clear helper tested; generic path heuristic
-  bounded/conservative over-redaction limits; prepared over-bound conflict
-  chunks cost scales; no Compose/instrumented tests); P2 notes in
-  `REVIEW.md` §19. `origin/main` remains `e23e95e` until docs commit/push/CI;
-  version `0.6.0`/9; **v0.7.0 release pending owner**.
+Implemented: all R1–R12 above, plus **v0.7 Phase 4 backends** at `5b1729a`
+(commits since Phase 3c docs `f74e841`: merge `07cb62f` = SEC-02 `df1d3b9`
+engine + `7293670` review fix; merge `73cca8f` = transfer/notifications
+`6200201` backend + `af1a6c8` review fix; fast-forward `5b1729a` = transfer
+fix2 cancel running retry worker cooperatively), linear on Phase 3c docs
+`f74e841`:
+- **SEC-02 Partial/Done-with-limits engine**: see R11; pure JVM engine only
+  (no UI/SAF export/import, KDF progress, secret re-encryption wiring,
+  schema migration v1 only, trash/sidecar/log archive, per-field selective
+  export beyond secrets, passphrase String memory limitation, strict
+  validation of legacy/corrupt settings).
+- **XFER-02/XFER-03/ARCH-03 Partial/Done-with-limits foundation**: see R12;
+  no in-app transfer dashboard/queue UI (UX-01), no per-file pause/
+  mid-transfer abort, process-local pause/control with no process-death
+  recovery, Resume fresh immediate worker, rules sequential, no crash
+  journal/worker pool.
+- **AUTO-07 Partial/Done-with-limits backend/worker + SEC-04 Partial
+  notification content privacy backend**: see R12; per-rule result
+  notifications app-level aggregate, no notification privacy UI toggle,
+  pause state process-local, receiver/helper/WorkManager wiring pure-tested
+  only (no Compose/device tests); cancel active retry requests cooperative
+  cancel only.
+- **Files**: new `sync/ConfigArchive.kt`, `sync/TransferProgress.kt`,
+  `sync/TransferControl.kt`, `worker/NotificationContent.kt`,
+  `worker/NotificationHelper.kt`, `worker/SyncNotificationActionReceiver.kt`;
+  changed `AndroidManifest.xml`, `data/Models.kt` (`hideNotificationContent`),
+  `data/StateCodec.kt`, `sync/SyncEngine.kt`, `sync/WebDavClient.kt`,
+  `worker/SyncScheduler.kt`, `worker/SyncWorker.kt`.
+- **Tests**: worktree `/tmp/opencode/wt/v07-transfer-fix2` XML
+  `app/build/test-results/testDebugUnitTest`: **1054 total = 1049 passed + 5
+  `LiveWebDavTest` skipped, 0 failures/errors, 52 suites**; +107 tests/+3
+  suites vs Phase 3c 947/49 (+63 new-suite = `ConfigArchiveTest` 40,
+  `TransferProgressTest` 15, `TransferControlTest` 8; +44 changed-suite =
+  `RulesAndWorkerTest` 24→40 (+16), `SyncEngineTest` 69→87 (+18),
+  `TrashTest` 38→40 (+2), `WebDavClientTest` 65→72 (+7),
+  `WebDavUrlAndCodecTest` 21→22 (+1)); deltas config +40/+1 suite, transfer
+  backend +32/+2 suites, transfer fixes +30, transfer fix2 +5; lint
+  debug+release clean (6 pre-existing hints); debug+androidTest APKs built.
+  **Main live-rclone verification on `5b1729a` passed** (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): **1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites**.
+- **Review**: config archive 3 specialist reviews no P0, P1s fixed
+  `7293670`, delta complete no P0/P1 (P2 notes: raw+normalized passphrase length cap wording, minor account-mismatch isolation test gap, internal test-seam validation-failure zeroing note, char-vs-byte payload precheck note; `REVIEW.md` §20); Transfer backend 3 specialist reviews found no P0; P1s fixed in `af1a6c8`; delta reviews complete; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2
+  (P2 notes `REVIEW.md` §21). Version remains `0.6.0`/9; **v0.7.0 release
+  pending owner**.
+
+**Historical v0.7 Phase 3c security UI/integration** merged locally at
+`d629a1c` (docs `f74e841`; 947 tests/49 suites; main live passed 946 passed
++ 1 rclone skip, 49 suites; final closure verification no P0/P1, P2 notes
+`REVIEW.md` §19): SEC-01 Done-with-limits (app-lock gate/device credential),
+SEC-04 Done-with-limits (log display/export redaction), UX-05 Partial
+(Settings SAF debug bundle export), UX-11 Partial (app-lock/redaction/
+export guidance).
 
 **Historical v0.7 Phase 3** merged locally at `4f91d4c` (docs `e23e95e`) on
 Phase 2 docs `3b8c3c8`:
@@ -900,7 +1031,7 @@ protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI) and `95416d5`
   missing 507 code; direct-`<prop>` responses without status line tolerated;
   capability report dropped on edit-and-revert; cert-chain ordering edge; P12
   base64 fingerprint/encode main-thread work; `REVIEW.md` §14 historical).
-  Phase 1 is superseded by historical Phase 2/3 and current Phase 3c above.
+  Phase 1 is superseded by historical Phase 2/3/3c and current Phase 4 above.
 
 Previously released baseline **`v0.6.0`** at `f4ce09a` (tag `v0.6.0`;
 release-prep docs `15ae7f8`): 557 tests across 29 suites, live rclone
@@ -954,7 +1085,7 @@ USB API31+/thermal API29+, conflicting snapshots conservative; reliability
 corrupt servers/logs reschedule/startup self-heal corruptKeys caveat/
 onboarding limited to battery card; INVALID_SCHEDULE/routine states
 non-deferral; Phase 3 security helpers were pure/unwired then (wired in
-Phase 3c above; notifications still not hidden); pure-helper UI tests only
+historical Phase 3c above; notifications still not hidden then, Phase 4 adds content-hiding backend with UI toggle pending); pure-helper UI tests only
 (no Compose/instrumented UI tests; androidTest compile-only); UI final delta
 verification of fix2/merge `4f91d4c` complete: no P0/P1 (P2 notes:
 CronExpression LRU eviction/concurrency not unit-tested (cache hit/trim

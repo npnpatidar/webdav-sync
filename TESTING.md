@@ -61,62 +61,54 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 947 tests (942 non-live + 5 opt-in live)
+## Current suite: 1054 tests (1049 non-live + 5 opt-in live)
 
-**Current local main: v0.7 Phase 3c security UI/integration at `d629a1c`**
-(branch `feature/v1-webdav-sync`, 4 commits ahead of `origin/main`
-`e23e95e`; docs dirty pending commit/push/CI; **main live-rclone verification
-passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**; final closure
-verification complete: no P0/P1). Version remains **`0.6.0`/9**; `v0.6.0` is
-**released** at `f4ce09a` (tag `v0.6.0`; 557 tests across 29 suites). Prior
-**`v0.5.1` released 2026-12-28 at `727cb39`** (468 tests; historical).
-Phase 3c commits (linear on Phase 3 docs `e23e95e`): `f8af5d3` feature
-(app-lock gate/settings, log privacy controls/display redaction, debug bundle
-export), `0836f9c` review fixes (generic path redaction, app-lock
-recovery/normalization, export state), `d260a6f` fix2 (spaced/delimited
-paths, export transitions), `d629a1c` fix3 (full spaced/delimited path
-spans). Phase 3 code/UI (`62a568d`/`309fa46`/`82bbf53`/`f0cef84`/`78fc32b`/
-`45d5a00`/`c5ee7c5`/`e36f3c1`/`0b30ff8`/`c437c1d`/`8036048`/`b1b1b9a`/
-`b7dc9e4` on `4f91d4c`, docs `e23e95e`) is historical; Phase 2 code
-`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e` on Phase 1 docs `677c09f`,
-Phase 1 code `5f4442a`/`68dbb61`/`95416d5` on `2ea53d1` historical.
-**`origin/main` is still `e23e95e`** until push/CI; docs are dirty on top
-pending commit. **947 tests total across 49 suites**: worktree
-`/tmp/opencode/wt/v07-security-ui-fix2` XML
-`app/build/test-results/testDebugUnitTest` = **942 passed + 5
-`LiveWebDavTest` skipped, 0 failures/errors** (non-live equivalent; main live
-verification passed (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**). Deltas vs
-Phase 3 (892, 46 suites, +55 tests/+3 suites; +39 new-suite +16
-changed-suite): new `AppLockUiTest` 16, `SecurityUiTest` 13,
-`DebugBundleExportTest` 10; changed `LogRedactionTest` 48→58,
-`DiagnosticsBundleTest` 20→22, `SyncPresentationTest` 27→29,
-`WebDavUrlAndCodecTest` 19→21. Intermediate counts: feature `f8af5d3` 924/49,
-fixes `0836f9c` 934, fix2 `d260a6f` 943, fix3 `d629a1c` 947. `lintDebug` +
-`lintRelease` clean (6 pre-existing hints); debug + androidTest APKs built.
-Review: 3 specialist reviews of `f8af5d3` (no P0; P1s PATHS path
-leaks/generic path misses + invalid persisted timeout lockout/unrecoverable
-recovery, plus P2s); fixes in `0836f9c`/`d260a6f`/`d629a1c`; multiple
-focused delta re-reviews; **final closure verification of `d629a1c` complete:
-no P0/P1** (P2 notes: `SyncViewModel.consumeMessage` has no direct unit test
-though UI wiring/clear helper tested; generic path heuristic
-bounded/conservative over-redaction limits; prepared over-bound conflict
-chunks cost scales; no Compose/instrumented tests); remaining P2 notes
-documented in `REVIEW.md` §19. P2/test gaps: pure-helper UI tests only (no
-Compose/instrumented UI tests; androidTest compile only); app-lock/system
-device-credential prompt/Keyguard/screen-off broadcast/insecure-device
-transitions and SAF debug export wiring not device-tested; no lockout/audit,
-no in-app PIN or androidx.biometric library, no notification/widget gating;
-redaction applies to in-app logs + exported bundles only (notifications are
-counts-only/no log text; no content-hiding option, no sync metrics); no debug
-bundle import/archive/retention UI and pending export not process-death
-durable; unkeyed 12-hex pseudonyms offline-dictionary risk; PATHS may hide
-rule/profile names/segments; extensionless arbitrary names only hidden when
-known from state; anchored path/URL tails ≤4 continuation tokens/2048 URL
-chars, generic path 512 chars, standalone filename ≤2 continuations/3 words
-with case guards; conservative over-redaction of path-like prose; historical
-Phase 3 preview approximate/Doze, no visual schedule picker/drag-drop,
-same-day windows only, no exact alarms/watchdog; speed nominal;
-VPN+SSID/thermal/USB/battery-optimization on-device untested.
+**Current local main: v0.7 Phase 4 backends at `5b1729a`** (branch
+`feature/v1-webdav-sync`, 7 commits ahead of `origin/main` `f74e841`; docs
+dirty pending commit/push/CI). Commits since `f74e841`: merge `07cb62f`
+(SEC-02 `df1d3b9` encrypted config archive engine + `7293670` review fix
+`feat/v07-config-archive-fix`), merge `73cca8f` (transfer `6200201`
+progress/control/notifications backend + `af1a6c8` review fix
+`feat/v07-transfer-fix`), fast-forward `5b1729a` (transfer fix2: cancel
+running retry worker cooperatively). **Main live-rclone verification on `5b1729a` passed** (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): **1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites**; config archive delta verification complete no
+P0/P1 (`REVIEW.md` §20); final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2
+(`REVIEW.md` §21). Version remains **`0.6.0`/9**; `v0.6.0` is **released** at
+`f4ce09a` (tag `v0.6.0`; 557 tests across 29 suites). Prior **`v0.5.1`
+released 2026-12-28 at `727cb39`** (468 tests; historical). Phase 3c
+(`f8af5d3`/`0836f9c`/`d260a6f`/`d629a1c`, docs `f74e841`, 947 tests/49
+suites), Phase 3 (`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
+(`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e`, docs `3b8c3c8`, 709/37)
+and Phase 1 (`5f4442a`/`68dbb61`/`95416d5`, docs `677c09f`, 631/34) are
+historical. **`origin/main` is still `f74e841`** until push/CI; docs are
+dirty on top pending commit. **1054 tests total across 52 suites**: worktree
+`/tmp/opencode/wt/v07-transfer-fix2` XML
+`app/build/test-results/testDebugUnitTest` = **1049 passed + 5
+`LiveWebDavTest` skipped, 0 failures/errors** (non-live equivalent; main
+live-rclone verification on `5b1729a` passed (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): 1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites).
+Deltas vs Phase 3c (947, 49 suites, +107 tests/+3 suites; +63 new-suite +44
+changed-suite): new `ConfigArchiveTest` 40, `TransferProgressTest` 15,
+`TransferControlTest` 8; changed `RulesAndWorkerTest` 24→40 (+16),
+`SyncEngineTest` 69→87 (+18), `TrashTest` 38→40 (+2),
+`WebDavClientTest` 65→72 (+7), `WebDavUrlAndCodecTest` 21→22 (+1). Deltas by
+merge/feature: config +40/+1 suite, transfer backend +32/+2 suites, transfer
+fixes +30, transfer fix2 +5. `lintDebug` + `lintRelease` clean (6
+pre-existing hints); debug + androidTest APKs built. Review: config archive 3
+specialist reviews no P0, P1s fixed `7293670`, delta complete no P0/P1 (P2
+notes: raw+normalized passphrase length cap wording, minor account-mismatch isolation test gap, internal test-seam validation-failure zeroing note, char-vs-byte payload precheck note; remaining P2 notes in `REVIEW.md`
+§20); Transfer backend 3 specialist reviews no P0; P1s fixed in `af1a6c8`; delta reviews complete; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2 (P2 notes in `REVIEW.md` §21).
+P2/test gaps: pure-JVM/helper tests only (no Compose/instrumented UI tests;
+`androidTest` compile only); SEC-02 engine only — no UI/SAF export/import,
+KDF progress, secret re-encryption wiring, schema migration (v1 only),
+trash/sidecar/log archive, per-field selective export beyond secrets,
+strict validation of legacy/corrupt settings, passphrase String memory
+limitation; XFER-02/03/ARCH-03 foundations — no in-app transfer dashboard/
+queue UI (UX-01), no per-file pause/mid-PUT-GET abort, process-local pause/
+control state with no process-death recovery, Resume starts a fresh immediate
+worker, rules sequential, no crash journal/worker pool; AUTO-07/SEC-04
+backend — per-rule result notifications remain app-level aggregate, no
+notification privacy UI toggle, Android notification/receiver/WorkManager
+wiring pure-tested only; historical Phase 3c/3/2/1 limits remain in their
+historical sections.
 
 **Historical Phase 3 verification** (`4f91d4c`, docs `e23e95e`): **892 tests
 total across 46 suites = 891 passed + 1 rclone skip, 0 failures/errors** with
@@ -185,8 +177,10 @@ on rclone); `lintDebug` + `lintRelease` clean; without live env 463 passed + 5
 skipped. The released v0.5.0 live rclone verification at `a9e9a61` was **419
 tests total = 418 passed + 1 skipped, 0 failures/errors** (414 non-live passed,
 4 of 5 `LiveWebDavTest` passed, 1 precondition skipped on rclone; without live
-env 414 pass + 5 skipped). Per-suite counts below are read from the current
-main `TEST-*.xml` results (`d629a1c`, 947 total / 49 suites) unless marked historical.
+env 414 pass + 5 skipped). Per-suite counts below are read from the current Phase 4 worktree
+`/tmp/opencode/wt/v07-transfer-fix2` `TEST-*.xml` results (`5b1729a`, 1054
+total / 52 suites; main live-rclone verification passed) unless marked
+historical.
 
 | Suite | Tests | Focus |
 |---|---|---|
@@ -197,7 +191,7 @@ main `TEST-*.xml` results (`d629a1c`, 947 total / 49 suites) unless marked histo
 | `ServerSettingsUiHelpersTest` | 9 | UX-06/SEC-05 UI helpers: capability summary sections/quota/notes/errors, weak/missing ETag + missing Depth-0 recommendations, report lines capped/sanitized, capped stream read + cancellation, form draft validation normalizes and handles proxy/TLS errors, capability save resolution uses only matching fingerprint and clears stale, formatting helpers stable, transport parsing clamps like client/rejects invalid fields, proxy parsing matches client validation |
 | `WebDavPathsTest` | 9 | DAV-12: normalization trim/collapse/traversal drop, URL join segment encoding, `.enc` suffix round-trip, edge segments encoded exactly once, dot/slash traversal safe, whitespace semantics trim root/preserve segments, root prefix/Unicode/leading slashes preserved, very long names encoded without truncation |
 | `PropfindParserTest` | 18 | linear tokenizer parser: namespaces/prefixes, encoded names, real HTTP-date formats GMT, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape, multistatus outcome per-resource/status failures, root capability props self-entry reports/quota |
-| `WebDavUrlAndCodecTest` | 21 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents`/`allowWeakServerEtags` legacy defaults/round-trip/not identity; TLS fingerprint/auth fields, profile transport controls + legacy defaults, TLS/proxy/capability fields + legacy defaults, legacy `retryCount`→`maxRequestAttempts` migration/encode; Phase 2 advanced filter fields round-trip + legacy defaults; Phase 3 schedule/condition/priority fields round-trip + legacy defaults; Phase 3c app-lock/redaction fields round-trip/legacy defaults/safe normalization of corrupt persisted timeout/flags/unknown redaction, form preservation keeps security/privacy fields; baseUrl Unicode/edge encoding exactly once |
+| `WebDavUrlAndCodecTest` | 22 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents`/`allowWeakServerEtags` legacy defaults/round-trip/not identity; TLS fingerprint/auth fields, profile transport controls + legacy defaults, TLS/proxy/capability fields + legacy defaults, legacy `retryCount`→`maxRequestAttempts` migration/encode; Phase 2 advanced filter fields round-trip + legacy defaults; Phase 3 schedule/condition/priority fields round-trip + legacy defaults; Phase 3c app-lock/redaction fields round-trip/legacy defaults/safe normalization of corrupt persisted timeout/flags/unknown redaction, form preservation keeps security/privacy fields; Phase 4 `hideNotificationContent` legacy default false/round-trip/corrupt non-boolean fails closed true preserving other fields/corrupt whole settings JSON fallback true with ok=false; baseUrl Unicode/edge encoding exactly once |
 | `CronExpressionTest` | 8 | Phase 3 5-field numeric cron parser: valid lists/ranges/steps/DOW 0/7 Sunday, invalid syntax/ranges/field count/names/`?`/`L`/`W`/`#`/`@` rejected with errors, Vixie star-flag DOM+DOW AND/OR semantics (incl. `*`/`*/step`), `matchesDate`/`matchesTime`/`matches`, bounded LRU parse cache, 400-year feasibility (Feb 29/weekdays/century gaps), parse error behavior |
 | `KeystoreCryptoTest` | 4 | JVM framing: versioned + context AAD, legacy unversioned decrypt, legacy blob whose random IV starts with 0x01, tamper failure |
 | `VerifyContentsTest` | 30 | opt-in verifyContents (planner hash mismatch in all modes, null-hash fallback, remote-change combinations, engine two-way/upload-only replace vs download-only conflict, off/requires-propagateEdits no prehash, hashes only extension-visible files, unreadable hash fallback, legacy null-hash migration then next same-size edit, migration hash reuse/unreadable not reopened, pre-hash cancellation, ambiguous PUT failure then BASELINE + detection, create-both same-size BASELINE, baseline skips excluded/conflict/error/unreadable, download temp hash failure aborts plain/encrypted/replace preserving old local/baseline/no mid-temp, ambiguous PUT recovery requires captured digest (plain/spooled encrypted/WDS4 plaintext digest/download plaintext hash), remote trash basename hidden for folder-name-only/content-only/folder+file encryption, random-hex collision suffix, encrypted-filename token/collision unchanged, plaintext rule keeps basename, retention sweeps hidden trash) |
@@ -209,7 +203,9 @@ main `TEST-*.xml` results (`d629a1c`, 947 total / 49 suites) unless marked histo
 | `CrossRunResumeTest` | 30 | Batch A cross-run resume: strong-ETag + known listing size eligibility; retryable exhaustion/cancellation keeps `.wds-part-<key>` + strict visible v1 sidecar then next run resumes at offset; encrypted WDS4 resumes ciphertext then decrypts/hashes; privacy (sidecar has no names/content, enc flag); 412/final 416/size/cap/malformed/decrypt/hash/target-race/snapshot failure deletes pair; corrupt/invalid sidecar (missing/extra/duplicate keys, bad v/size/etag/enc, >1024 bytes, bad base64url) starts fresh; enc-flag change invalidates; weak/missing ETag/unknown size never creates sidecar; complete adopted temp promotes without GET (no 416); cancellation during promote keeps complete pair and next run skips GET; replace-existing participates with snapshot/hash guard; sidecar failure/unsupported provider falls back to random non-resumable temp; 128-bit key isolated by rule/path/remote; 7-day exact boundary + zero mtime on either temp/sidecar treated stale + orphan sweep; `.wds-part-*`/`.wds-resume-*` reserved remote and local even includeHidden; octet-stream extensionless-safe stable MIME and provider rename fallback; local children failure fails run without deleteRemotes/trash; weak compat on still resumes strong ETags |
 | `ReplaceFallbackTest` | 9 | Batch A replace-existing copy-promote fallback: rename-unsupported replace backup + promote succeeds; keep-both canonical restore succeeds; promote copy failure restores old file and reports error; failed promote + restore leaves backup safely in local trash with name; unknown-size existing backup fails closed without deleting original; corrupted backup copy content keeps original; backup copy write failure keeps original; cancellation during promote restores backup via NonCancellable and next run promotes complete pair without GET; source changed during copy keeps current original |
 | `WeakCompatTest` | 17 | Batch B weak/missing ETag compatibility: default fail-closed replace-upload fallback/delete-remote/KEEP_LOCAL MOVE on unconfirmable stat (null/exception/unknown size/missing mtime/missing/malformed ETag) with reason + capability hint; compat on proceeds trash-backed with compatibility note; definite size/mtime mismatch always Changed/aborts even with weak/matching/malformed/missing ETag and compat on; confirmed weak-ETag match or blank-ETag size+mtime proceeds in both modes without note; strong ETag paths keep If-Match/If-Range in both modes; replace-download/keep-both canonical restore weak/missing listing ETag default validates vs compat null+note, malformed fails closed default, strong always passed; once-per-listing diagnostic note only with files+propagation+compat off and weak/missing/unusable ETags (skips hidden/encrypted/empty/strong/compat/off); compat does not enable cross-run resume for weak ETags; resolveConflicts surfaces listing/compat notes in failure IOException and success compat note as success log; stat exception/timeout reasons; KEEP_LOCAL changed aborts in weak mode |
-| `TrashTest` | 38 | trash naming (`.wds-trash-<UTC>-<name>`, remote `.wds-trash`), local rename + verified copy fallback, collisions, remote `MOVE` `If-Match`/`Overwrite: F` + fail-safe on false/exception, no-ETag replace and replace-download trash/restore, conflict resolution failure handling, reserved/trash entries excluded even with hidden files, local/remote retention sweeps (stamp not mtime, 0 = forever, bounded caps, failures tolerated, download-only remote untouched, encrypted rules), changed-ETag downloads remote edit when local is unchanged (old local trashed, baseline updated), changed-ETag still blocks delete propagation, ETag baseline recorded |
+| `TransferControlTest` | 8 | Phase 4 XFER-02/ARCH-03 `TransferControl`/`ActiveTransferControl`: thread-safe atomic state transitions; cancel terminal/idempotent wins; resume after cancel ignored; early pause/cancel preserved through `beginRun`; listeners/waiters invoked outside lock; owner-checked cleanup; process-local active registry source tracking; paused/cancelled wait/cooperative cancel semantics including retry-worker cooperative cancel fix2 |
+| `TransferProgressTest` | 15 | Phase 4 XFER-03 `TransferProgressTracker`/`SyncProgressSnapshot`: phase transitions IDLE/SCANNING/UPLOADING/DOWNLOADING/CONFLICT/DELETING/DONE/PAUSED/CANCELLED; injected clock ≤1/s throttling + immediate terminal updates; bytes/files totals+current file+avg speed+ETA/errors/completion/updated; paused time excluded from speed; unknown/zero totals no misleading ETA/no divide; monotonic clamping across replay/encrypted; actual completed/bytes in report (`markDone` preserves actuals not planned totals); overflow saturation; `forNotification(hideContent)` strips ruleId/name/path; `markStoppedBetweenRules` next-rule snapshot; listener exceptions swallowed |
+| `TrashTest` | 40 | trash naming (`.wds-trash-<UTC>-<name>`, remote `.wds-trash`), local rename + verified copy fallback, collisions, remote `MOVE` `If-Match`/`Overwrite: F` + fail-safe on false/exception, no-ETag replace and replace-download trash/restore, conflict resolution failure handling, reserved/trash entries excluded even with hidden files, local/remote retention sweeps (stamp not mtime, 0 = forever, bounded caps, failures tolerated, download-only remote untouched, encrypted rules), changed-ETag downloads remote edit when local is unchanged (old local trashed, baseline updated), changed-ETag still blocks delete propagation, ETag baseline recorded; Phase 4 stop-boundary sweep checks (no destructive trash sweep after pause/cancel; local/remote sweep blockers inside loop, preserved records/baselines/planned paths) |
 | `EncryptedFoldersAndPaddingTest` | 29 | WDS4 padded cross-device round-trip, legacy WDS3/WDS2 accepted without conflict, pad-off rejects WDS4 as conflict, edit replaces WDS3 with WDS4, changed-ETag remote-only edit with local unchanged auto-downloads (old local copy trashed, baseline updated), unknown-size falls back WDS3, HEAD mismatch fails, folder-token tree round-trip, legacy plaintext folder readable/reused, planned too-long upload fails before network mutation, unrelated/excluded long local folders do not fail (download-only, extension-excluded two-way), legacy long plaintext remote folder reused for new uploads, wrong/invalid token fails loudly, duplicate logical names fail, encoded delete/replace/conflict paths, raw trash sweep, WDS4 Range resume under token paths |
 | `FileCryptoTest` | 30 | WDS3 round-trips + legacy WDS2 decrypt, header/iteration checks, no plaintext, wrong passphrase/tamper/truncation/trailing, sizes, `PassphrasePolicy`; WDS4 bucket-boundary round-trips, accepted WDS3/WDS2/WDS4 sizes, cleartext header leaks no length/plaintext, tampered length/padding/non-zero padding/forged length rejected, `MAX_PLAIN_SIZE` cap, bounded-memory streaming, auto-detect legacy/tampered WDS2 |
 | `EncryptedNamesTest` | 9 | file (`wds1-`) and folder (`wdsd1-`) key separation/iterations, token round-trips (ASCII/Unicode/emoji/spaces), 240-char limit, wrong key/plaintext null, tamper rejection, unsafe decrypted names rejected, non-interchangeable tokens, legacy file-name behaviour unchanged |
@@ -221,7 +217,7 @@ main `TEST-*.xml` results (`d629a1c`, 947 total / 49 suites) unless marked histo
 | `ExpandedConditionsTest` | 9 | Phase 3 AUTO-02/AUTO-03: `NetworkSnapshot` Ethernet/USB/VPN/metered/speed/power-save/thermal combos, WIFI_ONLY unmetered+transport vs ANY_NETWORK metered+allow flags, conflicting snapshot conservative, VPN/SSID fail-closed, thermal MODERATE threshold, USB API guard behavior, unknown/0 speed never defers, transient vs routine status classification, `describeStatus` precedence/order, global vs per-folder schedule specs and mixed legacy/per-folder gating |
 | `ScheduleEvaluatorTest` | 26 | Phase 3 AUTO-02 evaluator: interval/weekday/window boundaries, multiple same-day half-open windows, due/never-run/catch-up once within current day's cron occurrences/no duplicate same-minute, cron+weekdays+windows+interval combination, skip-if-recent, spring-forward gap/window transition, fall-back earlier-offset once, DST/absolute intervals, 400-year weekday/cron contradiction validation, bounded `nextRun` (Feb 29/century gaps), next-3 preview alignment, priority clamp/validation, corrupt/invalid spec handling |
 | `RemoteFolderPickerTest` | 4 | breadcrumbs, parent, new-folder name validation, subdirectory filtering/search/sort/exact whitespace |
-| `RulesAndWorkerTest` | 24 | `RuleIdentity` (name/enabled/expiry/conditions ignored; behaviour incl. encryption flags, padSizes, folderNames, passphrase compared; Phase 2 includes all advanced filter fields with normalized sorted/deduped order-insensitive glob sets and verbatim regex/whitespace; schedule/priority/condition flags not identity), duplicate profiles count as one account, docId percent-decoding + child-grant identity + opaque authority/docId identity, record membership filters (tree/filters/recursion + advanced path filters but not metadata), other-rule document guard, MIME types, `WorkerDecision` mapping incl. busy/battery deferral; Phase 2 `WorkerGate` keeps deferred rule blocked/retry until actual run and `WorkerDeferrals` emits per-rule attributed DEFERRED logs with global summary; Phase 3 scheduler plan min interval/constraints from legacy+specs, calendar restrictions 15-min tick vs interval-only, legacy Long clamp/corrupt values, reschedule receiver actions + catch-up decision/ExistingWorkPolicy KEEP + corrupt-state skip/manual-only cancel, rule toggle/delete reschedule, mixed eligible/blocked rules/no deferral flood, metered checks consistent |
+| `RulesAndWorkerTest` | 40 | `RuleIdentity` (name/enabled/expiry/conditions ignored; behaviour incl. encryption flags, padSizes, folder names, passphrase compared; Phase 2 includes all advanced filter fields with normalized sorted/deduped order-insensitive glob sets and verbatim regex/whitespace; schedule/priority/condition flags not identity), duplicate profiles count as one account, docId percent-decoding + child-grant identity + opaque authority/docId identity, record membership filters (tree/filters/recursion + advanced path filters but not metadata), other-rule document guard, MIME types, `WorkerDecision` mapping incl. busy/battery deferral; Phase 2 `WorkerGate` keeps deferred rule blocked/retry until actual run and `WorkerDeferrals` emits per-rule attributed DEFERRED logs with global summary; Phase 3 scheduler plan min interval/constraints from legacy+specs, calendar restrictions 15-min tick vs interval-only, legacy Long clamp/corrupt values, reschedule receiver actions + catch-up decision/ExistingWorkPolicy KEEP + corrupt-state skip/manual-only cancel, rule toggle/delete reschedule, mixed eligible/blocked rules/no deferral flood, metered checks consistent; Phase 4 rich notifications/worker: `hideNotificationContent` StateCodec legacy/roundtrip/corrupt fail-closed behavior, action allowlist/no-extras/implicit/immutable PendingIntent safety, Pause/Cancel/Resume/Review/Retry routing + absent-process safety, retry enqueue manual `KEY_MANUAL=true`+`KEY_RETRY=true` KEEP constraints bypass schedule/conditions, cancel active retry cooperative only vs cancel pending retry for periodic/manual/no active, paused/result notification IDs/stale IDs/flicker prevention, completion summary counts/errors/generic remediation, privacy hides names/paths/error text keeping counts/status, `NotificationContentBuilder`/helper pure tests, `WorkerDecision` paused/cancelled SUCCESS |
 | `ScheduleFormUiTest` | 20 | Phase 3 schedule editor helpers: time parsing/formatting locale-independent bounded, spec draft/build round-trip, cron trim validation vs draft text, interval/skip/priority parsing validation, window half-open bounds/formats, weekdays ISO validation + cron intersections, cron human description safe on invalid, deterministic preview with injected clock/zone/last run, calendar-only vs cron+window previews, corrupt specs safe, summaries legacy/spec/calendar/cron/priority/scope, preservation round-trip incl. delimiters, worker tick mirrors scheduler incl. overflow/legacy clamp, canonical Settings dirty reset, hidden per-folder rebase/reset, quick build defers cron validation with pending save guard, legacy controls disabled/advanced override summary preserving legacy value |
 | `ConditionFormUiTest` | 5 | Phase 3 condition UI helpers: speed parsing blank/zero/positive/negative/invalid, build copies fields/blocks invalid speed, rule+settings draft round-trip, active chips/summaries only meaningful conditions, effective summary per-folder vs global |
 | `DiagnosticsUiTest` | 6 | Phase 3 diagnostics UI helpers: battery guidance labels for exempt/not/unknown states, worker tick description manual/minute/hour, scheduling/reliability help limits/reasons, diagnostics structure stable, settings worker tick preview uses edited draft with saved fallback, startup notification permission helper advanced-only/legacy schedules |
@@ -234,10 +230,11 @@ main `TEST-*.xml` results (`d629a1c`, 947 total / 49 suites) unless marked histo
 | `RuleTemplatesUiTest` | 8 | RULE-03 templates: five built-in templates (All files two-way, Photos backup upload-only + temp exclusions, Documents two-way, Offline mirror download-only, Large media backup), legacy preset labels/CSV preserved, unique ids/clear titles, apply only template-managed fields (leaves encryption/schedule/notifications/paths/server), applying to stored date bounds clears dates and keeps template active, confirmation required on edited add draft and edit mode, active selection clears on manual managed-field edits |
 | `SecurityUiTest` | 13 | Phase 3c SEC-04 display UI/helpers: level labels/descriptions/limits accuracy, safe parse for legacy/corrupt values, exported redaction never below Paths, state-derived dictionaries without decrypting blobs, display redaction at None/Paths/Strict, Paths keeps names when not colliding but hides unsynced failed-run paths + rule folder metadata, Strict hides URLs/hosts/names/usernames/emails, idempotence + SyncPresentation delegation, log search matches redacted display text not hidden paths, snapshot covers all inputs/matches state builder, concurrent warm-up/redaction safe |
 | `DebugBundleExportTest` | 10 | Phase 3c SEC-04/UX-05 export: export never leaks secrets and respects effective level, device metadata/counts/safe settings/deterministic JSON, extra notes redacted, logs/conflicts/bundle size caps stay valid JSON, safe deterministic filenames, empty state valid/sanitized, forced Paths hides unsynced failed-run paths + rule folder metadata, pending payload validation bounds size/copies bytes, pure export state overwrite/concurrency/write success/error/cancel transitions, failed-run spaced/`@`/`=` paths redacted in exported bundle |
-| `SyncEngineTest` | 69 | end-to-end engine with fake SAF + fake remote + in-memory store: upload/download/two-way, records/logs with ruleId, 412 race, HEAD mismatch/Unsupported/Encoded/Failed, unknown local size spooling, whitespace names, expiry delete/tombstone/re-download, expiry safety matrix, mid-run rule edit/delete/profile change, multi-rule record merge, stale record prune, early-return errors, unreadable secrets, single-flight busy skip, encrypted cross-device round-trip, plaintext remote ignored, wrong passphrase temp cleanup, bounded download caps (known / 8 GiB / unknown 512 MiB), target race, rename-unsupported fallback, auto-renamed directory abort, stale temp sweep, listing failure, sibling nested dirs cache, encrypted edited during spooled upload rejected, upload response-loss recovery, conditional replace/delete with ETag/412, keep-both conflict copies, conflict resolution, edit/deletion propagation opt-in; Phase 2 filtered rule never touches filtered paths, filter exclusions do not trigger delete propagation, invalid filter variants fail before network/record mutation, metadata-filtered records stay inert for expiry and re-visible conflict detected, encrypted metadata filters use local plaintext size/mtime, conflict copies respect current path+metadata filters, `resolveConflicts` validates filters, skips filtered paths, and checks fresh local metadata for KEEP_LOCAL (plain + encrypted without record), stale non-matching records pruned; Phase 3 manual runs reset cadence |
+| `SyncEngineTest` | 87 | end-to-end engine with fake SAF + fake remote + in-memory store: upload/download/two-way, records/logs with ruleId, 412 race, HEAD mismatch/Unsupported/Encoded/Failed, unknown local size spooling, whitespace names, expiry delete/tombstone/re-download, expiry safety matrix, mid-run rule edit/delete/profile change, multi-rule record merge, stale record prune, early-return errors, unreadable secrets, single-flight busy skip, encrypted cross-device round-trip, plaintext remote ignored, wrong passphrase temp cleanup, bounded download caps (known / 8 GiB / unknown 512 MiB), target race, rename-unsupported fallback, auto-renamed directory abort, stale temp sweep, listing failure, sibling nested dirs cache, encrypted edited during spooled upload rejected, upload response-loss recovery, conditional replace/delete with ETag/412, keep-both conflict copies, conflict resolution, edit/deletion propagation opt-in; Phase 2 filtered rule never touches filtered paths, filter exclusions do not trigger delete propagation, invalid filter variants fail before network/record mutation, metadata-filtered records stay inert for expiry and re-visible conflict detected, encrypted metadata filters use local plaintext size/mtime, conflict copies respect current path+metadata filters, `resolveConflicts` validates filters, skips filtered paths, and checks fresh local metadata for KEEP_LOCAL (plain + encrypted without record), stale non-matching records pruned; Phase 3 manual runs reset cadence; Phase 4 progress/control: plan totals from actions, per-file progress start/bytes/complete/fail, pause/cancel at safe file boundaries (in-flight file finishes, no mid-PUT/GET abort), blockers around scan/list/hash/plan/action loops/between rules/conflict-copy upload→canonical download/inside expiry+trash sweep before destructive deletes, completed records persisted NonCancellable, stopped runs defer expiry/sweep preserve records/baselines/protect planned paths, stopped rule SUCCESS boundary logs/app-level between rules, `RunSummary.paused/cancelled`/`WorkerDecision`, conflict double-fail fixed, deletion phase DELETING, callback safety, progress streaming replay/encrypted mapping and existing signatures preserved |
 | `SyncPresentationTest` | 29 | health precedence (disabled before syncing), latest log ignores other/legacy unattributed logs, rules needing review, dashboard headline states, relative time across timezones, attention logs, day grouping (Today/Yesterday/date, newest first), log counts incl. deferred + filter/search combinations; Phase 2 health summary (latest outcome/status/conflicts/next run/tracked files), tracked totals count active records with local size incl. real 0, skip metadata-filtered inert records and avoid encrypted ciphertext (unknown local contributes 0), latest-activity helpers use timestamp + later-index tie-break consistently, worker interval matches scheduler min(global, enabled per-folder), next-run expectation covers manual/disabled/global approx/per-folder no-log/due/overdue/future, effective schedule override, formatBytes; Phase 3 schedule errors/validation summaries, schedule-only why-didn't-run hiding healthy/not-due with manual-only vs schedule-only labels and deferred/invalid reasons, inspector schedule check/status, worker tick preview/labels, global/per-folder schedule summaries/priority/legacy interactions; Phase 3c display redaction defaults to None/search uses redacted text, state context covers rule/folder metadata and unsynced paths, first non-blank summary line, day-group timezone midnights |
 | `EdgeCasesTest` | 21 | absolute-URL hrefs normalised to paths, missing `getcontentlength` = unknown (-1), non-multistatus detection, no-prefix XML, XXE non-expansion, ISO dates, bad percent, planner edges (unknown sizes never conflict, encrypted tombstone re-downloads when remote size changed, tombstone stays for unknown remote size), nested local trees & nested remote paths (ancestor only blocks when recursive), tree-id decoding, crypto chunk tamper + exact chunk boundaries |
-| `WebDavClientTest` (MockWebServer) | 65 | strict request-shape assertions: PROPFIND Depth 0/1 + UTF-8 Basic auth, Digest handshake/response, 401/403/404/405/409/413/423/429+Retry-After/503/507 mapped, 200 HTML/login and non-multistatus rejected, redirects refused (no follow, body not re-sent), malformed URL/userinfo rejected, list self-entry + 8 MiB cap, MKCOL cumulative paths/probe/trailing-slash retry/Nextcloud hint + segment whitespace preserved, Depth-0 `stat` parsing/nulls/encoding, PUT create-only + 412, conditional `putReplace`/`deleteRemoteConditional`/`openGetChecked` `If-Match` + 412, If-Match sanity (wildcard/malformed/control rejected, weak sent as header only when caller passes, blank omitted), `MOVE` (`Destination`, `Overwrite: F`, optional `If-Match`, 201/204 only, 412/409 false, never retried), Range GET (`Range`/`If-Range`/`If-Match`, `200`/`206`/412/416, wildcard/bytes `Content-Range` validation, strict response ETag match for 206 and conditional 200, expectedEtag 200/206 validation incl. weak RFC 9110 comparison and malformed expected rejection, weak/malformed If-Range omitted, forced-encoding rejection, status-preserving errors), HEAD outcomes, retries |
+| `WebDavClientTest` (MockWebServer) | 72 | strict request-shape assertions: PROPFIND Depth 0/1 + UTF-8 Basic auth, Digest handshake/response, 401/403/404/405/409/413/423/429+Retry-After/503/507 mapped, 200 HTML/login and non-multistatus rejected, redirects refused (no follow, body not re-sent), malformed URL/userinfo rejected, list self-entry + 8 MiB cap, MKCOL cumulative paths/probe/trailing-slash retry/Nextcloud hint + segment whitespace preserved, Depth-0 `stat` parsing/nulls/encoding, PUT create-only + 412, conditional `putReplace`/`deleteRemoteConditional`/`openGetChecked` `If-Match` + 412, If-Match sanity (wildcard/malformed/control rejected, weak sent as header only when caller passes, blank omitted), `MOVE` (`Destination`, `Overwrite: F`, optional `If-Match`, 201/204 only, 412/409 false, never retried), Range GET (`Range`/`If-Range`/`If-Match`, `200`/`206`/412/416, wildcard/bytes `Content-Range` validation, strict response ETag match for 206 and conditional 200, expectedEtag 200/206 validation incl. weak RFC 9110 comparison and malformed expected rejection, weak/malformed If-Range omitted, forced-encoding rejection, status-preserving errors), HEAD outcomes, retries; Phase 4 `putWithProgress`/`putReplaceWithProgress`/`openGetRangeWithProgress` streaming progress callbacks, default no-op overloads, monotonic replay/no buffering, encrypted ciphertext mapped onto plaintext total |
+| `ConfigArchiveTest` | 40 | Phase 4 SEC-02 encrypted config archive engine: export/import round-trip with profiles/rules/settings/synced records incl tombstones/sync metadata; format/version/schema hardcoded + KDF PBKDF2WithHmacSHA256 310,000 export/import bounds 210,000..310,000 + random salt/nonce/AES-256-GCM tag; length-prefixed AAD binding fields tamper/wrong passphrase generic `DECRYPT_FAILED`; header errors specific secret-free; strict JSON/base64/UTF-8 + duplicate JSON keys rejected in envelope and authenticated payload incl nested/escaped-equivalent keys/bounded linear scanner depth 256; archive 16 MiB/payload 8 MiB/passphrase 1024/appVersion 64 printable/profiles 200/rules 1000/records 50k/list 1024/windows 256/field caps; passphrase min 8 raw+NFC length cap/NFC normalization export+import NFC/NFD; device-bound Keystore ciphertexts stripped by default + imported non-empty Keystore fields rejected; `includeSecrets=true` plaintext only inside payload + separate `ImportedSecrets` for Keystore contexts; redacting toString/secret-free exception; runtime-parity `FileFilter.validate`/`ScheduleEvaluator.validate`/`RuleOverlap.conflictsWith` enabled-rule/cross-overlap validation (disabled/disjoint-extension allowed) + ID/ref/dangling checks; REPLACE exact state/empty archive; MERGE keeps existing settings + FAIL/SKIP_EXISTING/REPLACE_EXISTING; SKIP_EXISTING account mismatch skip rules/records/secrets with `skippedRuleIds`/id-free warnings/same-account attach; REPLACE_EXISTING omitted records clears records (rescan)/changed account clears old rule records/skipped retain existing/imported secrets only added/replaced; pure no partial mutation; best-effort buffer zeroing |
 | `LiveWebDavTest` (real rclone) | 5 | byte-exact PUT/HEAD/GET round-trip incl. unicode/space names, nested dir, empty file, second client sees identical bytes; encrypted upload/download/wrong-passphrase/tamper; missing folder + bad credentials fail loudly; MKCOL idempotent; PUT-to-existing precondition (skipped on rclone, enforced on Nextcloud) |
 
 Instrumented (`androidTest`, compiled only via `:app:assembleDebugAndroidTest`,
@@ -361,6 +358,24 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   branch — known note; no other issues); live-rclone verification on main
   (`64d5a2e`) passed 709 total = 708 passed + 1 rclone skip, 0 failures, 37
   suites.
+- v0.7 Phase 4 backends: covered by JVM tests (`ConfigArchiveTest` 40,
+  `TransferProgressTest` 15, `TransferControlTest` 8; expanded
+  `RulesAndWorkerTest` 40, `SyncEngineTest` 87, `TrashTest` 40,
+  `WebDavClientTest` 72, `WebDavUrlAndCodecTest` 22). Not covered on this
+  host: Compose/instrumented UI (none added for Phase 4); Android
+  notifications/NotificationHelper/channel/PendingIntent/receiver
+  broadcasting and WorkManager retry enqueue/cancel behavior are pure-tested
+  only (compile/inspection only); real device pause/resume/cancel and
+  process-death recovery (pause state is process-local; no recovery
+  implemented); in-app transfer dashboard/queue UI and notification privacy
+  UI toggle (not implemented); config export/import UI/SAF/KDF progress/
+  Keystore re-encryption/schema migration (not implemented); per-rule result
+  grouping (app-level aggregate; helpers unused); config archive strict
+  validation of legacy/corrupt settings/String zeroization limitation; P2
+  notes `REVIEW.md` §§20–21; config archive delta verification complete no
+  P0/P1; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2; worktree XML **1054 total = 1049
+  passed + 5 live skipped, 52 suites**; main live-rclone verification on `5b1729a` passed (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): 1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites; lint debug+release clean (6 pre-existing hints); debug +
+  androidTest APKs built.
 - v0.7 Phase 3c security UI/integration: covered by JVM tests
   (`AppLockPolicyTest` 15, `AppLockUiTest` 16, `SecurityUiTest` 13,
   `DebugBundleExportTest` 10, `LogRedactionTest` 58, `DiagnosticsBundleTest`
@@ -539,30 +554,26 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Current local HEAD: **v0.7 Phase 3c security UI/integration at `d629a1c`**
-  (branch `feature/v1-webdav-sync` 4 ahead of `origin/main` `e23e95e`):
-  `f8af5d3` feature (app-lock gate/settings, log privacy controls/display
-  redaction, debug bundle export), `0836f9c` review fixes (generic path
-  redaction, app-lock recovery/normalization, export state), `d260a6f` fix2
-  (spaced/delimited paths, export transitions), `d629a1c` fix3 (full spaced/
-  delimited path spans), linear on Phase 3 docs `e23e95e`; `origin/main`
-  still `e23e95e` (docs dirty pending commit/push/CI); version **`0.6.0`/9**;
-  **v0.7.0 release pending owner**. Worktree XML tests **947 total = 942
-  passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 49 suites**; **main
-  live-rclone verification on `d629a1c` passed** (`/tmp/opencode/v07-security-ui-live.log`, `EXIT:0`): **947 total = 946 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 49 suites**; +55 tests/+3 suites vs Phase 3 892/46
-  (+39 new-suite +16 changed-suite): new `AppLockUiTest` 16, `SecurityUiTest`
-  13, `DebugBundleExportTest` 10; changed `LogRedactionTest` 48→58,
-  `DiagnosticsBundleTest` 20→22, `SyncPresentationTest` 27→29,
-  `WebDavUrlAndCodecTest` 19→21; lint debug+release clean (6 pre-existing
-  hints); debug+androidTest APKs built. Review: 3 specialist reviews of
-  `f8af5d3` (no P0; P1s PATHS path leaks/generic path misses + invalid
-  persisted timeout lockout/unrecoverable recovery, plus P2s); fixes in
-  `0836f9c`/`d260a6f`/`d629a1c`; multiple focused delta re-reviews; **final
-  closure verification of `d629a1c` complete: no P0/P1** (P2 notes:
-  `SyncViewModel.consumeMessage` has no direct unit test though UI wiring/clear
-  helper tested; generic path heuristic bounded/conservative over-redaction
-  limits; prepared over-bound conflict chunks cost scales; no
-  Compose/instrumented tests); remaining P2 notes `REVIEW.md` §19.
+- Current local HEAD: **v0.7 Phase 4 backends at `5b1729a`** (branch
+  `feature/v1-webdav-sync`, 7 ahead of `origin/main` `f74e841`): merge
+  `07cb62f` (`df1d3b9` SEC-02 encrypted config archive engine + `7293670`
+  review fix), merge `73cca8f` (`6200201` transfer progress/control/rich
+  notifications backend + `af1a6c8` review fix), fast-forward `5b1729a`
+  (transfer fix2: cancel running retry worker cooperatively), linear on
+  Phase 3c docs `f74e841`; `origin/main` still `f74e841` (docs dirty pending
+  commit/push/CI); version **`0.6.0`/9**; **v0.7.0 release pending owner**.
+  Worktree XML tests **1054 total = 1049 passed + 5 `LiveWebDavTest` skipped,
+  0 failures/errors, 52 suites**; **main live-rclone verification on `5b1729a` passed** (`/tmp/opencode/v07-phase4-live2.log`, `EXIT:0`): **1054 total = 1053 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 52 suites**; +107 tests/+3 suites
+  vs Phase 3c 947/49 (+63 new-suite = `ConfigArchiveTest` 40,
+  `TransferProgressTest` 15, `TransferControlTest` 8; +44 changed-suite =
+  `RulesAndWorkerTest` 24→40, `SyncEngineTest` 69→87, `TrashTest` 38→40,
+  `WebDavClientTest` 65→72, `WebDavUrlAndCodecTest` 21→22); lint
+  debug+release clean (6 pre-existing hints); debug+androidTest APKs built.
+  Review: config archive 3 specialist reviews no P0, P1s fixed `7293670`,
+  delta complete no P0/P1 (`REVIEW.md` §20); Transfer backend 3 specialist reviews found no P0; P1s fixed in `af1a6c8`; delta reviews complete; final P1 cancel-running-retry fixed `5b1729a` and its focused delta verified no P0/P1/P2 (`REVIEW.md` §21). Historical Phase 3c (`d629a1c`, docs
+  `f74e841`): 947 total = 942 passed + 5 live skipped, 49 suites (main live
+  passed 946 + 1 rclone skip, 49 suites; final closure no P0/P1, P2 notes
+  `REVIEW.md` §19).
   Historical Phase 3 (`4f91d4c`, docs `e23e95e`): 892 total = 891 passed + 1
   rclone skip, 0 failures, 46 suites (non-live 887 passed + 5 skipped); live
   passed; final UI delta verification complete no P0/P1 (P2 notes
