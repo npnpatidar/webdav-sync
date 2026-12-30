@@ -3,9 +3,12 @@ package com.webdavsync.ui
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.FileFilter
+import com.webdavsync.sync.RuleConditions
+import com.webdavsync.sync.ScheduleEvaluator
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -78,10 +81,20 @@ object SyncPresentation {
         return health(rule, last, busy) to last
     }
 
-    /** Rules whose latest run needs attention (errors or conflicts), newest log first. */
-    fun rulesNeedingReview(rules: List<FolderRule>, logs: List<SyncLogEntry>): List<FolderRule> =
+    /**
+     * Rules whose latest run needs attention (errors/conflicts) or whose
+     * effective schedule is invalid (when [settings] is supplied).
+     */
+    fun rulesNeedingReview(
+        rules: List<FolderRule>,
+        logs: List<SyncLogEntry>,
+        settings: AppSettings? = null,
+    ): List<FolderRule> =
         rules.filter { rule ->
-            rule.enabled && latestLogForRule(logs, rule.id)?.outcome?.let { it != LogOutcome.SUCCESS } == true
+            rule.enabled && (
+                latestLogForRule(logs, rule.id)?.outcome?.let { it != LogOutcome.SUCCESS } == true ||
+                    (settings != null && ruleScheduleErrors(rule, settings).isNotEmpty())
+                )
         }
 
     /** One-line dashboard summary: "Ready" / "Needs review: N" / "All rules are off". */
@@ -90,12 +103,13 @@ object SyncPresentation {
         rules: List<FolderRule>,
         logs: List<SyncLogEntry>,
         busy: Boolean,
+        settings: AppSettings? = null,
     ): String {
         if (profiles == 0) return "Add a server to get started"
         if (rules.isEmpty()) return "Add a folder to sync"
         if (rules.none { it.enabled }) return "All folder rules are off"
         if (busy) return "Syncing…"
-        val needsReview = rulesNeedingReview(rules, logs)
+        val needsReview = rulesNeedingReview(rules, logs, settings)
         if (needsReview.isNotEmpty()) return "Needs review: ${needsReview.size} folder${if (needsReview.size == 1) "" else "s"}"
         return "Ready to sync"
     }
@@ -218,17 +232,28 @@ object SyncPresentation {
         val nextRunAtEpochMs: Long?,
         val trackedFiles: Int,
         val trackedBytes: Long,
+        /** Latest log timestamp excluding DEFERRED and future entries (cadence source). */
+        val lastActualRunAtEpochMs: Long? = null,
+        /** Concise effective schedule summary (spec or legacy, plus priority). */
+        val scheduleSummary: String = "",
+        /** Neutral schedule-only status (conditions not evaluated; see [scheduleReason]). */
+        val scheduleStatus: RuleConditions.Status? = null,
+        /** Why the rule is not schedule-eligible right now (null when eligible). */
+        val scheduleReason: String? = null,
+        /** Effective schedule validation error(s), if any. */
+        val scheduleError: String? = null,
+        /** Effective periodic WorkManager tick in minutes (null = manual only). */
+        val workerTickMinutes: Int? = null,
     )
 
-    /** Effective interval for a rule: per-folder override when enabled, else app-wide. */
+    /** Effective legacy interval for a rule: per-folder override when enabled, else app-wide. */
     fun effectiveScheduleHours(rule: FolderRule, appScheduleHours: Int): Int =
         if (rule.perFolderConditions) rule.scheduleHours else appScheduleHours
 
     /**
-     * Effective periodic WorkManager interval in hours: the minimum positive
-     * interval among the app-wide schedule and enabled per-folder schedules
-     * (mirrors SyncScheduler). 0 when no periodic work is scheduled. Global
-     * rules are evaluated on every worker tick, so this is their real cadence.
+     * Legacy hours-only helper kept for compatibility. Prefer
+     * [workerTickMinutes] / [ScheduleFormUi.workerTickMinutes], which mirror
+     * `SyncScheduler.plan` including flexible specs and 15-minute ticks.
      */
     fun workerIntervalHours(settings: AppSettings, rules: List<FolderRule>): Int {
         val intervals = buildList {
@@ -237,6 +262,70 @@ object SyncPresentation {
                 .forEach { add(it.scheduleHours) }
         }
         return intervals.minOrNull() ?: 0
+    }
+
+    /** Accurate periodic WorkManager tick in minutes (null = manual only). */
+    fun workerTickMinutes(settings: AppSettings, rules: List<FolderRule>): Int? =
+        ScheduleFormUi.workerTickMinutes(settings, rules)
+
+    /** Effective schedule validation errors for a rule (empty when none/legacy). */
+    fun ruleScheduleErrors(rule: FolderRule, settings: AppSettings): List<String> {
+        val spec = RuleConditions.effective(rule, settings).scheduleSpec
+        return spec?.let { ScheduleEvaluator.validate(it) }.orEmpty()
+    }
+
+    /**
+     * Latest actual (non-DEFERRED, non-future) log entry for [ruleId].
+     * Mirrors `RuleConditions.latestRunByRule(logs, nowMs)` for cadence while
+     * keeping the later-index tie-break used by presentation helpers.
+     */
+    fun latestActualRunForRule(logs: List<SyncLogEntry>, ruleId: String, nowMs: Long): SyncLogEntry? =
+        latestLogWhere(logs) {
+            it.ruleId == ruleId && it.outcome != LogOutcome.DEFERRED && it.timestampEpochMs <= nowMs
+        }
+
+    /**
+     * Optimistic device snapshot used to derive schedule-only status/reason
+     * without pretending to know real network/battery state. Network and
+     * charging gates are satisfied; schedule/manual/invalid/skip states remain
+     * accurate.
+     */
+    private fun neutralNetworkSnapshot(rule: FolderRule, settings: AppSettings): RuleConditions.NetworkSnapshot {
+        val eff = RuleConditions.effective(rule, settings)
+        return RuleConditions.NetworkSnapshot(
+            connected = true,
+            unmetered = true,
+            wifiName = eff.allowedWifiNames.firstOrNull(),
+            roaming = false,
+            ethernet = false,
+            vpn = false,
+            metered = false,
+            usb = false,
+            networkSpeedKbps = null,
+            powerSave = false,
+            thermalStatus = 0,
+        )
+    }
+
+    /** Schedule-only status for a rule using actual run history (conditions neutralized). */
+    fun scheduleStatus(
+        rule: FolderRule,
+        settings: AppSettings,
+        logs: List<SyncLogEntry>,
+        nowMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): RuleConditions.Status {
+        val actual = latestActualRunForRule(logs, rule.id, nowMs)?.timestampEpochMs
+        return RuleConditions.status(
+            rule = rule,
+            settings = settings,
+            lastRunAtMs = actual,
+            nowMs = nowMs,
+            batteryPercent = 100,
+            charging = true,
+            network = neutralNetworkSnapshot(rule, settings),
+            zone = zone,
+        )
     }
 
     /**
@@ -301,41 +390,58 @@ object SyncPresentation {
     }
 
     /**
-     * Approximate next-run wording matching scheduler semantics:
-     * - Disabled rules are disabled; schedule <= 0 is manual only.
-     * - Global (app-wide) rules run on every WorkManager tick at the shortest
-     *   scheduled interval (global or per-folder), not from the rule's last
-     *   log timestamp, so [backgroundIntervalHours] is shown approximated.
-     * - Per-folder scheduled rules are due from their latest non-deferred log
-     *   timestamp (or immediately eligible when no log exists); wording
-     *   remains approximate because WorkManager constraints/Doze can delay
-     *   background runs.
+     * Approximate next-run wording using actual backend scheduling semantics:
+     * - Disabled rules are disabled; manual-only scope/schedule returns
+     *   "Manual only".
+     * - A non-null effective [scheduleSpec] is validated with
+     *   [ScheduleEvaluator.validate] (invalid -> error label) and evaluated /
+     *   previewed with [ScheduleEvaluator.evaluate]/[ScheduleEvaluator.nextRun]
+     *   in [zone], using the last actual (non-DEFERRED, non-future) run.
+     * - Legacy [scheduleHours] applies to both per-folder and global scope from
+     *   the last actual non-DEFERRED run; no log means eligible now (never a
+     *   stale "after first run" claim).
+     * - Labels include approximate wording because WorkManager/Doze may delay
+     *   background execution; date/time is formatted in [locale]/[zone].
      */
     fun nextRunExpectation(
         nowMs: Long,
-        lastRunAtEpochMs: Long?,
+        lastActualRunMs: Long?,
         scheduleHours: Int,
         enabled: Boolean,
-        perFolderConditions: Boolean,
-        backgroundIntervalHours: Int = scheduleHours,
+        scheduleSpec: ScheduleSpec? = null,
+        workerTickMinutes: Int? = null,
+        zone: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
     ): Pair<String, Long?> {
         if (!enabled) return "Disabled" to null
-        if (!perFolderConditions) {
-            val interval = when {
-                backgroundIntervalHours > 0 -> backgroundIntervalHours
-                scheduleHours > 0 -> scheduleHours
-                else -> 0
+        val effectiveLast = lastActualRunMs?.takeIf { it <= nowMs }
+        if (scheduleSpec != null) {
+            val errors = ScheduleEvaluator.validate(scheduleSpec)
+            if (errors.isNotEmpty()) return "Invalid schedule: ${errors.first()}" to null
+            val evaluation = ScheduleEvaluator.evaluate(scheduleSpec, nowMs, effectiveLast, zone)
+            if (evaluation.due) {
+                return if (effectiveLast == null) {
+                    "Eligible now (next background run)" to null
+                } else {
+                    "Due now (next background run)" to nowMs
+                }
             }
-            if (interval <= 0) return "Manual only" to null
-            return "Background schedule (approx.) · about every $interval h" to null
+            if (evaluation.block == ScheduleEvaluator.Block.INVALID ||
+                evaluation.block == ScheduleEvaluator.Block.IMPOSSIBLE
+            ) {
+                return "Schedule has no upcoming run" to null
+            }
+            val next = ScheduleEvaluator.nextRun(scheduleSpec, nowMs, zone, effectiveLast)
+                ?: return "Schedule has no upcoming run" to null
+            return formatNextRunLabel(next, nowMs, zone, locale) to next
         }
         if (scheduleHours <= 0) return "Manual only" to null
-        if (lastRunAtEpochMs == null) {
-            // RuleConditions.status returns ELIGIBLE when a per-folder
-            // scheduled rule has no prior log.
+        if (effectiveLast == null) {
+            // RuleConditions.status returns ELIGIBLE when a scheduled rule has
+            // no prior actual log (manual runs bypass conditions and count).
             return "Eligible now (next background run)" to null
         }
-        val next = lastRunAtEpochMs + scheduleHours * 3_600_000L
+        val next = effectiveLast + scheduleHours * 3_600_000L
         if (next <= nowMs) {
             val label = if (nowMs - next <= 60_000L) {
                 "Due now (next background run)"
@@ -344,43 +450,74 @@ object SyncPresentation {
             }
             return label to next
         }
-        val diff = next - nowMs
+        return formatNextRunLabel(next, nowMs, zone, locale) to next
+    }
+
+    private fun formatNextRunLabel(
+        nextMs: Long,
+        nowMs: Long,
+        zone: ZoneId,
+        locale: Locale,
+    ): String {
+        if (nextMs <= nowMs) return "Due now (next background run)"
+        val diff = nextMs - nowMs
         val minutes = diff / 60_000L
         val hours = diff / 3_600_000L
         val days = diff / 86_400_000L
-        val label = when {
-            minutes < 60L -> "in about ${minutes.coerceAtLeast(1)} min"
-            hours < 24L -> "in about $hours h"
-            days == 1L -> "in about 1 day"
-            days < 7L -> "in about $days days"
-            else -> "around " + java.text.SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
-                .format(java.util.Date(next))
+        val time = ScheduleFormUi.formatRunTime(nextMs, zone, locale)
+        return when {
+            minutes < 60L -> "in about ${minutes.coerceAtLeast(1)} min (approx. $time)"
+            hours < 24L -> "in about $hours h (approx. $time)"
+            days == 1L -> "in about 1 day (approx. ${ScheduleFormUi.formatRunDateTime(nextMs, zone, locale)})"
+            days < 7L -> "in about $days days (approx. ${ScheduleFormUi.formatRunDateTime(nextMs, zone, locale)})"
+            else -> "around ${ScheduleFormUi.formatRunDateTime(nextMs, zone, locale)} (approx.)"
         }
-        return label to next
     }
 
-    /** Per-rule health summary for cards and the inspector overview. */
+    /**
+     * Per-rule health summary for cards and the inspector overview. Uses the
+     * effective scope precedence from [RuleConditions.effective]: per-folder
+     * rules use their own schedule/conditions; global rules use app settings.
+     * Cadence uses the latest actual (non-DEFERRED, non-future) run, while
+     * latest status still shows a Deferred log; invalid effective schedules
+     * flag the rule as needing review even without an error log.
+     */
     fun ruleHealthSummary(
         rule: FolderRule,
         logs: List<SyncLogEntry>,
         syncedFiles: List<SyncedFileRecord>,
         busy: Boolean,
         nowMs: Long,
-        effectiveScheduleHours: Int,
-        workerIntervalHours: Int = effectiveScheduleHours,
+        settings: AppSettings,
+        workerTickMinutes: Int? = ScheduleFormUi.workerTickMinutes(settings, listOf(rule)),
+        zone: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
     ): RuleHealthSummary {
         val lastRun = latestLogForRule(logs, rule.id)
+        val actualRun = latestActualRunForRule(logs, rule.id, nowMs)
+        val effective = RuleConditions.effective(rule, settings)
+        val errors = effective.scheduleSpec?.let { ScheduleEvaluator.validate(it) }.orEmpty()
         val next = nextRunExpectation(
             nowMs = nowMs,
-            lastRunAtEpochMs = lastRun?.timestampEpochMs,
-            scheduleHours = effectiveScheduleHours,
+            lastActualRunMs = actualRun?.timestampEpochMs,
+            scheduleHours = effective.scheduleHours,
             enabled = rule.enabled,
-            perFolderConditions = rule.perFolderConditions,
-            backgroundIntervalHours = workerIntervalHours,
+            scheduleSpec = effective.scheduleSpec,
+            workerTickMinutes = workerTickMinutes,
+            zone = zone,
+            locale = locale,
         )
+        val baseHealth = health(rule, lastRun, busy)
+        val effectiveHealth = if (rule.enabled && errors.isNotEmpty() && baseHealth != SyncHealth.SYNCING) {
+            SyncHealth.NEEDS_REVIEW
+        } else {
+            baseHealth
+        }
+        val status = scheduleStatus(rule, settings, logs, nowMs, zone)
+        val reason = if (rule.enabled) RuleConditions.describeStatus(status, rule, settings) else null
         val tracked = trackedTotals(syncedFiles, rule.id, rules = listOf(rule))
         return RuleHealthSummary(
-            health = health(rule, lastRun, busy),
+            health = effectiveHealth,
             lastRunAtEpochMs = lastRun?.timestampEpochMs,
             lastOutcome = lastRun?.outcome,
             statusLabel = outcomeStatus(lastRun?.outcome),
@@ -389,6 +526,12 @@ object SyncPresentation {
             nextRunAtEpochMs = next.second,
             trackedFiles = tracked.files,
             trackedBytes = tracked.bytes,
+            lastActualRunAtEpochMs = actualRun?.timestampEpochMs,
+            scheduleSummary = ScheduleFormUi.effectiveScheduleSummary(rule, settings),
+            scheduleStatus = status,
+            scheduleReason = reason,
+            scheduleError = errors.takeIf { it.isNotEmpty() }?.joinToString("; "),
+            workerTickMinutes = workerTickMinutes,
         )
     }
 }
