@@ -29,14 +29,25 @@ import java.util.Locale
  *   paths with at least three components or a filename extension (e.g.
  *   `photos/2026/new.jpg`, `a/b/c`), content/file URIs whose paths were not
  *   already handled by URL redaction, and standalone filenames with common
- *   extensions (`report.pdf`, `IMG_1234.JPG`). This is intentionally
- *   conservative and may over-redact prose tokens that look like paths or
- *   filenames (for example numeric date-like `a/b/c` tokens or dotted names
- *   ending in a known file extension); ordinary two-component words such as
- *   `and/or` and unknown dotted names such as domain hosts are kept. Filenames
- *   with spaces are combined only for short, bounded sequences ending in a
- *   path separator or known extension. At [NONE] this heuristic is disabled so
- *   normal text is never over-redacted beyond secret removal.
+ *   extensions (`report.pdf`, `IMG_1234.JPG`). Spaced paths/filenames are
+ *   combined into one placeholder up to a bounded number of tokens, including
+ *   parenthesized suffixes (`report (1).pdf`, `docs/report (1).pdf`) and
+ *   multi-word Unicode names (`docs/My Report final.pdf`); `@` and `=` are
+ *   allowed inside path/filename tokens (e.g. `photo@2x.png`,
+ *   `C:\Users\A\report=final.txt`, `backup=2026.zip`) once they have a
+ *   separator or known extension, while standalone `user@host`/ordinary
+ *   `key=value` text without path shape and URL syntax are left to their
+ *   dedicated handling. This is intentionally conservative and may over-redact
+ *   prose tokens that look like paths or filenames (for example numeric
+ *   date-like `a/b/c` tokens, dotted names ending in a known file extension,
+ *   or a short capitalized phrase before a filename); ordinary two-component
+ *   words such as `and/or` and unknown dotted names such as domain hosts are
+ *   kept. At [NONE] this heuristic is disabled so normal text is never
+ *   over-redacted beyond secret removal. At [PATHS], rule/profile names are
+ *   not dictionary-redacted as names, but they can still be hidden when they
+ *   overlap a path segment or look path-like/filename-like (the same
+ *   conservative behavior as other prose); [STRICT] always hides them as
+ *   `<name:...>`.
  * - [STRICT]: as [PATHS] plus URLs become `<url:xxxxxxxxxxxx>`, rule/profile
  *   names and [sensitiveValues][redactText] (usernames, SSIDs, server
  *   addresses) become `<name:xxxxxxxxxxxx>`, bare e-mail addresses become
@@ -420,18 +431,68 @@ object LogRedaction {
     ) {
         fun redactText(text: String): String = redactTextWithContext(text, context)
 
+        /**
+         * Redacts one entry, collecting its non-blank conflict relative paths
+         * into a bounded per-entry supplemental dictionary for parity with
+         * [redactEntry]. Entries with more conflicts than the supplemental
+         * bound are redacted through bounded chunks so every conflict path is
+         * still covered.
+         */
         fun redactEntry(entry: SyncLogEntry): SyncLogEntry =
-            redactEntryWithContext(entry, context.level, context)
+            redactPreparedEntry(entry)
 
         /**
-         * Batch-redacts entries with the already-built matchers. Conflict paths
-         * should already be part of the prepared file-path dictionary (the
-         * state-derived UI context includes them); entries are still redacted
-         * correctly when they are not, using the generic path heuristic.
+         * Batch-redacts entries with the already-built matchers. Conflict
+         * relative paths are collected into a bounded supplemental dictionary
+         * (parity with [redactEntries]) so conflict paths not present in the
+         * original prepared file paths are still hidden in titles/messages.
+         * When a batch exceeds the supplemental bound it falls back to the
+         * same bounded per-entry collection.
          */
         fun redactEntries(entries: List<SyncLogEntry>): List<SyncLogEntry> {
             if (entries.isEmpty()) return entries
-            return entries.map { entry -> redactEntryWithContext(entry, context.level, context) }
+            val extras = collectPreparedConflictPaths(
+                entries,
+                MAX_PREPARED_EXTRA_PATHS,
+                MAX_PREPARED_EXTRA_PATH_CHARS,
+            )
+            if (extras != null) {
+                val effective = contextWithAdditionalFilePaths(context, extras)
+                return entries.map { entry ->
+                    redactEntryWithContext(entry, effective.level, effective)
+                }
+            }
+            return entries.map { entry -> redactPreparedEntry(entry) }
+        }
+
+        private fun redactPreparedEntry(entry: SyncLogEntry): SyncLogEntry {
+            val extras = collectPreparedConflictPaths(
+                listOf(entry),
+                MAX_PREPARED_EXTRA_PATHS,
+                MAX_PREPARED_EXTRA_PATH_CHARS,
+            )
+            if (extras != null) {
+                val effective = contextWithAdditionalFilePaths(context, extras)
+                return redactEntryWithContext(entry, effective.level, effective)
+            }
+            // A single entry with more conflict paths than one bounded chunk:
+            // apply each bounded chunk sequentially. Text redaction is
+            // idempotent, so earlier placeholders stay stable while later
+            // chunks cover the remaining conflict paths.
+            val chunks = chunkPreparedConflictPaths(
+                entry.conflicts.map { it.relativePath }.filter { it.isNotBlank() },
+                MAX_PREPARED_EXTRA_PATHS,
+                MAX_PREPARED_EXTRA_PATH_CHARS,
+            )
+            if (chunks.isEmpty()) {
+                return redactEntryWithContext(entry, context.level, context)
+            }
+            var result = entry
+            for (chunk in chunks) {
+                val effective = contextWithAdditionalFilePaths(context, chunk)
+                result = redactEntryFieldsWithContext(result, effective)
+            }
+            return result.copy(ruleId = redactedRuleId(entry.ruleId, context.level))
         }
     }
 
@@ -463,12 +524,7 @@ object LogRedaction {
         level: LogRedactionLevel,
         context: RedactionContext,
     ): SyncLogEntry {
-        val ruleId = when {
-            entry.ruleId == null -> null
-            level == LogRedactionLevel.STRICT && entry.ruleId.isNotBlank() ->
-                "<id:${shortHash(entry.ruleId)}>"
-            else -> entry.ruleId
-        }
+        val ruleId = redactedRuleId(entry.ruleId, level)
         return entry.copy(
             title = redactTextWithContext(entry.title, context),
             message = redactTextWithContext(entry.message, context),
@@ -479,6 +535,31 @@ object LogRedaction {
                 )
             },
         )
+    }
+
+    /**
+     * Redacts entry text fields only (not the rule id) so bounded conflict
+     * chunks can be applied sequentially without re-hashing an already
+     * redacted `<id:...>` placeholder.
+     */
+    private fun redactEntryFieldsWithContext(
+        entry: SyncLogEntry,
+        context: RedactionContext,
+    ): SyncLogEntry = entry.copy(
+        title = redactTextWithContext(entry.title, context),
+        message = redactTextWithContext(entry.message, context),
+        conflicts = entry.conflicts.map { conflict ->
+            conflict.copy(
+                relativePath = redactTextWithContext(conflict.relativePath, context),
+            )
+        },
+    )
+
+    private fun redactedRuleId(ruleId: String?, level: LogRedactionLevel): String? = when {
+        ruleId == null -> null
+        level == LogRedactionLevel.STRICT && ruleId.isNotBlank() ->
+            "<id:${shortHash(ruleId)}>"
+        else -> ruleId
     }
 
     private fun redactTextWithContext(text: String, context: RedactionContext): String {
@@ -1415,7 +1496,14 @@ object LogRedaction {
         val level: LogRedactionLevel,
         val secretMatcher: SecretMatcher?,
         val literalMatcher: LiteralMatcher?,
+        val ruleNames: List<String> = emptyList(),
+        val profileNames: List<String> = emptyList(),
+        val filePaths: List<String> = emptyList(),
+        val sensitiveValues: List<String> = emptyList(),
     )
+
+    private const val MAX_PREPARED_EXTRA_PATHS = 128
+    private const val MAX_PREPARED_EXTRA_PATH_CHARS = 16 * 1024
 
     private fun buildContext(
         level: LogRedactionLevel,
@@ -1426,12 +1514,101 @@ object LogRedaction {
         sensitiveValues: Collection<String>,
     ): RedactionContext {
         val secretMatcher = buildSecretMatcher(knownSecrets)
+        val copiedRules = ruleNames.toList()
+        val copiedProfiles = profileNames.toList()
+        val copiedPaths = filePaths.toList()
+        val copiedSensitive = sensitiveValues.toList()
         val literalMatcher = if (level == LogRedactionLevel.NONE) {
             null
         } else {
-            buildLiteralMatcher(level, filePaths, ruleNames, profileNames, sensitiveValues)
+            buildLiteralMatcher(level, copiedPaths, copiedRules, copiedProfiles, copiedSensitive)
         }
-        return RedactionContext(level, secretMatcher, literalMatcher)
+        return RedactionContext(
+            level = level,
+            secretMatcher = secretMatcher,
+            literalMatcher = literalMatcher,
+            ruleNames = copiedRules,
+            profileNames = copiedProfiles,
+            filePaths = copiedPaths,
+            sensitiveValues = copiedSensitive,
+        )
+    }
+
+    /**
+     * Returns a context with [extraPaths] added to the literal path dictionary.
+     * Returns the original context when every extra path is already present
+     * (including blank/whitespace duplicates) or at [NONE].
+     */
+    private fun contextWithAdditionalFilePaths(
+        context: RedactionContext,
+        extraPaths: Collection<String>,
+    ): RedactionContext {
+        if (extraPaths.isEmpty() || context.level == LogRedactionLevel.NONE) return context
+        val merged = LinkedHashSet<String>()
+        merged.addAll(context.filePaths)
+        merged.addAll(extraPaths)
+        if (merged.size == context.filePaths.size) return context
+        val paths = merged.toList()
+        val literalMatcher = buildLiteralMatcher(
+            context.level,
+            paths,
+            context.ruleNames,
+            context.profileNames,
+            context.sensitiveValues,
+        )
+        return RedactionContext(
+            level = context.level,
+            secretMatcher = context.secretMatcher,
+            literalMatcher = literalMatcher,
+            ruleNames = context.ruleNames,
+            profileNames = context.profileNames,
+            filePaths = paths,
+            sensitiveValues = context.sensitiveValues,
+        )
+    }
+
+    private fun collectPreparedConflictPaths(
+        entries: List<SyncLogEntry>,
+        maxPaths: Int,
+        maxChars: Int,
+    ): List<String>? {
+        val collected = LinkedHashSet<String>()
+        var chars = 0
+        for (entry in entries) {
+            for (conflict in entry.conflicts) {
+                val raw = conflict.relativePath
+                if (raw.isBlank()) continue
+                if (collected.add(raw)) {
+                    chars += raw.length
+                    if (collected.size > maxPaths || chars > maxChars) return null
+                }
+            }
+        }
+        return collected.toList()
+    }
+
+    private fun chunkPreparedConflictPaths(
+        rawPaths: List<String>,
+        maxPaths: Int,
+        maxChars: Int,
+    ): List<List<String>> {
+        val chunks = ArrayList<List<String>>()
+        val current = LinkedHashSet<String>()
+        var chars = 0
+        for (raw in rawPaths) {
+            if (raw.isBlank() || raw in current) continue
+            if (current.isNotEmpty() &&
+                (current.size >= maxPaths || chars + raw.length > maxChars)
+            ) {
+                chunks.add(current.toList())
+                current.clear()
+                chars = 0
+            }
+            current.add(raw)
+            chars += raw.length
+        }
+        if (current.isNotEmpty()) chunks.add(current.toList())
+        return chunks
     }
 
     private fun buildSecretMatcher(knownSecrets: Collection<String>): SecretMatcher? {
@@ -2364,6 +2541,7 @@ object LogRedaction {
     )
 
     private const val MAX_SPACE_JOIN_TOKENS = 4
+    private const val MAX_STANDALONE_SPACE_JOIN_TOKENS = 2
     private const val MAX_GENERIC_PATH_CHARS = 512
 
     private fun redactGenericPaths(text: String): String {
@@ -2387,9 +2565,18 @@ object LogRedaction {
 
     /**
      * Redacts generic path-like / filename tokens in [chunk] linearly. Tokens
-     * are delimiter-separated spans; bounded single-space lookahead joins
-     * filename words such as `docs/My Report.pdf` only when the following token
-     * is itself path-like or ends in a known file extension.
+     * are delimiter-separated spans; bounded lookahead joins short spaced
+     * filenames/paths such as `docs/My Report final.pdf` and parenthesized
+     * suffixes such as `report (1).pdf` ending in a known file extension. The
+     * lookahead is capped by [MAX_SPACE_JOIN_TOKENS] and
+     * [MAX_GENERIC_PATH_CHARS], and does not absorb separators from prose into
+     * a non-path start, keeping scanning linear. Standalone two-word joins
+     * without parentheses require both words to start uppercase, and longer
+     * standalone runs also combine when their word case is uniform or the
+     * first two words are capitalized, so ordinary mixed-case prose before a
+     * bare filename (for example `Standalone report.pdf`) is kept; this is a
+     * conservative heuristic and may still over-redact short capitalized
+     * prose before a filename.
      */
     private fun redactGenericPathsChunk(chunk: String): String {
         val length = chunk.length
@@ -2415,36 +2602,108 @@ object LogRedaction {
             if (coreEnd <= tokenStart) continue
             var outputEnd = tokenEnd
 
-            // If the token might be the start of a path containing spaces, try
-            // bounded lookahead over a few single-space-separated tokens.
             val baseCore = chunk.substring(tokenStart, coreEnd)
+            val anchoredStart = isAnchoredGenericPathStart(baseCore)
+            val baseAlreadyComplete = isStandaloneGenericFilename(baseCore) ||
+                (anchoredStart && hasKnownFileExtensionAtEnd(baseCore))
             if (baseCore.length <= MAX_GENERIC_PATH_CHARS &&
-                mayStartSpaceJoinedPath(baseCore)
+                !baseAlreadyComplete &&
+                !isUrlLikeGenericToken(baseCore)
             ) {
+                val baseWasPathLike = anchoredStart && looksLikeGenericPath(baseCore)
+                val maxJoins = if (anchoredStart) {
+                    MAX_SPACE_JOIN_TOKENS
+                } else {
+                    minOf(MAX_SPACE_JOIN_TOKENS, MAX_STANDALONE_SPACE_JOIN_TOKENS)
+                }
                 var scanPos = tokenEnd
                 var joinedCoreEnd = coreEnd
                 var joinedOutputEnd = tokenEnd
                 var joinedCount = 0
-                while (joinedCount < MAX_SPACE_JOIN_TOKENS) {
-                    if (scanPos >= length || chunk[scanPos] != ' ') break
-                    val nextStart = scanPos + 1
-                    if (nextStart >= length || isGenericTokenDelimiter(chunk[nextStart])) break
+                var firstContinuationStartsParen = false
+                var anyContinuationStartsParen = false
+                var firstContinuationCore: String? = null
+                val baseCapitalized = isCapitalizedGenericWord(baseCore)
+                var allWordsLowercase = baseCore.firstOrNull()?.isLowerCase() == true
+                var allWordsCapitalized = baseCapitalized
+                while (joinedCount < maxJoins) {
+                    if (scanPos >= length) break
+                    val nextStart: Int
+                    if (chunk[scanPos] == '(') {
+                        // Parenthesized suffix such as `report (1).pdf` or
+                        // `report(1).pdf` (no separating space required).
+                        nextStart = scanPos
+                    } else if (chunk[scanPos] == ' ') {
+                        var p = scanPos
+                        while (p < length && chunk[p] == ' ') p++
+                        if (p >= length) break
+                        nextStart = p
+                    } else {
+                        break
+                    }
+                    if (isSpaceJoinHardDelimiter(chunk[nextStart])) break
                     var nextEnd = nextStart
-                    while (nextEnd < length && !isGenericTokenDelimiter(chunk[nextEnd])) nextEnd++
+                    while (nextEnd < length && !isSpaceJoinHardDelimiter(chunk[nextEnd])) nextEnd++
                     val nextCoreEnd = trimGenericTokenEnd(chunk, nextStart, nextEnd)
                     if (nextCoreEnd <= nextStart) break
                     if (nextCoreEnd - tokenStart > MAX_GENERIC_PATH_CHARS) break
-                    val currentCore = chunk.substring(tokenStart, joinedCoreEnd)
                     val nextCore = chunk.substring(nextStart, nextCoreEnd)
-                    if (!isSpaceJoinContinuation(currentCore, nextCore)) break
+                    if (isUrlLikeGenericToken(nextCore)) break
+                    if (anchoredStart && (nextCore.startsWith("/") || nextCore.startsWith("\\\\"))) {
+                        // Do not absorb a following absolute path/URL as part of
+                        // this spaced candidate.
+                        break
+                    }
+                    val nextHasSeparator = tokenHasPathSeparator(nextCore)
+                    if (!anchoredStart &&
+                        (nextHasSeparator || isWindowsDrivePrefix(nextCore))
+                    ) {
+                        // Path fragments start their own anchored candidate; do
+                        // not absorb preceding prose into a path.
+                        break
+                    }
+                    val nextIsFilename = isStandaloneGenericFilename(nextCore) ||
+                        hasKnownFileExtensionAtEnd(nextCore)
+                    val nextIsPathLike = nextHasSeparator ||
+                        nextIsFilename ||
+                        chunk[nextStart] == '('
+                    if (anchoredStart && baseWasPathLike && !nextIsPathLike) {
+                        // A complete-looking path does not absorb plain prose
+                        // words; allow spaced path continuations or filenames.
+                        break
+                    }
+                    val currentCore = chunk.substring(tokenStart, joinedCoreEnd)
+                    if (hasKnownFileExtensionAtEnd(currentCore)) break
+                    if (chunk[nextStart] == '(') anyContinuationStartsParen = true
+                    val nextCapitalized = isCapitalizedGenericWord(nextCore)
+                    if (!nextCapitalized) allWordsCapitalized = false
+                    if (nextCore.firstOrNull()?.isLowerCase() != true) allWordsLowercase = false
+                    if (joinedCount == 0) {
+                        firstContinuationStartsParen = chunk[nextStart] == '('
+                        firstContinuationCore = nextCore
+                    }
                     joinedCoreEnd = nextCoreEnd
                     joinedOutputEnd = nextEnd
                     scanPos = nextEnd
                     joinedCount++
+                    val joined = chunk.substring(tokenStart, joinedCoreEnd)
+                    if (hasKnownFileExtensionAtEnd(joined)) break
                 }
                 if (joinedCount > 0) {
                     val joined = chunk.substring(tokenStart, joinedCoreEnd)
-                    if (looksLikeGenericPath(joined) || isStandaloneGenericFilename(joined)) {
+                    val qualified = looksLikeGenericPath(joined) ||
+                        isStandaloneGenericFilename(joined)
+                    val accept = qualified && when {
+                        anchoredStart -> true
+                        joinedCount == 1 && firstContinuationStartsParen -> true
+                        baseCapitalized && firstContinuationCore?.let {
+                            isCapitalizedGenericWord(it)
+                        } == true -> true
+                        joinedCount >= 2 && !anyContinuationStartsParen &&
+                            (allWordsLowercase || allWordsCapitalized) -> true
+                        else -> false
+                    }
+                    if (accept) {
                         coreEnd = joinedCoreEnd
                         outputEnd = joinedOutputEnd
                     }
@@ -2473,28 +2732,55 @@ object LogRedaction {
         return out.toString()
     }
 
-    private fun mayStartSpaceJoinedPath(token: String): Boolean {
-        if (token.length < 2) return false
-        if (token.contains("://") || token.startsWith("//")) return false
-        if (token.any { it == '/' || it == '\\' }) return true
-        return isWindowsDrivePrefix(token)
+    private fun isAnchoredGenericPathStart(token: String): Boolean {
+        if (token.length < 2 || isUrlLikeGenericToken(token)) return false
+        return tokenHasPathSeparator(token) || isWindowsDrivePrefix(token)
+    }
+
+    private fun isUrlLikeGenericToken(token: String): Boolean =
+        token.contains("://") || token.startsWith("//")
+
+    private fun tokenHasPathSeparator(token: String): Boolean =
+        token.any { it == '/' || it == '\\' }
+
+    private fun isSpaceJoinHardDelimiter(c: Char): Boolean =
+        c.isWhitespace() || c == '"' || c == '\'' || c == '`' || c == '<' || c == '>' ||
+            c == '[' || c == ']' || c == '{' || c == '}'
+
+    private fun isCapitalizedGenericWord(token: String): Boolean {
+        val first = token.firstOrNull() ?: return false
+        return first.isUpperCase()
     }
 
     private fun isWindowsDrivePrefix(token: String): Boolean =
         token.length >= 3 && token[0].isAsciiLetter() && token[1] == ':' &&
             (token[2] == '\\' || token[2] == '/')
 
-    private fun isSpaceJoinContinuation(current: String, next: String): Boolean {
-        if (next.isEmpty() || next.length > MAX_GENERIC_PATH_CHARS) return false
-        if (next.contains("://") || next.startsWith("//")) return false
-        if (next.any { it == '/' || it == '\\' }) return true
-        return isStandaloneGenericFilename(next)
+    /**
+     * True when [token] ends with a standalone filename carrying a known
+     * extension (checking only the final path component, so spaced path
+     * segments such as `docs/My Report final.pdf` are recognized).
+     */
+    private fun hasKnownFileExtensionAtEnd(token: String): Boolean {
+        var segmentStart = 0
+        for (index in token.indices) {
+            if (token[index] == '/' || token[index] == '\\') segmentStart = index + 1
+        }
+        if (segmentStart >= token.length) return false
+        return isStandaloneGenericFilename(token.substring(segmentStart))
     }
 
     private fun looksLikeGenericPath(token: String): Boolean {
         if (token.length < 2) return false
         if (token.contains("://") || token.startsWith("//")) return false
-        if (token.contains('=') || token.contains('@')) return false
+        // After URL redaction, mapOutsidePlaceholders can expose the
+        // `@host/` tail of `scheme://<redacted>@host/<path:...>` as a chunk.
+        // Do not mistake that authority fragment for an absolute path.
+        if (token.startsWith("@") && token.endsWith("/") &&
+            token.indexOf('/') == token.length - 1
+        ) {
+            return false
+        }
         if (isWindowsDrivePrefix(token)) return true
         if (token.startsWith("\\\\")) {
             return token.indexOf('\\', 2) > 2
@@ -2532,8 +2818,8 @@ object LogRedaction {
 
     private fun isStandaloneGenericFilename(token: String): Boolean {
         if (token.length < 3 || token.length > 255) return false
-        if (token.indexOf('@') >= 0 || token.indexOf(':') >= 0) return false
-        if (token.any { it == '/' || it == '\\' || it == '=' || it == '?' || it == '&' }) return false
+        if (token.indexOf(':') >= 0) return false
+        if (token.any { it == '/' || it == '\\' || it == '?' || it == '&' }) return false
         val dot = token.lastIndexOf('.')
         if (dot <= 0 || dot >= token.length - 1) return false
         val extension = token.substring(dot + 1).lowercase(Locale.ROOT)
@@ -2545,9 +2831,14 @@ object LogRedaction {
 
     /**
      * Returns a replacement for [token] when it is a generic path/filename, or
-     * null to leave it untouched. Supports `key=/path` prefixes by preserving
-     * the key. Stable hash: identical token text yields the same
-     * `<path:hash>` placeholder (idempotent because placeholders are protected).
+     * null to leave it untouched. Supports `key=/path` (path-shaped) prefixes by
+     * preserving the key; a standalone filename containing `=` such as
+     * `backup=2026.zip` is hashed as one placeholder. `@`/`=` inside tokens with
+     * a separator or known extension are allowed as filename/path characters,
+     * while standalone `user@host` and ordinary `key=value` text (no extension
+     * or path separator) are not paths. Stable hash: identical token text
+     * yields the same `<path:hash>` placeholder (idempotent because
+     * placeholders are protected).
      */
     private fun redactGenericPathCandidate(token: String): String? {
         if (token.length < 2 || token.contains('<') || token.contains('>')) return null
@@ -2556,7 +2847,7 @@ object LogRedaction {
         val eq = token.indexOf('=')
         if (eq > 0 && eq < token.length - 1 && isGenericKeyPrefix(token.substring(0, eq))) {
             val rest = token.substring(eq + 1)
-            if (!rest.contains('=')) {
+            if (!rest.contains('=') && looksLikeGenericPath(rest)) {
                 val redactedRest = redactGenericPathCandidate(rest)
                 if (redactedRest != null) return token.substring(0, eq + 1) + redactedRest
             }

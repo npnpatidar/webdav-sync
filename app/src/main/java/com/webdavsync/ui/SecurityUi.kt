@@ -2,6 +2,9 @@ package com.webdavsync.ui
 
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
+import com.webdavsync.data.FolderRule
+import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.AppLockPolicy
 import com.webdavsync.sync.AppLockSettings
@@ -36,10 +39,21 @@ object SecurityUi {
     /** Button label for the system security-settings shortcut on the lock gate. */
     const val OPEN_SECURITY_SETTINGS_LABEL: String = "Open security settings"
 
-    /** Clear guidance when the persisted/programmatic app-lock config is invalid. */
+    /**
+     * Fail-closed guidance when the in-memory app-lock configuration is
+     * invalid. Persisted timeout/flags are normalized by StateCodec on load, so
+     * this state only comes from a programmatic/in-memory invalid configuration
+     * (or an unvalidated corrupted flag). The lock gate hides Settings, so the
+     * wording does not promise re-opening the app or saving settings behind the
+     * gate; it points to system settings for device screen-lock setup and to
+     * clearing app data/reinstalling for recovery without any bypass.
+     */
     const val INVALID_APP_LOCK_CONFIG_GUIDANCE: String =
         "App lock configuration is invalid, so the app stays locked for safety. " +
-            "Set up a device screen lock in system settings, then re-open the app and save valid app lock settings."
+            "Saved timeouts are normalized when loaded; this fail-closed state only occurs " +
+            "with an invalid programmatic configuration. To recover, clear the app's data or " +
+            "reinstall it to reset saved settings. If the device has no screen lock, set one up " +
+            "in system settings."
 
     /**
      * Ordered Android system-settings actions to try: the security settings
@@ -175,9 +189,11 @@ object SecurityUi {
                 "hosts and usernames stay visible in logs."
         LogRedactionLevel.PATHS ->
             "Also hides file and folder paths and file names with stable placeholders, including " +
-                "a conservative heuristic for path-like tokens and filenames not in saved state. " +
-                "URLs keep their host but lose the path and query; rule/profile names, hosts and " +
-                "usernames stay visible."
+                "a conservative heuristic for path-like tokens and filenames with spaces or " +
+                "parentheses not in saved state. URLs keep their host but lose the path and query; " +
+                "hosts and usernames generally stay visible, but rule/profile names (or other " +
+                "text) that overlap a path segment or look path/filename-like may also be hidden " +
+                "by the conservative heuristic."
         LogRedactionLevel.STRICT ->
             "Also hides URLs and hosts, rule and profile names, usernames, Wi-Fi names, e-mail " +
                 "addresses and bare IP/domain addresses with placeholders."
@@ -186,12 +202,16 @@ object SecurityUi {
     const val REDACTION_LIMITS_NOTE: String =
         "Redaction applies to logs shown in the app and to exported debug bundles. Secrets are " +
             "always removed even at None. Paths also uses a conservative heuristic for path-like " +
-            "tokens and common file extensions, so ordinary text that resembles a path or filename " +
-            "may be over-redacted (a deliberate privacy trade-off); arbitrary folder/display names " +
-            "without an extension are only hidden when known from saved rules/state. Placeholders " +
-            "are unkeyed hashes, not encryption, and only protect text that was actually logged in " +
-            "a recognised form; very large logs or bundles are truncated. Log search matches the " +
-            "redacted text shown on screen. Debug bundle export always uses at least Paths redaction."
+            "tokens, spaced/parenthesized file names and common file extensions, so ordinary text " +
+            "that resembles a path or filename may be over-redacted (a deliberate privacy " +
+            "trade-off). At Paths, rule/profile names are not separately hidden as names, but they " +
+            "may still be hidden when they overlap a path segment or look path/filename-like " +
+            "because the same dictionary/heuristic applies to all log text; arbitrary " +
+            "folder/display names without an extension are only hidden when known from saved " +
+            "rules/state. Placeholders are unkeyed hashes, not encryption, and only protect text " +
+            "that was actually logged in a recognised form; very large logs or bundles are " +
+            "truncated. Log search matches the redacted text shown on screen. Debug bundle export " +
+            "always uses at least Paths redaction."
 
     /**
      * Parses the persisted String redaction level. Missing/blank (legacy)
@@ -235,7 +255,7 @@ object SecurityUi {
         val filePaths: List<String>,
         val sensitiveValues: List<String>,
     ) {
-        private val preparedRedactor: LogRedaction.PreparedRedactor by lazy(LazyThreadSafetyMode.NONE) {
+        private val preparedRedactor: LogRedaction.PreparedRedactor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             LogRedaction.prepare(
                 level = level,
                 knownSecrets = knownSecrets,
@@ -255,9 +275,37 @@ object SecurityUi {
     }
 
     /**
-     * Builds the state-derived redaction dictionaries from persisted app state
-     * without decrypting any stored Keystore ciphertext. Encrypted password /
-     * passphrase / client-certificate blobs are treated as known secrets;
+     * Immutable references-only snapshot of the state-derived redaction
+     * inputs. Equality covers every input used to build the context (profiles,
+     * rules, synced files, logs incl. conflicts, and the persisted redaction
+     * level), so a changed input always invalidates a stale context.
+     */
+    data class RedactionContextSnapshot(
+        val profiles: List<ServerProfile>,
+        val rules: List<FolderRule>,
+        val syncedFiles: List<SyncedFileRecord>,
+        val logs: List<SyncLogEntry>,
+        val levelName: String,
+    )
+
+    /**
+     * Captures only references to the state-derived redaction inputs on the
+     * main thread; iteration/percent-decoding/matcher compilation can then run
+     * off-main via [redactionContext] + [RedactionUiContext.warmUp].
+     */
+    fun redactionSnapshot(state: AppState): RedactionContextSnapshot =
+        RedactionContextSnapshot(
+            profiles = state.profiles,
+            rules = state.rules,
+            syncedFiles = state.syncedFiles,
+            logs = state.logs,
+            levelName = state.settings.logRedactionLevel,
+        )
+
+    /**
+     * Builds the state-derived redaction dictionaries from a references-only
+     * snapshot (usable off the main thread). Encrypted password / passphrase /
+     * client-certificate blobs are treated as known secrets (never decrypted);
      * usernames, server/proxy hosts and allowed Wi-Fi SSIDs are sensitive
      * values (hidden at STRICT). Path dictionaries cover synced record paths
      * and URIs, rule folder labels/tree URIs/remote paths (raw, decoded and
@@ -265,11 +313,35 @@ object SecurityUi {
      * rule/profile names for path/name placeholders. Structural redaction and
      * the generic PATHS heuristic protect plaintext paths/secrets in log text
      * even if not present in persisted state. The context is purely derived
-     * from [AppState]; it performs no I/O and decrypts nothing.
+     * from [snapshot]; it performs no I/O and decrypts nothing.
      */
+    fun redactionContext(snapshot: RedactionContextSnapshot): RedactionUiContext =
+        buildRedactionContext(
+            profiles = snapshot.profiles,
+            rules = snapshot.rules,
+            syncedFiles = snapshot.syncedFiles,
+            logs = snapshot.logs,
+            level = parseRedactionLevel(snapshot.levelName),
+        )
+
+    /** Builds the state-derived redaction dictionaries from [state]. */
     fun redactionContext(
         state: AppState,
         level: LogRedactionLevel = parseRedactionLevel(state.settings.logRedactionLevel),
+    ): RedactionUiContext = buildRedactionContext(
+        profiles = state.profiles,
+        rules = state.rules,
+        syncedFiles = state.syncedFiles,
+        logs = state.logs,
+        level = level,
+    )
+
+    private fun buildRedactionContext(
+        profiles: List<ServerProfile>,
+        rules: List<FolderRule>,
+        syncedFiles: List<SyncedFileRecord>,
+        logs: List<SyncLogEntry>,
+        level: LogRedactionLevel,
     ): RedactionUiContext {
         val secrets = LinkedHashSet<String>()
         val ruleNames = LinkedHashSet<String>()
@@ -312,7 +384,7 @@ object SecurityUi {
             }
         }
 
-        for (profile in state.profiles) {
+        for (profile in profiles) {
             add(profileNames, profile.name)
             add(secrets, profile.encryptedPassword)
             add(secrets, profile.encryptedClientP12)
@@ -324,7 +396,7 @@ object SecurityUi {
             add(sensitiveValues, profile.proxyHost)
             addPathVariants(baseUrlPath(profile.baseUrl))
         }
-        for (rule in state.rules) {
+        for (rule in rules) {
             add(ruleNames, rule.name)
             add(secrets, rule.encryptedPassphrase)
             add(filePaths, rule.localLabel)
@@ -334,18 +406,18 @@ object SecurityUi {
             // Rule profile names are already added for every profile above;
             // keep an explicit association so rules stay covered even if a
             // profile list is partially loaded.
-            state.profiles.firstOrNull { it.id == rule.profileId }?.let {
+            profiles.firstOrNull { it.id == rule.profileId }?.let {
                 add(profileNames, it.name)
             }
         }
-        for (record in state.syncedFiles) {
+        for (record in syncedFiles) {
             addPathVariants(record.relativePath)
             addPathVariants(record.localUri)
             if (record.localUri.startsWith("file://", ignoreCase = true)) {
                 add(filePaths, record.localUri.substring("file://".length))
             }
         }
-        for (entry in state.logs) {
+        for (entry in logs) {
             for (conflict in entry.conflicts) addPathVariants(conflict.relativePath)
         }
 
@@ -546,6 +618,107 @@ object SecurityUi {
     ) {
         val sizeBytes: Int get() = bytes.size
         val level: LogRedactionLevel get() = parseRedactionLevel(levelName)
+    }
+
+    const val DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE: String = "Debug bundle export cancelled."
+    const val DEBUG_BUNDLE_EXPORT_ERROR_MESSAGE: String =
+        "Could not save the debug bundle. Check the chosen location and try again."
+
+    /**
+     * Pure state for [com.webdavsync.ui.DebugBundleExportViewModel]: pending
+     * bounded payload, in-progress flag and one-shot result message. Keeping
+     * transitions as pure functions makes overwrite/concurrent-validation and
+     * write success/error/cancel paths JVM-testable without Android.
+     */
+    data class DebugBundleExportState(
+        val pending: PendingDebugBundle? = null,
+        val exporting: Boolean = false,
+        val message: String? = null,
+    )
+
+    /**
+     * Validates [bytes] through [preparePendingDebugBundle] and stores a new
+     * pending payload, marking export in progress and clearing any stale
+     * message. Existing non-exporting pending payloads are overwritten.
+     * Invalid payloads leave state untouched. A concurrent call while a write
+     * is already in progress is rejected (no overwrite of the payload being
+     * written and no stale completion clobbering).
+     */
+    fun prepareDebugBundleExport(
+        state: DebugBundleExportState,
+        level: LogRedactionLevel,
+        bytes: ByteArray,
+        nowMs: Long,
+    ): Pair<DebugBundleExportState, Boolean> {
+        if (state.exporting) return state to false
+        val pending = preparePendingDebugBundle(level, bytes, nowMs) ?: return state to false
+        return state.copy(
+            pending = pending,
+            exporting = true,
+            message = null,
+        ) to true
+    }
+
+    /** Clears pending/in-progress state and records cancellation/message. */
+    fun cancelDebugBundleExport(
+        state: DebugBundleExportState,
+        message: String = DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE,
+    ): DebugBundleExportState = state.copy(
+        pending = null,
+        exporting = false,
+        message = message,
+    )
+
+    /** Consumes the one-shot message so it is not replayed on recomposition. */
+    fun clearDebugBundleExportMessage(state: DebugBundleExportState): DebugBundleExportState =
+        state.copy(message = null)
+
+    /** Pure write-success transition; only clears the payload that was written. */
+    fun debugBundleExportWriteSucceeded(
+        state: DebugBundleExportState,
+        written: PendingDebugBundle,
+    ): DebugBundleExportState {
+        if (!samePending(state.pending, written)) return state
+        return state.copy(
+            pending = null,
+            exporting = false,
+            message = "Debug bundle exported with ${written.level.name} redaction.",
+        )
+    }
+
+    /** Pure write-error transition; only clears the payload that failed. */
+    fun debugBundleExportWriteFailed(
+        state: DebugBundleExportState,
+        written: PendingDebugBundle,
+    ): DebugBundleExportState {
+        if (!samePending(state.pending, written)) return state
+        return state.copy(
+            pending = null,
+            exporting = false,
+            message = DEBUG_BUNDLE_EXPORT_ERROR_MESSAGE,
+        )
+    }
+
+    /** Pure write-cancellation transition; only clears the cancelled payload. */
+    fun debugBundleExportWriteCancelled(
+        state: DebugBundleExportState,
+        written: PendingDebugBundle,
+    ): DebugBundleExportState {
+        if (!samePending(state.pending, written)) return state
+        return state.copy(
+            pending = null,
+            exporting = false,
+            message = DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE,
+        )
+    }
+
+    private fun samePending(a: PendingDebugBundle?, b: PendingDebugBundle?): Boolean {
+        if (a === b) return true
+        if (a == null || b == null) return false
+        return a.levelName == b.levelName &&
+            a.fileName == b.fileName &&
+            a.createdAtEpochMs == b.createdAtEpochMs &&
+            a.bytes.contentEquals(b.bytes)
     }
 
     private fun hostOf(raw: String?): String? {

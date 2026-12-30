@@ -11,8 +11,12 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.LogRedactionLevel
 import com.webdavsync.ui.SecurityUi
 import com.webdavsync.ui.SyncPresentation
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -105,6 +109,11 @@ class SecurityUiTest {
         assertTrue(paths.contains("paths", ignoreCase = true))
         assertTrue(paths.contains("file names", ignoreCase = true))
         assertTrue(paths.contains("hosts", ignoreCase = true))
+        assertTrue(
+            "PATHS description must not promise rule/profile names stay visible",
+            !paths.contains("rule/profile names, hosts and usernames stay visible"),
+        )
+        assertTrue(paths.contains("may also be hidden", ignoreCase = true))
         val strict = SecurityUi.redactionLevelDescription(LogRedactionLevel.STRICT)
         assertTrue(strict.contains("URLs", ignoreCase = true))
         assertTrue(strict.contains("rule", ignoreCase = true))
@@ -116,6 +125,19 @@ class SecurityUiTest {
         assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("search", ignoreCase = true))
         assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("Paths"))
         assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("not encryption", ignoreCase = true))
+        assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("rule/profile names", ignoreCase = true))
+        assertTrue(SecurityUi.REDACTION_LIMITS_NOTE.contains("may still be hidden", ignoreCase = true))
+        // Invalid-config guidance is accurate about normalized persisted
+        // timeouts and does not promise Settings/save behind the lock gate.
+        val invalidGuidance = SecurityUi.INVALID_APP_LOCK_CONFIG_GUIDANCE
+        assertTrue(invalidGuidance.contains("invalid", ignoreCase = true))
+        assertTrue(invalidGuidance.contains("stays locked"))
+        assertTrue(invalidGuidance.contains("normalized", ignoreCase = true))
+        assertTrue(invalidGuidance.contains("programmatic", ignoreCase = true))
+        assertTrue(invalidGuidance.contains("clear the app's data", ignoreCase = true))
+        assertTrue(invalidGuidance.contains("system settings", ignoreCase = true))
+        assertFalse(invalidGuidance.contains("re-open", ignoreCase = true))
+        assertFalse(invalidGuidance.contains("save valid", ignoreCase = true))
     }
 
     @Test
@@ -278,8 +300,9 @@ class SecurityUiTest {
                         Failed upload photos/2026/new-unsynced.jpg from /sdcard/Download/private/notes.txt
                         Folder list failed for DCIM at content://tree/primary%3ADCIM (decoded content://tree/primary:DCIM)
                         Remote path photos/2026 standalone report.pdf and IMG_1234.JPG
-                        Windows C:\Users\Alice\Documents\secret.txt and file:///storage/emulated/0/Documents/Report.pdf
-                        Profile base path /remote.php/dav/files/alice_cloud user alice_cloud host dav.example.com
+                        Spaced report (1).pdf docs/report (1).pdf docs/My Report final.pdf
+                        At/eq /sdcard/Download/photo@2x.png C:\Users\Alice\Documents\report=final.txt photos/icon@2x.png backup=2026.zip
+                        Profile base path /remote.php/dav/files/alice_cloud user alice_cloud host dav.example.com handle user@host
                     """.trimIndent(),
                     success = false,
                     outcome = LogOutcome.ERROR,
@@ -298,6 +321,16 @@ class SecurityUiTest {
             "primary:DCIM",
             "report.pdf",
             "IMG_1234.JPG",
+            "report (1).pdf",
+            "docs/report (1).pdf",
+            "docs/My Report final.pdf",
+            "My Report final.pdf",
+            "photo@2x.png",
+            "/sdcard/Download/photo@2x.png",
+            "C:\\Users\\Alice\\Documents\\report=final.txt",
+            "report=final.txt",
+            "photos/icon@2x.png",
+            "backup=2026.zip",
             "C:\\Users\\Alice\\Documents\\secret.txt",
             "secret.txt",
             "file:///storage/emulated/0/Documents/Report.pdf",
@@ -306,6 +339,7 @@ class SecurityUiTest {
             assertFalse("leaked $hidden: $msg", msg.contains(hidden, ignoreCase = true))
         }
         assertTrue(msg.contains("<path:"))
+        assertTrue("standalone user@host stays non-path prose: $msg", msg.contains("user@host"))
         // Still-visible PATHS values and secrets remain handled.
         assertTrue(msg.contains("dav.example.com"))
         assertTrue(msg.contains("alice_cloud"))
@@ -411,4 +445,91 @@ class SecurityUiTest {
             ).size,
         )
     }
+
+    @Test
+    fun redactionContextSnapshotCoversAllInputsAndMatchesStateBuilder() {
+        val base = state("PATHS")
+        val snapshot = SecurityUi.redactionSnapshot(base)
+        assertEquals(SecurityUi.redactionContext(base), SecurityUi.redactionContext(snapshot))
+        val baseProfileCtx = SecurityUi.redactionContext(snapshot)
+        baseProfileCtx.warmUp()
+
+        // Every state-derived input affects snapshot equality (keys cover all
+        // inputs used to build the context, including log conflicts/level).
+        val changedProfiles = base.copy(profiles = base.profiles.map { it.copy(name = "Other NAS") })
+        assertNotEquals(snapshot, SecurityUi.redactionSnapshot(changedProfiles))
+        val changedRules = base.copy(rules = base.rules.map { it.copy(remotePath = "other/2027") })
+        assertNotEquals(snapshot, SecurityUi.redactionSnapshot(changedRules))
+        val changedSynced = base.copy(syncedFiles = base.syncedFiles.drop(1))
+        assertNotEquals(snapshot, SecurityUi.redactionSnapshot(changedSynced))
+        val changedLogs = base.copy(
+            logs = base.logs.map {
+                it.copy(conflicts = listOf(ConflictInfo("changed/conflict.txt", 1L, 2L)))
+            },
+        )
+        assertNotEquals(snapshot, SecurityUi.redactionSnapshot(changedLogs))
+        val changedLevel = base.copy(settings = base.settings.copy(logRedactionLevel = "STRICT"))
+        assertNotEquals(snapshot, SecurityUi.redactionSnapshot(changedLevel))
+
+        // A changed conflict path in logs updates the dictionary/redaction.
+        val conflictOnly = "ConflictOnlyFolder"
+        val conflictState = base.copy(
+            syncedFiles = emptyList(),
+            rules = emptyList(),
+            logs = listOf(
+                SyncLogEntry(
+                    id = "conflict-only",
+                    timestampEpochMs = 3L,
+                    title = "Sync: conflict",
+                    message = "Conflict at $conflictOnly and $conflictOnly/file.bin",
+                    success = false,
+                    outcome = LogOutcome.CONFLICTS,
+                    conflicts = listOf(ConflictInfo(conflictOnly, 1L, 2L)),
+                ),
+            ),
+        )
+        val redactedConflict = SecurityUi.redactLogsForDisplay(conflictState).single()
+        assertFalse(redactedConflict.message.contains(conflictOnly))
+        assertFalse(redactedConflict.conflicts.single().relativePath.contains(conflictOnly))
+    }
+
+    @Test
+    fun redactionContextIsSafeForConcurrentWarmUpAndRedaction() {
+        val ctx = SecurityUi.redactionContext(state("STRICT"))
+        val threads = 8
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val errors = CopyOnWriteArrayList<Throwable>()
+        val outputs = CopyOnWriteArrayList<String>()
+        val workers = (0 until threads).map {
+            Thread {
+                try {
+                    start.await(5, TimeUnit.SECONDS)
+                    ctx.warmUp()
+                    outputs.add(
+                        SecurityUi.redactTextForDisplay(
+                            "password=hunter2 docs/Report.pdf report (1).pdf user alice_cloud",
+                            ctx,
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    errors.add(t)
+                } finally {
+                    done.countDown()
+                }
+            }.also { it.start() }
+        }
+        start.countDown()
+        assertTrue("workers did not finish", done.await(10, TimeUnit.SECONDS))
+        workers.forEach { it.join(1000) }
+        assertTrue("concurrent errors: $errors", errors.isEmpty())
+        assertEquals(threads, outputs.size)
+        assertEquals(1, outputs.distinct().size)
+        val output = outputs.first()
+        assertFalse(output.contains("hunter2"))
+        assertFalse(output.contains("Report.pdf"))
+        assertFalse(output.contains("report (1).pdf"))
+        assertFalse(output.contains("alice_cloud"))
+    }
+
 }

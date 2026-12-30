@@ -1074,29 +1074,35 @@ private fun AccountFooter(state: AppState?, onClick: () -> Unit) {
 // ---------------------------------------------------------------- Home
 
 /**
- * Builds the state-derived redaction context once per relevant state and
- * compiles its matchers off the main thread. Screens render a safe loading
- * placeholder until [SecurityUi.RedactionUiContext] is ready rather than
- * touching persistent state-derived regex compilation during composition.
+ * Snapshots references to the state-derived redaction inputs on the main
+ * thread, then builds the dictionaries (profiles/rules/synced records/log
+ * conflicts/percent-decoding) and compiles matchers off the main thread.
+ * Screens render a safe loading placeholder until
+ * [SecurityUi.RedactionUiContext] is ready rather than touching persistent
+ * state-derived work during composition. When any snapshotted input changes
+ * (including logs conflicts or redaction level), the old ready context is
+ * dropped immediately and a fresh context must be built, so stale redaction
+ * settings/dictionaries are never used for the new state.
  */
 @Composable
 private fun rememberPreparedRedactionContext(state: AppState): SecurityUi.RedactionUiContext? {
-    val conflictPaths = remember(state.logs) {
-        state.logs.flatMap { entry -> entry.conflicts.map { it.relativePath } }.distinct()
-    }
-    val context = remember(
+    val snapshot = remember(
         state.profiles,
         state.rules,
         state.settings.logRedactionLevel,
         state.syncedFiles,
-        conflictPaths,
-    ) { SecurityUi.redactionContext(state) }
-    var ready by remember(context) { mutableStateOf(false) }
-    LaunchedEffect(context) {
-        withContext(Dispatchers.Default) { context.warmUp() }
-        ready = true
+        state.logs,
+    ) { SecurityUi.redactionSnapshot(state) }
+    var readyContext by remember(snapshot) {
+        mutableStateOf<SecurityUi.RedactionUiContext?>(null)
     }
-    return if (ready) context else null
+    LaunchedEffect(snapshot) {
+        val built = withContext(Dispatchers.Default) {
+            SecurityUi.redactionContext(snapshot).also { it.warmUp() }
+        }
+        readyContext = built
+    }
+    return readyContext
 }
 
 @Composable
@@ -7592,7 +7598,12 @@ private fun SettingsScreen(
     val bundleExporting by debugExportVm.exporting.collectAsStateWithLifecycle()
     val bundleMessage by debugExportVm.message.collectAsStateWithLifecycle()
     LaunchedEffect(bundleMessage) {
-        bundleMessage?.let { setStatus(it) }
+        // Consume the one-shot export result so it is not replayed after
+        // rotation, recomposition or leaving/returning to Settings.
+        bundleMessage?.let {
+            setStatus(it)
+            debugExportVm.clearMessage()
+        }
     }
 
     fun requestNotificationsIfNeeded(scheduleActive: Boolean) {

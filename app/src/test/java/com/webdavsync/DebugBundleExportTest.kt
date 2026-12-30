@@ -472,4 +472,186 @@ class DebugBundleExportTest {
         )
     }
 
+
+    @Test
+    fun debugBundleExportStateHandlesOverwriteConcurrencyAndWriteTransitions() {
+        val state = realisticState("PATHS")
+        val bytes1 = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.PATHS))
+            .toByteArray(Charsets.UTF_8)
+        val bytes2 = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.STRICT))
+            .toByteArray(Charsets.UTF_8)
+
+        // Prepare a first payload and overwrite an idle pending payload while
+        // clearing any stale message.
+        val pending1 = SecurityUi.preparePendingDebugBundle(
+            LogRedactionLevel.PATHS,
+            bytes1,
+            nowMs,
+        )!!
+        val pending2 = SecurityUi.preparePendingDebugBundle(
+            LogRedactionLevel.STRICT,
+            bytes2,
+            nowMs + 1,
+        )!!
+        val idleWithPending = SecurityUi.DebugBundleExportState(
+            pending = pending1,
+            exporting = false,
+            message = "stale message",
+        )
+        val (preparedOverwrite, overwriteOk) = SecurityUi.prepareDebugBundleExport(
+            idleWithPending,
+            LogRedactionLevel.STRICT,
+            bytes2,
+            nowMs + 1,
+        )
+        assertTrue(overwriteOk)
+        val stored2 = preparedOverwrite.pending!!
+        assertEquals(LogRedactionLevel.STRICT, stored2.level)
+        assertEquals(pending2.fileName, stored2.fileName)
+        assertEquals(pending2.createdAtEpochMs, stored2.createdAtEpochMs)
+        assertTrue(stored2.bytes.contentEquals(bytes2))
+        assertTrue(preparedOverwrite.exporting)
+        assertNull(preparedOverwrite.message)
+
+        // Invalid payloads and concurrent prepare while exporting are rejected
+        // without disturbing the current pending/export state.
+        val (invalidNext, invalidOk) = SecurityUi.prepareDebugBundleExport(
+            preparedOverwrite,
+            LogRedactionLevel.PATHS,
+            ByteArray(0),
+            nowMs + 2,
+        )
+        assertFalse(invalidOk)
+        assertEquals(preparedOverwrite, invalidNext)
+        val oversized = ByteArray(DiagnosticsBundle.MAX_BUNDLE_BYTES + 1)
+        val (oversizedNext, oversizedOk) = SecurityUi.prepareDebugBundleExport(
+            preparedOverwrite,
+            LogRedactionLevel.PATHS,
+            oversized,
+            nowMs + 3,
+        )
+        assertFalse(oversizedOk)
+        assertEquals(preparedOverwrite, oversizedNext)
+        val (concurrentNext, concurrentOk) = SecurityUi.prepareDebugBundleExport(
+            preparedOverwrite,
+            LogRedactionLevel.PATHS,
+            bytes1,
+            nowMs + 4,
+        )
+        assertFalse(concurrentOk)
+        assertEquals(preparedOverwrite, concurrentNext)
+        assertTrue(concurrentNext.exporting)
+        assertEquals(stored2, concurrentNext.pending)
+
+        // Write success clears the written payload, ends exporting and emits
+        // the redaction-level success message once.
+        val succeeded = SecurityUi.debugBundleExportWriteSucceeded(
+            preparedOverwrite,
+            pending2,
+        )
+        assertNull(succeeded.pending)
+        assertFalse(succeeded.exporting)
+        assertEquals(
+            "Debug bundle exported with STRICT redaction.",
+            succeeded.message,
+        )
+        val consumed = SecurityUi.clearDebugBundleExportMessage(succeeded)
+        assertNull(consumed.message)
+        assertNull(consumed.pending)
+        assertFalse(consumed.exporting)
+
+        // Write error clears the failed payload and reports an error message.
+        val failed = SecurityUi.debugBundleExportWriteFailed(
+            preparedOverwrite,
+            pending2,
+        )
+        assertNull(failed.pending)
+        assertFalse(failed.exporting)
+        assertEquals(SecurityUi.DEBUG_BUNDLE_EXPORT_ERROR_MESSAGE, failed.message)
+
+        // Write cancellation clears the cancelled payload with cancel wording.
+        val cancelledWrite = SecurityUi.debugBundleExportWriteCancelled(
+            preparedOverwrite,
+            pending2,
+        )
+        assertNull(cancelledWrite.pending)
+        assertFalse(cancelledWrite.exporting)
+        assertEquals(SecurityUi.DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE, cancelledWrite.message)
+
+        // Picker cancel / cancelPending clears pending/exporting and sets the
+        // supplied or default cancelled message.
+        val cancelled = SecurityUi.cancelDebugBundleExport(preparedOverwrite)
+        assertNull(cancelled.pending)
+        assertFalse(cancelled.exporting)
+        assertEquals(SecurityUi.DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE, cancelled.message)
+        val customCancel = SecurityUi.cancelDebugBundleExport(
+            preparedOverwrite,
+            "Could not build the debug bundle.",
+        )
+        assertEquals("Could not build the debug bundle.", customCancel.message)
+
+        // A late completion for an older payload must not clear a newer one.
+        val newer = preparedOverwrite.copy(pending = pending1, exporting = true)
+        assertEquals(
+            newer,
+            SecurityUi.debugBundleExportWriteSucceeded(newer, pending2),
+        )
+        assertEquals(
+            newer,
+            SecurityUi.debugBundleExportWriteFailed(newer, pending2),
+        )
+        assertEquals(
+            newer,
+            SecurityUi.debugBundleExportWriteCancelled(newer, pending2),
+        )
+    }
+
+    @Test
+    fun failedRunSpacedAndAtEqualsPathsAreRedactedInExportedBundle() {
+        val base = realisticState("PATHS")
+        val failedLog = SyncLogEntry(
+            id = "failed-spaced-at",
+            timestampEpochMs = nowMs,
+            title = "Sync: Photos Backup failed",
+            message = """
+                Failed upload report (1).pdf docs/report (1).pdf docs/My Report final.pdf
+                At/eq /sdcard/Download/photo@2x.png C:\Users\A\report=final.txt photos/icon@2x.png backup=2026.zip
+                Preserved handle user@host and mode=fast
+            """.trimIndent(),
+            success = false,
+            outcome = LogOutcome.ERROR,
+            ruleId = "r1",
+            conflicts = listOf(ConflictInfo("docs/My Report final.pdf", 1L, 2L)),
+        )
+        val state = base.copy(
+            profiles = emptyList(),
+            rules = emptyList(),
+            syncedFiles = emptyList(),
+            logs = listOf(failedLog),
+        )
+        val bundle = DiagnosticsBundle.build(
+            inputFor(state, LogRedactionLevel.NONE),
+        )
+        parse(bundle)
+        assertAbsent(
+            bundle,
+            listOf(
+                "report (1).pdf",
+                "docs/report (1).pdf",
+                "docs/My Report final.pdf",
+                "My Report final.pdf",
+                "/sdcard/Download/photo@2x.png",
+                "photo@2x.png",
+                "C:\\Users\\A\\report=final.txt",
+                "report=final.txt",
+                "photos/icon@2x.png",
+                "backup=2026.zip",
+                "2026.zip",
+            ),
+        )
+        assertTrue(bundle.contains("<path:"))
+        assertTrue(bundle.contains("user@host"))
+        assertTrue(bundle.contains("mode=fast"))
+    }
+
 }

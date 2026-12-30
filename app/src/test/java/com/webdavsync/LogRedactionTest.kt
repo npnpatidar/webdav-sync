@@ -243,7 +243,8 @@ class LogRedactionTest {
         val twice = redactText(out, LogRedactionLevel.PATHS, filePaths = paths)
         assertEquals(out, twice)
 
-        // Rule names are only redacted at STRICT.
+        // Rule names are not dictionary-redacted as names at PATHS unless the
+        // conservative path heuristic/dictionary happens to match a token.
         assertEquals(
             "Sync: Photos",
             redactText("Sync: Photos", LogRedactionLevel.PATHS, ruleNames = listOf("Photos")),
@@ -1903,6 +1904,245 @@ class LogRedactionTest {
         assertTrue("generic path scan took ${elapsedMs}ms", elapsedMs < 3000)
         assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
         assertFalse(out.contains("a/b/c"))
+        assertNoUnmatchedSurrogates(out)
+    }
+
+    @Test
+    fun spacedPathsAndFilenamesAreFullyRedactedWithoutOverRedactingProse() {
+        val cases = listOf(
+            "report (1).pdf" to listOf("report (1).pdf", "report", "(1).pdf", ".pdf"),
+            "docs/report (1).pdf" to listOf("docs/report (1).pdf", "docs/report", "(1).pdf", "docs/"),
+            "docs/My Report final.pdf" to listOf(
+                "docs/My Report final.pdf",
+                "docs/My Report ",
+                "My Report",
+                "final.pdf",
+                "docs/My",
+            ),
+            "docs/My Report (1).pdf" to listOf("docs/My Report", "(1).pdf", "My Report"),
+            "My Report final.pdf" to listOf("My Report final.pdf", "My Report", "final.pdf"),
+            "my report final.pdf" to listOf("my report final.pdf", "my report", "final.pdf"),
+            "Family Photo.jpg" to listOf("Family Photo.jpg", "Family Photo", "Photo.jpg"),
+            "docs/фото кот (1).jpg" to listOf("docs/фото кот", "фото кот", "(1).jpg"),
+        )
+        for ((path, hiddenFragments) in cases) {
+            val text = "before $path after"
+            assertEquals(text, redactText(text, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(text, level)
+                for (fragment in hiddenFragments) {
+                    assertFalse("$level leaked [$fragment] for $path: $out", out.contains(fragment))
+                }
+                assertEquals("$level changed surrounding prose for $path: $out", 1, pathPlaceholder.findAll(out).count())
+                assertTrue("$level lost prefix/suffix for $path: $out", out.startsWith("before ") && out.endsWith(" after"))
+                assertEquals("$level not idempotent for $path", out, redactText(out, level))
+            }
+            val first = redactText(path, LogRedactionLevel.PATHS)
+            val second = redactText(path, LogRedactionLevel.PATHS)
+            assertEquals("unstable hash for $path", first, second)
+            assertTrue("expected one placeholder for $path: $first", pathPlaceholder.matches(first))
+        }
+        // Same token hash is stable; distinct spaced names differ.
+        val repeated = redactText(
+            "report (1).pdf vs report (1).pdf vs docs/My Report final.pdf",
+            LogRedactionLevel.PATHS,
+        )
+        val found = pathPlaceholder.findAll(repeated).map { it.value }.toList()
+        assertEquals(3, found.size)
+        assertEquals(found[0], found[1])
+        assertNotEquals(found[0], found[2])
+        assertEquals(repeated, redactText(repeated, LogRedactionLevel.PATHS))
+
+        // Ordinary prose around a bare filename is not pulled into the path.
+        val prose = "Standalone report.pdf IMG_1234.JPG archive.tar.gz"
+        val proseOut = redactText(prose, LogRedactionLevel.PATHS)
+        assertTrue(proseOut.contains("Standalone"))
+        assertFalse(proseOut.contains("report.pdf"))
+        assertFalse(proseOut.contains("IMG_1234.JPG"))
+        assertFalse(proseOut.contains("archive.tar.gz"))
+        assertEquals(proseOut, redactText(proseOut, LogRedactionLevel.PATHS))
+
+        // Parenthesized/wrapped filenames preserve outer punctuation.
+        val wrapped = redactText("(report (1).pdf)", LogRedactionLevel.PATHS)
+        assertTrue("wrapped output: $wrapped", Regex("""^\(<path:[0-9a-f]{12}>\)$""").matches(wrapped))
+        assertFalse(wrapped.contains("report"))
+    }
+
+    @Test
+    fun atAndEqualsInsidePathsAndFilenamesAreRedactedWhileProsePreserved() {
+        val cases = listOf(
+            "/sdcard/Download/photo@2x.png" to listOf(
+                "/sdcard/Download/photo@2x.png",
+                "photo@2x.png",
+                "Download",
+            ),
+            "C:\\Users\\A\\report=final.txt" to listOf(
+                "C:\\Users\\A\\report=final.txt",
+                "report=final.txt",
+                "final.txt",
+                "Users",
+            ),
+            "photos/icon@2x.png" to listOf("photos/icon@2x.png", "icon@2x.png", "photos/"),
+            "backup=2026.zip" to listOf("backup=2026.zip", "2026.zip"),
+            "photo@2x.png" to listOf("photo@2x.png"),
+            "report=final.txt" to listOf("report=final.txt", "final.txt"),
+        )
+        for ((token, hiddenFragments) in cases) {
+            val text = "before $token after"
+            assertEquals(text, redactText(text, LogRedactionLevel.NONE))
+            for (level in listOf(LogRedactionLevel.PATHS, LogRedactionLevel.STRICT)) {
+                val out = redactText(text, level)
+                for (fragment in hiddenFragments) {
+                    assertFalse("$level leaked [$fragment] for $token: $out", out.contains(fragment))
+                }
+                assertEquals("$level placeholder count for $token: $out", 1, pathPlaceholder.findAll(out).count())
+                assertTrue("$level lost prose for $token: $out", out.startsWith("before ") && out.endsWith(" after"))
+                assertEquals("$level not idempotent for $token", out, redactText(out, level))
+            }
+        }
+
+        // Standalone user@host without extension/separator and ordinary
+        // non-path key=value text are preserved as non-path prose.
+        for (level in LogRedactionLevel.values()) {
+            assertEquals("user@host", redactText("user@host", level))
+            assertEquals("sync mode=fast", redactText("sync mode=fast", level))
+        }
+        // Non-sensitive path-shaped key=value keeps the key and hides path.
+        val keyed = redactText(
+            "path=/sdcard/Download/photo@2x.png",
+            LogRedactionLevel.PATHS,
+        )
+        assertTrue(keyed.startsWith("path=<path:"))
+        assertFalse(keyed.contains("photo@2x.png"))
+        assertEquals(keyed, redactText(keyed, LogRedactionLevel.PATHS))
+        // Sensitive key=value assignment behavior (including =/@ in value)
+        // still redacts the secret value at every level.
+        for (level in LogRedactionLevel.values()) {
+            val secretAssignment = redactText(
+                "password=backup=2026.zip api_key=photo@2x.png",
+                level,
+            )
+            assertFalse("$level leaked assignment zip: $secretAssignment", secretAssignment.contains("2026.zip"))
+            assertFalse("$level leaked assignment photo: $secretAssignment", secretAssignment.contains("photo@2x.png"))
+            assertTrue(secretAssignment.contains("<redacted>"))
+        }
+
+        // URL host/query behavior is preserved even with @/= in path/query.
+        val url = "https://user:pass@dav.example.com/files/photo@2x.png?email=a@b.com&token=tok123&x=1"
+        val none = redactUrl(url, LogRedactionLevel.NONE)
+        assertTrue(none.contains("https://<redacted>@dav.example.com/files/photo@2x.png"))
+        assertTrue(none.contains("email=a@b.com"))
+        assertFalse(none.contains("tok123"))
+        val paths = redactUrl(url, LogRedactionLevel.PATHS)
+        assertTrue(paths.startsWith("https://<redacted>@dav.example.com/<path:"))
+        assertFalse(paths.contains("photo@2x.png"))
+        assertFalse(paths.contains("tok123"))
+        assertFalse(paths.contains("email="))
+        assertEquals(paths, redactUrl(paths, LogRedactionLevel.PATHS))
+        val strict = redactUrl(url, LogRedactionLevel.STRICT)
+        assertTrue(urlPlaceholder.matches(strict))
+        assertEquals(strict, redactUrl(strict, LogRedactionLevel.STRICT))
+    }
+
+    @Test
+    fun pathsHeuristicMayHideRuleAndProfileNamesThatOverlapPathsOrDescriptors() {
+        val text = "Sync: Photos Backup Family Archive on Home NAS Annual Report (1).pdf"
+        val out = redactText(
+            text,
+            LogRedactionLevel.PATHS,
+            ruleNames = listOf("Photos Backup", "Family Archive", "Annual Report (1).pdf"),
+            profileNames = listOf("Home NAS"),
+            filePaths = listOf("photos/2026"),
+        )
+        assertFalse("overlapping path segment should hide Photos: $out", out.contains("Photos"))
+        assertTrue("non-overlapping rule name may stay at PATHS: $out", out.contains("Family Archive"))
+        assertTrue("non-overlapping profile name may stay at PATHS: $out", out.contains("Home NAS"))
+        assertFalse("descriptor-like rule name may be hidden at PATHS: $out", out.contains("Annual Report"))
+        assertEquals(out, redactText(out, LogRedactionLevel.PATHS))
+        val strict = redactText(
+            text,
+            LogRedactionLevel.STRICT,
+            ruleNames = listOf("Photos Backup", "Family Archive", "Annual Report (1).pdf"),
+            profileNames = listOf("Home NAS"),
+        )
+        assertFalse(strict.contains("Photos"))
+        assertFalse(strict.contains("Family Archive"))
+        assertFalse(strict.contains("Home NAS"))
+        assertTrue(namePlaceholder.containsMatchIn(strict))
+    }
+
+    @Test
+    fun preparedRedactorCollectsPerEntryConflictsWithBoundedFallback() {
+        val conflict = "ConflictingFolder"
+        val entry = SyncLogEntry(
+            id = "c1",
+            timestampEpochMs = 1L,
+            title = "Sync conflict",
+            message = "Conflict in $conflict and docs/My Report final.pdf",
+            success = false,
+            outcome = "CONFLICTS",
+            conflicts = listOf(ConflictInfo(conflict, 1L, 2L)),
+        )
+        val prepared = LogRedaction.prepare(LogRedactionLevel.PATHS)
+        val expectedSingle = LogRedaction.redactEntry(entry, LogRedactionLevel.PATHS)
+        val actualSingle = prepared.redactEntry(entry)
+        assertEquals(expectedSingle, actualSingle)
+        assertFalse(actualSingle.message.contains(conflict))
+        assertFalse(actualSingle.conflicts.single().relativePath.contains(conflict))
+        assertEquals(actualSingle, prepared.redactEntry(actualSingle))
+
+        val expectedBatch = LogRedaction.redactEntries(listOf(entry), LogRedactionLevel.PATHS)
+        val actualBatch = prepared.redactEntries(listOf(entry))
+        assertEquals(expectedBatch, actualBatch)
+        assertFalse(actualBatch.single().message.contains(conflict))
+
+        // Batch cross-entry conflict path references match the batch helper.
+        val second = entry.copy(
+            id = "c2",
+            message = "Other entry references $conflict",
+            conflicts = emptyList(),
+        )
+        val batchEntries = listOf(entry.copy(message = "First $conflict"), second)
+        assertEquals(
+            LogRedaction.redactEntries(batchEntries, LogRedactionLevel.PATHS),
+            prepared.redactEntries(batchEntries),
+        )
+
+        // More conflict paths than one bounded chunk still get all per-entry
+        // paths hidden in text/conflicts (chunked fallback) and stays stable.
+        val many = (0 until 140).map { "SecretConflict$it" }
+        val manyEntry = SyncLogEntry(
+            id = "many",
+            timestampEpochMs = 2L,
+            title = "Many conflicts",
+            message = "First ${many.first()} last ${many.last()}",
+            success = false,
+            outcome = "CONFLICTS",
+            conflicts = many.map { ConflictInfo(it, 1L, 2L) },
+        )
+        val manyOut = prepared.redactEntry(manyEntry)
+        assertFalse(manyOut.message.contains(many.first()))
+        assertFalse(manyOut.message.contains(many.last()))
+        assertTrue(manyOut.conflicts.none { it.relativePath.startsWith("SecretConflict") })
+        assertEquals(manyOut, prepared.redactEntry(manyOut))
+    }
+
+    @Test
+    fun spacedAndAtEqualsGenericPathHeuristicIsBoundedAndLinear() {
+        val payload = (
+            "docs/My Report final.pdf report (1).pdf " +
+                "/sdcard/Download/photo@2x.png backup=2026.zip"
+            ).repeat(3000)
+        val startNs = System.nanoTime()
+        val out = redactText(payload, LogRedactionLevel.PATHS)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+        assertTrue("spaced/@= path scan took ${elapsedMs}ms", elapsedMs < 4000)
+        assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+        assertFalse(out.contains("My Report final.pdf"))
+        assertFalse(out.contains("report (1).pdf"))
+        assertFalse(out.contains("photo@2x.png"))
+        assertFalse(out.contains("backup=2026.zip"))
+        assertTrue(out.contains("<path:"))
         assertNoUnmatchedSurrogates(out)
     }
 

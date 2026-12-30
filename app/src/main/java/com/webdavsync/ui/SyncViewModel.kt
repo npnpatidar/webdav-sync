@@ -121,6 +121,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
  */
 class DebugBundleExportViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val stateLock = Any()
     private val _pending = MutableStateFlow<SecurityUi.PendingDebugBundle?>(null)
     val pending: StateFlow<SecurityUi.PendingDebugBundle?> = _pending.asStateFlow()
 
@@ -130,23 +131,44 @@ class DebugBundleExportViewModel(application: Application) : AndroidViewModel(ap
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
-    /** Stores a validated, bounded payload and marks export in progress. */
+    private fun currentState(): SecurityUi.DebugBundleExportState =
+        SecurityUi.DebugBundleExportState(
+            pending = _pending.value,
+            exporting = _exporting.value,
+            message = _message.value,
+        )
+
+    private fun publish(state: SecurityUi.DebugBundleExportState) {
+        _pending.value = state.pending
+        _exporting.value = state.exporting
+        _message.value = state.message
+    }
+
+    /**
+     * Stores a validated, bounded payload and marks export in progress.
+     * Rejects invalid payloads and concurrent calls while a write is already in
+     * progress; a new valid payload overwrites an idle pending one and clears
+     * any stale message.
+     */
     fun preparePending(
         level: com.webdavsync.sync.LogRedactionLevel,
         bytes: ByteArray,
         nowMs: Long,
-    ): Boolean {
-        val pending = SecurityUi.preparePendingDebugBundle(level, bytes, nowMs) ?: return false
-        _pending.value = pending
-        _message.value = null
-        _exporting.value = true
-        return true
+    ): Boolean = synchronized(stateLock) {
+        val (next, ok) = SecurityUi.prepareDebugBundleExport(
+            currentState(),
+            level,
+            bytes,
+            nowMs,
+        )
+        if (ok) publish(next)
+        ok
     }
 
-    fun cancelPending(message: String = "Debug bundle export cancelled.") {
-        _pending.value = null
-        _exporting.value = false
-        _message.value = message
+    fun cancelPending(message: String = SecurityUi.DEBUG_BUNDLE_EXPORT_CANCELLED_MESSAGE) {
+        synchronized(stateLock) {
+            publish(SecurityUi.cancelDebugBundleExport(currentState(), message))
+        }
     }
 
     /**
@@ -155,7 +177,7 @@ class DebugBundleExportViewModel(application: Application) : AndroidViewModel(ap
      * caller passes an application context.
      */
     fun onPickerResult(context: Context, uri: Uri?) {
-        val prepared = _pending.value
+        val prepared = synchronized(stateLock) { _pending.value }
         if (uri == null || prepared == null) {
             cancelPending()
             return
@@ -167,21 +189,50 @@ class DebugBundleExportViewModel(application: Application) : AndroidViewModel(ap
                         ?: throw IOException("Could not open the selected file.")
                     output.use { it.write(prepared.bytes) }
                 }
-                _pending.value = null
-                _message.value = "Debug bundle exported with ${prepared.level.name} redaction."
+                synchronized(stateLock) {
+                    publish(
+                        SecurityUi.debugBundleExportWriteSucceeded(
+                            currentState(),
+                            prepared,
+                        ),
+                    )
+                }
             } catch (e: CancellationException) {
+                synchronized(stateLock) {
+                    publish(
+                        SecurityUi.debugBundleExportWriteCancelled(
+                            currentState(),
+                            prepared,
+                        ),
+                    )
+                }
                 throw e
             } catch (_: Exception) {
-                _pending.value = null
-                _message.value =
-                    "Could not save the debug bundle. Check the chosen location and try again."
-            } finally {
-                _exporting.value = false
+                synchronized(stateLock) {
+                    publish(
+                        SecurityUi.debugBundleExportWriteFailed(
+                            currentState(),
+                            prepared,
+                        ),
+                    )
+                }
             }
         }
     }
 
+    /**
+     * Called by the UI after consuming [message] so a one-shot result is not
+     * replayed after recomposition/tab changes. Returns the consumed message.
+     */
+    fun consumeMessage(): String? = synchronized(stateLock) {
+        val consumed = _message.value
+        publish(SecurityUi.clearDebugBundleExportMessage(currentState()))
+        consumed
+    }
+
     fun clearMessage() {
-        _message.value = null
+        synchronized(stateLock) {
+            publish(SecurityUi.clearDebugBundleExportMessage(currentState()))
+        }
     }
 }

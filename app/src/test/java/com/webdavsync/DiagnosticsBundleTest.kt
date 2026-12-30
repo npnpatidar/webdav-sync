@@ -836,7 +836,9 @@ class DiagnosticsBundleTest {
             Failed upload photos/2026/new.jpg and report.pdf
             Folder list failed at content://tree/primary%3ADCIM
             Windows C:\Users\Alice\Documents\secret.txt and /sdcard/Download/notes.txt
-            Spaced docs/My Report.pdf and unicode 📁/фото/кот.jpg
+            Spaced docs/My Report.pdf docs/My Report final.pdf report (1).pdf docs/report (1).pdf
+            At/eq /sdcard/Download/photo@2x.png C:\Users\A\report=final.txt photos/icon@2x.png backup=2026.zip
+            unicode 📁/фото/кот.jpg handle user@host mode=fast
         """.trimIndent()
         val input = baseInput().copy(
             filePaths = emptyList(),
@@ -869,10 +871,23 @@ class DiagnosticsBundleTest {
             "notes.txt",
             "docs/My Report.pdf",
             "My Report.pdf",
+            "docs/My Report final.pdf",
+            "My Report final.pdf",
+            "report (1).pdf",
+            "docs/report (1).pdf",
+            "/sdcard/Download/photo@2x.png",
+            "photo@2x.png",
+            "C:\\Users\\A\\report=final.txt",
+            "report=final.txt",
+            "photos/icon@2x.png",
+            "backup=2026.zip",
+            "2026.zip",
             "📁/фото/кот.jpg",
             "кот.jpg",
         ))
         assertTrue(bundle.contains("<path:"))
+        assertTrue(bundle.contains("user@host"))
+        assertTrue(bundle.contains("mode=fast"))
     }
 
 }
