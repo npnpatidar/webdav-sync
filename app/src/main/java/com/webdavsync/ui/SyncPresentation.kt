@@ -521,6 +521,12 @@ object SyncPresentation {
         if (status == RuleConditions.Status.ELIGIBLE || status == RuleConditions.Status.NOT_DUE) {
             return null
         }
+        if (status == RuleConditions.Status.MANUAL_ONLY) {
+            return WhyNotRun(
+                "Manual sync only — start from the rule's Sync now button",
+                scheduleOnly = false,
+            )
+        }
         val reason = healthSummary.scheduleReason ?: return null
         if (status == RuleConditions.Status.INVALID_SCHEDULE) {
             return WhyNotRun("invalid schedule: $reason", scheduleOnly = false)
@@ -556,6 +562,8 @@ object SyncPresentation {
         return when (healthSummary.scheduleStatus) {
             RuleConditions.Status.ELIGIBLE ->
                 "Schedule-eligible now (schedule-only check; network, battery and device conditions may still defer it)."
+            RuleConditions.Status.MANUAL_ONLY ->
+                "Manual sync only — start from the rule's Sync now button."
             RuleConditions.Status.INVALID_SCHEDULE ->
                 "Invalid schedule: ${healthSummary.scheduleError ?: healthSummary.scheduleReason ?: "schedule cannot run"}"
             else ->
@@ -565,13 +573,17 @@ object SyncPresentation {
     }
 
     /** Label clarifies schedule-only when there is no runtime deferral/failure log. */
-    fun inspectorWhyNotRunLabel(lastRun: SyncLogEntry?): String {
+    fun inspectorWhyNotRunLabel(
+        lastRun: SyncLogEntry?,
+        scheduleStatus: RuleConditions.Status? = null,
+    ): String {
         val hasRuntimeSnapshot = lastRun != null && (
             lastRun.outcome == LogOutcome.DEFERRED ||
                 lastRun.outcome == LogOutcome.ERROR ||
                 lastRun.outcome == LogOutcome.CONFLICTS
             )
-        return if (hasRuntimeSnapshot) "Why didn't it run?" else "Why didn't it run? (schedule only)"
+        val manualOnly = scheduleStatus == RuleConditions.Status.MANUAL_ONLY
+        return if (hasRuntimeSnapshot || manualOnly) "Why didn't it run?" else "Why didn't it run? (schedule only)"
     }
 
     /**

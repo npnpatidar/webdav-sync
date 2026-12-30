@@ -982,6 +982,170 @@ class ScheduleFormUiTest {
     }
 
     @Test
+    fun quickBuildDefersCronValidationWhileKeepingOtherErrorsImmediate() {
+        val quick = ScheduleFormUi.buildQuick(
+            ScheduleDraft(
+                enabled = true,
+                cronText = " 0 9 * * 1-5 ",
+                intervalText = "5",
+                priorityText = "11",
+            ),
+        )
+        assertTrue(quick.cronPending)
+        assertNull(quick.spec)
+        assertNull(quick.cronError)
+        assertNotNull(quick.intervalError)
+        assertNotNull(quick.priorityError)
+        assertTrue(quick.errors.any { it.contains("Interval minutes") })
+        assertTrue(quick.errors.any { it.contains("Priority") })
+
+        // Blank cron needs no off-main cron work: quick build equals full build.
+        val noCronDraft = ScheduleDraft(
+            enabled = true,
+            intervalText = "30",
+            windows = listOf(TimeWindowDraft("09:00", "17:00")),
+            priorityText = "4",
+        )
+        val noCronFull = noCronDraft.build()
+        assertEquals(noCronFull, ScheduleFormUi.buildQuick(noCronDraft))
+        assertFalse(noCronFull.cronPending)
+
+        // Disabled advanced schedule with leftover invalid cron text is not
+        // pending and matches the existing disabled-draft behavior.
+        val disabled = ScheduleDraft(enabled = false, cronText = "bad", priorityText = "2")
+        val disabledFull = disabled.build()
+        assertEquals(disabledFull, ScheduleFormUi.buildQuick(disabled))
+        assertFalse(disabledFull.cronPending)
+        assertTrue(disabledFull.errors.isEmpty())
+        assertNull(disabledFull.spec)
+
+        // Full build resolves cron validation and reports errors normally.
+        val badFull = ScheduleDraft(enabled = true, cronText = "bad").build()
+        assertFalse(badFull.cronPending)
+        assertNotNull(badFull.cronError)
+        val goodFull = ScheduleDraft(enabled = true, cronText = "  0 9 * * 1-5  ").build()
+        assertFalse(goodFull.cronPending)
+        assertEquals("0 9 * * 1-5", goodFull.spec?.cron)
+    }
+
+    @Test
+    fun hiddenPerFolderLegacyConnectionAndNotificationFieldsResetAndSaveStoredValues() {
+        val existing = rule("r1", perFolder = true, scheduleHours = 4, priority = 2).copy(
+            networkMode = NetworkMode.WIFI_ONLY,
+            allowedWifiNames = listOf("Home", "Office"),
+            syncOnRoaming = false,
+            chargingOnly = true,
+            minBatteryPercent = 25,
+            notifySuccess = true,
+            notifyChanges = false,
+            notifyErrors = true,
+        )
+        val baseline = FormPreservation.perFolderConditionFields(existing)
+        assertEquals(4, baseline.scheduleHours)
+        assertEquals(NetworkMode.WIFI_ONLY, baseline.networkMode)
+        assertEquals("Home, Office", baseline.allowedWifiText)
+        assertFalse(baseline.syncOnRoaming)
+        assertTrue(baseline.chargingOnly)
+        assertEquals("25", baseline.minBatteryText)
+        assertTrue(baseline.notifySuccess)
+        assertFalse(baseline.notifyChanges)
+        assertTrue(baseline.notifyErrors)
+
+        val edited = FormPreservation.PerFolderConditionFields(
+            scheduleHours = 12,
+            networkMode = NetworkMode.ANY_NETWORK,
+            allowedWifiText = "Cafe",
+            syncOnRoaming = true,
+            chargingOnly = false,
+            minBatteryText = " 50 ",
+            notifySuccess = false,
+            notifyChanges = true,
+            notifyErrors = false,
+        )
+
+        // Toggling on leaves every field untouched.
+        val on = FormPreservation.reconcilePerFolderConditionFields(true, edited, baseline)
+        assertEquals(edited, on.fields)
+        assertFalse(on.discardedFields)
+
+        // Toggling off rebases all hidden legacy/connection/notification fields
+        // to stored values and reports the discarded edits.
+        val off = FormPreservation.reconcilePerFolderConditionFields(false, edited, baseline)
+        assertEquals(baseline, off.fields)
+        assertTrue(off.discardedFields)
+        assertEquals(4, off.fields.scheduleHours)
+        assertEquals(NetworkMode.WIFI_ONLY, off.fields.networkMode)
+        assertEquals("Home, Office", off.fields.allowedWifiText)
+        assertFalse(off.fields.syncOnRoaming)
+        assertTrue(off.fields.chargingOnly)
+        assertEquals("25", off.fields.minBatteryText)
+        assertTrue(off.fields.notifySuccess)
+        assertFalse(off.fields.notifyChanges)
+        assertTrue(off.fields.notifyErrors)
+
+        // Unchanged fields while off report no discard.
+        val unchanged = FormPreservation.reconcilePerFolderConditionFields(false, baseline, baseline)
+        assertFalse(unchanged.discardedFields)
+        assertEquals(baseline, unchanged.fields)
+
+        // Dirty comparison and saves use stored baseline values while off,
+        // and edited values while on (notifications included).
+        assertEquals(
+            baseline,
+            FormPreservation.resolvedPerFolderConditionFields(false, edited, baseline),
+        )
+        assertEquals(
+            edited,
+            FormPreservation.resolvedPerFolderConditionFields(true, edited, baseline),
+        )
+
+        // Priority stays visible and survives the toggle-off draft reconcile.
+        val baselineSchedule = ScheduleFormUi.fromSpec(null, priority = 2)
+        val draftReset = FormPreservation.reconcilePerFolderDrafts(
+            perFolderConditions = false,
+            scheduleDraft = ScheduleDraft(enabled = true, cronText = "30 10 * * *", priorityText = "8"),
+            conditionDraft = ConditionDraft(allowVpn = false),
+            baselineScheduleDraft = baselineSchedule,
+            baselineConditionDraft = ConditionDraft(),
+        )
+        assertEquals("8", draftReset.scheduleDraft.priorityText)
+        assertFalse(draftReset.scheduleDraft.enabled)
+        assertTrue(draftReset.discardedSchedule)
+        assertEquals(ConditionDraft(), draftReset.conditionDraft)
+        assertTrue(draftReset.discardedConditions)
+
+        // Simulated save candidate: hidden fields use the stored baseline,
+        // priority uses the visible edited value.
+        val savedFields = FormPreservation.resolvedPerFolderConditionFields(false, edited, baseline)
+        val saved = existing.copy(
+            perFolderConditions = false,
+            scheduleHours = savedFields.scheduleHours,
+            networkMode = savedFields.networkMode,
+            allowedWifiNames = savedFields.allowedWifiText
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() },
+            syncOnRoaming = savedFields.syncOnRoaming,
+            chargingOnly = savedFields.chargingOnly,
+            minBatteryPercent = savedFields.minBatteryText.trim().toInt(),
+            notifySuccess = savedFields.notifySuccess,
+            notifyChanges = savedFields.notifyChanges,
+            notifyErrors = savedFields.notifyErrors,
+            priority = 8,
+        )
+        assertEquals(4, saved.scheduleHours)
+        assertEquals(NetworkMode.WIFI_ONLY, saved.networkMode)
+        assertEquals(listOf("Home", "Office"), saved.allowedWifiNames)
+        assertFalse(saved.syncOnRoaming)
+        assertTrue(saved.chargingOnly)
+        assertEquals(25, saved.minBatteryPercent)
+        assertTrue(saved.notifySuccess)
+        assertFalse(saved.notifyChanges)
+        assertTrue(saved.notifyErrors)
+        assertEquals(8, saved.priority)
+    }
+
+    @Test
     fun legacyControlsDisableAndAdvancedScheduleOverridesSummaryWhilePreservingLegacyValue() {
         assertTrue(ScheduleFormUi.legacyControlsEnabled(advancedEnabled = false))
         assertFalse(ScheduleFormUi.legacyControlsEnabled(advancedEnabled = true))

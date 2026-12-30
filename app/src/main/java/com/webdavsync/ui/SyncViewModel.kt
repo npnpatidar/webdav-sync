@@ -86,7 +86,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun resultMessage(): String {
         val latest = runCatching { store.load().logs.lastOrNull() }.getOrNull()
         return if (latest != null && latest.timestampEpochMs >= runStartedAt) {
-            val firstLine = latest.message.lineSequence().firstOrNull().orEmpty()
+            val firstLine = SyncPresentation.firstNonBlankLine(latest.message).orEmpty()
             "${latest.title}: $firstLine"
         } else {
             // No new log entry: either another sync was already running and

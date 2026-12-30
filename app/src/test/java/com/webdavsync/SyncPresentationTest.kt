@@ -937,6 +937,69 @@ class SyncPresentationTest {
     }
 
     @Test
+    fun manualOnlyRuleWordingClarifiesManualSyncWithoutScheduleOnlyOrDevicePhrase() {
+        val now = at()
+        val settings = AppSettings()
+        val manualRule = rule("r1")
+        val summary = SyncPresentation.ruleHealthSummary(
+            manualRule, emptyList(), emptyList(), false, now, settings, zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, summary.scheduleStatus)
+
+        val why = SyncPresentation.whyDidntRun(manualRule, summary, null)!!
+        assertFalse(why.scheduleOnly)
+        assertTrue(why.message.startsWith("Manual sync only"))
+        assertTrue(why.message.contains("Sync now"))
+        assertFalse(why.message.contains("schedule only"))
+        assertFalse(why.message.contains("device conditions not evaluated"))
+
+        val check = SyncPresentation.inspectorScheduleCheck(manualRule, summary, null)
+        assertTrue(check.startsWith("Manual sync only"))
+        assertTrue(check.contains("Sync now"))
+        assertFalse(check.contains("Schedule-only check"))
+        assertFalse(check.contains("conditions not evaluated"))
+        assertEquals(
+            "Why didn't it run?",
+            SyncPresentation.inspectorWhyNotRunLabel(null, RuleConditions.Status.MANUAL_ONLY),
+        )
+        // Default label stays schedule-only for non-manual waiting states.
+        assertEquals(
+            "Why didn't it run? (schedule only)",
+            SyncPresentation.inspectorWhyNotRunLabel(null),
+        )
+
+        // Per-folder manual-only override also gets the clear manual wording.
+        val perFolderManual = rule("r2").copy(perFolderConditions = true, scheduleHours = 0)
+        val perFolderSummary = SyncPresentation.ruleHealthSummary(
+            perFolderManual, emptyList(), emptyList(), false, now, AppSettings(scheduleHours = 6),
+            zone = utc, locale = locale,
+        )
+        assertEquals(RuleConditions.Status.MANUAL_ONLY, perFolderSummary.scheduleStatus)
+        assertTrue(
+            SyncPresentation.whyDidntRun(perFolderManual, perFolderSummary, null)!!
+                .message.startsWith("Manual sync only"),
+        )
+        assertTrue(
+            SyncPresentation.inspectorScheduleCheck(perFolderManual, perFolderSummary, null)
+                .startsWith("Manual sync only"),
+        )
+    }
+
+    @Test
+    fun firstNonBlankLineSkipsLeadingBlankLinesForLogSummaries() {
+        assertEquals(
+            "Uploaded 2 files",
+            SyncPresentation.firstNonBlankLine("\n  \nUploaded 2 files\nmore detail"),
+        )
+        assertEquals(
+            "Uploaded 2 files",
+            SyncPresentation.firstNonBlankLine("\r\n\t\r\n  Uploaded 2 files  \r\nmore"),
+        )
+        assertEquals("", SyncPresentation.firstNonBlankLine(" \n\t\r\n").orEmpty())
+        assertNull(SyncPresentation.firstNonBlankLine(null))
+    }
+
+    @Test
     fun groupLogsByDayCoversTimezoneMidnightAndFutureDateBranches() {
         val ist = ZoneId.of("Asia/Kolkata")
         // 2026-12-26 00:00:30 IST = 2026-12-25 18:30:30 UTC.

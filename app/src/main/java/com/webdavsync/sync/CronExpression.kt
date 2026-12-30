@@ -83,8 +83,25 @@ object CronExpression {
         result
     }
 
+    private const val PARSE_CACHE_MAX = 32
+    private val parseCache = object : LinkedHashMap<String, ParseResult>(PARSE_CACHE_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ParseResult>?): Boolean =
+            size > PARSE_CACHE_MAX
+    }
+
     fun parse(expression: String): ParseResult {
         val trimmed = expression.trim()
+        synchronized(parseCache) {
+            parseCache[trimmed]?.let { return it }
+        }
+        val result = parseUncached(trimmed)
+        synchronized(parseCache) {
+            parseCache[trimmed] = result
+        }
+        return result
+    }
+
+    private fun parseUncached(trimmed: String): ParseResult {
         if (trimmed.isEmpty()) {
             return ParseResult(null, listOf("Cron expression must not be blank"))
         }

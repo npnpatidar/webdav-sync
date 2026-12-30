@@ -82,6 +82,12 @@ object ScheduleFormUi {
         val cronError: String? = null,
         val skipRecentError: String? = null,
         val priorityError: String? = null,
+        /**
+         * True only for a cheap placeholder returned while a non-blank cron
+         * expression is being validated off the main thread. Spec is null and
+         * cron errors are not yet known; non-cron errors are already populated.
+         */
+        val cronPending: Boolean = false,
     ) {
         val errors: List<String>
             get() = (
@@ -158,7 +164,17 @@ object ScheduleFormUi {
      * Builds and validates a [ScheduleSpec] + priority from form text. Cron is
      * trimmed for validation/storage while the draft keeps the raw input.
      */
-    fun build(draft: ScheduleDraft): ScheduleBuild {
+    fun build(draft: ScheduleDraft): ScheduleBuild = buildInternal(draft, validateCron = true)
+
+    /**
+     * Cheap synchronous build used while the full [build] runs off the main
+     * thread. Non-cron validation stays immediate; a non-blank cron expression
+     * yields [ScheduleBuild.cronPending] instead of parsing/scanning the
+     * calendar table on the UI thread.
+     */
+    fun buildQuick(draft: ScheduleDraft): ScheduleBuild = buildInternal(draft, validateCron = false)
+
+    private fun buildInternal(draft: ScheduleDraft, validateCron: Boolean): ScheduleBuild {
         val specErrors = mutableListOf<String>()
         var intervalError: String? = null
         var cronError: String? = null
@@ -169,6 +185,7 @@ object ScheduleFormUi {
         var parsedSkip: Int? = null
         var trimmedCron: String? = null
         var specCandidateValid = true
+        var cronPending = false
 
         if (draft.enabled) {
             val interval = parseOptionalInt(
@@ -208,12 +225,18 @@ object ScheduleFormUi {
 
             val cronRaw = draft.cronText.trim()
             if (cronRaw.isNotEmpty()) {
-                trimmedCron = cronRaw
-                val cronErrors = CronExpression.validate(cronRaw)
-                if (cronErrors.isNotEmpty()) {
-                    cronError = "Cron: ${cronErrors.joinToString("; ")}"
-                    specErrors += cronError
-                    specCandidateValid = false
+                if (validateCron) {
+                    trimmedCron = cronRaw
+                    val cronErrors = CronExpression.validate(cronRaw)
+                    if (cronErrors.isNotEmpty()) {
+                        cronError = "Cron: ${cronErrors.joinToString("; ")}"
+                        specErrors += cronError
+                        specCandidateValid = false
+                    }
+                } else {
+                    // Deferred off-main: full build will validate cron and any
+                    // cron/weekday/window intersections.
+                    cronPending = true
                 }
             }
 
@@ -240,7 +263,7 @@ object ScheduleFormUi {
         val priority = priorityValue ?: 0
 
         var spec: ScheduleSpec? = null
-        if (draft.enabled && specCandidateValid) {
+        if (draft.enabled && specCandidateValid && !cronPending) {
             val candidate = ScheduleSpec(
                 intervalMinutes = parsedInterval,
                 weekdays = draft.weekdays,
@@ -284,6 +307,7 @@ object ScheduleFormUi {
             cronError = cronError,
             skipRecentError = skipRecentError,
             priorityError = priorityError,
+            cronPending = draft.enabled && cronPending,
         )
     }
 

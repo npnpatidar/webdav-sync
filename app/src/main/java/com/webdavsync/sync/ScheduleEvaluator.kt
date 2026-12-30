@@ -26,14 +26,19 @@ import java.time.ZonedDateTime
  * - [ScheduleSpec.skipIfRecentMinutes] is an additional minimum gap measured
  *   from the last actual (non-DEFERRED) run.
  * - Due check: current local weekday/window must be allowed, and there must be
- *   a scheduled occurrence at or before now after the last actual run. A missed
- *   occurrence (device off/doze) therefore runs once on the next tick inside an
- *   allowed weekday/window; the run log timestamp moves the next occurrence
- *   forward, so the same minute cannot run twice. If there was never an actual
- *   run, interval/calendar-only schedules are due immediately while allowed;
- *   cron schedules are due once any cron occurrence earlier today (or at
- *   midnight) has passed while allowed. This gives new rules one catch-up run
- *   and avoids waiting an extra full cron period.
+ *   a scheduled occurrence at or before now after the last actual run. For
+ *   interval/calendar specs a missed expiry runs once on the next tick inside
+ *   an allowed weekday/window. For cron specs only the current local date's
+ *   matching cron occurrences (filtered by weekday/window/cadence) qualify, so
+ *   a missed occurrence from an earlier day never fires at a later day's
+ *   window opening before that day's actual cron time; a cron occurrence
+ *   missed earlier today (while the window is still open) catches up once on
+ *   the next tick. The run log timestamp moves the next occurrence forward,
+ *   so the same minute cannot run twice. If there was never an actual run,
+ *   interval/calendar-only schedules are due immediately while allowed; cron
+ *   schedules are due once today's first matching cron occurrence has passed
+ *   while allowed. This gives new rules a catch-up run without firing before
+ *   their configured cron time.
  * - Timezone/DST: all wall-clock fields use the supplied [ZoneId] (local
  *   device timezone in production). Nonexistent local times in a spring-forward
  *   gap are skipped; ambiguous fall-back local times fire once at the earlier
@@ -179,7 +184,10 @@ object ScheduleEvaluator {
      * local weekday/window allows it, otherwise the next actual scheduled
      * occurrence satisfying the weekday/window constraints (for cron+calendar
      * this is the next matching cron occurrence, not merely the window start);
-     * and an occurrence still in the future is returned directly.
+     * and an occurrence still in the future is returned directly. Cron catch-up
+     * matches [evaluate]: only today's matching occurrences qualify for a
+     * due-now result, so the preview never points at a later window opening
+     * before that day's cron occurrence.
      */
     fun nextRun(
         spec: ScheduleSpec,
@@ -191,16 +199,42 @@ object ScheduleEvaluator {
         if (lastActualRunMs != null) {
             val effectiveLast = lastActualRunMs.takeIf { it <= afterMs }
             if (effectiveLast != null) {
+                val cron = spec.cron?.let { CronExpression.parse(it).parsed }
+                if (cron != null) {
+                    val gapMs = minGapMs(spec)
+                    val gapThreshold = if (gapMs > 0) {
+                        safeAdd(effectiveLast, gapMs) ?: return null
+                    } else {
+                        null
+                    }
+                    val afterExclusive = if (gapMs > 0) null else effectiveLast
+                    val dueNow = instantAllowedByCalendar(spec, afterMs, zone) &&
+                        latestCronOccurrenceToday(
+                            cron = cron,
+                            spec = spec,
+                            nowMs = afterMs,
+                            zone = zone,
+                            afterExclusiveMs = afterExclusive,
+                            thresholdInclusiveMs = gapThreshold,
+                        ) != null
+                    if (dueNow) return afterMs
+                    val futureThreshold = if (gapThreshold != null && gapThreshold > afterMs) {
+                        gapThreshold
+                    } else {
+                        afterMs
+                    }
+                    val futureInclusive = gapThreshold != null && gapThreshold > afterMs
+                    return nextCronOccurrence(
+                        cron = cron,
+                        spec = spec,
+                        afterMs = futureThreshold,
+                        zone = zone,
+                        inclusive = futureInclusive,
+                    )
+                }
                 val dueAt = nextAfter(spec, effectiveLast, zone) ?: return null
                 if (dueAt > afterMs) return dueAt
                 if (instantAllowedByCalendar(spec, afterMs, zone)) return afterMs
-                val cron = spec.cron?.let { CronExpression.parse(it).parsed }
-                if (cron != null) {
-                    // Missed cron+window/weekday occurrence: preview the next
-                    // actual cron occurrence that satisfies the calendar
-                    // constraints rather than the next window opening time.
-                    return nextCronOccurrence(cron, spec, afterMs, zone, inclusive = false)
-                }
                 return nextCalendarAllowedAtOrAfter(afterMs, spec, zone)
             }
         }
@@ -250,6 +284,47 @@ object ScheduleEvaluator {
         // for due/skip checks (display can still show the raw log entry).
         val effectiveLastRunMs = lastActualRunMs?.takeIf { it <= nowMs }
 
+        if (cron != null) {
+            val gapMs = minGapMs(spec)
+            val occurrence = if (effectiveLastRunMs != null) {
+                val gapThreshold = if (gapMs > 0) {
+                    safeAdd(effectiveLastRunMs, gapMs)
+                        ?: return Evaluation(false, Block.IMPOSSIBLE, "schedule has no upcoming run")
+                } else {
+                    null
+                }
+                latestCronOccurrenceToday(
+                    cron = cron,
+                    spec = spec,
+                    nowMs = nowMs,
+                    zone = zone,
+                    afterExclusiveMs = if (gapMs > 0) null else effectiveLastRunMs,
+                    thresholdInclusiveMs = gapThreshold,
+                )
+            } else {
+                // Never-run cron rule: the first today occurrence that has
+                // already passed acts as the catch-up anchor, but never before
+                // that occurrence's own cron time (not merely window opening).
+                latestCronOccurrenceToday(cron, spec, nowMs, zone)
+            }
+            if (occurrence != null) return Evaluation(true)
+            if (effectiveLastRunMs != null) {
+                val skipMs = spec.skipIfRecentMinutes?.let { it.toLong() * MS_PER_MINUTE }
+                if (skipMs != null && nowMs - effectiveLastRunMs < skipMs) {
+                    val elapsedMin = (nowMs - effectiveLastRunMs) / MS_PER_MINUTE
+                    return Evaluation(
+                        false,
+                        Block.SKIP_RECENT,
+                        "skip-if-recent: last run was ${elapsedMin} min ago (minimum ${spec.skipIfRecentMinutes} min)",
+                    )
+                }
+            }
+            if (nextRun(spec, nowMs, zone, effectiveLastRunMs) == null) {
+                return Evaluation(false, Block.IMPOSSIBLE, "schedule has no upcoming run")
+            }
+            return Evaluation(false, Block.CRON_NOT_DUE, "not due yet (waiting for next scheduled time)")
+        }
+
         if (effectiveLastRunMs != null) {
             val next = nextRun(spec, effectiveLastRunMs, zone)
                 ?: return Evaluation(false, Block.IMPOSSIBLE, "schedule has no upcoming run")
@@ -263,24 +338,7 @@ object ScheduleEvaluator {
                     "skip-if-recent: last run was ${elapsedMin} min ago (minimum ${spec.skipIfRecentMinutes} min)",
                 )
             }
-            return if (cron != null) {
-                Evaluation(false, Block.CRON_NOT_DUE, "not due yet (waiting for next scheduled time)")
-            } else {
-                Evaluation(false, Block.INTERVAL_NOT_DUE, "not due yet")
-            }
-        }
-
-        if (cron != null) {
-            // Never-run cron rule: earliest occurrence on today's local date
-            // (including 00:00) acts as the catch-up anchor for the first run.
-            val anchor = today.atStartOfDay(zone).toInstant().toEpochMilli() - 1L
-            val next = nextCronOccurrence(cron, spec, anchor, zone, inclusive = false)
-                ?: return Evaluation(false, Block.IMPOSSIBLE, "schedule has no upcoming run")
-            return if (nowMs >= next) {
-                Evaluation(true)
-            } else {
-                Evaluation(false, Block.CRON_NOT_DUE, "not due yet (waiting for next scheduled time)")
-            }
+            return Evaluation(false, Block.INTERVAL_NOT_DUE, "not due yet")
         }
 
         // Interval-only / calendar-only with no prior actual run: interval and
@@ -329,6 +387,51 @@ object ScheduleEvaluator {
         return cron.matchesDate(date)
     }
 
+    private fun cronTimesOfDay(cron: CronExpression.Parsed, spec: ScheduleSpec): List<Int> =
+        buildList {
+            for (hour in cron.hours.sorted()) {
+                for (minute in cron.minutes.sorted()) {
+                    if (timeAllowed(spec, hour, minute)) add(hour * 60 + minute)
+                }
+            }
+        }.sorted()
+
+    /**
+     * Latest cron occurrence on the current local date at or before [nowMs]
+     * that satisfies the spec's weekday/window filters plus optional cadence
+     * bounds. Only today's calendar day participates, so catching up a missed
+     * occurrence never fires at a later day's window opening before that day's
+     * actual cron time.
+     */
+    private fun latestCronOccurrenceToday(
+        cron: CronExpression.Parsed,
+        spec: ScheduleSpec,
+        nowMs: Long,
+        zone: ZoneId,
+        afterExclusiveMs: Long? = null,
+        thresholdInclusiveMs: Long? = null,
+    ): Long? {
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        if (!dayAllowed(spec, cron, today)) return null
+        val timesOfDay = cronTimesOfDay(cron, spec)
+        if (timesOfDay.isEmpty()) return null
+        var latest: Long? = null
+        for (minuteOfDay in timesOfDay) {
+            val local = today.atTime(minuteOfDay / 60, minuteOfDay % 60)
+            val zdt = ZonedDateTime.of(local, zone)
+            // Spring-forward gap: local wall time does not exist -> skip.
+            if (zdt.toLocalDateTime() != local) continue
+            // Fall-back ambiguity: ZonedDateTime.of picks the earlier offset,
+            // so repeated wall times occur once.
+            val instantMs = zdt.toInstant().toEpochMilli()
+            if (instantMs > nowMs) continue
+            if (afterExclusiveMs != null && instantMs <= afterExclusiveMs) continue
+            if (thresholdInclusiveMs != null && instantMs < thresholdInclusiveMs) continue
+            if (latest == null || instantMs > latest) latest = instantMs
+        }
+        return latest
+    }
+
     private fun nextCronOccurrence(
         cron: CronExpression.Parsed,
         spec: ScheduleSpec,
@@ -336,13 +439,7 @@ object ScheduleEvaluator {
         zone: ZoneId,
         inclusive: Boolean,
     ): Long? {
-        val timesOfDay = buildList {
-            for (hour in cron.hours.sorted()) {
-                for (minute in cron.minutes.sorted()) {
-                    if (timeAllowed(spec, hour, minute)) add(hour * 60 + minute)
-                }
-            }
-        }.sorted()
+        val timesOfDay = cronTimesOfDay(cron, spec)
         if (timesOfDay.isEmpty()) return null
 
         val startDate = Instant.ofEpochMilli(afterMs).atZone(zone).toLocalDate()

@@ -647,4 +647,131 @@ class ScheduleEvaluatorTest {
         assertFalse(ScheduleEvaluator.isDue(windowed, later0145, earlier0145, ny))
         assertFalse(ScheduleEvaluator.isDue(windowed, later0145, later0145, ny))
     }
+
+    @Test
+    fun cronWindowPreviewAndEvaluateAlignAtCronOccurrenceNotWindowOpening() {
+        val spec = ScheduleSpec(
+            cron = "30 9 * * *",
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 3, 9, 30)
+
+        // Before the window, preview points at the actual cron occurrence
+        // inside the window (09:30), while evaluate is window-blocked.
+        val preWindow = ms(utc, 2026, 1, 5, 8, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 5, 9, 30),
+            ScheduleEvaluator.nextRun(spec, preWindow, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, preWindow, last, utc).block,
+        )
+
+        // Window opening 09:00 is NOT due for a stale missed occurrence from
+        // an earlier day: preview and evaluate both wait for today's 09:30.
+        val windowOpen = ms(utc, 2026, 1, 5, 9, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 5, 9, 30),
+            ScheduleEvaluator.nextRun(spec, windowOpen, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, windowOpen, last, utc))
+        assertEquals(
+            Block.CRON_NOT_DUE,
+            ScheduleEvaluator.evaluate(spec, windowOpen, last, utc).block,
+        )
+
+        // At the cron occurrence itself, preview is due now and evaluate is due.
+        val occurrence = ms(utc, 2026, 1, 5, 9, 30)
+        assertEquals(
+            occurrence,
+            ScheduleEvaluator.nextRun(spec, occurrence, utc, lastActualRunMs = last),
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, occurrence, last, utc))
+
+        // Missed today's 09:30 while the window is still open: both catch up
+        // once at the tick (09:45), then advance to tomorrow 09:30 without a
+        // duplicate within the same minute/window.
+        val missedTick = ms(utc, 2026, 1, 5, 9, 45)
+        assertEquals(
+            missedTick,
+            ScheduleEvaluator.nextRun(spec, missedTick, utc, lastActualRunMs = last),
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, missedTick, last, utc))
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, missedTick, utc, lastActualRunMs = missedTick),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, missedTick, missedTick, utc))
+
+        // Outside the window after the missed occurrence, preview points at
+        // the next cron occurrence (tomorrow 09:30), not tomorrow's window
+        // opening, and evaluate is window-blocked.
+        val outside = ms(utc, 2026, 1, 5, 10, 30)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, outside, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, outside, last, utc).block,
+        )
+
+        // Next day's window opening still waits for its own cron occurrence.
+        val nextOpen = ms(utc, 2026, 1, 6, 9, 0)
+        assertEquals(
+            ms(utc, 2026, 1, 6, 9, 30),
+            ScheduleEvaluator.nextRun(spec, nextOpen, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, nextOpen, last, utc))
+    }
+
+    @Test
+    fun cronWithoutWindowDoesNotRunBeforeTodaysCronOccurrenceOnCatchUp() {
+        val daily = ScheduleSpec(cron = "0 12 * * *")
+        val last = ms(utc, 2026, 1, 3, 12, 0)
+        val morning = ms(utc, 2026, 1, 5, 9, 0)
+        assertFalse(ScheduleEvaluator.isDue(daily, morning, last, utc))
+        assertEquals(
+            ms(utc, 2026, 1, 5, 12, 0),
+            ScheduleEvaluator.nextRun(daily, morning, utc, lastActualRunMs = last),
+        )
+        // After today's noon occurrence passed, both agree it is due now and
+        // catch up once at the tick.
+        val afterNoon = ms(utc, 2026, 1, 5, 12, 30)
+        assertTrue(ScheduleEvaluator.isDue(daily, afterNoon, last, utc))
+        assertEquals(
+            afterNoon,
+            ScheduleEvaluator.nextRun(daily, afterNoon, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            ms(utc, 2026, 1, 6, 12, 0),
+            ScheduleEvaluator.nextRun(daily, afterNoon, utc, lastActualRunMs = afterNoon),
+        )
+    }
+
+    @Test
+    fun intervalWindowPreviewAndEvaluateAlignAtWindowOpening() {
+        val spec = ScheduleSpec(
+            intervalMinutes = 60,
+            windows = listOf(TimeWindow(9 * 60, 10 * 60)),
+        )
+        val last = ms(utc, 2026, 1, 4, 9, 0)
+        val beforeWindow = ms(utc, 2026, 1, 5, 8, 30)
+        val opening = ms(utc, 2026, 1, 5, 9, 0)
+        assertEquals(
+            opening,
+            ScheduleEvaluator.nextRun(spec, beforeWindow, utc, lastActualRunMs = last),
+        )
+        assertEquals(
+            Block.WINDOW,
+            ScheduleEvaluator.evaluate(spec, beforeWindow, last, utc).block,
+        )
+        assertTrue(ScheduleEvaluator.isDue(spec, opening, last, utc))
+        assertEquals(
+            opening,
+            ScheduleEvaluator.nextRun(spec, opening, utc, lastActualRunMs = last),
+        )
+        assertFalse(ScheduleEvaluator.isDue(spec, opening, opening, utc))
+    }
 }

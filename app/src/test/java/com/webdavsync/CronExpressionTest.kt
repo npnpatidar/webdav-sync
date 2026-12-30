@@ -4,6 +4,7 @@ import com.webdavsync.sync.CronExpression
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -158,5 +159,24 @@ class CronExpressionTest {
         val feb30OrMonday = CronExpression.parse("0 0 30 2 1").parsed!!
         assertTrue(CronExpression.hasPossibleDate(feb30OrMonday, setOf(1)))
         assertFalse(CronExpression.hasPossibleDate(feb30OrMonday, setOf(2)))
+    }
+
+    @Test
+    fun parseCachesByTrimmedExpressionWithoutChangingResults() {
+        val first = CronExpression.parse("  0 9 * * 1-5  ")
+        val second = CronExpression.parse("0 9 * * 1-5")
+        assertSame(first, second)
+        assertTrue(first.ok)
+        assertEquals(setOf(1, 2, 3, 4, 5), first.parsed!!.daysOfWeek)
+
+        val badFirst = CronExpression.parse("bad")
+        val badSecond = CronExpression.parse(" bad ")
+        assertSame(badFirst, badSecond)
+        assertFalse(badFirst.ok)
+        assertTrue(badFirst.errors.isNotEmpty())
+
+        val other = CronExpression.parse("*/15 * * * *")
+        assertTrue(other.ok)
+        assertEquals(setOf(0, 15, 30, 45), other.parsed!!.minutes)
     }
 }
