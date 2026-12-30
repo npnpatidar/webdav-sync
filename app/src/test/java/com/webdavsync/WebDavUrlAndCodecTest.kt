@@ -14,12 +14,14 @@ import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.EtagStrength
+import com.webdavsync.sync.RetryAfterTracker
 import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.RuleOverlap
 import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.ui.AppLockController
 import com.webdavsync.ui.FormPreservation
@@ -882,5 +884,33 @@ class WebDavUrlAndCodecTest {
         val missingRaw = StateCodec.decodeSettings(null)
         assertTrue(missingRaw.ok)
         assertFalse(missingRaw.value.hideNotificationContent)
+    }
+
+    @Test
+    fun clientConfigCarriesGlobalBackoffCapWithCompatibleDefault() {
+        val defaults = WebDavClientConfig(
+            baseUrl = "https://nas.example.com/dav",
+            username = "alice",
+            password = "secret",
+        )
+        assertEquals(
+            RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
+            defaults.globalBackoffMaxSeconds,
+        )
+        assertEquals(0L, defaults.copy(globalBackoffMaxSeconds = 0L).globalBackoffMaxSeconds)
+        assertEquals(5L, defaults.copy(globalBackoffMaxSeconds = 5L).globalBackoffMaxSeconds)
+        assertNotNull(defaults.create())
+
+        val profile = ServerProfile(
+            id = "p1",
+            name = "NAS",
+            baseUrl = "https://nas.example.com/dav",
+            username = "alice",
+            encryptedPassword = "enc",
+        )
+        assertEquals(
+            RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
+            WebDavClientConfig.fromProfile(profile, "pw").globalBackoffMaxSeconds,
+        )
     }
 }

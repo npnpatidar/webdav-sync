@@ -172,7 +172,10 @@ class ServerSettingsUiHelpersTest {
         assertTrue(share.contains("WebDAV methods"))
         assertTrue(share.contains("Recommended actions"))
         assertTrue(share.contains("Partial PUT: Unknown"))
-        assertTrue(share.contains("SabreDAV/4.7.0 X-Injected: yes"))
+        // Raw server-controlled headers are reduced to a safe presence flag.
+        assertTrue(share.contains("Server header: Advertised"))
+        assertFalse(share.contains("SabreDAV"))
+        assertFalse(share.contains("X-Injected"))
         assertFalse(share.contains('\r'))
         assertTrue(share.lines().none { it.any { ch -> ch.isISOControl() } })
         assertTrue(share.lines().none { it.trim() == "Injected" })
@@ -204,8 +207,138 @@ class ServerSettingsUiHelpersTest {
         )
         val hugeShare = ServerSettingsUi.buildShareText(huge, serverName = "n".repeat(500))
         assertTrue(hugeShare.length <= ServerSettingsUi.MAX_REPORT_TOTAL_CHARS)
-        assertTrue(hugeShare.endsWith("…"))
         assertFalse(hugeShare.contains('\r'))
+        assertFalse(hugeShare.contains("XXXX"))
+        assertFalse(hugeShare.contains("zzzz"))
+        assertTrue(hugeShare.contains("50 observation(s) omitted from share."))
+        val serverLine = hugeShare.lines().first { it.startsWith("Server: ") }
+        assertTrue(serverLine.endsWith("…"))
+        assertTrue(serverLine.length <= ServerSettingsUi.MAX_SHARE_SERVER_NAME_CHARS + 9)
+    }
+
+    @Test
+    fun shareTextStrictlyRedactsServerUrlsHostsPathsUsernamesAndUnicode() {
+        val caps = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("PROPFIND", "GET", "WEIRD/../secret", "ALICE_USER"),
+            serverHeader = "nginx/1.2.3 https://alice:s3cret@dav.example.com/private/path?token=abc " +
+                "\u2028evil \u202Euser",
+            msAuthorVia = "DAV https://bob@host.example/secret",
+            propfindRootOk = false,
+            syncCollectionSupported = true,
+            supportedReports = setOf("sync-collection", "custom/user/report"),
+            notes = listOf(
+                "redirect to https://user:pass@nas.example.com/secret/path?x=1\u2028line2\u0000",
+            ),
+            errors = listOf(
+                "PROPFIND /: redirect to https://alice:secret@server.example.com/dav/files/alice/" +
+                    "private?token=123 (username alice)",
+            ),
+        )
+        val serverName = "My NAS\n\u202Eevil\u0000 https://user:pass@host.example/private"
+        val share = ServerSettingsUi.buildShareText(
+            caps,
+            serverName = serverName,
+            probedAtEpochMs = 1_700_000_000_000L,
+        )
+        for (leak in listOf(
+            "https://", "http://", "alice", "s3cret", "secret", "dav.example.com",
+            "nas.example.com", "server.example.com", "host.example", "/dav/", "/private",
+            "token=123", "token=abc", "user:pass", "bob", "nginx", "WEIRD", "ALICE_USER",
+            "custom/user/report", "\u2028", "\u2029", "\u202E", "\u2066", "\u200B",
+            "\u0000", "\r",
+        )) {
+            assertFalse("share leaked '$leak': $share", share.contains(leak))
+        }
+        assertTrue(share.contains("sync-collection: Supported"))
+        assertTrue(share.contains("PROPFIND"))
+        assertTrue(share.contains("1 probe error(s) omitted from share."))
+        assertTrue(share.contains("observation(s) omitted from share."))
+        assertTrue(share.lines().none { it.any { ch -> ch.isISOControl() } })
+        assertEquals(
+            share,
+            ServerSettingsUi.capabilityReportClipboardText(
+                caps, serverName, 1_700_000_000_000L,
+            ),
+        )
+        assertEquals(
+            share,
+            ServerSettingsUi.capabilityReportShareText(
+                caps, serverName, 1_700_000_000_000L,
+            ),
+        )
+
+        // capabilitySummary is sanitized with the same strict/Unicode pipeline.
+        val summary = ServerSettingsUi.capabilitySummary(caps)
+        val flat = (summary.sections.flatMap { listOf(it.title) + it.lines } +
+            summary.recommendations).joinToString("\n")
+        for (leak in listOf(
+            "https://", "s3cret", "user:pass", "dav.example.com", "nas.example.com",
+            "server.example.com", "/private", "token=123", "\u2028", "\u202E", "\u0000",
+        )) {
+            assertFalse("summary leaked '$leak': $flat", flat.contains(leak))
+        }
+        assertTrue(flat.lines().all { it.length <= ServerSettingsUi.MAX_REPORT_LINE_CHARS + 1 })
+    }
+
+    @Test
+    fun shareTextStripsUnicodeControlsAndTruncatesSurrogatesSafely() {
+        val caps = ServerCapabilities(propfindRootOk = true, depth0Supported = true)
+        val controls = "Name\u2028Line\u2029Para\u202Eoverride\u2066iso\u200Bzw" +
+            "\u061C\u180E\u0000\u0007\u007F\u009F\r\nEnd"
+        val decomposed = ServerSettingsUi.buildShareText(caps, serverName = controls)
+        assertFalse(decomposed.contains('\u2028'))
+        assertFalse(decomposed.contains('\u2029'))
+        assertFalse(decomposed.contains('\u202E'))
+        assertFalse(decomposed.contains('\u2066'))
+        assertFalse(decomposed.contains('\u200B'))
+        assertFalse(decomposed.contains('\u061C'))
+        assertFalse(decomposed.contains('\u180E'))
+        assertTrue(decomposed.lines().all { line ->
+            line.none { it.code < 0x20 || it.code == 0x7F || it.code in 0x80..0x9F }
+        })
+        assertTrue(decomposed.contains("Name Line Paraoverrideisozw End"))
+        assertTrue(decomposed.lines().all { !it.any { ch -> Character.getType(ch) == Character.FORMAT.toInt() } })
+        assertNoLoneSurrogates(decomposed)
+
+        // Unpaired surrogates become U+FFFD; valid pairs survive.
+        val surrogate = ServerSettingsUi.buildShareText(
+            caps,
+            serverName = "A\uD83D B\uDC00 C\uD83D\uDE00",
+        )
+        assertNoLoneSurrogates(surrogate)
+        assertTrue(surrogate.contains("A\uFFFD B\uFFFD C\uD83D\uDE00"))
+
+        // Truncation cuts before a high surrogate at the boundary and never
+        // splits a surrogate pair.
+        val boundary = "a".repeat(ServerSettingsUi.MAX_SHARE_SERVER_NAME_CHARS - 2) +
+            "\uD83D\uDE00bbbb"
+        val truncated = ServerSettingsUi.buildShareText(caps, serverName = boundary)
+        assertNoLoneSurrogates(truncated)
+        val serverLine = truncated.lines().first { it.startsWith("Server: ") }
+        assertTrue(serverLine.endsWith("…"))
+        assertEquals("Server: " + "a".repeat(ServerSettingsUi.MAX_SHARE_SERVER_NAME_CHARS - 2) + "…", serverLine)
+
+        val huge = ServerSettingsUi.buildShareText(
+            caps,
+            serverName = "😀".repeat(500),
+        )
+        assertTrue(huge.length <= ServerSettingsUi.MAX_REPORT_TOTAL_CHARS)
+        assertNoLoneSurrogates(huge)
+    }
+
+    private fun assertNoLoneSurrogates(text: String) {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue("lone high surrogate at $i", i + 1 < text.length && Character.isLowSurrogate(text[i + 1]))
+                i += 2
+                continue
+            }
+            assertFalse("lone low surrogate at $i", Character.isLowSurrogate(ch))
+            i++
+        }
     }
 
     @Test
@@ -217,6 +350,19 @@ class ServerSettingsUiHelpersTest {
         assertTrue(capped.none { it.contains('\n') || it.contains('\r') })
         assertTrue(capped.all { it.length <= ServerSettingsUi.MAX_REPORT_LINE_CHARS + 1 })
         assertTrue(capped.any { it.contains("more entries omitted") })
+
+        val sensitive = ServerSettingsUi.capReportLines(
+            listOf(
+                "redirect https://user:pass@host.example/private\u2028next\u202E",
+                "\uD83D lone",
+            ),
+        )
+        assertFalse(sensitive.joinToString("\n").contains("https://"))
+        assertFalse(sensitive.joinToString("\n").contains("user:pass"))
+        assertFalse(sensitive.joinToString("\n").contains("host.example"))
+        assertFalse(sensitive.joinToString("\n").contains("\u2028"))
+        assertFalse(sensitive.joinToString("\n").contains("\u202E"))
+        assertNoLoneSurrogates(sensitive.joinToString("\n"))
     }
 
     @Test

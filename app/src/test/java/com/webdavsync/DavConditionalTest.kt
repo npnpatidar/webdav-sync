@@ -66,6 +66,26 @@ class DavConditionalTest {
             DavConditional.validateIfHeader("(<$token> [\"e1\"])"),
         )
         assertTrue(DavConditional.isValidIfHeader("<https://host/dav/x> (<$token>)"))
+
+        // RFC 4918 Coded-URL accepts any absolute URI scheme and etagc allows
+        // brackets/visible punctuation; Not is case-insensitive per ABNF.
+        assertEquals(
+            "(<http://dav.example.com/lock/1> [\"a]b[c]\"])",
+            DavConditional.validateIfHeader(
+                "(<http://dav.example.com/lock/1> [\"a]b[c]\"])",
+            ),
+        )
+        assertTrue(DavConditional.isValidIfHeader("(not <$token>) (NOT [\"e1\"]) (nOt [W/\"e2\"])"))
+        assertTrue(
+            DavConditional.isValidIfHeader(
+                "<https://host/a> (<$token>) ([\"e1\"]) <https://host/b> ([\"e2\"])",
+            ),
+        )
+        assertTrue(
+            DavConditional.isValidIfHeader(
+                "([\"a]b\"])",
+            ),
+        )
     }
 
     @Test
@@ -80,6 +100,17 @@ class DavConditionalTest {
         val urn = "urn:uuid:9b2f5d0a-1c2b-4d3e-8f9a-0123456789ab"
         assertEquals("<$urn>", DavConditional.formatLockToken(urn))
         assertEquals("<urn:uuid:abc>", DavConditional.formatLockToken("urn:uuid:abc"))
+        // Any absolute URI scheme is a valid Coded-URL/state token.
+        for (validUri in listOf(
+            "https://dav.example.com/locks/1",
+            "http://dav.example.com/lock/token",
+            "ftp://host/token?x=1",
+            "custom+scheme:abc/def",
+            "mailto:user@example.com",
+        )) {
+            assertEquals("<$validUri>", DavConditional.formatLockToken(validUri))
+            assertEquals("<$validUri>", DavConditional.formatLockTokenHeader("<$validUri>"))
+        }
 
         for (bad in listOf(
             "",
@@ -93,7 +124,9 @@ class DavConditionalTest {
             "opaquelocktoken:has\rnewline",
             "opaquelocktoken:has\u0000nul",
             "opaquelocktoken:<nested>",
-            "http://evil.example/token",
+            "opaquelocktoken:tok#frag",
+            "urn:uuid:abc#frag",
+            "https://dav.example.com/lock#frag",
             "no-scheme-token",
             "opaquelocktoken:" + "a".repeat(DavConditional.MAX_LOCK_TOKEN_CHARS),
         )) {
@@ -112,6 +145,11 @@ class DavConditionalTest {
             "(Not [\"e1\"])",
             IfHeader.build(null, listOf(Condition.entityTag("\"e1\"", negated = true))),
         )
+        // RFC 7232 etagc allows brackets and visible punctuation plus obs-text bytes.
+        assertEquals("\"a[b]\"", DavConditional.validateEntityTag("\"a[b]\""))
+        assertEquals("W/\"a]b[c]\"", DavConditional.validateEntityTag("W/\"a]b[c]\""))
+        assertEquals("\"!~\"", DavConditional.validateEntityTag("\"!~\""))
+        assertEquals("\"caf\u00e9\"", DavConditional.validateEntityTag("\"caf\u00e9\""))
         for (bad in listOf(
             "",
             "e1",
@@ -120,6 +158,11 @@ class DavConditionalTest {
             "\"\"",
             "\"e 1\"",
             "\"e1\"\n",
+            "\"e1\r\"",
+            "\"e\u0000\"",
+            "\"e\tb\"",
+            "\"e\u007Fb\"",
+            "\"e\u0100b\"",
             "\"bad\"tag\"",
             "W/\"e 1\"",
             "\"" + "a".repeat(DavConditional.MAX_ENTITY_TAG_CHARS) + "\"",
@@ -156,13 +199,18 @@ class DavConditionalTest {
             "<https://host/a b> ($token)",
             "($token) <https://host/a> ($token)",
             "(<opaquelocktoken:has space>)",
-            "(<http://evil.example/token>)",
+            "(<opaquelocktoken:tok#frag>)",
+            "(<urn:uuid:abc#frag>)",
+            "(<https://host/a#frag>)",
             "(<>)",
             "(\"unquoted\")",
             "([\"\"])",
-            "([\"a]b\"])",
             "(Not)",
             "(Not )",
+            "(Notch <$token>)",
+            "<https://host/a> (<$token>)([\"e1\"])",
+            "<https://host/a> (<$token>)<https://host/b> ([\"e2\"])",
+            "<https://host/a#frag> (<$token>)",
             "\"not a list\"",
             "(" + (1..DavConditional.MAX_CONDITIONS_PER_LIST + 1)
                 .joinToString(" ") { "[\"e$it\"]" } + ")",
@@ -197,17 +245,39 @@ class DavConditionalTest {
         val tokenCondition = listOf(Condition.lockToken(token))
         for (bad in listOf(
             "",
+            " ",
+            "\t",
             "relative/path",
             "https://host/a b",
             "https://host/a\n",
             "https://host/a\r\nX: y",
             "<https://host/a",
             "https://host/<nested>",
+            "https://host/a#frag",
+            "/dav/a#frag",
+            "//host/a",
             "/dav/" + "a".repeat(DavConditional.MAX_RESOURCE_TAG_CHARS),
         )) {
             assertThrows("resource tag should be rejected: $bad", IllegalArgumentException::class.java) {
                 IfHeader.build(bad, tokenCondition)
             }
         }
+        // Path-absolute with query and non-HTTP absolute URI schemes are valid.
+        assertEquals(
+            "</dav/a?x=1> (<$token>)",
+            IfHeader.build("/dav/a?x=1", tokenCondition),
+        )
+        assertEquals(
+            "<ftp://host/dav/a> (<$token>)",
+            IfHeader.build("ftp://host/dav/a", tokenCondition),
+        )
+        assertEquals(
+            "<custom+scheme:opaque> (<$token>)",
+            IfHeader.build("custom+scheme:opaque", tokenCondition),
+        )
+        assertEquals(
+            "(<$token>)",
+            IfHeader.build(null, tokenCondition),
+        )
     }
 }

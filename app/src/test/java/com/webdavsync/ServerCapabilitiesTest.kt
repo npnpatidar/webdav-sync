@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.StateCodec
 import com.webdavsync.sync.EtagStrength
+import com.webdavsync.sync.RetryAfterTracker
 import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.WebDavClient
 import okhttp3.mockwebserver.MockResponse
@@ -16,7 +17,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class ServerCapabilitiesTest {
 
@@ -450,5 +454,79 @@ class ServerCapabilitiesTest {
         assertNull(caps.partialPutSupported)
         assertNull(caps.digestChecksumSupported)
         assertTrue(caps.supportedReports.isEmpty())
+    }
+
+    @Test
+    fun probe429RecordsCooldownAndRespectsItForNextProbeRequest() {
+        var mono = 1_700_000_000_000L
+        var wall = mono
+        val sleeps = mutableListOf<Long>()
+        val cooldownClient = WebDavClient(
+            server.url("/dav/").toString(), "u", "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { mono },
+            backoffWallClockMs = { wall },
+            backoffSleepMs = { ms -> sleeps += ms; mono += ms; wall += ms },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2"))
+        server.enqueue(rootMultistatus("<d:resourcetype><d:collection/></d:resourcetype>"))
+
+        val caps = cooldownClient.probeCapabilities()
+
+        assertTrue(caps.errors.any { it.contains("rate limited (429)") })
+        assertTrue(caps.propfindRootOk)
+        assertTrue(caps.depth0Supported)
+        assertEquals(2_000L, sleeps.sum())
+        assertTrue(sleeps.all { it <= RetryAfterTracker.WAIT_CHUNK_MS })
+        assertEquals(2, server.requestCount)
+        assertEquals("OPTIONS", takeRequest().method)
+        assertEquals("PROPFIND", takeRequest().method)
+
+        // Cooldown was observed by the probe and has expired in fake time.
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "3"))
+        assertEquals(com.webdavsync.sync.HeadResult.Size(3), cooldownClient.head("x.bin"))
+        assertEquals(2_000L, sleeps.sum())
+        assertEquals(3, server.requestCount)
+        takeRequest()
+    }
+
+    @Test
+    fun probeCooldownWaitIsCancellablePromptly() {
+        val entered = CountDownLatch(1)
+        val cooldownClient = WebDavClient(
+            server.url("/dav/").toString(), "u", "p",
+            globalBackoffMaxSeconds = 30L,
+            backoffSleepMs = { ms ->
+                entered.countDown()
+                Thread.sleep(ms)
+            },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30"))
+        assertEquals(429, (cooldownClient.head("a.bin") as com.webdavsync.sync.HeadResult.Failed).code)
+        assertEquals(1, server.requestCount)
+
+        val result = AtomicReference<ServerCapabilities?>()
+        val failure = AtomicReference<Throwable?>()
+        val probeThread = Thread {
+            try {
+                result.set(cooldownClient.probeCapabilities())
+            } catch (e: Throwable) {
+                failure.set(e)
+            }
+        }.also { it.start() }
+        assertTrue("probe did not enter cooldown wait", entered.await(2, TimeUnit.SECONDS))
+        val start = System.nanoTime()
+        probeThread.interrupt()
+        probeThread.join(2_000)
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000L
+        assertFalse("probe blocked in cooldown", probeThread.isAlive)
+        assertTrue("probe cancel latency ${elapsedMs}ms", elapsedMs < 1_500L)
+        assertNull(result.get())
+        assertTrue(
+            "expected cancellation, got ${failure.get()}",
+            failure.get() is CancellationException,
+        )
+        assertEquals(1, server.requestCount)
+        takeRequest()
     }
 }

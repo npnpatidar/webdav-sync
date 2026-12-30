@@ -4,6 +4,8 @@ import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.CertificateInfo
 import com.webdavsync.sync.EtagStrength
+import com.webdavsync.sync.LogRedaction
+import com.webdavsync.sync.LogRedactionLevel
 import com.webdavsync.sync.ProxyConfig
 import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.TlsCertificates
@@ -165,12 +167,36 @@ object ServerSettingsUi {
     const val MAX_REPORT_TOTAL_CHARS = 4096
     const val MAX_SHARE_SERVER_NAME_CHARS = 160
 
+    /** Raw server-controlled input is bounded before redaction to avoid huge intermediates. */
+    private const val MAX_SHARE_SOURCE_CHARS = 8192
+
+    /** Standard HTTP/WebDAV methods that are safe to echo in shared text. */
+    private val SAFE_SHARE_METHODS = setOf(
+        "OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "CONNECT", "PATCH",
+        "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT",
+        "ACL", "SEARCH", "MKCALENDAR", "MKREDIRECTREF", "UPDATEREDIRECTREF",
+        "VERSION-CONTROL", "CHECKOUT", "CHECKIN", "UNCHECKOUT", "MKWORKSPACE", "UPDATE",
+        "LABEL", "MERGE", "BASELINE-CONTROL", "MKACTIVITY", "BIND", "UNBIND", "REBIND",
+        "ORDERPATCH",
+    )
+
+    /** Common report names that are safe to echo in shared text. */
+    private val SAFE_SHARE_REPORTS = setOf(
+        "sync-collection", "expand-property", "principal-property-search",
+        "principal-search-property-set", "principal-match", "acl-principal-prop-set",
+        "calendar-multiget", "calendar-query", "free-busy-query",
+        "addressbook-multiget", "addressbook-query",
+    )
+
     fun capabilitySummary(caps: ServerCapabilities): CapabilitySummary {
         val sections = mutableListOf<CapabilitySection>()
 
         val serverLines = buildList {
-            add("Server header: ${caps.serverHeader ?: "Not advertised"}")
-            if (!caps.msAuthorVia.isNullOrBlank()) add("MS-Author-Via: ${caps.msAuthorVia}")
+            val header = caps.serverHeader?.let { sanitizeShareLine(it, MAX_REPORT_LINE_CHARS) } ?: "Not advertised"
+            add("Server header: $header")
+            if (!caps.msAuthorVia.isNullOrBlank()) {
+                add("MS-Author-Via: ${sanitizeShareLine(caps.msAuthorVia, MAX_REPORT_LINE_CHARS)}")
+            }
             add("Root PROPFIND: ${if (caps.propfindRootOk) "OK" else "Failed"}")
         }
         sections += CapabilitySection("Server", serverLines)
@@ -192,7 +218,10 @@ object ServerSettingsUi {
                 if (caps.allowedMethods.isEmpty()) {
                     "None advertised (OPTIONS Allow header missing)"
                 } else {
-                    caps.allowedMethods.sorted().joinToString(", ")
+                    sanitizeShareLine(
+                        caps.allowedMethods.sorted().joinToString(", "),
+                        MAX_REPORT_LINE_CHARS,
+                    )
                 },
             ),
         )
@@ -235,7 +264,10 @@ object ServerSettingsUi {
                 "Supported reports: " + if (caps.supportedReports.isEmpty()) {
                     "None advertised"
                 } else {
-                    caps.supportedReports.sorted().joinToString(", ")
+                    sanitizeShareLine(
+                        caps.supportedReports.sorted().joinToString(", "),
+                        MAX_REPORT_LINE_CHARS,
+                    )
                 },
             )
         }
@@ -288,8 +320,14 @@ object ServerSettingsUi {
             sections += CapabilitySection("Errors", capReportLines(caps.errors))
         }
 
+        val sanitizedSections = sections.map { section ->
+            CapabilitySection(
+                title = sanitizeShareLine(section.title, MAX_REPORT_LINE_CHARS),
+                lines = section.lines.map { sanitizeShareLine(it, MAX_REPORT_LINE_CHARS) },
+            )
+        }
         return CapabilitySummary(
-            sections = sections,
+            sections = sanitizedSections,
             recommendations = recommendedActions(caps),
         )
     }
@@ -340,43 +378,88 @@ object ServerSettingsUi {
 
     /**
      * Pure share/copy text builder for the capability report. Contains only
-     * capability metadata and recommendations; it never includes credentials,
-     * Base URL or username (only the optional caller-supplied display
-     * [serverName] is included, so pass a non-sensitive name). Server-controlled
-     * fields are sanitized and the whole text is bounded.
+     * allowlisted structured capability metadata and static recommendations:
+     * server-controlled free text (raw `Server`/`MS-Author-Via` values,
+     * probe notes/errors such as redirect `Location` URLs/userinfo/paths, and
+     * non-standard method/report tokens) is omitted or reduced to safe
+     * booleans/counts. The optional caller-supplied display [serverName] is
+     * strictly redacted (URLs/hosts/paths/emails) and bounded, so pass a
+     * non-sensitive name. Every line additionally passes [LogRedaction] at
+     * STRICT, Unicode format/bidi controls and line/paragraph separators are
+     * stripped, C0/DEL/C1 controls and whitespace are collapsed, and
+     * truncation is surrogate-safe and bounded. Clipboard/share aliases use
+     * this same pipeline.
      */
     fun buildShareText(
         caps: ServerCapabilities,
         serverName: String? = null,
         probedAtEpochMs: Long? = null,
     ): String {
-        val summary = capabilitySummary(caps)
+        val summary = capabilitySummary(shareSafeCapabilities(caps))
         val out = StringBuilder()
-        out.appendLine("WebDAV server capability report")
-        if (!serverName.isNullOrBlank()) {
-            out.appendLine("Server: ${sanitizeShareLine(serverName).take(MAX_SHARE_SERVER_NAME_CHARS)}")
+        fun appendLine(raw: String, maxChars: Int = MAX_REPORT_LINE_CHARS) {
+            if (out.length >= MAX_REPORT_TOTAL_CHARS + MAX_REPORT_LINE_CHARS) return
+            out.append(sanitizeShareLine(raw, maxChars)).append('\n')
         }
-        probedAtEpochMs?.let { out.appendLine("Last probed: ${formatEpoch(it)}") }
+        fun appendBlank() {
+            if (out.length < MAX_REPORT_TOTAL_CHARS + MAX_REPORT_LINE_CHARS) out.append('\n')
+        }
+        appendLine("WebDAV server capability report")
+        if (!serverName.isNullOrBlank()) {
+            appendLine("Server: ${sanitizeShareLine(serverName, MAX_SHARE_SERVER_NAME_CHARS)}")
+        }
+        probedAtEpochMs?.let {
+            appendLine("Last probed: ${sanitizeShareLine(formatEpoch(it), MAX_REPORT_LINE_CHARS)}")
+        }
         for (section in summary.sections) {
-            out.appendLine()
-            out.appendLine(sanitizeShareLine(section.title).take(MAX_REPORT_LINE_CHARS))
-            for (line in section.lines) {
-                out.appendLine(sanitizeShareLine(line).take(MAX_REPORT_LINE_CHARS))
-            }
+            appendBlank()
+            appendLine(section.title)
+            for (line in section.lines) appendLine(line)
         }
         if (summary.recommendations.isNotEmpty()) {
-            out.appendLine()
-            out.appendLine("Recommended actions")
-            for (action in summary.recommendations) {
-                out.appendLine("• ${sanitizeShareLine(action).take(MAX_REPORT_LINE_CHARS)}")
-            }
+            appendBlank()
+            appendLine("Recommended actions")
+            for (action in summary.recommendations) appendLine("• $action")
         }
-        val text = out.toString().trimEnd()
-        return if (text.length <= MAX_REPORT_TOTAL_CHARS) {
-            text
+        return truncateSafe(out.toString().trimEnd(), MAX_REPORT_TOTAL_CHARS, "…")
+    }
+
+    /**
+     * Maps probe output onto an allowlisted structured capability snapshot for
+     * sharing: raw server headers become presence flags, notes/errors become
+     * counts only, and non-standard advertised methods/reports are dropped.
+     */
+    private fun shareSafeCapabilities(caps: ServerCapabilities): ServerCapabilities {
+        val safeMethods = caps.allowedMethods.filterTo(LinkedHashSet()) {
+            it.uppercase(Locale.US) in SAFE_SHARE_METHODS
+        }
+        val safeReports = caps.supportedReports.filterTo(LinkedHashSet()) {
+            it.lowercase(Locale.US) in SAFE_SHARE_REPORTS
+        }
+        val extraNotes = mutableListOf<String>()
+        if (caps.allowedMethods.isNotEmpty() && safeMethods.isEmpty()) {
+            extraNotes += "Non-standard advertised methods omitted from share."
+        }
+        if (caps.supportedReports.isNotEmpty() && safeReports.isEmpty()) {
+            extraNotes += "Non-standard advertised reports omitted from share."
+        }
+        val safeNotes = buildList {
+            if (caps.notes.isNotEmpty()) add("${caps.notes.size} observation(s) omitted from share.")
+            addAll(extraNotes)
+        }
+        val safeErrors = if (caps.errors.isEmpty()) {
+            emptyList()
         } else {
-            text.take(MAX_REPORT_TOTAL_CHARS - 1) + "…"
+            listOf("${caps.errors.size} probe error(s) omitted from share.")
         }
+        return caps.copy(
+            serverHeader = if (caps.serverHeader.isNullOrBlank()) null else "Advertised",
+            msAuthorVia = if (caps.msAuthorVia.isNullOrBlank()) null else "Advertised",
+            allowedMethods = safeMethods,
+            supportedReports = safeReports,
+            notes = safeNotes,
+            errors = safeErrors,
+        )
     }
 
     /** Alias for clipboard copy actions; see [buildShareText]. */
@@ -393,12 +476,97 @@ object ServerSettingsUi {
         probedAtEpochMs: Long? = null,
     ): String = buildShareText(caps, serverName, probedAtEpochMs)
 
-    private fun sanitizeShareLine(raw: String): String =
-        raw.replace('\r', ' ').replace('\n', ' ')
-            .map { ch -> if (ch.isISOControl()) ' ' else ch }
-            .joinToString("")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+    private fun sanitizeShareLine(raw: String, maxChars: Int): String {
+        val boundedRaw = capInputSafe(raw, MAX_SHARE_SOURCE_CHARS)
+        val redacted = LogRedaction.redactText(boundedRaw, LogRedactionLevel.STRICT)
+        val stripped = stripUnsafeShareControls(redacted)
+        // Strip then redact again so invisible controls cannot split a URL/secret.
+        val cleaned = LogRedaction.redactText(stripped, LogRedactionLevel.STRICT)
+        return truncateSafe(stripUnsafeShareControls(cleaned).trim(), maxChars, "…")
+    }
+
+    private fun capInputSafe(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        var end = maxChars
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        if (end > 0 && Character.isLowSurrogate(text[end])) end--
+        return text.substring(0, end)
+    }
+
+    /**
+     * Removes Unicode format/bidi controls (including LRM/RLM/ALM/isolate
+     * overrides), replaces unpaired surrogates with U+FFFD, and collapses
+     * C0/DEL/C1 controls and Unicode whitespace/line+paragraph separators.
+     */
+    private fun stripUnsafeShareControls(text: String): String {
+        val out = StringBuilder(minOf(text.length, MAX_SHARE_SOURCE_CHARS))
+        var pendingSpace = false
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                }
+                if (pendingSpace) {
+                    out.append(' ')
+                    pendingSpace = false
+                }
+                out.append('\uFFFD')
+                i++
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) {
+                if (pendingSpace) {
+                    out.append(' ')
+                    pendingSpace = false
+                }
+                out.append('\uFFFD')
+                i++
+                continue
+            }
+            val code = ch.code
+            val formatControl = Character.getType(ch) == Character.FORMAT.toInt() ||
+                ch == '\u061C' || ch == '\u180E'
+            val whitespaceOrControl = code < 0x20 || code == 0x7F || code in 0x80..0x9F ||
+                code == 0x2028 || code == 0x2029 ||
+                Character.isWhitespace(ch) || Character.isSpaceChar(ch)
+            when {
+                formatControl -> Unit
+                whitespaceOrControl -> if (out.isNotEmpty()) pendingSpace = true
+                else -> {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                }
+            }
+            i++
+        }
+        return out.toString()
+    }
+
+    private fun truncateSafe(text: String, maxChars: Int, ellipsis: String): String {
+        if (maxChars <= 0) return ""
+        if (text.length <= maxChars) return text
+        if (maxChars <= ellipsis.length) return ellipsis.take(maxChars)
+        var end = maxChars - ellipsis.length
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+        if (end > 0 && end < text.length && Character.isLowSurrogate(text[end])) end--
+        var prefix = text.substring(0, end)
+        val lastOpen = prefix.lastIndexOf('<')
+        val lastClose = prefix.lastIndexOf('>')
+        if (lastOpen > lastClose) prefix = prefix.substring(0, lastOpen).trimEnd()
+        return prefix + ellipsis
+    }
 
     fun yesNo(value: Boolean): String = if (value) "Supported" else "Not advertised"
 
@@ -426,7 +594,7 @@ object ServerSettingsUi {
         "SHA-256 fingerprint" to info.sha256Fingerprint,
     )
 
-    /** Caps/sanitizes server-controlled notes/errors displayed in the report. */
+    /** Caps/sanitizes/strictly redacts server-controlled notes/errors for the report. */
     fun capReportLines(lines: List<String>): List<String> {
         if (lines.isEmpty()) return emptyList()
         val capped = mutableListOf<String>()
@@ -437,22 +605,17 @@ object ServerSettingsUi {
                 truncated = true
                 break
             }
-            val clean = raw.replace('\r', ' ').replace('\n', ' ')
-                .map { ch -> if (ch.isISOControl()) ' ' else ch }
-                .joinToString("")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            val clean = sanitizeShareLine(raw, MAX_REPORT_LINE_CHARS)
             val remaining = MAX_REPORT_TOTAL_CHARS - total
             if (remaining <= 0) {
                 truncated = true
                 break
             }
-            val piece = if (clean.length > MAX_REPORT_LINE_CHARS) {
-                clean.take(MAX_REPORT_LINE_CHARS - 1) + "…"
+            val bounded = if (clean.length > remaining) {
+                truncateSafe(clean, remaining, "…")
             } else {
                 clean
             }
-            val bounded = if (piece.length > remaining) piece.take((remaining - 1).coerceAtLeast(0)) + "…" else piece
             capped += bounded
             total += bounded.length + 2
         }

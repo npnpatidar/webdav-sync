@@ -147,18 +147,23 @@ class WebDavClient(
      * Cap for the per-client global 429 cooldown in seconds (0 disables;
      * clamped to 0..RetryAfter.MAX_SECONDS; default 60). When any request
      * receives HTTP 429, subsequent requests on this client first wait for
-     * the Retry-After/fallback cooldown (bounded by this cap).
+     * the Retry-After/fallback cooldown (bounded by this cap). Cooldown state
+     * is per client, process-memory only and not persisted; there is no
+     * public client reset API.
      */
     globalBackoffMaxSeconds: Long = RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
-    /** Injectable epoch-ms clock for the global 429 cooldown (JVM tests). */
-    private val backoffClockMs: () -> Long = { System.currentTimeMillis() },
-    /** Injectable sleep function for the global 429 cooldown (JVM tests). */
+    /** Injectable monotonic clock (ms) for the global 429 cooldown deadline (JVM tests). */
+    private val backoffClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** Injectable wall clock (epoch ms) used only to parse HTTP-date Retry-After (JVM tests). */
+    private val backoffWallClockMs: () -> Long = { System.currentTimeMillis() },
+    /** Injectable sleep function for the global 429 cooldown (JVM tests; must advance [backoffClockMs]). */
     private val backoffSleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) },
 ) : RemoteApi {
 
     private val retryTracker: RetryAfterTracker = RetryAfterTracker(
         maxBackoffSeconds = globalBackoffMaxSeconds,
         clockMs = backoffClockMs,
+        wallClockMs = backoffWallClockMs,
         sleepMs = backoffSleepMs,
     )
 
@@ -995,10 +1000,25 @@ class WebDavClient(
         val selfPath = decodedServerPath("").trimEnd('/')
         var optionsOk = false
 
+        if (Thread.currentThread().isInterrupted) throw CancellationException("Canceled")
+
+        fun executeProbe(req: Request): Response {
+            if (Thread.currentThread().isInterrupted) throw CancellationException("Canceled")
+            val call = client.newCall(req)
+            try {
+                return call.execute()
+            } catch (e: IOException) {
+                if (call.isCanceled() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Canceled")
+                }
+                throw e
+            }
+        }
+
         // 1) OPTIONS: DAV classes, Allow methods and server identity headers.
         try {
             val req = request(rootUrl, "OPTIONS", null)
-            client.newCall(req).execute().use { resp ->
+            executeProbe(req).use { resp ->
                 val code = resp.code
                 when {
                     code in 200..299 -> {
@@ -1033,7 +1053,7 @@ class WebDavClient(
                 // must become a probe error, never escape probeCapabilities.
                 val req = request(rootUrl, "PROPFIND", CAPABILITY_PROPFIND_BODY)
                     .newBuilder().header("Depth", depth).build()
-                client.newCall(req).execute().use { resp ->
+                executeProbe(req).use { resp ->
                     val code = resp.code
                     when {
                         code == 207 -> {
@@ -1566,7 +1586,8 @@ class WebDavClient(
      */
     private class GlobalBackoffInterceptor(private val tracker: RetryAfterTracker) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
-            tracker.awaitCooldown()
+            val call = chain.call()
+            tracker.awaitCooldown { call.isCanceled() }
             val response = chain.proceed(chain.request())
             tracker.onHttpResponse(response.code, response.header("Retry-After"))
             return response
@@ -1610,25 +1631,35 @@ class WebDavClient(
                         ?.let { minOf(it, 2L) * 1_000L }
                         ?: (300L * attempt)
                     response.close()
-                    try {
-                        Thread.sleep(delay)
-                    } catch (e: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw IOException("Retry interrupted", e)
-                    }
+                    sleepCancellable(chain, delay)
                     attempt++
                 } catch (e: IOException) {
                     response?.close()
-                    if (attempt >= maxAttempts) throw e
-                    try {
-                        Thread.sleep(300L * attempt)
-                    } catch (ie: InterruptedException) {
-                        Thread.currentThread().interrupt()
+                    if (attempt >= maxAttempts || chain.call().isCanceled() ||
+                        Thread.currentThread().isInterrupted
+                    ) {
                         throw e
                     }
+                    sleepCancellable(chain, 300L * attempt)
                     attempt++
                 }
             }
+        }
+
+        private fun sleepCancellable(chain: Interceptor.Chain, delayMs: Long) {
+            var remaining = delayMs
+            while (remaining > 0L) {
+                if (chain.call().isCanceled()) throw IOException("Canceled")
+                val chunk = minOf(remaining, RetryAfterTracker.WAIT_CHUNK_MS)
+                try {
+                    Thread.sleep(chunk)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Retry interrupted", e)
+                }
+                remaining -= chunk
+            }
+            if (chain.call().isCanceled()) throw IOException("Canceled")
         }
     }
 }

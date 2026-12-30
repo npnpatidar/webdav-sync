@@ -36,15 +36,12 @@ object DavConditional {
     const val LOCK_TOKEN_HEADER = "Lock-Token"
 
     private val CONTROL = Regex("[\\u0000-\\u001F\\u007F]")
-    private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
-    private val LOCK_TOKEN = Regex(
-        "^(?:opaquelocktoken|urn):[A-Za-z0-9._~:/?#\\[\\]@!\$&()*+,;=%-]+$",
-        RegexOption.IGNORE_CASE,
+    private val ABSOLUTE_URI = Regex(
+        "^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]+$",
     )
-    private val RESOURCE_TAG = Regex(
-        "^(?:/|[A-Za-z][A-Za-z0-9+.-]*:)[A-Za-z0-9._~:/?#\\[\\]@!\$&()*+,;=%-]*$",
+    private val PATH_ABSOLUTE = Regex(
+        "^/(?!/)[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]*$",
     )
-    private val ETAG_DISALLOWED = Regex("[\\s\\u0000-\\u001F\\u007F\"\\[\\]]")
 
     enum class ConditionKind { LOCK_TOKEN, ENTITY_TAG }
 
@@ -74,8 +71,9 @@ object DavConditional {
 
     /**
      * Builds a validated `If` header with one parenthesized condition list.
-     * [resourceTag] null/blank produces an untagged list; otherwise a tagged
-     * list `<resourceTag> (<conditions>)`.
+     * [resourceTag] null produces an untagged list; otherwise it must be a
+     * non-empty absolute URI or path-absolute resource tag (blank/empty tags
+     * are rejected) and produces `<resourceTag> (<conditions>)`.
      */
     fun buildIfHeader(resourceTag: String?, conditions: List<Condition>): String =
         buildIfHeaderLists(resourceTag, listOf(conditions))
@@ -83,6 +81,7 @@ object DavConditional {
     /**
      * Builds a validated `If` header with one or more condition lists for a
      * single resource tag (or an untagged list when [resourceTag] is null).
+     * Blank/empty resource tags are rejected.
      */
     fun buildIfHeaderLists(resourceTag: String?, conditionLists: List<List<Condition>>): String {
         require(conditionLists.isNotEmpty()) { "If header requires at least one condition list" }
@@ -123,7 +122,12 @@ object DavConditional {
         return "($formatted)"
     }
 
-    /** Validates and formats an entity-tag (`"..."` or `W/"..."`) for `["..."]`. */
+    /**
+     * Validates and formats an entity-tag (`"..."` or `W/"..."`) for `["..."]`.
+     * Opaque content accepts RFC 7232 `etagc` (`!`, `#`..`~`, `0x80`..`0xFF`),
+     * so brackets and other visible punctuation are legal while `"`, whitespace,
+     * control characters, CR/LF and non-byte Unicode are rejected.
+     */
     fun validateEntityTag(value: String): String {
         require(value.isNotEmpty()) { "IF entity-tag cannot be empty" }
         require(value.length <= MAX_ENTITY_TAG_CHARS) { "IF entity-tag is too long" }
@@ -133,16 +137,20 @@ object DavConditional {
             "IF entity-tag must be a quoted strong or W/ weak entity-tag"
         }
         val opaque = strong.substring(1, strong.length - 1)
-        require(!ETAG_DISALLOWED.containsMatchIn(opaque)) {
-            "IF entity-tag contains whitespace, control characters or quotes"
+        for (ch in opaque) {
+            val code = ch.code
+            val valid = (code in 0x21..0x7E && ch != '"') || code in 0x80..0xFF
+            require(valid) {
+                "IF entity-tag contains whitespace, control characters or quotes"
+            }
         }
         return value
     }
 
     /**
-     * Validates a lock/state token and returns it wrapped in angle brackets
+     * Validates a state/lock token and returns it wrapped in angle brackets
      * (`<opaquelocktoken:...>`). Accepts the token with or without brackets;
-     * requires an `opaquelocktoken:` or `urn:` absolute URI.
+     * requires any absolute URI per RFC 4918 Coded-URL (fragments `#` rejected).
      */
     fun formatLockToken(token: String): String {
         val inner = if (token.startsWith("<") || token.endsWith(">")) {
@@ -166,13 +174,30 @@ object DavConditional {
     /** Validates a lock token and returns its `Lock-Token` header value (`<...>`). */
     fun formatLockTokenHeader(token: String): String = formatLockToken(token)
 
+    private fun validateCodedUrl(inner: String, label: String, maxChars: Int) {
+        require(inner.isNotEmpty()) { "$label cannot be empty" }
+        require(inner.length <= maxChars) { "$label is too long" }
+        require(!CONTROL.containsMatchIn(inner)) { "$label contains control characters" }
+        require(!inner.any { it.isWhitespace() }) { "$label contains whitespace" }
+        require(!inner.contains('<') && !inner.contains('>')) { "$label contains delimiters" }
+        require(!inner.contains('#')) { "$label must not contain a fragment (#)" }
+        require(ABSOLUTE_URI.matches(inner)) { "$label must be an absolute URI" }
+    }
+
     private fun validateLockTokenInner(inner: String) {
-        require(inner.isNotEmpty()) { "Lock token cannot be empty" }
-        require(inner.length <= MAX_LOCK_TOKEN_CHARS) { "Lock token is too long" }
-        require(!CONTROL.containsMatchIn(inner)) { "Lock token contains control characters" }
-        require(!inner.any { it.isWhitespace() }) { "Lock token contains whitespace" }
-        require(!inner.contains('<') && !inner.contains('>')) { "Lock token contains delimiters" }
-        require(LOCK_TOKEN.matches(inner)) { "Lock token must be an opaquelocktoken: or urn: URI" }
+        validateCodedUrl(inner, "Lock token", MAX_LOCK_TOKEN_CHARS)
+    }
+
+    private fun validateResourceTagInner(inner: String) {
+        require(inner.isNotEmpty()) { "Resource tag cannot be empty" }
+        require(inner.length <= MAX_RESOURCE_TAG_CHARS) { "Resource tag is too long" }
+        require(!CONTROL.containsMatchIn(inner)) { "Resource tag contains control characters" }
+        require(!inner.any { it.isWhitespace() }) { "Resource tag contains whitespace" }
+        require(!inner.contains('<') && !inner.contains('>')) { "Resource tag contains delimiters" }
+        require(!inner.contains('#')) { "Resource tag must not contain a fragment (#)" }
+        require(PATH_ABSOLUTE.matches(inner) || ABSOLUTE_URI.matches(inner)) {
+            "Resource tag must be an absolute URI or path-absolute"
+        }
     }
 
     /** Formats a resource tag as `<...>`; accepts a path-absolute or absolute URI. */
@@ -185,16 +210,7 @@ object DavConditional {
         } else {
             tag
         }
-        require(inner.isNotEmpty()) { "Resource tag cannot be empty" }
-        require(inner.length <= MAX_RESOURCE_TAG_CHARS) { "Resource tag is too long" }
-        require(!CONTROL.containsMatchIn(inner)) { "Resource tag contains control characters" }
-        require(!inner.any { it.isWhitespace() }) { "Resource tag contains whitespace" }
-        require(
-            inner.startsWith("/") || RESOURCE_TAG.matches(inner),
-        ) { "Resource tag must be an absolute URI or absolute path" }
-        require(SCHEME.containsMatchIn(inner) || inner.startsWith("/")) {
-            "Resource tag must be an absolute URI or absolute path"
-        }
+        validateResourceTagInner(inner)
         return "<$inner>"
     }
 
@@ -232,7 +248,7 @@ object DavConditional {
             skipSpaces()
             var conditionsInList = 0
             while (i < value.length && value[i] != ')') {
-                if (value.startsWith("Not", i, ignoreCase = false) &&
+                if (value.regionMatches(i, "Not", 0, 3, ignoreCase = true) &&
                     (i + 3 == value.length || value[i + 3] == ' ' || value[i + 3] == '(' ||
                         value[i + 3] == '<' || value[i + 3] == '[')
                 ) {
@@ -246,12 +262,19 @@ object DavConditional {
                         validateLockTokenInner(token)
                     }
                     '[' -> {
-                        val end = value.indexOf(']', i + 1)
-                        require(end > i + 1) { "Unterminated entity-tag condition" }
-                        val inner = value.substring(i + 1, end)
-                        require('[' !in inner) { "Invalid nested delimiter in entity-tag condition" }
+                        var j = i + 1
+                        if (value.startsWith("W/", j)) j += 2
+                        require(j < value.length && value[j] == '"') {
+                            "IF entity-tag must be a quoted strong or W/ weak entity-tag"
+                        }
+                        val quoteEnd = value.indexOf('"', j + 1)
+                        require(quoteEnd > j + 1) { "Unterminated entity-tag condition" }
+                        require(quoteEnd + 1 < value.length && value[quoteEnd + 1] == ']') {
+                            "Unterminated entity-tag condition"
+                        }
+                        val inner = value.substring(i + 1, quoteEnd + 1)
                         validateEntityTag(inner)
-                        i = end + 1
+                        i = quoteEnd + 2
                     }
                     else -> throw IllegalArgumentException("Invalid If condition")
                 }
@@ -273,7 +296,7 @@ object DavConditional {
             while (i < value.length) {
                 val innerTag = readAngleContent("resource tag")
                 // Reuse the same strict resource-tag validation.
-                formatResourceTag(innerTag)
+                validateResourceTagInner(innerTag)
                 val beforeSpace = i
                 skipSpaces()
                 require(i > beforeSpace) { "Tagged If list requires a condition list after resource tag" }
@@ -287,11 +310,10 @@ object DavConditional {
                     require(listsForTag <= MAX_LISTS) { "Tagged If list has too many lists" }
                     val before = i
                     skipSpaces()
-                    if (i < value.length && value[i] == '<') break
-                    require(i < value.length || i == value.length) { "Invalid tagged If header" }
-                    require(i != before || i >= value.length || value[i] == '(') {
-                        "Tagged If lists must be separated by whitespace"
-                    }
+                    if (i >= value.length) break
+                    require(value[i] == '(' || value[i] == '<') { "Invalid tagged If header" }
+                    require(i > before) { "Tagged If lists must be separated by whitespace" }
+                    if (value[i] == '<') break
                 }
                 require(i == value.length || value[i] == '<') { "Invalid tagged If header" }
             }
