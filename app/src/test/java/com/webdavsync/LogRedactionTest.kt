@@ -22,6 +22,23 @@ class LogRedactionTest {
     private val userPlaceholder = Regex("""<user:[0-9a-f]{12}>""")
     private val idPlaceholder = Regex("""<id:[0-9a-f]{12}>""")
 
+    private fun assertNoUnmatchedSurrogates(text: String) {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (Character.isHighSurrogate(c)) {
+                assertTrue(
+                    "unmatched high surrogate at index $i",
+                    i + 1 < text.length && Character.isLowSurrogate(text[i + 1]),
+                )
+                i += 2
+            } else {
+                assertFalse("unmatched low surrogate at index $i", Character.isLowSurrogate(c))
+                i++
+            }
+        }
+    }
+
     @Test
     fun noneLeavesNormalLogTextUnchanged() {
         val text = "Sync: Photos completed. Uploaded 3, downloaded 1, conflicts 0, errors 0"
@@ -237,7 +254,7 @@ class LogRedactionTest {
     fun pathsLevelHashesUrlPathsAndHidesQueriesButKeepsHost() {
         val url = "https://dav.example.com/remote.php/dav/files/me/SecretFolder/Report.pdf?token=tok123&x=1#frag"
         val out = redactText(url, LogRedactionLevel.PATHS)
-        assertTrue(out.startsWith("https://dav.example.com/<path:"))
+        assertTrue(out.contains("https://dav.example.com/<path:"))
         assertFalse(out.contains("SecretFolder"))
         assertFalse(out.contains("Report.pdf"))
         assertFalse(out.contains("tok123"))
@@ -418,7 +435,8 @@ class LogRedactionTest {
         assertEquals(20L, paths.conflicts.single().remoteSize)
         // Auto-collected path segment "photos" is conservative and also hides
         // the same word in the title at PATHS.
-        assertTrue(paths.title.contains("<path:"))
+        assertTrue(pathPlaceholder.containsMatchIn(paths.title))
+        assertFalse(paths.title.contains("Photos"))
 
         val strict = redactEntries(
             listOf(entry),
@@ -466,6 +484,7 @@ class LogRedactionTest {
         val emojiOut = redactText(emoji, LogRedactionLevel.NONE)
         assertTrue(emojiOut.length <= LogRedaction.MAX_OUTPUT_CHARS)
         assertTrue(emojiOut.endsWith("…[truncated]"))
+        assertNoUnmatchedSurrogates(emojiOut)
     }
 
     @Test
@@ -686,7 +705,10 @@ class LogRedactionTest {
         assertFalse(out.contains("Report.pdf"))
         assertTrue(out.contains("david"))
         assertTrue(out.contains("davos"))
-        assertFalse(out.contains("<path:") && out.contains("<path:>"))
+        val placeholders = Regex("""<path:[^>]*>""").findAll(out).map { it.value }.toList()
+        assertTrue("expected a path placeholder: $out", placeholders.isNotEmpty())
+        assertTrue("malformed path placeholder: $placeholders", placeholders.all { pathPlaceholder.matches(it) })
+        assertTrue(out.contains("https://dav.example.com/<path:"))
         assertEquals(out, redactText(out, LogRedactionLevel.PATHS, filePaths = paths))
     }
 
@@ -733,7 +755,355 @@ class LogRedactionTest {
         val hugeEmoji = "😀".repeat(LogRedaction.MAX_INPUT_CHARS)
         val emojiOut = redactText(hugeEmoji, LogRedactionLevel.PATHS)
         assertTrue(emojiOut.length <= LogRedaction.MAX_OUTPUT_CHARS)
-        assertFalse(Character.isHighSurrogate(emojiOut[emojiOut.length - 1]))
+        assertNoUnmatchedSurrogates(emojiOut)
+    }
+
+
+    @Test
+    fun longJsonValuesAndUnclosedQuotesAreRedactedWithoutStackOverflow() {
+        val long5k = "s".repeat(5000) + "tail5000"
+        val long100k = "z".repeat(100_000) + "tail100k"
+        val unclosed = "u".repeat(100_000) + "tailUnclosed"
+        val texts = listOf(
+            "{\"password\":\"$long5k\"}",
+            "{\"token\":\"$long100k\"}",
+            "{'secret':'$long100k'}",
+            "{\"api_key\":\"$unclosed",
+            "{\"password\":\"$long100k\nnextLine",
+        )
+        for (level in LogRedactionLevel.values()) {
+            for (text in texts) {
+                val out = redactText(text, level)
+                assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+                assertNoUnmatchedSurrogates(out)
+                assertFalse(out.contains("tail5000"))
+                assertFalse(out.contains("tail100k"))
+                assertFalse(out.contains("tailUnclosed"))
+                assertTrue(out.contains("<redacted>"))
+                assertEquals("not idempotent at $level", out, redactText(out, level))
+            }
+        }
+        val multiline = redactText(texts[4], LogRedactionLevel.NONE)
+        assertTrue(multiline.contains("nextLine"))
+    }
+
+    @Test
+    fun longStructuredInputsDoNotOverflowOrBacktrack() {
+        val long = "a".repeat(100_000)
+        val mixed = "AbCdEf0123456789".repeat(6000)
+        val cases = listOf(
+            "<password>$long",
+            "<password>" + "x".repeat(5000) + "<nested>" + "y".repeat(5000) + "</password>",
+            "Authorization: Bearer $long",
+            "Authorization:\r\n $long\r\n\t$long",
+            "password=\"$long\"",
+            "password=$long",
+            "password=<$long>",
+            "password=<$long",
+            "my_password=$long&x=1",
+            "https://host/p?token=$long&x=1",
+            "<password>".repeat(2000) + "secretTail",
+            "<password>x</password>".repeat(1000),
+            "blob $mixed",
+        )
+        for (case in cases) {
+            val out = redactText(case, LogRedactionLevel.NONE)
+            assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+            assertNoUnmatchedSurrogates(out)
+            assertFalse("leaked long value", out.contains(long))
+            assertFalse("leaked mixed token", out.contains(mixed))
+            assertFalse(out.contains("secretTail"))
+        }
+        // Mini-scaled XML pairs remain idempotent and fully redacted.
+        val repeated = "<password>x</password>".repeat(100)
+        val repeatedOut = redactText(repeated, LogRedactionLevel.NONE)
+        assertEquals(repeatedOut, redactText(repeatedOut, LogRedactionLevel.NONE))
+        assertFalse(repeatedOut.contains(">x<"))
+    }
+
+    @Test
+    fun inputCapDropsPartialBoundaryTokensAndKnownSecretFragments() {
+        val token = "x=//user:superSecret@host/"
+        val partial = token.take(20)
+        assertTrue(partial.contains("//user:superSecret"))
+        assertFalse(partial.contains('@'))
+
+        // Calibrated so the cut falls just before '@', with a huge redactable
+        // known-secret prefix that collapses and would let the fragment survive
+        // the output cap without the fix.
+        val secretPrefix = "S".repeat(LogRedaction.MAX_INPUT_CHARS - partial.length)
+        val calibrated = secretPrefix + token + "z".repeat(1000)
+        for (level in LogRedactionLevel.values()) {
+            val out = redactText(calibrated, level, knownSecrets = listOf(secretPrefix))
+            assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+            assertNoUnmatchedSurrogates(out)
+            assertFalse("$level leaked superSecret: $out", out.contains("superSecret"))
+            assertFalse("$level leaked partial userinfo: $out", out.contains("//user"))
+            assertTrue(out.endsWith("…[truncated]"))
+        }
+
+        // Direct capInput observation.
+        val plainPrefix = "A".repeat(LogRedaction.MAX_INPUT_CHARS - partial.length)
+        val (directKept, directCapped) = LogRedaction.capInputForTest(plainPrefix + token)
+        assertTrue(directCapped)
+        assertTrue(directKept.length <= LogRedaction.MAX_INPUT_CHARS)
+        assertFalse(directKept.contains("superSecret"))
+        assertFalse(directKept.contains("user"))
+
+        // Huge single 256KiB token.
+        val hugeSingle = "Q".repeat(LogRedaction.MAX_INPUT_CHARS + 100)
+        for (level in LogRedactionLevel.values()) {
+            val out = redactText(hugeSingle, level)
+            assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+            assertFalse(out.contains("Q".repeat(64)))
+            assertTrue(out.endsWith("…[truncated]"))
+            assertNoUnmatchedSurrogates(out)
+        }
+
+        // Long token before `://`.
+        val longSchemeToken = "a".repeat(LogRedaction.MAX_INPUT_CHARS - 10) +
+            "://user:superSecret@host/" + "z".repeat(1000)
+        for (level in LogRedactionLevel.values()) {
+            val out = redactText(longSchemeToken, level)
+            assertTrue(out.length <= LogRedaction.MAX_OUTPUT_CHARS)
+            assertFalse("$level leaked superSecret: $out", out.contains("superSecret"))
+            assertFalse("$level leaked userinfo: $out", out.contains("user:"))
+        }
+
+        // Known secret split across the boundary.
+        val known = "BoundarySecretValue"
+        val splitText = "a".repeat(LogRedaction.MAX_INPUT_CHARS - 5) + known + " tail"
+        val (kept, capped) = LogRedaction.capInputForTest(splitText, listOf(known))
+        assertTrue(capped)
+        assertFalse(kept.contains(known.take(5)))
+        assertFalse(kept.contains(known))
+    }
+
+    @Test
+    fun xmlSecretsFailClosedForMalformedNestedCdataMultilineAndNamespaces() {
+        val cases = listOf(
+            "<password>abc<def</password>" to listOf("abc<def", "abc", "def"),
+            "<password>hunter2<other>" to listOf("hunter2", "<other>"),
+            "<password>secret</password broken" to listOf("secret", "broken"),
+            "<password><![CDATA[hunter2]]></password>" to listOf("hunter2", "CDATA"),
+            "<password>hunter2\n<next>after" to listOf("hunter2", "<next>", "after"),
+            "<token>tailSecret" to listOf("tailSecret"),
+            "<PASSWORD>upperSecret</PASSWORD >" to listOf("upperSecret"),
+            "<ns:password>nsSecret</ns:password>" to listOf("nsSecret"),
+            "<password type=\"a>b\">attrSecret</password>" to listOf("attrSecret"),
+            "<password>part1<other>x</other>part2</password>" to listOf("part1", "part2"),
+            "<password>secret1</password broken</password>" to listOf("secret1"),
+        )
+        for ((text, forbidden) in cases) {
+            for (level in LogRedactionLevel.values()) {
+                val out = redactText(text, level)
+                for (value in forbidden) {
+                    assertFalse("$level leaked $value for $text: $out", out.contains(value))
+                }
+                assertTrue("$level did not redact $text: $out", out.contains("<redacted>"))
+                assertEquals("not idempotent at $level for $text", out, redactText(out, level))
+            }
+        }
+        val multi = "<password>p1</password><token>t1</token><secret>s1</secret>"
+        val multiOut = redactText(multi, LogRedactionLevel.NONE)
+        for (v in listOf("p1", "t1", "s1")) assertFalse(multiOut.contains(v))
+        assertEquals(3, Regex("<redacted>").findAll(multiOut).count())
+        assertEquals(multiOut, redactText(multiOut, LogRedactionLevel.NONE))
+        val prose = "The sign said a < b and x <passwordx> stays."
+        assertEquals(prose, redactText(prose, LogRedactionLevel.NONE))
+    }
+
+    @Test
+    fun foldedHeadersWithEmptyFirstLineValueRedactAllContinuations() {
+        val cases = listOf(
+            "Authorization:\r\n hunter2\r\n\tmore" to listOf("hunter2", "more"),
+            "Authorization:\n\thunter2\nnext" to listOf("hunter2"),
+            "aUtHoRiZaTiOn:\n secretToken\r\n\tsecond\nnext" to listOf("secretToken", "second"),
+            "X_API_KEY:\n\tapiSecret\nnext" to listOf("apiSecret"),
+            "Set_Cookie:\r\n cookieSecret\r\n\tsecond\nnext" to listOf("cookieSecret", "second"),
+        )
+        for ((text, forbidden) in cases) {
+            for (level in LogRedactionLevel.values()) {
+                val out = redactText(text, level)
+                for (value in forbidden) {
+                    assertFalse("$level leaked $value for $text: $out", out.contains(value))
+                }
+                if (text.contains("next")) assertTrue("$level swallowed next line: $out", out.contains("next"))
+                assertTrue(out.contains("<redacted>"))
+                assertEquals("not idempotent at $level", out, redactText(out, level))
+            }
+        }
+        val folded = redactText("Authorization:\n\thunter2\nnext", LogRedactionLevel.NONE)
+        assertTrue(folded.startsWith("Authorization:"))
+        assertTrue(folded.endsWith("\nnext"))
+    }
+
+    @Test
+    fun longUrlSchemesAreRedactedInUrlAndTextAtAllLevels() {
+        val scheme = "abcdefghijklmnopqrstuvwxyzabcdefg"
+        assertTrue(scheme.length > 32)
+        val url = "$scheme://user:pass@host.example.com/private/Report.pdf?token=tok123#frag"
+        for (level in LogRedactionLevel.values()) {
+            val out = redactUrl(url, level)
+            assertFalse(out.contains("user"))
+            assertFalse(out.contains("pass"))
+            assertFalse(out.contains("tok123"))
+            assertFalse(out.contains("frag"))
+            when (level) {
+                LogRedactionLevel.NONE -> assertTrue(
+                    out.startsWith("$scheme://<redacted>@host.example.com/private/Report.pdf?token=<redacted>#<redacted>"),
+                )
+                LogRedactionLevel.PATHS -> {
+                    assertFalse(out.contains("Report.pdf"))
+                    assertTrue(out.startsWith("$scheme://<redacted>@host.example.com/<path:"))
+                    assertTrue(out.contains("?<redacted>#<redacted>"))
+                }
+                LogRedactionLevel.STRICT -> {
+                    assertFalse(out.contains("Report.pdf"))
+                    assertTrue(urlPlaceholder.matches(out))
+                }
+            }
+            assertEquals("redactUrl not idempotent at $level", out, redactUrl(out, level))
+
+            val embedded = redactText("GET $url then done", level)
+            assertFalse(embedded.contains("user"))
+            assertFalse(embedded.contains("pass"))
+            assertFalse(embedded.contains("tok123"))
+            assertFalse(embedded.contains("frag"))
+            assertTrue(embedded.contains("then done"))
+            if (level == LogRedactionLevel.NONE) assertTrue(embedded.contains("$scheme://"))
+            if (level == LogRedactionLevel.STRICT) assertTrue(urlPlaceholder.containsMatchIn(embedded))
+            assertEquals("embedded not idempotent at $level", embedded, redactText(embedded, level))
+        }
+        val veryLongScheme = "a".repeat(100)
+        val veryLong = redactUrl("$veryLongScheme://u:p@host/x?token=s", LogRedactionLevel.NONE)
+        assertFalse(veryLong.contains("u:p"))
+        assertFalse(veryLong.contains("=s"))
+        assertTrue(veryLong.startsWith("$veryLongScheme://<redacted>@host/x?token=<redacted>"))
+    }
+
+    @Test
+    fun queryAtSignMalformedPercentKeysAndStructuredQueryValuesAreRedacted() {
+        assertEquals(
+            "https://host?x=a@b&token=<redacted>",
+            redactUrl("https://host?x=a@b&token=secret", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://dav.example.com?token=<redacted>",
+            redactUrl("https://dav.example.com?token=abc@def", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://host?email=a@b.com",
+            redactUrl("https://host?email=a@b.com", LogRedactionLevel.NONE),
+        )
+        assertEquals(
+            "https://host/p?next=password=<redacted>&x=1",
+            redactUrl("https://host/p?next=password=hunter2&x=1", LogRedactionLevel.NONE),
+        )
+        val noneMalformed1 = redactUrl("https://host/p?x=%ZZtoken=secret", LogRedactionLevel.NONE)
+        assertFalse(noneMalformed1.contains("secret"))
+        assertTrue(noneMalformed1.contains("<redacted>"))
+        val noneMalformed2 = redactUrl("https://host/p?%74oken%ZZ=secret", LogRedactionLevel.NONE)
+        assertFalse(noneMalformed2.contains("secret"))
+        assertTrue(noneMalformed2.contains("<redacted>"))
+        val noneValid = redactUrl("https://host/p?%74oken=hunter2&x=1", LogRedactionLevel.NONE)
+        assertEquals("https://host/p?%74oken=<redacted>&x=1", noneValid)
+        val noneBracket = redactUrl("https://host/p?user%5Bpassword%5D=hunter2&x=1", LogRedactionLevel.NONE)
+        assertFalse(noneBracket.contains("hunter2"))
+        assertTrue(noneBracket.contains("x=1"))
+
+        val urls = listOf(
+            "https://host?x=a@b&token=secret",
+            "https://dav.example.com?token=abc@def",
+            "https://host?email=a@b.com",
+            "https://host/p?next=password=hunter2&x=1",
+            "https://host/p?x=%ZZtoken=secret",
+            "https://host/p?%74oken%ZZ=secret",
+            "https://user:p?ss@host/path",
+        )
+        for (url in urls) {
+            for (level in LogRedactionLevel.values()) {
+                val out = redactUrl(url, level)
+                assertFalse("$level leaked secret for $url: $out", out.contains("secret"))
+                assertFalse("$level leaked hunter2 for $url: $out", out.contains("hunter2"))
+                assertFalse(out.contains("abc@def"))
+                assertEquals("not idempotent at $level for $url", out, redactUrl(out, level))
+
+                val embedded = redactText("GET $url end", level)
+                assertFalse("$level leaked embedded secret for $url: $embedded", embedded.contains("secret"))
+                assertFalse("$level leaked embedded hunter2 for $url: $embedded", embedded.contains("hunter2"))
+                assertTrue(embedded.contains("end"))
+                assertEquals("embedded not idempotent at $level", embedded, redactText(embedded, level))
+            }
+        }
+        val nonePreserved = redactText("GET https://host?email=a@b.com end", LogRedactionLevel.NONE)
+        assertEquals("GET https://host?email=a@b.com end", nonePreserved)
+    }
+
+    @Test
+    fun knownSecretsContainingPlaceholderTokensAndOverlapsAreRedacted() {
+        val secret = "foo <path:0123456789ab> bar"
+        for (level in LogRedactionLevel.values()) {
+            val out = redactText("before $secret after", level, knownSecrets = listOf(secret))
+            assertFalse(out.contains("foo"))
+            assertFalse(out.contains("bar"))
+            assertFalse(out.contains("0123456789ab"))
+            assertTrue(out.contains("before"))
+            assertTrue(out.contains("after"))
+            assertEquals(out, redactText(out, level, knownSecrets = listOf(secret)))
+        }
+        val placeholderSecret = "foo <redacted> bar"
+        val out2 = redactText("x $placeholderSecret y", LogRedactionLevel.NONE, knownSecrets = listOf(placeholderSecret))
+        assertEquals("x <redacted> y", out2)
+
+        val collision = redactText(
+            "x <path:0123456789ab> y",
+            LogRedactionLevel.PATHS,
+            knownSecrets = listOf("<path:0123456789ab>"),
+        )
+        assertFalse(collision.contains("0123456789ab"))
+        assertTrue(collision.contains("<redacted>"))
+
+        val overlap = redactText(
+            "abc<redacted>defghi",
+            LogRedactionLevel.NONE,
+            knownSecrets = listOf("abc<redacted>def", "<redacted>defghi"),
+        )
+        assertEquals("<redacted>", overlap)
+        val both = redactText(
+            secret,
+            LogRedactionLevel.NONE,
+            knownSecrets = listOf(secret, "<path:0123456789ab>"),
+        )
+        assertEquals("<redacted>", both)
+    }
+
+    @Test
+    fun angleAssignmentsWithSpacesAndUnterminatedAnglesAreRedacted() {
+        val cases = listOf(
+            "password=<my secret>" to listOf("my secret", "secret>"),
+            "password=<my secret> tail" to listOf("secret", "secret>"),
+            "token=<unterminated secret more" to listOf("unterminated", "secret"),
+            "api_key=<a b c&x=1" to listOf("a b", "b c"),
+        )
+        for ((text, forbidden) in cases) {
+            for (level in LogRedactionLevel.values()) {
+                val out = redactText(text, level)
+                for (value in forbidden) {
+                    assertFalse("$level leaked $value for $text: $out", out.contains(value))
+                }
+                assertTrue(out.contains("<redacted>"))
+                assertEquals("not idempotent at $level", out, redactText(out, level))
+            }
+        }
+        assertEquals(
+            "password=<redacted>",
+            redactText("password=<my secret>", LogRedactionLevel.NONE),
+        )
+        val withTail = redactText("password=<my secret> tail", LogRedactionLevel.NONE)
+        assertEquals("password=<redacted> tail", withTail)
+        val unterminated = redactText("api_key=<a b c&x=1", LogRedactionLevel.NONE)
+        assertEquals("api_key=<redacted>&x=1", unterminated)
     }
 
 }

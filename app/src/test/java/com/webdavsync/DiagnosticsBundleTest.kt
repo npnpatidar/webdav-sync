@@ -730,4 +730,103 @@ class DiagnosticsBundleTest {
         assertFalse(minimal.contains("hidden"))
     }
 
+
+    @Test
+    fun capsHugeConflictListsBoundedAndKeepsValidJson() {
+        val hugeConflicts = (0 until 5000).map { i ->
+            ConflictInfo("dir/huge-conflict-$i.txt", i.toLong(), i.toLong() + 1)
+        }
+        val single = baseInput().copy(
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-huge-conflicts",
+                    timestampEpochMs = 1L,
+                    title = "Conflict storm",
+                    message = "Many conflicts",
+                    success = false,
+                    outcome = "CONFLICT",
+                    conflicts = hugeConflicts,
+                ),
+            ),
+            generatedAtEpochMs = 1L,
+        )
+        val bundle = DiagnosticsBundle.build(single)
+        val root = parse(bundle)
+        val outConflicts = root["logs"]!!.jsonArray[0].jsonObject["conflicts"]!!.jsonArray
+        assertTrue(outConflicts.size <= DiagnosticsBundle.MAX_CONFLICTS_PER_LOG)
+        assertEquals(DiagnosticsBundle.MAX_CONFLICTS_PER_LOG, outConflicts.size)
+        assertEquals(true, root["truncation"]!!.jsonObject["fieldsTruncated"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(bundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+
+        // Total conflict cap across many log entries.
+        val manyLogs = (0 until 20).map { logIndex ->
+            SyncLogEntry(
+                id = "log-$logIndex",
+                timestampEpochMs = logIndex.toLong(),
+                title = "Log $logIndex",
+                message = "Conflicts",
+                success = false,
+                outcome = "CONFLICT",
+                conflicts = (0 until 50).map { i ->
+                    ConflictInfo("d$logIndex/f$i.txt", i.toLong(), i.toLong())
+                },
+            )
+        }
+        val totalInput = baseInput().copy(logs = manyLogs, generatedAtEpochMs = 1L)
+        val totalBundle = DiagnosticsBundle.build(totalInput)
+        val totalRoot = parse(totalBundle)
+        var totalConflicts = 0
+        for (log in totalRoot["logs"]!!.jsonArray) {
+            val conflicts = log.jsonObject["conflicts"]!!.jsonArray
+            assertTrue(conflicts.size <= DiagnosticsBundle.MAX_CONFLICTS_PER_LOG)
+            totalConflicts += conflicts.size
+        }
+        assertTrue(totalConflicts <= DiagnosticsBundle.MAX_CONFLICTS_TOTAL)
+        assertEquals(DiagnosticsBundle.MAX_CONFLICTS_TOTAL, totalConflicts)
+        assertEquals(true, totalRoot["truncation"]!!.jsonObject["fieldsTruncated"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(totalBundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+        assertEquals(totalBundle, DiagnosticsBundle.build(totalInput))
+    }
+
+    @Test
+    fun longJsonSecretValuesInBundleAreRedactedBeforeFieldCaps() {
+        val longSecret = "s".repeat(100_000) + "BundleTailSecret"
+        val jsonValue = "{\"password\":\"$longSecret\"}"
+        val unclosed = "{\"token\":\"$longSecret"
+        val input = baseInput().copy(
+            appVersion = jsonValue,
+            deviceModel = unclosed,
+            extraNotes = listOf(jsonValue, unclosed),
+            logs = listOf(
+                SyncLogEntry(
+                    id = "log-json",
+                    timestampEpochMs = 1L,
+                    title = jsonValue,
+                    message = "$jsonValue\n$unclosed",
+                    success = false,
+                    outcome = "ERROR",
+                ),
+            ),
+            knownSecrets = listOf("BundleTailSecret"),
+            redactionLevel = LogRedactionLevel.NONE,
+            generatedAtEpochMs = 1L,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        val root = parse(bundle)
+        assertFalse(bundle.contains("BundleTailSecret"))
+        assertFalse(bundle.contains("s".repeat(1000)))
+        assertTrue(bundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+        val log = root["logs"]!!.jsonArray[0].jsonObject
+        assertTrue(log["message"]!!.jsonPrimitive.content.length <= DiagnosticsBundle.MAX_LOG_MESSAGE_CHARS)
+        assertTrue(log["message"]!!.jsonPrimitive.content.contains("<redacted>"))
+        assertTrue(root["app"]!!.jsonObject["version"]!!.jsonPrimitive.content.contains("<redacted>"))
+    }
+
+    @Test
+    fun documentedConservativeSettingKeyFalsePositivesStayDropped() {
+        for (key in listOf("keyboardLayout", "monkeyMode", "hashtagFilter", "authorName")) {
+            assertFalse("key $key is intentionally dropped conservatively", DiagnosticsBundle.isSafeSettingKey(key))
+        }
+    }
+
 }

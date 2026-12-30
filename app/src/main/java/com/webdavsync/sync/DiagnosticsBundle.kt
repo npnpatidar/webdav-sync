@@ -59,11 +59,19 @@ data class DebugBundleInput(
  *   paths) goes through [LogRedaction] with at least base secret redaction;
  *   known secrets, URL credentials/query tokens, headers, PEM keys and
  *   high-entropy tokens are never emitted.
- * - Secret-looking setting keys are dropped before serialization.
- * - Log count is capped to the newest [MAX_LOG_ENTRIES] entries; per-field
- *   lengths are bounded; the final JSON is capped to [MAX_BUNDLE_BYTES] UTF-8
- *   bytes with `truncation.truncated` / `sizeLimited` / `logsOmitted`
- *   indicators while always remaining valid JSON.
+ * - Secret-looking setting keys are dropped before serialization. The key
+ *   filter is intentionally conservative and substring-based, so ordinary
+ *   keys containing a secret keyword are also dropped as a fail-closed
+ *   trade-off: `keyboard*` and `monkey*` (contain `key`), `hashtag*`
+ *   (contains `hash`), and `author*` (contains `auth`). Ordinary keys such as
+ *   `wifiOnly`, `scheduleHours`, `networkMode` and `themeMode` remain allowed.
+ * - Log count is capped to the newest [MAX_LOG_ENTRIES] entries; conflicts are
+ *   capped to [MAX_CONFLICTS_PER_LOG] per log entry and
+ *   [MAX_CONFLICTS_TOTAL] across the bundle before any redaction/JSON
+ *   allocation; per-field lengths are bounded; the final JSON is capped to
+ *   [MAX_BUNDLE_BYTES] UTF-8 bytes with `truncation.truncated` /
+ *   `sizeLimited` / `logsOmitted` / `fieldsTruncated` indicators while always
+ *   remaining valid JSON.
  * - JSON encoding escapes newlines/control characters safely.
  * - Negative [DebugBundleInput.generatedAtEpochMs] values are coerced to `0`
  *   consistently in JSON and exported filenames.
@@ -77,6 +85,8 @@ object DiagnosticsBundle {
     const val FORMAT_VERSION: Int = 1
 
     const val MAX_LOG_ENTRIES: Int = 200
+    const val MAX_CONFLICTS_PER_LOG: Int = 20
+    const val MAX_CONFLICTS_TOTAL: Int = 200
 
     /** Maximum encoded bundle size in UTF-8 bytes. */
     const val MAX_BUNDLE_BYTES: Int = 128 * 1024
@@ -108,6 +118,10 @@ object DiagnosticsBundle {
      * network even when not strictly a password. `wifiName` is intentionally
      * filtered (matching `wifi` + optional separator + `name`); ordinary
      * non-secret keys such as `wifiOnly` remain allowed.
+     *
+     * False positives are an accepted fail-closed trade-off because matching
+     * is substring-based: `keyboard*`, `monkey*` (contain `key`), `hashtag*`
+     * (contains `hash`) and `author*` (contains `auth`) are also dropped.
      */
     private val SECRET_SETTING_KEY = Regex(
         """(?i)(pass|pwd|pw|secret|token|key|cert|p12|keystore|credential|auth|cookie|private|pin|signature|sig|otp|seed|recovery|user|email|ssid|wifi[-_]?name|host|url|uri|server|address|domain|path|folder|session|jwt|bearer|salt|hash|login)""",
@@ -199,8 +213,21 @@ object DiagnosticsBundle {
         } else {
             input.logs
         }
+        // Cap conflicts before redaction and JSON building so a hostile log
+        // entry with a huge conflict list cannot cause huge allocations.
+        var remainingConflicts = MAX_CONFLICTS_TOTAL
+        val limitedLogs = logsAfterLimit.map { entry ->
+            val allowed = minOf(entry.conflicts.size, MAX_CONFLICTS_PER_LOG, remainingConflicts)
+            remainingConflicts -= allowed
+            if (allowed < entry.conflicts.size) {
+                fieldsTruncated = true
+                entry.copy(conflicts = entry.conflicts.take(allowed))
+            } else {
+                entry
+            }
+        }
         val redactedLogs = LogRedaction.redactEntries(
-            logsAfterLimit,
+            limitedLogs,
             level,
             secrets,
             ruleNames,
