@@ -147,6 +147,11 @@ object SyncScheduler {
     fun schedule(context: Context, settings: AppSettings, rules: List<FolderRule> = emptyList()) {
         val workManager = WorkManager.getInstance(context.applicationContext)
         val plan = plan(settings, rules)
+        // A one-time catch-up was enqueued under the previous schedule/constraints;
+        // cancel it so it cannot wake up after switching to manual-only or after
+        // schedule changes. The reschedule receiver explicitly enqueues a fresh
+        // catch-up afterwards when still scheduled.
+        workManager.cancelUniqueWork(CATCH_UP_WORK_NAME)
         if (!plan.scheduled) {
             workManager.cancelUniqueWork(PERIODIC_WORK_NAME)
             return

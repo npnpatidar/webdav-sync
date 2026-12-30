@@ -935,4 +935,42 @@ class RulesAndWorkerTest {
         assertTrue(perFolderScheduled.catchUp)
         assertTrue(SyncScheduler.CATCH_UP_WORK_NAME != SyncScheduler.PERIODIC_WORK_NAME)
     }
+
+    @Test
+    fun schedulerPlanReflectsRuleToggleAndDeleteForImmediateReschedule() {
+        val enabled = rule("short").copy(
+            perFolderConditions = true,
+            scheduleHours = 0,
+            scheduleSpec = ScheduleSpec(intervalMinutes = 15),
+        )
+        val manualOnly = AppSettings(scheduleHours = 0)
+        // Enabling a shorter per-folder schedule activates periodic work.
+        val activePlan = SyncScheduler.plan(manualOnly, listOf(enabled))
+        assertTrue(activePlan.scheduled)
+        assertEquals(15, activePlan.intervalMinutes)
+        assertTrue(ScheduleReschedule.decide(AppState(settings = manualOnly, rules = listOf(enabled))).catchUp)
+
+        // Disabling that rule leaves no scheduled source -> cancel work, no catch-up.
+        val disabled = enabled.copy(enabled = false)
+        val disabledPlan = SyncScheduler.plan(manualOnly, listOf(disabled))
+        assertFalse(disabledPlan.scheduled)
+        val disabledDecision = ScheduleReschedule.decide(AppState(settings = manualOnly, rules = listOf(disabled)))
+        assertTrue(disabledDecision.updateSchedule)
+        assertFalse(disabledDecision.catchUp)
+
+        // Re-enabling restores the schedule.
+        val reenabledPlan = SyncScheduler.plan(manualOnly, listOf(disabled.copy(enabled = true)))
+        assertTrue(reenabledPlan.scheduled)
+        assertEquals(15, reenabledPlan.intervalMinutes)
+
+        // Deleting the only rule (empty rule list) cancels the schedule.
+        assertFalse(SyncScheduler.plan(manualOnly, emptyList()).scheduled)
+        assertFalse(ScheduleReschedule.decide(AppState(settings = manualOnly, rules = emptyList())).catchUp)
+
+        // Toggling a rule can also change interval/constraints immediately.
+        val globalHourly = AppSettings(scheduleHours = 1)
+        val longer = enabled.copy(scheduleHours = 3, scheduleSpec = null)
+        assertEquals(60, SyncScheduler.plan(globalHourly, listOf(longer)).intervalMinutes)
+        assertEquals(180, SyncScheduler.plan(manualOnly, listOf(longer)).intervalMinutes)
+    }
 }

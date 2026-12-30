@@ -3195,6 +3195,7 @@ private fun FoldersScreen(
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
         scope.launch {
             var clashMessage: String? = null
+            var changed = false
             try {
                 store.updateRulesAndSynced { rules, synced, profiles ->
                     val latest = rules.firstOrNull { it.id == rule.id }
@@ -3208,7 +3209,16 @@ private fun FoldersScreen(
                             return@updateRulesAndSynced rules to synced
                         }
                     }
+                    changed = true
                     rules.map { if (it.id == rule.id) candidate else it } to synced
+                }
+                if (changed) {
+                    // Enabling a shorter/cron rule or disabling the last schedule
+                    // source must reconfigure/cancel WorkManager immediately.
+                    withContext(Dispatchers.IO) {
+                        val latest = store.load()
+                        SyncScheduler.schedule(context, latest.settings, latest.rules)
+                    }
                 }
                 setStatus(
                     clashMessage ?: if (enabled) "Folder rule enabled." else "Folder rule disabled.",
@@ -3448,6 +3458,12 @@ private fun FoldersScreen(
                             }
                             if (releaseGrant) {
                                 releasePersistedGrant(context, rule.localTreeUri)
+                            }
+                            // Removing a schedule source (including the last rule)
+                            // must reconfigure/cancel WorkManager right away.
+                            withContext(Dispatchers.IO) {
+                                val latest = store.load()
+                                SyncScheduler.schedule(context, latest.settings, latest.rules)
                             }
                             setStatus("Folder rule deleted.")
                             onChanged()

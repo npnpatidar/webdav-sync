@@ -75,11 +75,15 @@ class ScheduleRescheduleReceiver : BroadcastReceiver() {
                 }
                 val decision = ScheduleReschedule.decide(state)
                 if (decision.updateSchedule && state != null) {
+                    // schedule() cancels any stale one-time catch-up; only enqueue
+                    // a fresh immediate catch-up when a valid scheduled source exists.
                     SyncScheduler.schedule(appContext, state.settings, state.rules)
-                    // scheduleCatchUp enqueues only when a valid scheduled source
-                    // exists, and cancels any stale one-time catch-up otherwise.
-                    SyncScheduler.scheduleCatchUp(appContext, state.settings, state.rules)
+                    if (decision.catchUp) {
+                        SyncScheduler.scheduleCatchUp(appContext, state.settings, state.rules)
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Never crash a broadcast receiver on missing/corrupt state.
             } finally {
