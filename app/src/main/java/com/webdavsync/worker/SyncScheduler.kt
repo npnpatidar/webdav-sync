@@ -24,8 +24,15 @@ object SyncScheduler {
     const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
     /** Unique immediate retry/resume worker enqueued by notification actions. */
     const val RETRY_WORK_NAME = "webdav-sync-retry"
-    /** Unique immediate automation worker (permission broadcasts / confirmed deep links). */
+    /** Unique immediate automation worker chain (permission broadcasts / confirmed deep links). */
     const val AUTOMATION_WORK_NAME = "webdav-sync-automation"
+    /**
+     * APPEND_OR_REPLACE preserves every distinct queued/running automation
+     * request with its own inputData while WorkManager serializes execution.
+     * (KEEP would silently drop later distinct rule/bypass requests while the
+     * caller still audits TRIGGERED.)
+     */
+    val AUTOMATION_WORK_POLICY: ExistingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
     /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
     const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
@@ -279,9 +286,13 @@ object SyncScheduler {
      * manual: the worker enforces RuleConditions unless bypassConditions is
      * explicitly true, while disabled rules and sync safety always apply.
      * Uses relaxed immediate constraints (any connected network, storage not
-     * low) like retry work and a unique KEEP work name so repeated triggers do
-     * not stack; concurrent runs are additionally serialized by SyncEngine's
-     * mutex. Returns false when WorkManager is unavailable.
+     * low) like retry work. Each accepted request is appended to a unique
+     * APPEND_OR_REPLACE chain with its own input data, so later distinct
+     * rule/bypass requests are never dropped and WorkManager serializes them;
+     * there is no application-level dedupe cap (queue depth is bounded only by
+     * WorkManager/system storage). SyncEngine's mutex is an additional guard.
+     * Returns false when WorkManager is unavailable/enqueue throws, so callers
+     * only audit TRIGGERED when enqueue was accepted.
      */
     fun enqueueAutomation(
         context: Context,
@@ -300,7 +311,7 @@ object SyncScheduler {
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.MINUTES)
             .build()
-        workManager.enqueueUniqueWork(AUTOMATION_WORK_NAME, ExistingWorkPolicy.KEEP, request)
+        workManager.enqueueUniqueWork(AUTOMATION_WORK_NAME, AUTOMATION_WORK_POLICY, request)
         true
     }.getOrDefault(false)
 }

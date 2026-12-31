@@ -310,10 +310,27 @@ fun WebDavSyncApp(
     val deepLinkFlow = remember(deepLinkEvents) {
         deepLinkEvents ?: MutableStateFlow<AutomationDeepLinkEvent?>(null)
     }
-    var pendingDeepLink by remember { mutableStateOf<AutomationDeepLinkEvent?>(null) }
+    // Pending deep-link events are stored as saveable primitives (id +
+    // canonical route/error code) so rotation/process recreation preserves
+    // them without re-emitting already-consumed intents.
+    var pendingDeepLinkId by rememberSaveable { mutableLongStateOf(0L) }
+    var pendingDeepLinkPayload by rememberSaveable { mutableStateOf("") }
+    val pendingDeepLink = remember(pendingDeepLinkId, pendingDeepLinkPayload) {
+        if (pendingDeepLinkId == 0L) {
+            null
+        } else {
+            AutomationUi.decodeDeepLinkEvent(pendingDeepLinkId, pendingDeepLinkPayload)
+        }
+    }
     LaunchedEffect(deepLinkFlow) {
         deepLinkFlow.collect { event ->
-            if (event != null) pendingDeepLink = event
+            if (event != null) {
+                val encoded = AutomationUi.encodeDeepLinkEvent(event)
+                if (encoded != null) {
+                    pendingDeepLinkId = event.id
+                    pendingDeepLinkPayload = encoded
+                }
+            }
         }
     }
     val darkTheme = when (state?.settings?.themeMode ?: ThemeMode.SYSTEM) {
@@ -499,7 +516,10 @@ fun WebDavSyncApp(
                     launchConfigImportPicker = launchConfigImportPicker,
                     pendingDeepLink = pendingDeepLink,
                     onDeepLinkConsumed = { id ->
-                        if (pendingDeepLink?.id == id) pendingDeepLink = null
+                        if (pendingDeepLinkId == id) {
+                            pendingDeepLinkId = 0L
+                            pendingDeepLinkPayload = ""
+                        }
                     },
                 )
             }
@@ -667,7 +687,23 @@ private fun WebDavSyncAppContent(
     var formOpen by remember { mutableStateOf(false) }
     var pendingNav by remember { mutableStateOf<Screen?>(null) }
     var ruleToInspect by rememberSaveable { mutableStateOf<String?>(null) }
-    var deepLinkSyncConfirm by remember { mutableStateOf<AutomationUi.SyncConfirmationModel?>(null) }
+    // Deep-link sync confirmation survives rotation/process recreation via
+    // saveable route fields; the model/messages are rebuilt deterministically.
+    var confirmRuleId by rememberSaveable { mutableStateOf("") }
+    var confirmBypass by rememberSaveable { mutableStateOf(false) }
+    var confirmRuleName by rememberSaveable { mutableStateOf("") }
+    val pendingSyncConfirmation = remember(confirmRuleId, confirmBypass, confirmRuleName) {
+        if (confirmRuleId.isEmpty()) {
+            null
+        } else {
+            AutomationUi.PendingSyncConfirmation(
+                ruleId = confirmRuleId,
+                bypassConditions = confirmBypass,
+                ruleName = confirmRuleName.takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+    val deepLinkSyncConfirm = pendingSyncConfirmation?.toModel()
 
     // Self-heal the periodic schedule on app start (UPDATE is idempotent).
     LaunchedEffect(Unit) {
@@ -818,7 +854,9 @@ private fun WebDavSyncAppContent(
                                 setStatus(AutomationUi.DEEP_LINK_RULE_NOT_FOUND_MESSAGE)
                             }
                             else -> {
-                                deepLinkSyncConfirm = AutomationUi.syncConfirmation(rule.name, link)
+                                confirmRuleId = link.ruleId
+                                confirmBypass = link.bypassConditions
+                                confirmRuleName = rule.name
                             }
                         }
                         onDeepLinkConsumed(event.id)
@@ -1008,7 +1046,9 @@ private fun WebDavSyncAppContent(
 
     deepLinkSyncConfirm?.let { model ->
         val cancelLinkSync: () -> Unit = {
-            deepLinkSyncConfirm = null
+            confirmRuleId = ""
+            confirmBypass = false
+            confirmRuleName = ""
             scope.launch {
                 AutomationDispatcher.recordAudit(
                     store = store,
@@ -1057,7 +1097,9 @@ private fun WebDavSyncAppContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        deepLinkSyncConfirm = null
+                        confirmRuleId = ""
+                        confirmBypass = false
+                        confirmRuleName = ""
                         val request = AutomationRequest.SyncRule(
                             ruleId = model.ruleId,
                             bypassConditions = model.bypassConditions,
@@ -4168,20 +4210,11 @@ private fun FoldersScreen(
     var adding by rememberSaveable { mutableStateOf(false) }
     var inspectingId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<FolderRule?>(null) }
-    var confirmDiscard by remember { mutableStateOf(false) }
+    var confirmDiscard by rememberSaveable { mutableStateOf(false) }
+    var pendingOpenRuleId by rememberSaveable { mutableStateOf<String?>(null) }
     var formSaving by remember { mutableStateOf(false) }
     var formDirty by remember { mutableStateOf(false) }
     val hasServer = state.profiles.isNotEmpty()
-
-    LaunchedEffect(openRuleId, state.rules) {
-        val id = openRuleId ?: return@LaunchedEffect
-        if (state.rules.any { it.id == id }) {
-            adding = false
-            editingId = null
-            inspectingId = id
-        }
-        onOpenRuleConsumed()
-    }
 
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
         scope.launch {
@@ -4225,6 +4258,28 @@ private fun FoldersScreen(
 
     val editing = state.rules.firstOrNull { it.id == editingId }
     val formOpen = (adding && hasServer) || editing != null
+    LaunchedEffect(openRuleId, state.rules, formDirty, formOpen) {
+        val id = openRuleId ?: return@LaunchedEffect
+        val decision = AutomationUi.ruleOpenDecision(
+            ruleExists = state.rules.any { it.id == id },
+            dirtyFormOpen = formDirty && formOpen,
+        )
+        when {
+            decision.promptDiscard -> {
+                // Never silently discard a dirty rule edit: ask first, then
+                // open the requested inspector only after explicit discard.
+                pendingOpenRuleId = id
+                confirmDiscard = true
+            }
+            decision.openInspector -> {
+                adding = false
+                editingId = null
+                inspectingId = id
+            }
+        }
+        if (decision.consume) onOpenRuleConsumed()
+    }
+
     LaunchedEffect(formOpen, formDirty) { onFormOpenChange(formOpen && formDirty) }
     DisposableEffect(Unit) { onDispose { onFormOpenChange(false) } }
     BackHandler(enabled = formOpen) {
@@ -4404,15 +4459,30 @@ private fun FoldersScreen(
                     enabled = !formSaving,
                     onClick = {
                         confirmDiscard = false
+                        val openAfterDiscard = pendingOpenRuleId
+                        pendingOpenRuleId = null
                         adding = false
                         editingId = null
                         formDirty = false
                         onFormOpenChange(false)
+                        if (openAfterDiscard != null &&
+                            state.rules.any { it.id == openAfterDiscard }
+                        ) {
+                            inspectingId = openAfterDiscard
+                        }
                     },
                 ) { Text("Discard", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } },
-            onDismissRequest = { confirmDiscard = false },
+            dismissButton = {
+                TextButton(onClick = {
+                    confirmDiscard = false
+                    pendingOpenRuleId = null
+                }) { Text("Keep editing") }
+            },
+            onDismissRequest = {
+                confirmDiscard = false
+                pendingOpenRuleId = null
+            },
         )
     }
 

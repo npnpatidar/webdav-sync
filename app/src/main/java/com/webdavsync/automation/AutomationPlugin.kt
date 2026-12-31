@@ -257,6 +257,10 @@ object PluginBundleCodec {
         return PluginDecodeResult.Success(request)
     }
 
+    /** Canonical SHA-256 approval hash for the user-approved bundle set. */
+    fun approvedBundleHash(request: PluginRequest): String =
+        AutomationPluginApprovals.approvedBundleHash(request)
+
     fun encodeJson(request: PluginRequest): String {
         val bundle = encodeBundle(request)
         val out = StringBuilder()

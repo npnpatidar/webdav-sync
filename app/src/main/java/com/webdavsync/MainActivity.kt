@@ -17,6 +17,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        deepLinkSequence = savedInstanceState?.getLong(KEY_DEEP_LINK_SEQUENCE, 0L) ?: 0L
         // Keep server URLs, usernames, logs and revealed secrets out of the
         // recents thumbnail and screenshots.
         window.setFlags(
@@ -24,6 +25,10 @@ class MainActivity : ComponentActivity() {
             android.view.WindowManager.LayoutParams.FLAG_SECURE,
         )
         enableEdgeToEdge()
+        // A restored Intent is deliberately not re-parsed: any pending
+        // deep-link event or sync confirmation is persisted as saveable state
+        // in the UI (id + canonical route), so rotation/process recreation
+        // restores it once instead of replaying an already-consumed link.
         handleDeepLinkIntent(savedInstanceState == null, intent)
         setContent {
             WebDavSyncApp(deepLinkEvents = deepLinkEvents)
@@ -34,6 +39,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLinkIntent(restored = false, intent = intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_DEEP_LINK_SEQUENCE, deepLinkSequence)
     }
 
     /**
@@ -49,5 +59,9 @@ class MainActivity : ComponentActivity() {
         if (result is DeepLinkIntentResult.None) return
         deepLinkSequence += 1
         deepLinkEvents.value = AutomationDeepLinkEvent(deepLinkSequence, result)
+    }
+
+    private companion object {
+        const val KEY_DEEP_LINK_SEQUENCE = "main_deep_link_sequence"
     }
 }

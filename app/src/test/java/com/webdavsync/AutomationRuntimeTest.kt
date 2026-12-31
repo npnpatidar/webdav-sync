@@ -10,7 +10,15 @@ import com.webdavsync.automation.AutomationContract
 import com.webdavsync.automation.AutomationIntentMapping
 import com.webdavsync.automation.AutomationIntentExtras
 import com.webdavsync.automation.AutomationPlugin
+import com.webdavsync.automation.AutomationPluginApprovals
+import com.webdavsync.automation.AutomationPluginBypassPolicy
+import com.webdavsync.automation.AutomationPluginGate
 import com.webdavsync.automation.AutomationPluginPolicy
+import com.webdavsync.automation.AutomationResultFinisher
+import com.webdavsync.automation.AutomationResultSink
+import com.webdavsync.automation.AuditRateLimiter
+import com.webdavsync.automation.BoundedKeys
+import com.webdavsync.automation.PluginQueryResponder
 import com.webdavsync.automation.AutomationRequest
 import com.webdavsync.automation.AutomationRequestParser
 import com.webdavsync.automation.AutomationSecurity
@@ -22,6 +30,7 @@ import com.webdavsync.automation.AutomationWorkerPlan
 import com.webdavsync.automation.AutomationWorkerPlanner
 import com.webdavsync.automation.AutomationWorkerKeys
 import com.webdavsync.automation.CallerFacts
+import com.webdavsync.automation.CallerIdentity
 import com.webdavsync.automation.DeepLink
 import com.webdavsync.automation.DeepLinkBuilder
 import com.webdavsync.automation.DeepLinkErrorCode
@@ -32,7 +41,10 @@ import com.webdavsync.automation.PluginDecodeResult
 import com.webdavsync.automation.PluginErrorCode
 import com.webdavsync.automation.PluginExtrasConverter
 import com.webdavsync.automation.PluginFireDecision
+import com.webdavsync.automation.PluginNoticeBuilder
 import com.webdavsync.automation.PluginRequest
+import com.webdavsync.automation.AutomationAuthorization
+import com.webdavsync.automation.AutomationDispatcher
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
@@ -518,12 +530,33 @@ class AutomationRuntimeTest {
         assertTrue(malformed.detail.contains("UNEXPECTED_KEY"))
         assertFalse(malformed.detail.contains("secret"))
 
-        val allowed = AutomationPluginPolicy.evaluateFire(true, validDecode)
+        val unapproved = AutomationPluginPolicy.evaluateFire(true, validDecode) as PluginFireDecision.Denied
+        assertEquals(AuditOutcome.DENIED, unapproved.outcome)
+        assertTrue(unapproved.detail.contains("approved"))
+        val approvedHash = AutomationPluginApprovals.approvedBundleHash(PluginRequest.SyncAll())
+        val allowed = AutomationPluginPolicy.evaluateFire(true, validDecode, setOf(approvedHash))
         assertTrue(allowed is PluginFireDecision.Allowed)
         val request = (allowed as PluginFireDecision.Allowed).request
         assertEquals(PluginAction.SYNC_ALL, request.action)
         assertEquals(AutomationRequest.SyncAll(false), request.toAutomationRequest())
         assertFalse(request.respectsConditions.not())
+        // An approved non-bypass bundle must not authorize a crafted bypass.
+        val craftedBypass = PluginBundleCodec.decodeBundle(
+            PluginBundleCodec.encodeBundle(PluginRequest.SyncAll(bypassConditions = true)),
+        )
+        val craftedDecision = AutomationPluginPolicy.evaluateFire(
+            true,
+            craftedBypass,
+            setOf(approvedHash),
+        ) as PluginFireDecision.Denied
+        assertEquals(AuditOutcome.DENIED, craftedDecision.outcome)
+        // Disabled ignores approvals.
+        val disabledWithApproval = AutomationPluginPolicy.evaluateFire(
+            false,
+            validDecode,
+            setOf(approvedHash),
+        ) as PluginFireDecision.Denied
+        assertEquals(AutomationPluginPolicy.DISABLED_DETAIL, disabledWithApproval.detail)
 
         val bypassRequest = PluginRequest.SyncRule("r-1", bypassConditions = true)
         assertFalse(bypassRequest.respectsConditions)
@@ -739,4 +772,421 @@ class AutomationRuntimeTest {
         )))
         assertFalse(uses.any { it.contains("WRITE_EXTERNAL_STORAGE") || it.contains("READ_EXTERNAL_STORAGE") || it.contains("MANAGE_EXTERNAL_STORAGE") })
     }
+
+    // ---- v0.7 consolidated review fixes --------------------------------
+
+    @Test
+    fun receiverResultFinisherDeliversAndFinishesExactlyOnceSafely() {
+        val calls = mutableListOf<String>()
+        val throwingSink = object : AutomationResultSink {
+            override fun setResult(resultCode: Int, resultData: String?) {
+                calls += "set:$resultCode:$resultData"
+                throw IllegalStateException("result setter failed")
+            }
+
+            override fun finish() {
+                calls += "finish"
+                throw IllegalStateException("finish failed")
+            }
+        }
+        val finisher = AutomationResultFinisher(throwingSink)
+        finisher.deliver(1, "first")
+        finisher.deliver(2, "second")
+        finisher.finish()
+        finisher.finish()
+        finisher.deliver(3, "after")
+        assertEquals(listOf("set:1:first", "finish"), calls)
+        assertTrue(finisher.delivered)
+        assertTrue(finisher.finished)
+
+        val nullFinisher = AutomationResultFinisher(null)
+        nullFinisher.deliver(1, "x")
+        nullFinisher.finish()
+        assertTrue(nullFinisher.finished)
+
+        // Finish before deliver suppresses late delivery.
+        val lateCalls = mutableListOf<String>()
+        val late = AutomationResultFinisher(object : AutomationResultSink {
+            override fun setResult(resultCode: Int, resultData: String?) {
+                lateCalls += "set"
+            }
+
+            override fun finish() {
+                lateCalls += "finish"
+            }
+        })
+        late.finish()
+        late.deliver(1, "late")
+        assertEquals(listOf("finish"), lateCalls)
+    }
+
+    @Test
+    fun schedulerAutomationUsesAppendOrReplaceAndKeepsDistinctInputs() {
+        assertEquals("APPEND_OR_REPLACE", SyncScheduler.AUTOMATION_WORK_POLICY.name)
+        val first = SyncScheduler.automationInputValues("r-1", false)
+        val second = SyncScheduler.automationInputValues("r-2", false)
+        val bypass = SyncScheduler.automationInputValues("r-1", true)
+        assertEquals("r-1", first[SyncWorker.KEY_RULE_ID])
+        assertEquals("r-2", second[SyncWorker.KEY_RULE_ID])
+        assertEquals(true, bypass[SyncWorker.KEY_BYPASS_CONDITIONS])
+        assertEquals(false, first[SyncWorker.KEY_BYPASS_CONDITIONS])
+        assertTrue(first[SyncWorker.KEY_AUTOMATION] == true)
+        assertEquals("", SyncScheduler.automationInputValues(null, false)[SyncWorker.KEY_RULE_ID])
+    }
+
+    @Test
+    fun pluginApprovalsCanonicalHashBoundsAndPrune() {
+        val syncAll = PluginRequest.SyncAll(false)
+        val hash = AutomationPluginApprovals.approvedBundleHash(syncAll)
+        assertEquals(64, hash.length)
+        assertEquals(hash, PluginBundleCodec.approvedBundleHash(syncAll))
+        assertTrue(AutomationPluginApprovals.isValidHash(hash))
+        assertEquals(hash, AutomationPluginApprovals.approvedBundleHash(PluginRequest.SyncAll(false)))
+        assertFalse(AutomationPluginApprovals.isValidHash(hash.uppercase()))
+        assertFalse(AutomationPluginApprovals.isValidHash("abc"))
+        assertFalse(
+            "bypass must produce a different approval hash",
+            hash == AutomationPluginApprovals.approvedBundleHash(PluginRequest.SyncAll(true)),
+        )
+        assertFalse(
+            "rule id must be part of the canonical hash",
+            AutomationPluginApprovals.approvedBundleHash(PluginRequest.SyncRule("r-1")) ==
+                AutomationPluginApprovals.approvedBundleHash(PluginRequest.SyncRule("r-2")),
+        )
+        val approved = AutomationPluginApprovals.approve(emptyList(), syncAll)
+        assertEquals(listOf(hash), approved)
+        assertTrue(AutomationPluginApprovals.isApproved(approved, syncAll))
+        assertFalse(AutomationPluginApprovals.isApproved(approved, PluginRequest.SyncAll(true)))
+        // Duplicate approve replaces/moves to the end without growing.
+        val duplicate = AutomationPluginApprovals.approve(approved, syncAll)
+        assertEquals(listOf(hash), duplicate)
+        // Bounded: 60 distinct requests keep only the newest 50 in order.
+        var hashes = emptyList<String>()
+        for (i in 0 until 60) {
+            hashes = AutomationPluginApprovals.approve(hashes, PluginRequest.SyncRule("r-$i"))
+        }
+        assertEquals(AutomationPluginApprovals.MAX_APPROVALS, hashes.size)
+        assertTrue(AutomationPluginApprovals.isApproved(hashes, PluginRequest.SyncRule("r-59")))
+        assertFalse(AutomationPluginApprovals.isApproved(hashes, PluginRequest.SyncRule("r-0")))
+        // Invalid entries are pruned and codec round-trips valid hashes.
+        val encoded = AutomationPluginApprovals.encodeHashes(
+            listOf("bad", "G".repeat(64), hash, hash, " " + hash + " "),
+        )
+        assertEquals(listOf(hash), AutomationPluginApprovals.decodeHashes(encoded))
+        assertTrue(AutomationPluginApprovals.decodeHashes(null).isEmpty())
+        assertTrue(AutomationPluginApprovals.prune(listOf(hash, hash), maxEntries = 0).isEmpty())
+        // Unapproved request decision stays secret-free.
+        val denied = AutomationPluginPolicy.evaluateFire(
+            true,
+            PluginDecodeResult.Success(PluginRequest.SyncRule("r-1")),
+            emptySet(),
+        ) as PluginFireDecision.Denied
+        assertEquals(AuditOutcome.DENIED, denied.outcome)
+        assertFalse(denied.detail.contains("r-1"))
+    }
+
+    @Test
+    fun callerIdentityPre34UsesPermissionVerifiedNeverOwnPackage() {
+        var factsQueried = false
+        val pre34 = AutomationCallerPolicy.resolveReceiverIdentity(
+            sentFromUid = -1,
+            permissionEnforced = true,
+        ) {
+            factsQueried = true
+            error("must not query UID on pre-34 fallback")
+        }
+        assertFalse(factsQueried)
+        assertEquals(AutomationSecurity.PERMISSION_VERIFIED_PACKAGE, pre34.packageName)
+        assertEquals(-1, pre34.uid)
+        assertFalse(pre34.isSameApp)
+        assertTrue(pre34.permissionVerified)
+        assertFalse(pre34.callerResolved)
+        assertEquals(AutomationAuthorization.Allowed, AutomationSecurity.authorize(pre34))
+        val audit = AutomationSecurity.auditRecord(
+            timestampEpochMs = 1L,
+            caller = pre34,
+            action = AutomationAction.SYNC_RULE,
+            outcome = AuditOutcome.TRIGGERED,
+        )
+        assertEquals("permission-verified", audit.callerPackage)
+
+        val pre34NoPermission = AutomationCallerPolicy.resolveReceiverIdentity(
+            sentFromUid = -1,
+            permissionEnforced = false,
+        ) { error("must not query UID") }
+        assertEquals(AutomationSecurity.UNKNOWN_PACKAGE, pre34NoPermission.packageName)
+        assertFalse(pre34NoPermission.isSameApp)
+        assertFalse(pre34NoPermission.permissionVerified)
+        assertEquals(AutomationAuthorization.Denied, AutomationSecurity.authorize(pre34NoPermission))
+
+        // Even if facts try to claim the own package on an unresolved UID, it
+        // must not become a same-app identity.
+        val spoofedUnresolved = AutomationCallerPolicy.resolve(
+            CallerFacts(
+                uid = -1,
+                packageNames = listOf("com.webdavsync"),
+                permissionGranted = true,
+                ownUid = 10100,
+                ownPackage = "com.webdavsync",
+                permissionVerified = true,
+            ),
+        )
+        assertEquals("permission-verified", spoofedUnresolved.packageName)
+        assertFalse(spoofedUnresolved.isSameApp)
+        assertTrue(spoofedUnresolved.permissionVerified)
+        assertEquals(AutomationAuthorization.Allowed, AutomationSecurity.authorize(spoofedUnresolved))
+        val spoofedNoEvidence = AutomationCallerPolicy.resolve(
+            CallerFacts(
+                uid = -1,
+                packageNames = listOf("com.webdavsync"),
+                permissionGranted = true,
+                ownUid = 10100,
+                ownPackage = "com.webdavsync",
+                permissionVerified = false,
+            ),
+        )
+        assertEquals(AutomationSecurity.UNKNOWN_PACKAGE, spoofedNoEvidence.packageName)
+        assertEquals(AutomationAuthorization.Denied, AutomationSecurity.authorize(spoofedNoEvidence))
+        // Unresolved identities may not claim isSameApp to gain authorization.
+        assertEquals(
+            AutomationAuthorization.Denied,
+            AutomationSecurity.authorize(
+                CallerIdentity(
+                    packageName = "com.webdavsync",
+                    uid = -1,
+                    isSameApp = true,
+                    permissionVerified = true,
+                    callerResolved = false,
+                ),
+            ),
+        )
+
+        // API 34+ resolved third-party caller keeps its own package and is
+        // authorized only through permission/privileged evidence.
+        val post34Other = AutomationCallerPolicy.resolveReceiverIdentity(
+            sentFromUid = 10300,
+            permissionEnforced = true,
+        ) {
+            CallerFacts(
+                uid = 10300,
+                packageNames = listOf("com.example.other"),
+                permissionGranted = false,
+                ownUid = 10100,
+                ownPackage = "com.webdavsync",
+            )
+        }
+        assertEquals("com.example.other", post34Other.packageName)
+        assertFalse(post34Other.isSameApp)
+        assertTrue(post34Other.callerResolved)
+        assertFalse(post34Other.permissionVerified)
+        assertEquals(AutomationAuthorization.Denied, AutomationSecurity.authorize(post34Other))
+        val post34Own = AutomationCallerPolicy.resolveReceiverIdentity(
+            sentFromUid = 10100,
+            permissionEnforced = true,
+        ) {
+            CallerFacts(
+                uid = 10100,
+                packageNames = listOf("com.webdavsync"),
+                permissionGranted = true,
+                ownUid = 10100,
+                ownPackage = "com.webdavsync",
+            )
+        }
+        assertTrue(post34Own.isSameApp)
+        assertEquals("com.webdavsync", post34Own.packageName)
+        assertEquals(AutomationAuthorization.Allowed, AutomationSecurity.authorize(post34Own))
+    }
+
+    @Test
+    fun auditRateLimiterCapsCooldownPerKeyAndBoundsState() {
+        var now = 1_000L
+        val limiter = AuditRateLimiter(cooldownMs = 60_000L, maxKeys = 2, clock = { now })
+        assertTrue(limiter.tryAcquire("a"))
+        assertFalse(limiter.tryAcquire("a"))
+        assertTrue(limiter.tryAcquire("b"))
+        now += 59_999L
+        assertFalse(limiter.tryAcquire("a"))
+        now += 1L
+        assertTrue(limiter.tryAcquire("a", now))
+        // Inserting a third key evicts the eldest key, allowing it again.
+        assertTrue(limiter.tryAcquire("c", now))
+        assertTrue(limiter.tryAcquire("b", now))
+        assertTrue(limiter.tryAcquire("d", now))
+        // Single key spam: one audit per interval.
+        val single = AuditRateLimiter(cooldownMs = 1_000L, maxKeys = 8, clock = { now })
+        var accepted = 0
+        repeat(20) { single.tryAcquire("k", now).let { if (it) accepted++ } }
+        assertEquals(1, accepted)
+        assertTrue(single.tryAcquire("k", now + 1_000L))
+        single.reset()
+        assertTrue(single.tryAcquire("k", now))
+        assertEquals(60_000L, AuditRateLimiter.PLUGIN_FIRE_DENIED_COOLDOWN_MS)
+    }
+
+    @Test
+    fun pluginEditorGateFailsClosedAndBypassRequiresFreshConfirmation() {
+        assertFalse(
+            AutomationPluginGate.editorVisible(
+                AutomationPluginGate.phaseFor(
+                    settingsLoaded = false,
+                    appLockEnabled = true,
+                    deviceSecure = true,
+                    alreadyUnlocked = false,
+                ),
+            ),
+        )
+        assertEquals(
+            AutomationPluginGate.Phase.UNLOCKED,
+            AutomationPluginGate.phaseFor(true, appLockEnabled = false, deviceSecure = false, alreadyUnlocked = false),
+        )
+        assertEquals(
+            AutomationPluginGate.Phase.NEED_UNLOCK,
+            AutomationPluginGate.phaseFor(true, appLockEnabled = true, deviceSecure = true, alreadyUnlocked = false),
+        )
+        val lockedInsecure = AutomationPluginGate.phaseFor(
+            true,
+            appLockEnabled = true,
+            deviceSecure = false,
+            alreadyUnlocked = false,
+        )
+        assertEquals(AutomationPluginGate.Phase.LOCKED, lockedInsecure)
+        assertFalse(AutomationPluginGate.editorVisible(lockedInsecure))
+        assertTrue(
+            AutomationPluginGate.lockedMessage(lockedInsecure, deviceSecure = false, authFailed = false)!!
+                .contains("screen lock"),
+        )
+        assertEquals(
+            AutomationPluginGate.Phase.UNLOCKED,
+            AutomationPluginGate.phaseFor(true, appLockEnabled = true, deviceSecure = true, alreadyUnlocked = true),
+        )
+        assertEquals(AutomationPluginGate.Phase.LOCKED, AutomationPluginGate.onAuthResult(false))
+        assertEquals(AutomationPluginGate.Phase.UNLOCKED, AutomationPluginGate.onAuthResult(true))
+        assertTrue(
+            AutomationPluginGate.lockedMessage(
+                AutomationPluginGate.Phase.NEED_UNLOCK,
+                deviceSecure = true,
+                authFailed = true,
+            )!!.contains("locked"),
+        )
+
+        val pending = AutomationPluginBypassPolicy.initial(PluginRequest.SyncAll(true))
+        assertFalse("incoming bypass must not pre-enable", pending.bypass)
+        assertTrue("incoming bypass requires fresh confirmation", pending.requiresFreshConfirmation)
+        assertFalse("Save stays disabled until confirmation", pending.canSave)
+        val confirmed = AutomationPluginBypassPolicy.confirmed()
+        assertTrue(confirmed.bypass)
+        assertFalse(confirmed.requiresFreshConfirmation)
+        assertTrue(confirmed.canSave)
+        val declined = AutomationPluginBypassPolicy.declined()
+        assertFalse(declined.bypass)
+        assertFalse(declined.requiresFreshConfirmation)
+        assertTrue(declined.canSave)
+        val safe = AutomationPluginBypassPolicy.initial(PluginRequest.SyncRule("r-1", false))
+        assertFalse(safe.bypass)
+        assertFalse(safe.requiresFreshConfirmation)
+        assertTrue(safe.canSave)
+        val none = AutomationPluginBypassPolicy.initial(null)
+        assertFalse(none.bypass)
+        assertFalse(none.requiresFreshConfirmation)
+        assertFalse(AutomationPluginBypassPolicy.disabled().bypass)
+    }
+
+    @Test
+    fun deepLinkSaveableStatePreservesPendingConfirmationAndDirtyPrompt() {
+        val validEvent = com.webdavsync.automation.AutomationDeepLinkEvent(
+            7L,
+            DeepLinkIntentResult.Valid(DeepLink.SyncRule("r-1", true)),
+        )
+        val encodedValid = AutomationUi.encodeDeepLinkEvent(validEvent)
+        assertNotNull(encodedValid)
+        assertEquals(validEvent, AutomationUi.decodeDeepLinkEvent(7L, encodedValid))
+        assertNull(AutomationUi.decodeDeepLinkEvent(0L, encodedValid))
+        assertNull(AutomationUi.decodeDeepLinkEvent(7L, null))
+        assertNull(AutomationUi.decodeDeepLinkEvent(7L, "not-a-route"))
+        assertNull(AutomationUi.encodeDeepLinkEvent(null))
+        assertNull(
+            AutomationUi.encodeDeepLinkEvent(
+                com.webdavsync.automation.AutomationDeepLinkEvent(1L, DeepLinkIntentResult.None),
+            ),
+        )
+        val invalidEvent = com.webdavsync.automation.AutomationDeepLinkEvent(
+            8L,
+            DeepLinkIntentResult.Invalid(DeepLinkErrorCode.TRAVERSAL_NOT_ALLOWED),
+        )
+        val encodedInvalid = AutomationUi.encodeDeepLinkEvent(invalidEvent)
+        assertEquals(invalidEvent, AutomationUi.decodeDeepLinkEvent(8L, encodedInvalid))
+        assertNull(AutomationUi.decodeDeepLinkEvent(8L, "invalid:NOT_A_CODE"))
+
+        val pending = AutomationUi.pendingSyncConfirmation(DeepLink.SyncRule("r-1", true), "Photos")
+        val restored = AutomationUi.pendingSyncConfirmationFromRoute(pending.route(), "Photos")
+        assertEquals(pending, restored)
+        assertEquals(
+            AutomationUi.syncConfirmation("Photos", DeepLink.SyncRule("r-1", true)),
+            restored!!.toModel(),
+        )
+        assertNull(AutomationUi.pendingSyncConfirmationFromRoute(null, "Photos"))
+        assertNull(AutomationUi.pendingSyncConfirmationFromRoute("webdavsync://rule/r-1", "Photos"))
+        assertNull(AutomationUi.pendingSyncConfirmationFromRoute("bad", "Photos"))
+
+        val dirty = AutomationUi.ruleOpenDecision(ruleExists = true, dirtyFormOpen = true)
+        assertTrue(dirty.consume)
+        assertTrue(dirty.promptDiscard)
+        assertFalse(dirty.openInspector)
+        val clean = AutomationUi.ruleOpenDecision(ruleExists = true, dirtyFormOpen = false)
+        assertTrue(clean.consume)
+        assertFalse(clean.promptDiscard)
+        assertTrue(clean.openInspector)
+        val missing = AutomationUi.ruleOpenDecision(ruleExists = false, dirtyFormOpen = true)
+        assertTrue(missing.consume)
+        assertFalse(missing.promptDiscard)
+        assertFalse(missing.openInspector)
+    }
+
+    @Test
+    fun pluginQueryFastPathReturnsBoundedNoticeWithoutUi() {
+        val request = PluginRequest.SyncRule("r-1", true)
+        val validRaw: Map<*, *> = PluginBundleCodec.encodeBundle(request)
+        val response = PluginQueryResponder.respond(validRaw)
+        assertTrue(response.configured)
+        assertEquals(PluginNoticeBuilder.blurb(request), response.blurb)
+        assertEquals(PluginNoticeBuilder.build(request).description, response.description)
+        assertTrue(response.blurb.length <= AutomationPlugin.MAX_BLURB_CHARS)
+        assertTrue(response.description.length <= AutomationPlugin.MAX_DESCRIPTION_CHARS)
+
+        val empty = PluginQueryResponder.respond(null)
+        assertFalse(empty.configured)
+        assertEquals(PluginQueryResponder.FALLBACK_BLURB, empty.blurb)
+        assertTrue(empty.description.isNotBlank())
+        val malformed = PluginQueryResponder.respond(mapOf("password" to "secret"))
+        assertFalse(malformed.configured)
+        assertFalse(malformed.description.contains("secret"))
+        val tooMany = PluginQueryResponder.respond(
+            (1..(AutomationPlugin.MAX_BUNDLE_ENTRIES + 2)).associate { "k$it" to "v" },
+        )
+        assertFalse(tooMany.configured)
+    }
+
+    @Test
+    fun boundedKeysIterationStopsAtLimitWithoutMaterializingAll() {
+        var nextCalls = 0
+        val iterator = object : Iterator<Int> {
+            var current = 0
+            override fun hasNext(): Boolean = current < 10_000
+            override fun next(): Int {
+                nextCalls++
+                return current++
+            }
+        }
+        val taken = BoundedKeys.take(iterator, 9)
+        assertEquals(9, taken.size)
+        assertEquals(9, nextCalls)
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 8), taken)
+        assertTrue(BoundedKeys.take((1..1000).toSet(), 0).isEmpty())
+        assertTrue(BoundedKeys.take((1..1000).toSet(), -3).isEmpty())
+        assertEquals(9, BoundedKeys.take((1..1000).toSet(), 9).size)
+        assertTrue(AutomationDispatcher.OPEN_RULE_REQUESTED_DETAIL.contains("best-effort"))
+        assertFalse(AutomationDispatcher.OPEN_RULE_REQUESTED_DETAIL.contains("Opened rule"))
+        assertTrue(AutomationDispatcher.OPEN_RULE_FAILED_DETAIL.isNotBlank())
+    }
+
 }

@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Binder
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
@@ -16,21 +15,25 @@ import com.webdavsync.sync.ActiveTransferControl
 import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.SyncScheduler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Android boundary for SEC-08 caller identity. UID/package/permission facts
  * come from the Binder sender, PackageManager and permission check only —
  * never from Intent extras. For broadcasts on API 34+ the system-provided
- * sentFromUid is used; older releases fall back to Binder.getCallingUid and
- * rely on the manifest signature permission as the primary enforcement.
+ * sentFromUid is used; older releases cannot resolve the sender UID, so they
+ * never fall back to Binder.getCallingUid/Process.myUid (which would
+ * misattribute the call to this app) and rely solely on the manifest signature
+ * permission as permission-verified evidence.
  */
 object AutomationCallerResolver {
-    fun resolve(context: Context, callerUid: Int): CallerIdentity {
-        val appContext = context.applicationContext
-        val uid = if (callerUid >= 0) callerUid else runCatching { Binder.getCallingUid() }.getOrDefault(Process.myUid())
+    private fun factsForUid(appContext: Context, uid: Int): CallerFacts {
         val packages = runCatching {
             appContext.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
         }.getOrDefault(emptyList())
@@ -41,15 +44,31 @@ object AutomationCallerResolver {
                 uid,
             ) == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
-        return AutomationCallerPolicy.resolve(
-            CallerFacts(
-                uid = uid,
-                packageNames = packages,
-                permissionGranted = granted,
-                ownUid = Process.myUid(),
-                ownPackage = appContext.packageName,
-            ),
+        return CallerFacts(
+            uid = uid,
+            packageNames = packages,
+            permissionGranted = granted,
+            ownUid = Process.myUid(),
+            ownPackage = appContext.packageName,
+            permissionVerified = false,
         )
+    }
+
+    fun resolve(context: Context, callerUid: Int): CallerIdentity {
+        val appContext = context.applicationContext
+        if (callerUid < 0) {
+            return AutomationCallerPolicy.resolve(
+                CallerFacts(
+                    uid = -1,
+                    packageNames = emptyList(),
+                    permissionGranted = false,
+                    ownUid = Process.myUid(),
+                    ownPackage = appContext.packageName,
+                    permissionVerified = false,
+                ),
+            )
+        }
+        return AutomationCallerPolicy.resolve(factsForUid(appContext, callerUid))
     }
 
     fun sentFromUid(receiver: BroadcastReceiver): Int {
@@ -58,25 +77,31 @@ object AutomationCallerResolver {
     }
 
     fun resolveReceiver(context: Context, receiver: BroadcastReceiver): CallerIdentity {
+        val appContext = context.applicationContext
         val sent = sentFromUid(receiver)
-        val uid = if (sent >= 0) sent else runCatching { Binder.getCallingUid() }.getOrDefault(Process.myUid())
-        return resolve(context, uid)
+        return AutomationCallerPolicy.resolveReceiverIdentity(
+            sentFromUid = sent,
+            permissionEnforced = true,
+        ) { uid -> factsForUid(appContext, uid) }
     }
 
     /** Audit-only identity for a Locale/Tasker plugin fire host (not used for auth). */
     fun resolvePluginHost(context: Context, receiver: BroadcastReceiver): CallerIdentity {
         val sent = sentFromUid(receiver)
-        val uid = if (sent >= 0) sent else -1
-        if (uid < 0) return AutomationCaller.pluginHost()
+        if (sent < 0) return AutomationCaller.pluginHost()
         val packages = runCatching {
-            context.applicationContext.packageManager.getPackagesForUid(uid)?.toList().orEmpty()
+            context.applicationContext.packageManager.getPackagesForUid(sent)?.toList().orEmpty()
         }.getOrDefault(emptyList())
-        return AutomationCaller.pluginHost(packages.firstOrNull(), uid)
+        return AutomationCaller.pluginHost(packages.firstOrNull(), sent)
     }
 }
 
 /** Shared execution + audit path for broadcast and plugin triggers. */
 object AutomationDispatcher {
+    const val OPEN_RULE_REQUESTED_DETAIL: String =
+        "Rule open requested (best-effort; the system may block a background launch)."
+    const val OPEN_RULE_FAILED_DETAIL: String = "Could not request opening rule in app."
+
     data class DispatchResult(
         val outcome: AuditOutcome,
         val detail: String?,
@@ -211,9 +236,11 @@ object AutomationDispatcher {
                         context.startActivity(intent)
                     }.isSuccess
                     if (launched) {
-                        DispatchResult(AuditOutcome.TRIGGERED, "Opened rule in app.")
+                        // startActivity succeeding does not guarantee foreground
+                        // visibility under background-activity-start restrictions.
+                        DispatchResult(AuditOutcome.TRIGGERED, OPEN_RULE_REQUESTED_DETAIL)
                     } else {
-                        DispatchResult(AuditOutcome.FAILED, "Could not open rule in app.")
+                        DispatchResult(AuditOutcome.FAILED, OPEN_RULE_FAILED_DETAIL)
                     }
                 }
             }
@@ -235,12 +262,48 @@ object AutomationDispatcher {
 @Suppress("DEPRECATION")
 private fun Bundle.toAutomationMap(): Map<String, Any?> {
     val out = LinkedHashMap<String, Any?>()
-    val keys = runCatching { keySet().toList() }.getOrDefault(emptyList())
+    val keys = runCatching {
+        BoundedKeys.take(keySet(), AutomationContract.MAX_EXTRAS_COUNT + 1)
+    }.getOrDefault(emptyList())
     for (key in keys) {
         if (out.size >= AutomationContract.MAX_EXTRAS_COUNT + 1) break
         out[key] = runCatching { get(key) }.getOrNull()
     }
     return out
+}
+
+private class PendingResultSink(
+    private val pending: BroadcastReceiver.PendingResult,
+) : AutomationResultSink {
+    override fun setResult(resultCode: Int, resultData: String?) {
+        pending.setResultCode(resultCode)
+        pending.setResultData(resultData)
+    }
+
+    override fun finish() {
+        pending.finish()
+    }
+}
+
+private suspend fun safeReceiverAudit(
+    store: Store?,
+    caller: CallerIdentity?,
+    action: AutomationAction?,
+    outcome: AuditOutcome,
+    detail: String,
+) {
+    val targetStore = store ?: return
+    withContext(NonCancellable) {
+        runCatching {
+            AutomationDispatcher.recordAudit(
+                store = targetStore,
+                caller = caller,
+                action = action,
+                outcome = outcome,
+                detail = detail,
+            )
+        }
+    }
 }
 
 /**
@@ -249,90 +312,120 @@ private fun Bundle.toAutomationMap(): Map<String, Any?> {
  * The manifest requires the signature permission TRIGGER_AUTOMATION, the
  * exported filter only exposes trigger actions (never OPEN_*), and onReceive
  * re-checks caller identity via [AutomationSecurity.parseAuthorizedRequest].
- * Every attempt (allowed/denied/no-op/triggered/not-found/failed) is audited
- * without raw extras/credentials. Untrusted callers get only the generic
- * denial result and cause no side effects.
+ * Authorization happens BEFORE any untrusted Bundle/extra conversion. Every
+ * attempt (allowed/denied/invalid/no-op/triggered/not-found/failed) is audited
+ * without raw extras/credentials. The async result is delivered exclusively
+ * through the goAsync PendingResult and finished exactly once.
  */
 class AutomationReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context?, intent: Intent?) {
         val appContext = context?.applicationContext ?: return
+        val pending = runCatching { goAsync() }.getOrNull()
+        val finisher = AutomationResultFinisher(pending?.let { PendingResultSink(it) })
+        val actionRaw = intent?.action
+        val knownAction = AutomationAction.fromWire(actionRaw)
         val caller = runCatching { AutomationCallerResolver.resolveReceiver(appContext, this) }
             .getOrNull()
-        val actionRaw = intent?.action
-        val extras = runCatching {
-            intent?.extras?.let { AutomationIntentExtras.fromRaw(it.toAutomationMap()) } ?: emptyMap()
-        }.getOrDefault(emptyMap())
-        val parsed = AutomationSecurity.parseAuthorizedRequest(caller, actionRaw, extras)
-        val knownAction = AutomationAction.fromWire(actionRaw)
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
+        val crashHandler = CoroutineExceptionHandler { _, _ ->
+            finisher.deliver(Activity.RESULT_CANCELED, AutomationSecurity.GENERIC_DENIED_MESSAGE)
+            finisher.finish()
+        }
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + crashHandler).launch {
+            var store: Store? = null
             try {
-                val store = Store(appContext)
+                val opened = Store(appContext)
+                store = opened
+                if (AutomationSecurity.authorize(caller) != AutomationAuthorization.Allowed) {
+                    AutomationDispatcher.recordAudit(
+                        store = opened,
+                        caller = caller,
+                        action = knownAction,
+                        outcome = AuditOutcome.DENIED,
+                        detail = "Caller is not authorized to trigger automation.",
+                    )
+                    finisher.deliver(Activity.RESULT_CANCELED, AutomationSecurity.GENERIC_DENIED_MESSAGE)
+                    return@launch
+                }
+                // Authorized callers only: now convert the bounded Bundle map.
+                val extras = runCatching {
+                    intent?.extras?.let { AutomationIntentExtras.fromRaw(it.toAutomationMap()) } ?: emptyMap()
+                }.getOrDefault(emptyMap())
+                val parsed = AutomationSecurity.parseAuthorizedRequest(caller, actionRaw, extras)
                 when (parsed) {
                     is AuthorizedRequestResult.Denied -> {
-                        setResultCode(Activity.RESULT_CANCELED)
-                        setResultData(AutomationSecurity.GENERIC_DENIED_MESSAGE)
                         AutomationDispatcher.recordAudit(
-                            store = store,
+                            store = opened,
                             caller = caller,
                             action = knownAction,
                             outcome = AuditOutcome.DENIED,
                             detail = "Caller is not authorized to trigger automation.",
                         )
+                        finisher.deliver(Activity.RESULT_CANCELED, AutomationSecurity.GENERIC_DENIED_MESSAGE)
                     }
                     is AuthorizedRequestResult.Invalid -> {
-                        setResultCode(Activity.RESULT_CANCELED)
-                        setResultData(parsed.message)
                         AutomationDispatcher.recordAudit(
-                            store = store,
+                            store = opened,
                             caller = caller,
                             action = knownAction,
                             outcome = AuditOutcome.FAILED,
                             detail = parsed.code.message,
                         )
+                        finisher.deliver(Activity.RESULT_CANCELED, parsed.message)
                     }
                     is AuthorizedRequestResult.Allowed -> {
                         val request = parsed.request
                         if (request is AutomationRequest.OpenRule ||
                             request is AutomationRequest.OpenSettings
                         ) {
-                            setResultCode(Activity.RESULT_CANCELED)
-                            setResultData("Automation action is not supported.")
                             AutomationDispatcher.recordAudit(
-                                store = store,
+                                store = opened,
                                 caller = caller,
                                 action = request.action,
                                 outcome = AuditOutcome.NO_OP,
                                 targetRuleId = (request as? AutomationRequest.OpenRule)?.ruleId,
                                 detail = "UI-only action is not supported by the broadcast receiver.",
                             )
+                            finisher.deliver(Activity.RESULT_CANCELED, "Automation action is not supported.")
                         } else {
                             val result = AutomationDispatcher.executeAndAudit(
                                 context = appContext,
-                                store = store,
+                                store = opened,
                                 caller = caller ?: AutomationCaller.pluginHost(),
                                 request = request,
                                 allowOpenRule = false,
                             )
-                            setResultCode(
-                                if (result.outcome == AuditOutcome.TRIGGERED) {
+                            finisher.deliver(
+                                resultCode = if (result.outcome == AuditOutcome.TRIGGERED) {
                                     Activity.RESULT_OK
                                 } else {
                                     Activity.RESULT_CANCELED
                                 },
+                                resultData = null,
                             )
-                            setResultData(null)
                         }
                     }
                 }
             } catch (e: CancellationException) {
-                throw e
+                safeReceiverAudit(
+                    store = store,
+                    caller = caller,
+                    action = knownAction,
+                    outcome = AuditOutcome.FAILED,
+                    detail = "Automation receiver was cancelled before completion.",
+                )
+                finisher.deliver(Activity.RESULT_CANCELED, AutomationSecurity.GENERIC_DENIED_MESSAGE)
             } catch (_: Exception) {
-                setResultCode(Activity.RESULT_CANCELED)
-                setResultData(AutomationSecurity.GENERIC_DENIED_MESSAGE)
+                safeReceiverAudit(
+                    store = store,
+                    caller = caller,
+                    action = knownAction,
+                    outcome = AuditOutcome.FAILED,
+                    detail = "Automation receiver failed safely.",
+                )
+                finisher.deliver(Activity.RESULT_CANCELED, AutomationSecurity.GENERIC_DENIED_MESSAGE)
             } finally {
-                runCatching { pending.finish() }
+                finisher.finish()
             }
         }
     }

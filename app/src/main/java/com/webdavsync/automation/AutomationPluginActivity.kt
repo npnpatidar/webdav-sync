@@ -1,11 +1,15 @@
 package com.webdavsync.automation
 
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.clickable
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +21,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -37,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,7 +56,9 @@ import com.webdavsync.ui.theme.WebDavSyncTheme
 private fun pluginBundleMap(bundle: Bundle?): Map<*, *>? {
     if (bundle == null) return null
     val out = LinkedHashMap<String, Any?>()
-    val keys = runCatching { bundle.keySet().toList() }.getOrDefault(emptyList())
+    val keys = runCatching {
+        BoundedKeys.take(bundle.keySet(), AutomationPlugin.MAX_BUNDLE_ENTRIES + 1)
+    }.getOrDefault(emptyList())
     for (key in keys) {
         if (out.size >= AutomationPlugin.MAX_BUNDLE_ENTRIES + 1) break
         out[key] = runCatching { bundle.get(key) }.getOrNull()
@@ -57,12 +66,28 @@ private fun pluginBundleMap(bundle: Bundle?): Map<*, *>? {
     return out
 }
 
+@Suppress("DEPRECATION")
+private fun createPluginUnlockIntent(keyguard: KeyguardManager?): Intent? =
+    keyguard?.createConfirmDeviceCredentialIntent(
+        "Unlock WebDAV Sync",
+        "Authentication is required to edit plugin configuration.",
+    )
+
+private fun isDeviceSecure(context: Context): Boolean = runCatching {
+    val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    keyguard?.isDeviceSecure == true
+}.getOrDefault(false)
+
 /**
  * Locale/Tasker/MacroDroid plugin editor/configuration activity (AUTO-04).
- * Validates the chosen action through PluginBundleCodec and returns the flat
- * string EXTRA_BUNDLE plus bounded blurb/description. Bypass requires an
- * explicit confirmation warning; cancel returns RESULT_CANCELED. Missing or
- * corrupt host state falls back safely without crashing.
+ * Validates the chosen action through PluginBundleCodec, stores a bounded
+ * canonical bundle-hash approval on save, and returns the flat string
+ * EXTRA_BUNDLE plus bounded blurb/description. Bypass requires a fresh
+ * explicit confirmation (including when an incoming bundle pre-requests it);
+ * cancel returns RESULT_CANCELED. REQUEST_QUERY is answered immediately
+ * without opening UI. When app lock is enabled, rule names/editor are hidden
+ * behind a system device-credential gate; insecure/cancelled/failed states fail
+ * closed. Missing or corrupt host state falls back safely without crashing.
  */
 class AutomationPluginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +96,22 @@ class AutomationPluginActivity : ComponentActivity() {
             android.view.WindowManager.LayoutParams.FLAG_SECURE,
             android.view.WindowManager.LayoutParams.FLAG_SECURE,
         )
+        if (intent?.action == AutomationPlugin.ACTION_REQUEST_QUERY) {
+            val rawBundle = runCatching {
+                @Suppress("DEPRECATION")
+                intent.getBundleExtra(AutomationPlugin.EXTRA_BUNDLE)
+            }.getOrNull()
+            val response = PluginQueryResponder.respond(pluginBundleMap(rawBundle))
+            setResult(
+                RESULT_OK,
+                Intent().apply {
+                    putExtra(AutomationPlugin.EXTRA_STRING_BLURB, response.blurb)
+                    putExtra(AutomationPlugin.EXTRA_STRING_DESCRIPTION, response.description)
+                },
+            )
+            finish()
+            return
+        }
         val existingBundle = runCatching {
             @Suppress("DEPRECATION")
             intent?.getBundleExtra(AutomationPlugin.EXTRA_BUNDLE)
@@ -86,7 +127,7 @@ class AutomationPluginActivity : ComponentActivity() {
         }
         setContent {
             WebDavSyncTheme {
-                AutomationPluginEditor(
+                PluginEditorGateHost(
                     initialRequest = initialRequest,
                     initialError = initialError,
                     onCancel = {
@@ -96,24 +137,141 @@ class AutomationPluginActivity : ComponentActivity() {
                     onSave = { request ->
                         val encoded = PluginBundleCodec.encodeBundle(request)
                         val validated = PluginBundleCodec.decodeBundle(encoded)
-                        if (validated !is PluginDecodeResult.Success) {
+                        if (validated !is PluginDecodeResult.Success ||
+                            validated.request != request
+                        ) {
                             false
                         } else {
-                            val notice = PluginNoticeBuilder.build(request)
-                            val bundle = Bundle().apply {
-                                encoded.forEach { (key, value) -> putString(key, value) }
+                            // Store only the bounded canonical hash approval;
+                            // fire receiver accepts this exact configured bundle.
+                            val approved = runCatching {
+                                AutomationPluginApprovalStore(applicationContext).approve(request)
+                                true
+                            }.getOrDefault(false)
+                            if (!approved) {
+                                false
+                            } else {
+                                val notice = PluginNoticeBuilder.build(request)
+                                val bundle = Bundle().apply {
+                                    encoded.forEach { (key, value) -> putString(key, value) }
+                                }
+                                val result = Intent().apply {
+                                    putExtra(AutomationPlugin.EXTRA_BUNDLE, bundle)
+                                    putExtra(AutomationPlugin.EXTRA_STRING_BLURB, notice.blurb)
+                                    putExtra(AutomationPlugin.EXTRA_STRING_DESCRIPTION, notice.description)
+                                }
+                                setResult(RESULT_OK, result)
+                                finish()
+                                true
                             }
-                            val result = Intent().apply {
-                                putExtra(AutomationPlugin.EXTRA_BUNDLE, bundle)
-                                putExtra(AutomationPlugin.EXTRA_STRING_BLURB, notice.blurb)
-                                putExtra(AutomationPlugin.EXTRA_STRING_DESCRIPTION, notice.description)
-                            }
-                            setResult(RESULT_OK, result)
-                            finish()
-                            true
                         }
                     },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginEditorGateHost(
+    initialRequest: PluginRequest?,
+    initialError: String?,
+    onCancel: () -> Unit,
+    onSave: (PluginRequest) -> Boolean,
+) {
+    val context = LocalContext.current
+    val store = remember { Store(context) }
+    val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
+    var alreadyUnlocked by rememberSaveable { mutableStateOf(false) }
+    var authFailed by rememberSaveable { mutableStateOf(false) }
+    val deviceSecure = remember { isDeviceSecure(context) }
+    val appLockEnabled = state?.settings?.appLockEnabled == true
+    val phase = AutomationPluginGate.phaseFor(
+        settingsLoaded = state != null,
+        appLockEnabled = appLockEnabled,
+        deviceSecure = deviceSecure,
+        alreadyUnlocked = alreadyUnlocked,
+    )
+    val authLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val next = AutomationPluginGate.onAuthResult(result.resultCode == Activity.RESULT_OK)
+        if (next == AutomationPluginGate.Phase.UNLOCKED) {
+            alreadyUnlocked = true
+            authFailed = false
+        } else {
+            authFailed = true
+        }
+    }
+    when (phase) {
+        AutomationPluginGate.Phase.UNLOCKED -> AutomationPluginEditor(
+            initialRequest = initialRequest,
+            initialError = initialError,
+            onCancel = onCancel,
+            onSave = onSave,
+        )
+        AutomationPluginGate.Phase.LOADING -> PluginGateMessage(AutomationPluginGate.LOADING_MESSAGE)
+        AutomationPluginGate.Phase.NEED_UNLOCK,
+        AutomationPluginGate.Phase.LOCKED -> PluginGateMessage(
+            message = AutomationPluginGate.lockedMessage(
+                phase = phase,
+                deviceSecure = deviceSecure,
+                authFailed = authFailed,
+            ) ?: AutomationPluginGate.LOCKED_MESSAGE,
+            primaryLabel = if (phase == AutomationPluginGate.Phase.NEED_UNLOCK) "Unlock" else null,
+            onPrimary = if (phase == AutomationPluginGate.Phase.NEED_UNLOCK) {
+                {
+                    val keyguard = runCatching {
+                        context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    }.getOrNull()
+                    val intent = runCatching { createPluginUnlockIntent(keyguard) }.getOrNull()
+                    if (intent == null) {
+                        authFailed = true
+                    } else {
+                        val launched = runCatching { authLauncher.launch(intent) }.isSuccess
+                        if (!launched) authFailed = true
+                    }
+                }
+            } else {
+                null
+            },
+            onClose = {
+                onCancel()
+            },
+        )
+    }
+}
+
+@Composable
+private fun PluginGateMessage(
+    message: String,
+    primaryLabel: String? = null,
+    onPrimary: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(message, style = MaterialTheme.typography.bodyLarge)
+            if (primaryLabel != null && onPrimary != null) {
+                Button(
+                    onClick = onPrimary,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) { Text(primaryLabel) }
+            }
+            if (onClose != null) {
+                OutlinedButton(
+                    onClick = onClose,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) { Text("Close") }
             }
         }
     }
@@ -143,16 +301,14 @@ private fun AutomationPluginEditor(
             },
         )
     }
-    var bypass by rememberSaveable {
-        mutableStateOf(
-            when (initialRequest) {
-                is PluginRequest.SyncRule -> initialRequest.bypassConditions
-                is PluginRequest.SyncAll -> initialRequest.bypassConditions
-                else -> false
-            },
-        )
+    val initialBypassDraft = remember { AutomationPluginBypassPolicy.initial(initialRequest) }
+    var bypass by rememberSaveable { mutableStateOf(initialBypassDraft.bypass) }
+    var bypassRequiresConfirmation by rememberSaveable {
+        mutableStateOf(initialBypassDraft.requiresFreshConfirmation)
     }
-    var showBypassConfirm by remember { mutableStateOf(false) }
+    var showBypassConfirm by rememberSaveable {
+        mutableStateOf(initialBypassDraft.requiresFreshConfirmation)
+    }
     var localError by remember { mutableStateOf<String?>(null) }
     BackHandler(enabled = true) { onCancel() }
 
@@ -179,7 +335,8 @@ private fun AutomationPluginEditor(
             }
         else -> null
     }
-    val canSave = state != null && request != null && ruleProblem == null
+    val canSave = state != null && request != null && ruleProblem == null &&
+        !bypassRequiresConfirmation && !showBypassConfirm
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -223,21 +380,25 @@ private fun AutomationPluginEditor(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .clickable {
-                            actionName = candidate.name
-                            localError = null
-                            if (!AutomationUi.pluginActionSupportsBypass(candidate)) bypass = false
-                        }
+                        .selectable(
+                            selected = action == candidate,
+                            role = Role.RadioButton,
+                            onClick = {
+                                actionName = candidate.name
+                                localError = null
+                                if (!AutomationUi.pluginActionSupportsBypass(candidate)) {
+                                    bypass = false
+                                    bypassRequiresConfirmation = false
+                                    showBypassConfirm = false
+                                }
+                            },
+                        )
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RadioButton(
                         selected = action == candidate,
-                        onClick = {
-                            actionName = candidate.name
-                            localError = null
-                            if (!AutomationUi.pluginActionSupportsBypass(candidate)) bypass = false
-                        },
+                        onClick = null,
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -287,9 +448,18 @@ private fun AutomationPluginEditor(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .clickable {
-                            if (bypass) bypass = false else showBypassConfirm = true
-                        },
+                        .toggleable(
+                            value = bypass,
+                            role = Role.Switch,
+                            onValueChange = { checked ->
+                                if (checked) {
+                                    showBypassConfirm = true
+                                } else {
+                                    bypass = false
+                                    bypassRequiresConfirmation = false
+                                }
+                            },
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -307,9 +477,7 @@ private fun AutomationPluginEditor(
                     Spacer(Modifier.width(8.dp))
                     Switch(
                         checked = bypass,
-                        onCheckedChange = { checked ->
-                            if (checked) showBypassConfirm = true else bypass = false
-                        },
+                        onCheckedChange = null,
                     )
                 }
                 if (bypass) {
@@ -362,17 +530,28 @@ private fun AutomationPluginEditor(
 
     if (showBypassConfirm) {
         AlertDialog(
-            onDismissRequest = { showBypassConfirm = false },
+            onDismissRequest = {
+                showBypassConfirm = false
+                bypass = false
+                bypassRequiresConfirmation = false
+            },
             title = { Text("Enable bypass conditions?") },
             text = { Text(AutomationUi.PLUGIN_BYPASS_WARNING) },
             confirmButton = {
                 Button(onClick = {
-                    bypass = true
+                    val draft = AutomationPluginBypassPolicy.confirmed()
+                    bypass = draft.bypass
+                    bypassRequiresConfirmation = draft.requiresFreshConfirmation
                     showBypassConfirm = false
                 }) { Text("Enable bypass") }
             },
             dismissButton = {
-                TextButton(onClick = { showBypassConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    val draft = AutomationPluginBypassPolicy.declined()
+                    bypass = draft.bypass
+                    bypassRequiresConfirmation = draft.requiresFreshConfirmation
+                    showBypassConfirm = false
+                }) { Text("Cancel") }
             },
         )
     }
@@ -388,11 +567,15 @@ private fun RuleChoiceRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clickable(onClick = onSelect)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onSelect,
+            )
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = onSelect)
+        RadioButton(selected = selected, onClick = null)
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(rule.name, style = MaterialTheme.typography.bodyLarge)

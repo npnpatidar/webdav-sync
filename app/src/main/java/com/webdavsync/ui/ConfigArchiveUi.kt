@@ -44,6 +44,9 @@ object ConfigArchiveUi {
         "Finish or stop the active sync before exporting the configuration."
     const val IMPORT_SYNC_ACTIVE_MESSAGE =
         "Finish or stop the active sync before importing the configuration."
+    const val AUTOMATION_PLUGINS_IMPORT_RESET_WARNING =
+        "Automation plugins were disabled by this import for security. Re-enable the plugin " +
+            "toggle explicitly in Settings if you still need it."
 
     const val SECRETS_NOT_INCLUDED_NOTE =
         "The archive did not include saved secrets. Saved server passwords, client certificates, " +
@@ -532,7 +535,18 @@ object ConfigArchiveUi {
         options: ImportOptions,
         preEncrypted: PreEncryptedSecrets,
     ): ImportApplyResult {
-        val result = ConfigArchive.mergeArchive(opened, freshExisting, options)
+        val rawResult = ConfigArchive.mergeArchive(opened, freshExisting, options)
+        val pluginsWereEnabled = rawResult.state.settings.automationPluginsEnabled ||
+            opened.importedState.settings.automationPluginsEnabled
+        val sanitizedState = rawResult.state.copy(
+            settings = rawResult.state.settings.copy(automationPluginsEnabled = false),
+        )
+        val warnings = if (pluginsWereEnabled) {
+            rawResult.warnings + AUTOMATION_PLUGINS_IMPORT_RESET_WARNING
+        } else {
+            rawResult.warnings
+        }
+        val result = rawResult.copy(state = sanitizedState, warnings = warnings)
         val reencrypted = reencryptImportedSecrets(
             state = result.state,
             secrets = result.secrets,
@@ -541,11 +555,15 @@ object ConfigArchiveUi {
         return ImportApplyResult(result, reencrypted)
     }
 
-    /** Applies imported config collections while preserving local-only state. */
+    /**
+     * Applies imported config collections while preserving local-only state.
+     * Importing never re-enables automation plugins: the opted-in plugin fire
+     * surface is forced off and must be explicitly re-enabled in Settings.
+     */
     fun applyImportedConfig(current: AppState, imported: ConfigState): AppState = current.copy(
         profiles = imported.profiles,
         rules = imported.rules,
-        settings = imported.settings,
+        settings = imported.settings.copy(automationPluginsEnabled = false),
         syncedFiles = imported.syncedFiles,
         // logs, lastSeenLogId, corruptKeys and storeReset are local-only and stay untouched.
     )

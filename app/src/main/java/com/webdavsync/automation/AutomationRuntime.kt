@@ -191,6 +191,11 @@ data class CallerFacts(
     val permissionGranted: Boolean,
     val ownUid: Int,
     val ownPackage: String,
+    /**
+     * True when the receiver was reached through the manifest signature
+     * permission and the sender UID could not be resolved (pre-API 34).
+     */
+    val permissionVerified: Boolean = false,
 )
 
 /**
@@ -215,7 +220,33 @@ object AutomationCallerPolicy {
         uid in 0..SYSTEM_UID_MAX && packageName in PRIVILEGED_SYSTEM_PACKAGES
 
     fun resolve(facts: CallerFacts): CallerIdentity {
-        val sameApp = facts.uid >= 0 && facts.uid == facts.ownUid
+        if (facts.uid < 0) {
+            // Never fall back to Binder/myUid: an unresolved caller cannot be
+            // the same app, privileged, or claim package ownership. Only the
+            // manifest permission evidence may authorize it.
+            return if (facts.permissionVerified) {
+                CallerIdentity(
+                    packageName = AutomationSecurity.PERMISSION_VERIFIED_PACKAGE,
+                    uid = -1,
+                    isSameApp = false,
+                    hasPermissionGranted = false,
+                    isPrivilegedSystem = false,
+                    permissionVerified = true,
+                    callerResolved = false,
+                )
+            } else {
+                CallerIdentity(
+                    packageName = AutomationSecurity.UNKNOWN_PACKAGE,
+                    uid = -1,
+                    isSameApp = false,
+                    hasPermissionGranted = false,
+                    isPrivilegedSystem = false,
+                    permissionVerified = false,
+                    callerResolved = false,
+                )
+            }
+        }
+        val sameApp = facts.uid == facts.ownUid
         val packages = facts.packageNames.map { it.trim() }.filter { it.isNotEmpty() }
         val selected = when {
             sameApp && facts.ownPackage in packages -> facts.ownPackage
@@ -228,6 +259,34 @@ object AutomationCallerPolicy {
             isSameApp = sameApp,
             hasPermissionGranted = facts.permissionGranted,
             isPrivilegedSystem = privileged,
+            permissionVerified = false,
+            callerResolved = true,
+        )
+    }
+
+    /**
+     * Pure receiver identity resolver. API 34+ supplies a real sentFromUid;
+     * pre-34 returns -1 and only the manifest signature-permission evidence is
+     * used (never Binder.getCallingUid/Process.myUid fallback).
+     */
+    fun resolveReceiverIdentity(
+        sentFromUid: Int,
+        permissionEnforced: Boolean,
+        factsForUid: (Int) -> CallerFacts,
+    ): CallerIdentity {
+        if (sentFromUid >= 0) {
+            val facts = factsForUid(sentFromUid)
+            return resolve(facts.copy(uid = sentFromUid, permissionVerified = false))
+        }
+        return resolve(
+            CallerFacts(
+                uid = -1,
+                packageNames = emptyList(),
+                permissionGranted = false,
+                ownUid = -1,
+                ownPackage = "",
+                permissionVerified = permissionEnforced,
+            ),
         )
     }
 }
@@ -342,13 +401,21 @@ sealed interface PluginFireDecision {
 
 object AutomationPluginPolicy {
     const val DISABLED_DETAIL: String = "Automation plugins are disabled in settings."
+    const val UNAPPROVED_DETAIL: String =
+        "Plugin bundle is not an approved configuration saved in the plugin editor."
 
     /**
-     * Opt-in is the primary control: Locale/Tasker has no caller signature
-     * protocol, so when enabled any installed app can fire configured plugin
-     * actions. Disabled/unparseable state fails closed with an audit DENIED.
+     * Opt-in plus explicit per-bundle approval is the primary control:
+     * Locale/Tasker has no caller signature protocol, so when enabled any
+     * installed app can replay any bundle the user explicitly saved/approved
+     * in the plugin editor. Unapproved, malformed, or disabled requests fail
+     * closed with an audit DENIED. Disabled ignores stored approvals.
      */
-    fun evaluateFire(enabled: Boolean, decode: PluginDecodeResult): PluginFireDecision {
+    fun evaluateFire(
+        enabled: Boolean,
+        decode: PluginDecodeResult,
+        approvedHashes: Set<String> = emptySet(),
+    ): PluginFireDecision {
         if (!enabled) {
             return PluginFireDecision.Denied(AuditOutcome.DENIED, DISABLED_DETAIL)
         }
@@ -357,7 +424,13 @@ object AutomationPluginPolicy {
                 AuditOutcome.DENIED,
                 "Plugin bundle rejected: ${decode.code.name}",
             )
-            is PluginDecodeResult.Success -> PluginFireDecision.Allowed(decode.request)
+            is PluginDecodeResult.Success -> {
+                if (AutomationPluginApprovals.approvedBundleHash(decode.request) in approvedHashes) {
+                    PluginFireDecision.Allowed(decode.request)
+                } else {
+                    PluginFireDecision.Denied(AuditOutcome.DENIED, UNAPPROVED_DETAIL)
+                }
+            }
         }
     }
 }
