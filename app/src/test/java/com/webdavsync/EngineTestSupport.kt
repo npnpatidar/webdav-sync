@@ -115,6 +115,8 @@ class FakeLocalFs : LocalFs {
     var onOpenInput: ((Node) -> Unit)? = null
     /** Optional hook invoked just before a local node delete (expiry/sweep tests). */
     var beforeDelete: ((Node) -> Unit)? = null
+    /** Simulates provider lookup exceptions from single(uri) (expiry tests). */
+    val singleErrorsByUri = mutableMapOf<String, Exception>()
     /** Optional hook: return true to fail opening an input stream for [node]. */
     var openInputPredicate: ((Node) -> Boolean)? = null
     /** Simulates a provider that renames every newly created file to this non-temp prefix. */
@@ -184,6 +186,7 @@ class FakeLocalFs : LocalFs {
     override fun tree(treeUri: String): FsNode? = if (treeAvailable) roots[treeUri] else null
 
     override fun single(uri: String): FsNode? {
+        singleErrorsByUri[uri]?.let { throw it }
         find(uri)?.let { return it }
         // Real SAF returns a DocumentFile for unknown URIs that reports exists()=false.
         return object : FsNode {

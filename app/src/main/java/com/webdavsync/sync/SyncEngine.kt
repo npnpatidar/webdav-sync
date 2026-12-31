@@ -1010,8 +1010,12 @@ class SyncEngine(
                     verifyHashes.containsKey(local.relativePath) -> verifyHashes[local.relativePath]
                     reusableRecordHash != null -> reusableRecordHash
                     else -> hashNode(local.node)
-                } ?: continue
+                }
+                // Record unreadable files with a null sentinel too: migration,
+                // pre-hash and baseline passes check containsKey and must not
+                // re-open/re-read a file whose dedupe hash read already failed.
                 mediaDedupeHashes[local.relativePath] = hash
+                if (hash == null) continue
                 hashed += MediaDedupe.HashedFile(local.relativePath, hash)
             }
             val selection = MediaDedupe.selectUnique(hashed)
@@ -4460,7 +4464,7 @@ class SyncEngine(
         rule: FolderRule,
         profile: ServerProfile,
         remoteByPath: Map<String, Long>,
-        protectedPaths: Set<String>,
+        protectedPaths: MutableSet<String>,
         messages: MutableList<String>,
         completedRecords: List<SyncedFileRecord>,
         pruneKeys: Set<String>,
@@ -4516,8 +4520,21 @@ class SyncEngine(
                 break
             }
 
-            val doc = deps.fs.single(record.localUri)
-            if (doc == null || !doc.exists()) {
+            // One provider lookup failure must never abort expiry or lose
+            // completed transfer records: log it, keep this record untouched
+            // and protected from baseline refresh, count the failure, continue.
+            val doc: FsNode? = try {
+                deps.fs.single(record.localUri)?.takeIf { it.exists() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed++
+                protectedPaths += record.relativePath
+                messages += "${rule.name}: check expired ${record.relativePath} failed: " +
+                    (e.message ?: e.javaClass.simpleName)
+                continue
+            }
+            if (doc == null) {
                 // Already gone (user deleted it): keep it tombstoned so
                 // download modes don't resurrect it while remote is unchanged.
                 tombstoneKeys += recordKey(record)
@@ -4622,6 +4639,7 @@ class SyncEngine(
                             throw e
                         } catch (e: Exception) {
                             failed++
+                            protectedPaths += record.relativePath
                             messages += "${rule.name}: delete expired ${record.relativePath} failed: " +
                                 (e.message ?: e.javaClass.simpleName)
                             null
@@ -4631,6 +4649,7 @@ class SyncEngine(
                             tombstoneKeys += recordKey(record)
                         } else if (deleteResult == false) {
                             failed++
+                            protectedPaths += record.relativePath
                             messages += "${rule.name}: delete expired ${record.relativePath} failed " +
                                 "(provider refused delete)"
                         }

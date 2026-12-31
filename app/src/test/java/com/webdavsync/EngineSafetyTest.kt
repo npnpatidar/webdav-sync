@@ -1306,6 +1306,99 @@ class EngineSafetyTest {
     }
 
     @Test
+    fun expiryLookupFailureLogsErrorProtectsRecordAndKeepsCompletedTransfers() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        var failNode: FakeLocalFs.Node? = null
+        for (i in 1..2) {
+            val name = "f$i.txt"
+            val bytes = "v$i".toByteArray()
+            val local = f.fs.addFile(root, name, bytes, modified = 500L + i)
+            f.remote.addFile("sync/$name", bytes, modified = 800L + i)
+            records += f.record(
+                rule,
+                local,
+                relativePath = name,
+                syncedAt = f.now - 10 * day,
+                remoteSize = bytes.size.toLong(),
+                localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+                remoteModified = 0L,
+                localHash = sha256Hex("v$i"),
+            )
+            if (i == 2) failNode = local
+        }
+        f.fs.addFile(root, "new.txt", "new".toByteArray(), modified = 777L)
+        f.setState(listOf(rule), records)
+        f.fs.singleErrorsByUri[failNode!!.uri] = IOException("MediaStore permission revoked")
+        val before = f.store.state.syncedFiles.associateBy { it.relativePath }
+
+        val s = sync(f)
+        assertEquals(1, s.uploaded)
+        assertEquals(1, s.deletedExpired)
+        assertEquals(1, s.errors)
+        assertTrue(f.remote.files.containsKey("sync/new.txt"))
+        assertTrue(s.messages.any {
+            it.contains("check expired f2.txt failed") && it.contains("MediaStore permission revoked")
+        })
+        val byPath = f.store.state.syncedFiles.associateBy { it.relativePath }
+        // Completed upload record persisted despite the expiry lookup failure.
+        assertTrue(byPath.containsKey("new.txt"))
+        assertFalse(byPath.getValue("new.txt").tombstone)
+        // Successful expiry tombstoned; failed lookup record stays untouched/retryable.
+        assertTrue(byPath.getValue("f1.txt").tombstone)
+        assertEquals(before.getValue("f2.txt"), byPath.getValue("f2.txt"))
+        assertFalse(byPath.getValue("f2.txt").tombstone)
+        assertTrue(f.fs.find(before.getValue("f2.txt").localUri)!!.exists())
+        val log = f.store.state.logs.last()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("check expired f2.txt failed"))
+    }
+
+    @Test
+    fun unreadableMediaDedupeReadsOnceAndSkipsMigrationAndBaselineRehash() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES
+        val root = addMediaTree(f, source)
+        val recordedBytes = "recorded".toByteArray()
+        val recordedLocal = f.fs.addFile(root, "recorded.jpg", recordedBytes, modified = 1000L)
+        f.remote.addFile("camera/recorded.jpg", recordedBytes)
+        val unrecordedBytes = "unrecorded".toByteArray()
+        f.fs.addFile(root, "unrecorded.jpg", unrecordedBytes, modified = 2000L)
+        f.remote.addFile("camera/unrecorded.jpg", unrecordedBytes)
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        val legacyRecord = f.record(
+            rule = rule,
+            node = recordedLocal,
+            relativePath = "recorded.jpg",
+            syncedAt = f.now - day,
+            remoteSize = recordedBytes.size.toLong(),
+            localSize = recordedBytes.size.toLong(),
+            localModified = 1000L,
+            localHash = null,
+        )
+        f.setState(listOf(rule), listOf(legacyRecord))
+        f.fs.failOpenInputForNames += setOf("recorded.jpg", "unrecorded.jpg")
+
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.uploaded)
+        // One dedupe-pass read each; migration/baseline must not re-read them.
+        assertEquals(1, f.fs.openInputAttemptsByName["recorded.jpg"])
+        assertEquals(1, f.fs.openInputAttemptsByName["unrecorded.jpg"])
+        val stored = f.store.state.syncedFiles.single()
+        assertEquals(legacyRecord, stored)
+        assertNull(stored.localHash)
+    }
+
+    @Test
     fun dedupeReusesRecordHashWhenMetadataMatchesAndRepersistsComputedHashes() {
         val f = EngineFixture()
         val source = MediaStoreSource.IMAGES
