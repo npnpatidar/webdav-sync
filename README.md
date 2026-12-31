@@ -5,23 +5,32 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current development:** **v0.8 Phase 8b (XFER-04 bandwidth limits) merged locally at `8ab3752`** (branch
-`feature/v1-webdav-sync`, 3 ahead of `origin/main` `7781f62`; Phase 1 docs/PR baseline `7781f62`; docs pending
+**Current development:** **v0.8 Phase 8c (DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 diagnostics + ARCH-08 local metrics/history) merged locally at `122dec4`** (branch
+`feature/v1-webdav-sync`, 12 commits / 3 merges ahead of `origin/main` `f100017`; docs pending
 commit/push/CI; **unreleased**, version remains `0.7.0`/10; `v0.8.0` release
-pending owner) — per-profile and per-rule bandwidth limits (XFER-04), on top of
-Phase 1 quota preflight (DAV-08), checksum verification (DAV-09),
-server presets/fallbacks (DAV-13), deterministic performance harness (ARCH-07)
-and seeded fuzz/property tests (QA-04). **Live-rclone verification on
-`8ab3752` passed** (`/tmp/opencode/v08-bandwidth-live.log`, `EXIT:0`): **1402
-total = 1401 passed + 1 rclone skip, 0 failures/errors, 70 suites**; lint
-debug+release clean (6 hints), debug+androidTest APKs built; +55 tests/+2
-suites vs Phase 1 baseline 1347/68 (new `BandwidthTest` 33, `BandwidthUiTest`
-5; changed `ConfigArchiveTest` 43→44, `RulesAndWorkerTest` 44→46,
-`WebDavClientTest` 74→86, `WebDavUrlAndCodecTest` 30→32). Worktree
-`/tmp/opencode/wt/v08-bandwidth-fix` 1402 total (1397 passed + 5 skipped, 70
-suites). Reviews: 3 specialist reviews no P0, P1/P2 fixed `3fad070`, delta
-complete no P0/P1 (P2 doc-only KDoc note; `REVIEW.md` §32). Phase 1 historical
-at `c88a7b9`/`7781f62` (1347/68; `REVIEW.md` §§30–31).
+pending owner). **Live-rclone verification on `122dec4` passed**
+(`/tmp/opencode/v08-phase2-live.log`, `EXIT:0`): **1525 total = 1524 passed +
+1 rclone skip, 0 failures/errors, 75 suites**; lint debug+release clean (6
+hints), debug+androidTest APKs built; +123 tests/+5 suites vs Phase 8b base
+`f100017` 1402/70 (new `SyncCollectionTest` 48, `DavLockTest` 19,
+`TransferDiagnosticsTest` 8, `SyncMetricsTest` 30, `StoreObservabilityTest` 3;
+changed `ConfigArchiveTest` 44→46, `DavConditionalTest` 5→6,
+`DebugBundleExportTest` 10→11, `DiagnosticsBundleTest` 22→25,
+`LogRedactionTest` 58→60, `SecurityUiTest` 13→14,
+`WebDavTransportAndStatusTest` 22→25, `WebDavUrlAndCodecTest` 32→34).
+Worktrees: DAV-02 S1 fix `0d83a02` 1450/71 (1445+5), DAV-07 L1 fix `9a3d701`
+1422/71 (1417+5), metrics fix `43b59f2` 1457/73 (1452+5). Reviews: 3
+specialist reviews each group no P0, P1s fixed, deltas no P0/P1
+(`REVIEW.md` §§33–35). DAV-02 is Partial S1 protocol primitives only (default
+unused, zero behavior change); DAV-07 is Research/L1 pure primitives only
+(not wired); XFER-09/ARCH-08 local transfer diagnostics + bounded sync
+metrics/history are Done-with-limits/Partial. Research
+`/tmp/opencode/dav02-dav07-research.md` completed; owner decisions pending
+(DAV-02 opt-in/fallback/removal confirmation/staleness/token persistence,
+DAV-07 go-no-go/noncompliant policy/UI visibility/templates) with technical
+recommendations recorded, none claimed decided. Historical Phase 8b at
+`8ab3752`/docs `f100017` (1402/70; `REVIEW.md` §32); Phase 1 historical at
+`c88a7b9`/`7781f62` (1347/68; `REVIEW.md` §§30–31).
 
 **Current release: 0.7.0 (versionCode 10)** — **v0.7.0 released
 2026-12-31 at `fb1a215`** (annotated tag `v0.7.0`; GitHub Release
@@ -41,7 +50,12 @@ Prior `v0.6.0` was **released**
 setup-gradle SHA bump merged as `f3502ad` with CI green; PR #3 Gradle wrapper
 + 10 deps deferred).
 
-**v0.8 Phase 8b "Protocol depth & performance" — XFER-04 bandwidth limits merged locally at `8ab3752` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
+**v0.8 Phase 8c "Protocol depth & performance" — DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 transfer diagnostics + ARCH-08 local metrics/history merged locally at `122dec4` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
+on branch `feature/v1-webdav-sync` (12 commits / 3 merges ahead of `origin/main` `f100017`; no local `main`).
+Commits since `f100017`: DAV-02 `d48e2ca` feat + `0d83a02` fix (merge `9095908`); DAV-07 `25f54bc` feat + `c6302be` fix + `9a3d701` fix (merge `910d62c`); metrics/diagnostics `25cde1e` feat + `42c7118` fix + `4294241` fix + `43b59f2` tests (merge `122dec4`). **Main combined live-rclone verification on `122dec4` passed** (`/tmp/opencode/v08-phase2-live.log`, `EXIT:0`): **1525 total = 1524 passed + 1 rclone skip, 0 failures/errors, 75 suites**; lint debug+release clean (6 hints), debug+androidTest APKs built; worktrees DAV-02 S1 fix `0d83a02` 1450/71 (1445+5), DAV-07 L1 fix `9a3d701` 1422/71 (1417+5), metrics fix final `43b59f2` 1457/73 (1452+5). +123 tests/+5 suites vs Phase 8b base `f100017` 1402/70: new `SyncCollectionTest` 48, `DavLockTest` 19, `TransferDiagnosticsTest` 8, `SyncMetricsTest` 30, `StoreObservabilityTest` 3; changed `ConfigArchiveTest` 44→46, `DavConditionalTest` 5→6, `DebugBundleExportTest` 10→11, `DiagnosticsBundleTest` 22→25, `LogRedactionTest` 58→60, `SecurityUiTest` 13→14, `WebDavTransportAndStatusTest` 22→25, `WebDavUrlAndCodecTest` 32→34. Reviews: 3 specialist reviews each group no P0; DAV-02 P1s fixed `0d83a02` delta no P0/P1 (P2 test gaps); DAV-07 P1 quadratic XML accumulation + P2s fixed `c6302be`, delta P1 href percent escapes/status line fixed `9a3d701`, quick delta no P0/P1 (P2 `%Z` test gap); XFER-09/ARCH-08 P1s fixed `42c7118`, delta two P1s remoteSize invariant fixed `4294241`, second delta no P0/P1 production, P2 test weaknesses fixed `43b59f2` (`REVIEW.md` §§33–35).
+Phase 8c delivers DAV-02 S1 pure RFC 6578 request builder/strict bounded parser/changed+removed/403 traversal/507 truncation/hierarchy+initialSync validation/token+error helpers (Partial S1, default unused, `ctag` removed); DAV-07 L1 pure RFC 4918 lock create/refresh/UNLOCK builders, strict Depth/Timeout/Coded-URL/percent-escape token validation parity, bounded lockdiscovery/supportedlock/DAV:error + multistatus parsers, strict error/status mapping, redacted toString (Research/L1 primitives, not wired); XFER-09 structured local-only bounded transfer diagnostics + safe error mapping + retry/bytes/ambiguous tracking + redacted optional debug-bundle sections; ARCH-08 bounded local run history/metrics (50 runs), Home/Logs summaries via redacted paths, atomic persistence with corrupt backup, partial run counters, non-negative record remoteSize invariant, ConfigArchive exclusion, no telemetry. Limits: DAV-02 no REPORT transport/token store/engine wiring, parser cannot prove initial completeness, owner decisions pending; DAV-07 no L2/engine locking, rclone non-compliant, owner decisions pending; XFER-09/ARCH-08 failed bytes excluded, expiry sweeps/user conflict resolution not individual diagnostics, cancellation pre-rule may lack history, OkHttp internal retries uncounted, batch without history drops global eviction count, no archive retention/import, no Compose/device tests.
+
+**Historical v0.8 Phase 8b — XFER-04 bandwidth limits merged locally at `8ab3752` (superseded by Phase 8c above; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
 on branch `feature/v1-webdav-sync` (3 ahead of `origin/main` `7781f62`; no local `main`).
 Commits since `7781f62`: `5f65bbe` feature (`feat/v08-bandwidth`), `3fad070`
 review fixes (`feat/v08-bandwidth-fix`), merge `8ab3752`. **Main combined
@@ -307,6 +321,9 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
 
 ## Features
 
+- **Local sync metrics/history & transfer diagnostics (v0.8 Phase 8c, ARCH-08/XFER-09, done-with-limits/partial)**: local-only bounded `SyncRunMetric` history (50 runs; outcomes, durations, files/bytes plaintext vs wire bytes, retries, conflicts, errors, quota/safety, deferred reason) and `TransferDiagnosticEntry` per-transfer diagnostics (50/run, 100 global, stable error classes/status mapping, safe labels, retries/ambiguous recovery/checksum/resume, logical relative paths only, no raw exception prose/URLs/credentials/server bodies). Home shows a metrics summary and recent 3 runs; Logs shows a summary, recent 5 runs and recent 5 diagnostics in the scrollable list using redacted display text (`UNKNOWN` labels for corrupt persisted values; repeated identical DEFERRED rows coalesced). Stored via StateCodec/Store with corrupt backup and normalization caps (path 512/ruleId 128/enum 64, control stripping, surrogate-safe truncation); partial run counters survive cancellation/mid-run exceptions; `DownloadedFile.wireBytes` stays separate from non-negative record `remoteSize`; ConfigArchive excludes observability like logs; debug bundle optionally includes redacted diagnostics/history/summary under the staged 128 KiB cap while empty/legacy bundles keep their exact shape; no telemetry/network/permissions. Limits: failed-attempt bytes excluded, expiry sweeps/user conflict resolution not individual diagnostics, cancellation before/outside rule may lack a history entry, OkHttp internal transparent retries uncounted, batch without history drops global eviction count, repeated deferrals with changed reason/real run append, no archive retention/import, logs remain capped 200, no Compose/device tests.
+- **RFC 6578 sync-collection protocol primitives (v0.8 Phase 8c, DAV-02 Partial S1)**: new `sync/SyncCollection.kt` pure `REPORT sync-collection` request builder (element order, DAV namespace, escaped opaque token, empty initial token, `1|infinite`, optional `nresults` 1..100000, existing listing property set) and strict bounded namespace-aware parser for changed entries, top-level 404 removed members (report-only, no remote delete synthesis), 403 child traversal fallback errors, request-URI 507 truncation, duplicate/contradictory hierarchy rejection, `initialSync` removal rejection, same-origin absolute href/descendant validation, token validation/equality and status-gated HTTP error helpers; `ctag` removed (non-standard). **Default unused with zero behavior change**; limits: no `WebDavClient`/`RemoteApi` REPORT transport/retry/MockWebServer matrix (S4), no token/snapshot store/merge/reconciliation (S2/S3), no engine opt-in/fallback/safety wiring (S5), removed collections reported only, no sync-token logging/redaction, fail-closed strict response shapes, parser cannot prove initial-report completeness; owner decisions pending.
+- **RFC 4918 WebDAV lock protocol primitives (v0.8 Phase 8c, DAV-07 Research L1)**: new `sync/DavLock.kt` pure LOCK create/refresh + UNLOCK request builders, strict XML escaping, explicit required Depth validation (infinity explicit-only; future engine must never lock unmapped/root and only use file Depth 0 exclusive), validated Timeout bounds, body-less refresh, strict `Lock-Token` Coded-URL and token percent-escape validation parity with `DavConditional`, bounded `lockdiscovery`/`supportedlock`/`DAV:error` + PROPFIND multistatus parsers, strict error/status mapping and redacted `toString`. **Not wired; no behavior/capability/UI/storage change**; limits: L2 capability/state persistence and L3+ client/engine lock coordination deferred/research, live rclone LOCK non-compliant strict rejection, locks advisory only (RFC 4918 §7.2), engine recommendations keep `If-Match`, abort on 423/412/409/auth/noncompliance/lost lock, UNLOCK finally, no auto-retry LOCK; owner decisions pending.
 - **Per-profile and per-rule bandwidth limits (v0.8 Phase 8b, XFER-04, done-with-limits/partial)**: optional upload/download caps in KiB/s (1024 B/s; `0` = unlimited, valid `0..1_000_000`) for global and metered (mobile) profiles in Settings, with nullable per-rule overrides (blank = inherit global, explicit `0` = unlimited) in FolderForm plus effective summaries/review/conditions chip/inspector. Pure `Bandwidth.resolve` resolves global vs rule and unmetered vs metered network (unknown/missing/disconnected conservatively treated as metered; profile sampled once per run, so mid-run Wi-Fi→mobile handoff keeps sampled limits until next run). A token-bucket limiter paces only PUT request bodies and GET/Range response bodies on wire bytes (including encrypted ciphertext) with aggregate per-client/per-rule upload+download limiters shared across streams/transfers; control requests/headers/probes/stat/quota/picker test/MKCOL/DELETE/COPY/MOVE/PROPFIND are never throttled; composes with progress/checksum/quota/safety. Pause/cancel cooperatively releases pacing (uploads never abort mid-PUT: the current PUT finishes intact at link speed and the engine stops at the next safe file boundary; downloads finish quickly with clean temp/resume state), and worker cancellation hard-aborts waits with existing cleanup. Limits: no cross-rule concurrency (rules sequential, fresh limiters per rule run), in-flight file finishes remaining bytes at link speed on pause/cancel, sampled-once network profile, corrupt persisted values fail open to unlimited/inherit, no separate bandwidth schedule/window (existing schedules/conditions gate runs), no Compose/device tests.
 - **Quota preflight and storage display (v0.8 Phase 1, DAV-08, done-with-limits/partial)**: tests/queries server quota via a read-only Depth-0 root PROPFIND and shows IEC/% quota lines on server cards/form/capability report/share (`reported at last connection test`). Sync preflights once per rule before planned uploads/replace/conflict-copy uploads when quota is supported, blocks uploads before MKCOL/transfer if remaining space is below planned wire bytes (using exact WDS3/WDS4 padded encrypted sizes), while downloads/deletes still run. Unknown/unsupported/fetch error/unknown size fail open with a note; known lower-bound overflow blocks. Limits: no Depth-1 fallback, no cross-rule cache, no periodic refresh, 206 Digest ignored, no corrupt-remote rollback.
 - **Server checksum verification (v0.8 Phase 1, DAV-09, done-with-limits/partial)**: requests and parses `getcontentmd5`, RFC 3230 `Digest`, and generic `checksum` properties; sends `Want-Digest: sha-256,md5` on GET/PUT/HEAD. Verifies download listing + GET response Digest over raw wire bytes before decrypt/promote (ciphertext for encrypted) and upload PUT response checksum over actual wire bytes (incl. encrypted/spooled/replayed digest-auth/417 and HEAD recovery). A mismatch fails safe, cleans temp/protects records, and persists an `integrityMismatch` marker so the next run never silently accepts/baselines corrupt remote data; explicit KEEP_LOCAL/KEEP_REMOTE resolution or a verified transfer clears it. Limits: no vendor Nextcloud/OC properties, capability fields stay unknown, legacy APIs unchanged, corrupt remote not auto-deleted, 206 partial response Digest ignored (range-only), streaming verify cancellation limit.
@@ -607,7 +624,9 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
   feedback/error color; FlowRow labels/no-leak tests). Limits: partial
   PUT/digest unknown (no unsafe trial); no Compose instrumentation tests;
   share-failure clipboard fallback error-color P2; `sync-collection` is
-  advertised-only; no REPORT trial.
+  advertised-only (DAV-02 S1 parser/builder delivered in Phase 8c but not
+  wired into client/engine; no REPORT trial); DAV-07 L1 pure lock primitives
+  delivered but not wired.
 - **Protocol/status hardening (v0.7 Phase 1 + Phase 5)**: strict 207
   Multi-Status parsing for MOVE/DELETE/PUT/putReplace/deleteRemoteConditional/
   COPY with per-resource failure detail capped at 10 failures/4096 chars;
@@ -635,7 +654,9 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
   these are exposed APIs/hooks, not auto-wired into `SyncEngine`/lock support
   (DAV-07)/rename/mirror; COPY not used by engine yet; cooldown state
   per-client/process memory only (no persistence/public reset API);
-  `sync-collection` advertised-only; no REPORT trial.
+  `sync-collection` advertised-only with DAV-02 S1 parser/builder delivered in
+  Phase 8c but no client REPORT transport/engine wiring; DAV-07 L1 lock
+  primitives delivered but not wired; no REPORT trial.
 - **File-type filter** per rule (include/exclude extensions), plus
   recursive on/off. Overlapping rules on one folder are rejected at save
   time unless their filters are disjoint; duplicate accounts for the same
@@ -980,6 +1001,9 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
+- **Local observability (v0.8 Phase 8c)**: transfer diagnostics are local-only and bounded (50/run, 100 global; logs stay capped 200); failed-attempt bytes are excluded; expiry sweeps and user conflict resolution are not individual diagnostics; cancellation before/outside a rule may lack a history entry; repeated deferrals with changed reason or a real run append rows (identical same-rule/reason deferrals coalesce); a batch with diagnostics but no history metric drops global-cap eviction counts; OkHttp-internal transparent retries are not counted; encrypted unknown-size wire bytes are `-1` (plain unknown uses plaintext); no archive retention/import of metrics/diagnostics; debug bundle includes redacted observability only when present and stays within the staged 128 KiB cap; corrupt persisted enum-like values render as `UNKNOWN`; no Compose/device tests. Debug-bundle legacy/empty output shape is unchanged.
+- **DAV-02 sync-collection (v0.8 Phase 8c Partial S1)**: pure protocol builder/parser only — default unused, zero behavior change, no `WebDavClient`/`RemoteApi` REPORT transport/retry/MockWebServer matrix (S4), no token/snapshot store/merge/reconciliation (S2/S3), no engine opt-in/fallback/safety wiring (S5), removed collections are reported only (no remote delete synthesis/descendant expansion), callers must pass origin + apply SafetyPaths/rule-root, no sync-token logging/redaction integration, parser cannot prove server completeness on initial reports, `ctag` removed (non-standard), intentionally strict fail-closed shapes (multi-href responses, query/fragment hrefs, token `#`, padded token/href, non-declaration PIs). Owner decisions pending on opt-in exposure/fallback/removal confirmation/staleness/token persistence.
+- **DAV-07 locking (v0.8 Phase 8c Research L1)**: pure RFC 4918 primitives only, not wired, no capability/state/UI/storage change; L2 and L3+ deferred/research; live rclone v1.76.1 LOCK is non-compliant (bare numeric tokens, 404 lockdiscovery, 201 on existing LOCK) and strictly rejected; locks are advisory only (RFC 4918 §7.2); if engine locking is ever approved, file Depth-0 exclusive only, never lock unmapped/root/collection, keep ETag `If-Match`, abort on 423/412/409/auth/noncompliance/lost lock, UNLOCK in finally, no auto-retry LOCK; multistatus matching is exact validated href equality. Owner decisions pending on go-no-go/noncompliant policy/UI visibility/templates.
 - **Bandwidth limits (v0.8 Phase 8b)**: rules remain sequential (no cross-rule concurrency; fresh limiters per rule run); pause/cancel on an in-flight upload finishes the current PUT at link speed before stopping at the next safe file boundary (no partial remote overwrite); network profile is sampled once per run so a mid-run Wi-Fi→mobile handoff keeps sampled limits until the next run; corrupt persisted bandwidth values fail open to unlimited/inherit; schedules/conditions gate runs (no separate bandwidth schedule/window); no Compose/instrumented UI tests. Delta P2 doc note: `sync/Bandwidth.kt:45` KDoc still labels the `cancelled` predicate “test-only” though production download hard-cancel uses it (`WebDavClient.kt:227`).
 - **Quota/checksum/presets (v0.8 Phase 1)**: quota has no Depth-1 fallback, cross-rule cache, periodic refresh/stale-race protection, or corrupt-remote rollback; 206 partial response `Digest` is ignored (range-only; listing checksum still applies); checksum verification supports standard `getcontentmd5`/`Digest`/`checksum` properties only (no vendor Nextcloud/ownCloud props; capability fields stay unknown; legacy APIs unchanged; corrupt remote not auto-deleted; marker resolution requires explicit conflict resolution/transfer; streaming verify cancellation limit); presets never auto-apply, never rewrite rules, have no Compose instrumentation tests, and disabling Depth-0 stat retains a documented same-size remote edit window before next listing (fail-closed pre-mutation unless weak compat on).
 - **Performance/fuzz harness (v0.8 Phase 1)**: perf report parsing is formatter-sensitive and report writing non-atomic; some `perf-harness.sh` flags have no self-tests; no PBKDF2 benchmark/fuzz; fuzz tests use a wall-clock assertion, share filter reference methods, and do not yet cover sidecar/chunk manifests, conflict policy matrix, version rotation, or KeyStore crypto.
@@ -1174,7 +1198,9 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 - **Capability-probe limits (v0.7 Phase 1 + Phase 5)**: the probe does not
   deep-test csync, checksum properties or partial PUT (unknown fields remain
   null, no unsafe trial); `sync-collection` support is only what the server
-  advertises; no REPORT trial. Pure share/copy helpers are strict allowlisted/
+  advertises; no REPORT trial (DAV-02 S1 parser/builder and DAV-07 L1 lock
+  primitives delivered in Phase 8c are not wired into probe/UI/client/engine).
+  Pure share/copy helpers are strict allowlisted/
   redacted (no credentials/URLs/usernames, STRICT redaction, Unicode bidi/
   format stripping BMP); Phase 8 wires them into Copy/Share buttons in
   `CapabilityReportDialog`; no
@@ -1407,7 +1433,42 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1402 tests on v0.8 Phase 8b current development (merged locally at `8ab3752`; unreleased, version still `0.7.0`/10; 70 suites)** —
+**1525 tests on v0.8 Phase 8c current development (merged locally at `122dec4`; unreleased, version still `0.7.0`/10; 75 suites)** —
+**Main combined live-rclone verification on `122dec4` passed
+(`/tmp/opencode/v08-phase2-live.log`, `EXIT:0`): 1525 total = 1524 passed + 1
+rclone skip, 0 failures/errors, 75 suites**; lint debug+release clean (6
+pre-existing hints); debug + androidTest APKs built. Worktrees: DAV-02 S1 fix
+`0d83a02` **1450 total = 1445 passed + 5 skipped, 71 suites**; DAV-07 L1 fix
+`9a3d701` **1422 total = 1417 passed + 5 skipped, 71 suites**; metrics fix
+final `43b59f2` **1457 total = 1452 passed + 5 skipped, 73 suites**. +123
+tests/+5 suites vs Phase 8b base `f100017` 1402/70: new `SyncCollectionTest`
+48 (0.149 s), `DavLockTest` 19 (0.687 s), `TransferDiagnosticsTest` 8
+(0.003 s), `SyncMetricsTest` 30 (1.216 s), `StoreObservabilityTest` 3
+(0.424 s); changed `ConfigArchiveTest` 44→46 (53.041 s), `DavConditionalTest`
+5→6 (0.042 s), `DebugBundleExportTest` 10→11 (1.444 s),
+`DiagnosticsBundleTest` 22→25 (2.879 s), `LogRedactionTest` 58→60 (7.533 s),
+`SecurityUiTest` 13→14 (0.059 s), `WebDavTransportAndStatusTest` 22→25
+(1.512 s), `WebDavUrlAndCodecTest` 32→34 (0.038 s); main XML total 189.325 s.
+Commits since `f100017`: DAV-02 `d48e2ca` feat + `0d83a02` fix (merge
+`9095908`); DAV-07 `25f54bc` feat + `c6302be` fix + `9a3d701` fix (merge
+`910d62c`); metrics/diagnostics `25cde1e` feat + `42c7118` fix + `4294241`
+fix + `43b59f2` tests (merge `122dec4`); branch `feature/v1-webdav-sync` 12
+commits / 3 merges ahead of `origin/main`; docs pending commit/push/CI.
+Reviews: 3 specialist reviews each group no P0; DAV-02 P1s fixed `0d83a02`,
+delta no P0/P1 (P2 test gaps; `REVIEW.md` §33); DAV-07 P1 quadratic XML
+accumulation + P2s fixed `c6302be`, delta P1 href percent escapes/status line
+fixed `9a3d701`, quick delta no P0/P1 (P2 `%Z` test gap; `REVIEW.md` §34);
+XFER-09/ARCH-08 P1s fixed `42c7118`, delta two P1s remoteSize invariant fixed
+`4294241`, second delta no P0/P1 production, P2 test weaknesses fixed
+`43b59f2` (`REVIEW.md` §35). Phase 8c gaps: DAV-02 no REPORT transport/token
+store/engine wiring/initial completeness proof/owner decisions pending; DAV-07
+no L2/engine locking/live rclone non-compliant/owner decisions pending;
+XFER-09/ARCH-08 failed bytes excluded, expiry sweeps/user conflict resolution
+not individual diagnostics, cancellation pre-rule may lack history, OkHttp
+internal retries uncounted, batch without history drops global eviction
+count, no archive retention/import, no Compose/device tests.
+
+**Historical v0.8 Phase 8b: 1402 tests (merged locally at `8ab3752`; 70 suites)** —
 **Main combined live-rclone verification on `8ab3752` passed
 (`/tmp/opencode/v08-bandwidth-live.log`, `EXIT:0`): 1402 total = 1401 passed + 1
 rclone skip, 0 failures/errors, 70 suites**; lint debug+release clean (6
