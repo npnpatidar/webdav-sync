@@ -106,6 +106,7 @@ Framework picker, persisted permission) + one remote directory + settings:
 
 | Setting | Values | Meaning |
 |---|---|---|
+| Local source (v0.7 Phase 7, AUTO-09) | SAF folder (default) or MediaStore camera roll: photos / videos / photos & videos | Optional `FolderRule.mediaStoreSource?` (`MediaStoreSource` `IMAGES`/`VIDEOS`/`IMAGES_AND_VIDEOS`) with sentinel `localTreeUri` `mediastore://images`/`mediastore://videos`/`mediastore://images-videos`; **Camera backup (photos & videos)** template creates upload-only photos+videos rule with temp exclusions and hash dedupe on, clears delete-after-sync/edit/deletion/verify/conflict-copy propagation; SAF templates clear source. Read-only permissions `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO`/`READ_MEDIA_VISUAL_USER_SELECTED` + `READ_EXTERNAL_STORAGE` maxSdk 32 (no write/manage storage); Android 14 partial selection unsupported for sync fails closed with clear guidance; rules savable without permission, sync fails clearly. MediaStore writes/downloads/renames/deletes: exact MIME from target extension (PNG/MP4, unknown rejected no JPEG coercion), correct Images/Videos collection, `IS_PENDING` set/clear/cleanup, allowed top-level dirs DCIM/Pictures/Movies/Download, virtual root create fail-closed, `RecoverableSecurityException`/ownership failures distinct clear messages (consent flow not implemented), API<29 writes distinct Android 10+/upload-only/SAF guidance, no `WRITE_EXTERNAL_STORAGE`; expiry per-item guards and skipped while any other enabled rule exists (SAF↔MediaStore overlap not auto-detected). Hash dedupe (`mediaStoreDedupeByHash=true`) local-within-run only after filters before planning: keeps lexicographically smallest, unreadable unique null sentinel, reuses persisted `localHash` on unchanged records, skipped duplicates inert/protected; no cross-run/remote hash dedupe. Limits: no device/instrumented MediaStore tests, partial access unsupported, consent flow absent, API<29 writes unsupported, allowed top-level dirs limited, 50k per-collection cap (overflow clear error), cross-rule overlap undetected, skipped duplicates unrecorded rehash later if no record, legacy `DATA` deprecated |
 | Direction | Upload only / Download only / Two-way (full) | Two-way uploads missing local files **and** downloads missing remote files |
 | Extension filter | include list, exclude list (comma separated, case-insensitive, dots optional) | Empty include = all types. Excludes win over includes. The **same local folder may appear in several rules** with different filters/ranges mapping to **different remote directories** (e.g. `*.jpg` → `/photos`, `*.pdf` → `/docs`) |
 | Advanced filters (v0.7 Phase 2, RULE-01/RULE-04) | include/exclude glob patterns, include/exclude regex, min/max file size bytes, modified after/before epoch millis (plus filter tester/preview in UI) | Eight `FolderRule` fields (`includePatterns`, `excludePatterns`, `includeRegex`, `excludeRegex`, `minFileSizeBytes`, `maxFileSizeBytes`, `modifiedAfterEpochMs`, `modifiedBeforeEpochMs`). Glob: `*`/`?` within one segment, `**` crosses `/` with DOTALL and star-run collapse, `**/` matches zero+ dirs, slashless pattern matches basename at any depth, leading `/` stripped, whitespace significant, case-sensitive; regex Java whole-path `matches()` DOTALL; length limit 256, 100 glob patterns per list; validation rejects blank/oversized/invalid regex/negative or inverted bounds. Deterministic per-match `MAX_MATCH_STEPS` char-access budget fails closed for include/exclude (not a hard timeout; no absolute ReDoS guarantee). Bounds inclusive; unknown size `<0`/mtime `<=0` fails active bound; filters apply to file paths only (not directories). AND across categories, OR includes, excludes win. Symmetric planner/engine enforcement across all plan categories: unencrypted both present sides must pass each side's own metadata; encrypted rules local plaintext governs when local exists (remote ciphertext size/server mtime ignored; local-failing hidden on both sides), remote-only skips metadata bounds until downloaded/local. Filtered paths never uploaded/downloaded/replaced/conflicted/deleted; filtered records fully inert (no hash migration/pre-hash, baseline refresh, expiry, delete propagation); conflict copies created/uploaded only if current path+local metadata pass else unresolved conflict with note; `resolveConflicts` validates current filter, fresh local metadata for KEEP_LOCAL and safety for KEEP_REMOTE, filtered paths left untouched with failure log; invalid filter pre-validated before network/record mutation; `RuleIdentity` includes all fields (glob lists normalized sorted/deduped order-insensitive; regex/whitespace verbatim; blank patterns preserved), changes clear records; `EngineRules.recordBelongsToRule` checks path filters; metadata-filtered records stay inert and re-visible conflict detected; overlap checks conservative for advanced filters. Limits: paths only (no directory pruning), tester models single-side local metadata, date fields validated `yyyy-MM-dd` text (no date picker), conservative overlap |
@@ -128,14 +129,18 @@ Framework picker, persisted permission) + one remote directory + settings:
 | Rule-root & never-synced protection (v0.7 Phase 5, SYNC-15 done-with-limits) | always on | `SafetyPaths` rejects blank/root/`.`/`..`/leading-trailing-duplicate separators/backslash/NUL/control; remote targets strictly below rule root; local SAF resolved descendants never tree root; opaque SAF providers only authority+distinct document-id fallback; legal names preserved (leading/trailing spaces/dots, Unicode, colon, percent, internal spaces); unsafe local/remote listing names become non-confirmable path safety blocks (no retry/confirm advice); planner deletion propagation requires a non-tombstone baseline (untracked/tombstones protected); engine defensively refuses deletes without baseline; delete record pruning deferred until safety allows; expiry exact resolved child + root check; download replace backup passes root; null display names resolve doc-id basename or fail closed; `resolveConflicts` path/root guards; no cascade rule-root deletion/tree root retained; 404/proxy empty-listing guard and root creation after safety; StateCodec normalizes global safety fields, corrupt per-rule override evaluation falls back safe. Limits: opaque SAF provider cannot verify path hierarchy; engine temp cleanup deferred on block documented |
 
 
-Rule templates (v0.7 Phase 2, RULE-03): built-in templates **All files
-(two-way)**, **Photos backup** (upload-only photos/videos, temp exclusions),
-**Documents two-way**, **Offline mirror** (download-only all files), **Large
-media backup** (upload-only photos/videos/RAW, temp exclusions); legacy wizard
-preset labels/CSV preserved; wizard/edit picker confirms on edited drafts and
-warns before overwriting an edited rule; selection clears on manual edits of
-managed fields; templates never touch encryption, schedule, notifications,
-paths or server. Limits: custom saved templates are NOT persisted.
+Rule templates (v0.7 Phase 2 RULE-03 + Phase 7 AUTO-09): built-in templates
+**All files (two-way)**, **Photos backup** (upload-only photos/videos, temp
+exclusions), **Documents two-way**, **Offline mirror** (download-only all
+files), **Large media backup** (upload-only photos/videos/RAW, temp
+exclusions), and **Camera backup (photos & videos)** (Phase 7 MediaStore
+upload-only photos+videos, temp exclusions, dedupe on, clears
+deleteAfterDays/propagateDeletions/propagateEdits/verifyContents/conflict
+copies; SAF templates clear the MediaStore source). Legacy wizard preset
+labels/CSV preserved; wizard/edit picker confirms on edited drafts and warns
+before overwriting an edited rule; selection clears on manual edits of managed
+fields; templates never touch encryption, schedule, notifications, paths or
+server. Limits: custom saved templates are NOT persisted.
 
 Safety rules (multi-device, R4):
 - Mass-delete/mass-change safety brakes (v0.7 Phase 5 SYNC-11): block destructive runs exceeding per-rule/global count (`>50` default), percent (`>25%` with floor 5) or empty-side guards over counted deletes/trash/replaces/keep-both/expiry, evaluated before any destructive mutation/root MKCOL/temp cleanup/record pruning/expiry/trash sweep; blocked rules return early without file/remote/record/baseline changes and the run stops at the first blocked rule (`safetyBlockedCount`); bypass only via `allowMassDeletes` or one-shot fingerprint approval (5min TTL/nonce, count/percent/empty-side only, never path/root; replay/invalid/expired/mismatch blocked; bounded process-local 128 replay registry); manual confirm dialog fresh-nonce approval, scheduled requires manual confirm or allowMassDeletes; trash-retention sweep and explicit per-path `resolveConflicts` excluded; no mass-rename brake/dry-run preview yet; tiny/legal deletes unaffected.
@@ -1041,6 +1046,116 @@ Refined into two layers:
   no app queue cap; OPEN_RULE launch restrictions; audit entries unattributed
   `ruleId=null`; no Android/Compose/WorkManager instrumentation tests.
 
+## R16. v0.7 Phase 7 MediaStore camera backup source/template and release checklist (AUTO-09 / QA-07)
+
+- **Status:** AUTO-09 **Done-with-limits** (MediaStore camera backup source +
+  `camera_backup` template + fixes) and QA-07 **Done-with-limits/Partial**
+  (`scripts/release-check.sh` + `scripts/release-check-test.sh` + manual
+  `.github/workflows/release-check.yml`) merged locally at `81f8535` on Phase 6
+  docs `e83ac33`; branch `feature/v1-webdav-sync` 7 ahead; docs dirty pending
+  commit/push/CI; version `0.6.0`/9 until owner-approved v0.7.0 release.
+- **AUTO-09 source/model:** `MediaStoreSource` enum `IMAGES`/`VIDEOS`/
+  `IMAGES_AND_VIDEOS` with sentinels `mediastore://images`/`videos`/
+  `images-videos`; `FolderRule.mediaStoreSource?` + `mediaStoreDedupeByHash=true`;
+  `StateCodec` normalizes corrupt/legacy values and fails closed on invalid
+  sentinels; `ConfigArchive` rejects invalid source/sentinel; `RuleIdentity`
+  includes source (source change clears records) but not dedupe; `RuleOverlap`
+  handles shared media overlays.
+- **Layout / permissions / composite FS (`sync/MediaStoreFs.kt`,
+  `sync/LocalFs.kt`):** pure `MediaStoreLayout` API 29 `RELATIVE_PATH`/legacy
+  `DATA` rejecting empty segments, MIME/source filtering, Unicode/safe
+  segments, deterministic dir/file collision disambiguation, duplicate display
+  names `name (id).ext`, per-collection cap+1 overflow clear error (50k per
+  collection, no silent truncation/starvation), mutation-invalidated cached
+  listing, permission check before cache. `AndroidLocalFs` composite routes
+  `mediastore://` and `content://media/...` to `MediaStoreLocalFs` else SAF.
+  Manifest permissions `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`,
+  `READ_MEDIA_VISUAL_USER_SELECTED` and `READ_EXTERNAL_STORAGE` maxSdk 32 (no
+  write/manage storage). Android 14 partial media selection is unsupported for
+  sync: fail-closed clear IOException + UI full-access/settings guidance
+  (never treated as full access); runtime `RequestMultiplePermissions`
+  includes `VISUAL_USER_SELECTED`, with permission status refresh/deny
+  guidance/app-settings button; rule savable without permission, sync fails
+  clearly.
+- **Writes/renames/deletes/expiry:** exact MIME from target extension (PNG
+  `image/png`, MP4 `video/mp4`, unknown rejected — no JPEG coercion), correct
+  Images/Videos collection, `IS_PENDING` set/cleared/cleanup, allowed
+  top-level dirs (DCIM/Pictures/Movies/Download) validation, virtual root
+  create fail-closed, rename collision/MIME/`RELATIVE_PATH`/cross-collection
+  rejection; `RecoverableSecurityException`/ownership failures mapped to
+  distinct clear messages (consent flow not implemented; fails safely; delete
+  no throw from API); API<29 writes/downloads fail with distinct Android 10+/
+  upload-only/SAF guidance and no `WRITE_EXTERNAL_STORAGE`; expiry per-item
+  guards (`single()`/delete failures log error/protect record/continue/count
+  failures so completed records merge); MediaStore expiry conservatively
+  skipped while any other enabled rule exists (SAF↔MediaStore overlap not
+  auto-detected).
+- **Hash dedupe/template/UI:** after filters before planning, keeps
+  lexicographically smallest relative path, logs count/example, unreadable
+  unique via null sentinel (avoids same-run rehash/re-read), existing
+  unchanged records reuse persisted `localHash` on path+strict size+mtime
+  match, computed hashes persist; skipped duplicate paths kept in local
+  presence maps, all planned actions/expiry/conflicts suppressed, records
+  inert/protected not tombstoned/pruned/migrated/baseline-refreshed (safe
+  TWO_WAY+propagateDeletions/UPLOAD_ONLY/toggle); local-within-run only/no
+  cross-run or remote hash dedupe/extra read cost/first run/changed cost,
+  disable per rule. `camera_backup` template upload-only photos+videos temp
+  exclusions dedupe on clears deleteAfterDays/propagateDeletions/
+  propagateEdits/verifyContents/conflict copies; SAF templates clear source;
+  destructive MediaStore warnings + API<29 warning; source selector UI/cards/
+  inspector labels/dedupe switch.
+- **QA-07 release checklist:** executable bash `scripts/release-check.sh`
+  (1305 lines) with flags `--help`, `--tag`, `--apk`, `--root`, `--report`,
+  `--expected-cn`, `--skip-gradle`, `--skip-build`, `--skip-live`,
+  `--skip-apk`, `--skip-docs-version`, `--allow-unreleased`, `--ambient-env`/
+  `--no-project-env`/`RELEASE_CHECK_AMBIENT_ENV=1`; `scripts/release-check-test.sh`
+  (172 assertions, stub binaries); manual `.github/workflows/release-check.yml`
+  `workflow_dispatch` (`--ambient-env --skip-live --skip-apk`, uploads report).
+  Checks clean git tracked/untracked (non-git WARN), comment/quote-aware
+  versionName/versionCode parser, tag==v+versionName/current HEAD tag,
+  CHANGELOG non-empty version section, docs freshness README/PLAN/HANDOFF/
+  TESTING mention version (overrides), Gradle ambient preferred/validated or
+  `env.sh` source with rollback on failure, tasks unit/lintDebug/lintRelease/
+  assembleDebug/androidTest plus assembleRelease only when release signing
+  non-blank env/properties configured and no `--apk`, test XML totals/
+  failures/errors/skipped, optional live rclone matrix readiness `curl --fail`
+  200/207 timeouts diagnostics free port/start/stop TERM→KILL bounded trap
+  cleanup/auth, APK discovery/`--apk`, latest build-tools apksigner portable
+  numeric selection/CN `WebDAV Sync` env override/print cert SHA256, APK
+  SHA256 + `SHA256SUMS` filename+hash binding, atomic report, secrets never
+  printed, no commit/push/tag/sign/publish manual owner release gate.
+  Limits: self-tests stub binaries no real GH Actions/Gradle run, checksum
+  filename alias `app-release.apk` allowed for renamed APK, rollback only five
+  `env.sh` vars/PATH, readiness diagnostics lacks rclone log, parser no nested
+  block comments/triple quotes, ambient requires `JAVA_HOME`/java +
+  `ANDROID_HOME` with build-tools `aapt2` and any set `WEBDAV_AAPT2_OVERRIDE`
+  valid, workflow skips live/APK signing.
+- **Files/tests/reviews:** new main files `sync/MediaStoreFs.kt`,
+  `scripts/release-check.sh`, `scripts/release-check-test.sh`,
+  `.github/workflows/release-check.yml`; changed `AndroidManifest.xml`,
+  `data/Models.kt`, `data/StateCodec.kt`, `sync/ConfigArchive.kt`,
+  `sync/LocalFs.kt`, `sync/RuleOverlap.kt`, `sync/Safety.kt`,
+  `sync/SyncEngine.kt`, `ui/App.kt`, `ui/RuleTemplatesUi.kt`. Worktree fix2
+  `/tmp/opencode/wt/v07-media-fix2` XML: **1272 total = 1267 passed + 5
+  `LiveWebDavTest` skipped, 0 failures/errors, 63 suites**; main combined
+  live-rclone verification on `81f8535` passed (`/tmp/opencode/v07-phase7-live2.log`,
+  `EXIT:0`): 1272 total = 1271 passed + 1 rclone skip, 0 failures/errors,
+  63 suites. +38 tests/+1 suite vs
+  Phase 6 1234/62: new `MediaStoreLayoutTest` 14; changed
+  `WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
+  `AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
+  `RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33;
+  feature +22/+1 (1256), fix `0205de4` +14 (1270), fix2 `81f8535` +2 (1272);
+  QA self-tests 172 assertions; lint debug+release clean (6 pre-existing
+  hints); debug+androidTest APKs built. QA reviews found P1 host-specific
+  env.sh breaking GH workflow + P2s fixed `ab57250`, delta no P0/P1
+  (`REVIEW.md` §27); Media reviews found no P0, P1s (dedupe skipped locals/
+  records, Android 14 partial access, RecoverableSecurityException/expiry
+  uncaught, MIME/collection corruption/API 26–28 writes, template claim
+  mismatch, dedupe perf) + P2s fixed `0205de4`, delta no P0/P1 (P2 expiry
+  single edge/unreadable dedupe re-read fixed `81f8535`; instrumentation gap;
+  `REVIEW.md` §28).
+
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
   reliable change events). "Insta-sync" = manual immediate run.
@@ -1054,69 +1169,62 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.7 Phase 6 automation runtime wiring + fixes merged locally at `2aaee30` on 2026-12-31 on Phase 5 docs `3649eca`; branch `feature/v1-webdav-sync` 4 ahead; `origin/main` still `3649eca`; docs dirty pending commit/push/CI; main live-rclone verification on `2aaee30` passed (`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`): 1234 total = 1233 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 62 suites; fix2 worktree equivalent `1234 total = 1229 passed + 5 live skipped, 62 suites`; automation runtime review final delta complete no P0/P1; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
+## Status (v0.7 Phase 7 QA-07 release checklist automation + AUTO-09 MediaStore camera backup source/template + fixes merged locally at `81f8535` on 2026-12-31 on Phase 6 docs `e83ac33`; branch `feature/v1-webdav-sync` 7 ahead; `origin/main` still `e83ac33`; docs dirty pending commit/push/CI; worktree fix2 `/tmp/opencode/wt/v07-media-fix2` XML 1272 total = 1267 passed + 5 live skipped, 0 failures/errors, 63 suites; main combined live-rclone verification on `81f8535` passed (`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): 1272 total = 1271 passed + 1 rclone skip, 0 failures/errors, 63 suites; QA self-tests 172 assertions; QA + Media review deltas complete no P0/P1; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
 
-Implemented: all R1–R15 above, plus **v0.7 Phase 6** at `2aaee30`
-(commits linear on Phase 5 docs `3649eca`: feature `569734e`, review fixes
-`c077603`, fix2 `74e8499`, merge `2aaee30`):
-- **AUTO-04 Done-with-limits** and **SEC-08 Done-with-limits** automation
-  runtime: see R15 (manifest signature permission `TRIGGER_AUTOMATION`,
-  exported `AutomationReceiver` sync rule/all/pause/cancel only, caller
-  resolver API34+ `sentFromUid`/pre34 permission-verified only, untrusted
-  before extras conversion, strict request/worker validation, conditions
-  enforced unless explicit bypass (never disabled/safety), cooperative pause/
-  cancel, audit ALLOWED/DENIED/TRIGGERED/NO_OP/NOT_FOUND/FAILED persisted
-  ruleId=null via `Store.appendAutomationAudit` in shared 200-log list,
-  independent per-request unique WorkManager KEEP queue/5s bounded enqueue/
-  indefinite busy retry/source precedence/TransferUi Automation label, deep
-  links singleTop saved-state-only confirmation-never-auto-run/dirty-form
-  discard, Locale/Tasker editor/query Activity device-credential gate/
-  bounded approval hash, default-off plugin fire opt-in 60s denial cooldown,
-  approvals clear on disable/import, import forces plugins off + warning,
-  Settings Automation card/help).
-- **UX-11 Partial updated** (automation Settings warning/help strings: audit
-  scope, pre-34 identity, plugin approval/hash/replay/bypass limitation,
-  deep-link saved-state caveat, import reset/clear) and **UX-05 Partial
-  updated** (automation audit entries in Logs).
-- **Files:** new `automation/AutomationRuntime.kt`, `AutomationReceiver.kt`,
-  `AutomationPluginFireReceiver.kt`, `AutomationPluginActivity.kt`,
-  `AutomationReceiverSupport.kt`, `AutomationPluginApprovals.kt`,
-  `AutomationAuditRateLimiter.kt`, `AutomationPluginSupport.kt`,
-  `AutomationPluginGateViewModel.kt`, `ui/AutomationUi.kt`; changed
-  `AndroidManifest.xml`, `MainActivity.kt`, `automation/AutomationPlugin.kt`,
-  `automation/AutomationSecurity.kt`, `data/Models.kt`, `data/StateCodec.kt`,
-  `data/Store.kt`, `sync/TransferControl.kt`, `ui/App.kt`,
-  `ui/ConfigArchiveUi.kt`, `ui/SyncViewModel.kt`, `ui/TransferUi.kt`,
-  `worker/SyncScheduler.kt`, `worker/SyncWorker.kt`.
-- **Fields/settings:** `AppSettings.automationPluginsEnabled=false` default;
-  corrupt persisted values fail closed to false; approval SharedPreferences
-  bounded max 50; audit outcomes enum expanded; automation worker input keys
-  rule/bypass/automation flag; `TransferSource.AUTOMATION`.
-- **Tests:** main live-rclone on `2aaee30` passed
-  (`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`): **1234 total = 1233 passed
-  + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 62 suites**; fix2
-  worktree `/tmp/opencode/wt/v07-automation-runtime-fix2` **1234 total = 1229
-  passed + 5 `LiveWebDavTest` skipped, 62 suites**; +26 tests/+1 suite vs
-  Phase 5 1208/61 (new `AutomationRuntimeTest` 25; changed
-  `ConfigArchiveUiTest` 21→22; `RulesAndWorkerTest` 44 unchanged count with
-  automation busy/failure assertions; `AutomationContractTest` 18/
-  `AutomationLinksAndPluginTest` 14/`ConfigArchiveTest` 41/SyncEngineTest 87
-  unchanged); lint debug+release clean (6 pre-existing hints);
-  debug+androidTest APKs built.
-- **Review:** automation runtime 3 specialist reviews found P0 async receivers
-  using receiver-level setResult after goAsync (crash) + P1s (plugin crafted
-  bundle/bypass, API<34 identity fail-open, queue KEEP drops, plugin log
-  spam, deep-link/plugin-editor issues, ConfigArchive opt-in import), fixed
-  `c077603`; delta found P1 chain drop on failure + P2s fixed `74e8499`;
-  final delta complete no P0/P1 (P2: 5s enqueue timeout-but-runs audit caveat,
-  import warning direct/merge nuance, best-effort approval clear outside
-  transaction/shared prefs apply, no app queue cap/UUID names, pure-helper
-  Android wiring tests; `REVIEW.md` §26). Version remains `0.6.0`/9;
-  **v0.7.0 release pending owner**.
+Implemented: all R1–R16 above, plus **v0.7 Phase 7** at `81f8535`
+(commits linear on Phase 6 docs `e83ac33`: QA feature `1ce6c86`, review
+fixes `ab57250`, merge `c359c13`; Media feature `1036c8b`, review fixes
+`0205de4`, merge `ba0445c`, fast-forward `81f8535`):
+- **AUTO-09 Done-with-limits** MediaStore camera backup source/template: see
+  R16 (`MediaStoreSource` sentinels, `FolderRule.mediaStoreSource?` +
+  `mediaStoreDedupeByHash=true`, StateCodec/ConfigArchive/RuleIdentity/
+  RuleOverlap, pure `MediaStoreLayout` + `MediaStoreFs.kt` + `AndroidLocalFs`
+  composite routing, read permissions incl `VISUAL_USER_SELECTED` and maxSdk32
+  `READ_EXTERNAL_STORAGE`, Android 14 partial fail-closed, exact MIME/
+  collection/IS_PENDING/top-level dirs/rename validation, RecoverableSecurityException/
+  ownership/API<29 clear fail-safe messages, expiry per-item guards and
+  skipped with any other enabled rule, `camera_backup` template, UI selector/
+  labels/dedupe switch/warnings, local-within-run hash dedupe keeping
+  lexicographically smallest/reusing persisted hashes/skipped records inert
+  and protected).
+- **QA-07 Done-with-limits/Partial** release checklist automation: see R16
+  (`scripts/release-check.sh` 1305 lines, `scripts/release-check-test.sh`
+  172 assertions, manual `.github/workflows/release-check.yml`; version/tag/
+  changelog/docs/Gradle/test XML/live rclone/APK CN/SHA256/checksum/report
+  checks; manual owner release gate; limits stub self-tests/checksum alias/
+  rollback/readiness log/parser/ambient strictness/workflow skips live+signing).
+- **Files:** new `sync/MediaStoreFs.kt`, `scripts/release-check.sh`,
+  `scripts/release-check-test.sh`, `.github/workflows/release-check.yml`;
+  changed `AndroidManifest.xml`, `data/Models.kt`, `data/StateCodec.kt`,
+  `sync/ConfigArchive.kt`, `sync/LocalFs.kt`, `sync/RuleOverlap.kt`,
+  `sync/Safety.kt`, `sync/SyncEngine.kt`, `ui/App.kt`,
+  `ui/RuleTemplatesUi.kt`.
+- **Tests:** worktree fix2 **1272 total = 1267 passed + 5 skipped, 63
+  suites**; main combined live-rclone verification on `81f8535` passed
+  (`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): 1272 total = 1271 passed
+  + 1 rclone skip, 0 failures/errors, 63 suites; +38 tests/+1 suite vs Phase 6 1234/62
+  (new `MediaStoreLayoutTest` 14; changed `WebDavUrlAndCodecTest` 23→27,
+  `ConfigArchiveTest` 41→42, `AutomationRuntimeTest` 25 unchanged count,
+  `RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33);
+  feature +22/+1 (1256), fix `0205de4` +14 (1270), fix2 `81f8535` +2 (1272);
+  QA self-tests 172 assertions; lint debug+release clean (6 pre-existing
+  hints); debug+androidTest APKs built.
+- **Review:** QA 3 specialist reviews P1 host-specific env.sh breaking GH
+  workflow + P2s fixed `ab57250`, delta no P0/P1 (`REVIEW.md` §27); Media 3
+  specialist reviews no P0, P1s (dedupe skipped locals/records, Android 14
+  partial access, RecoverableSecurityException/expiry uncaught, MIME/
+  collection corruption/API 26–28 writes, template claim mismatch, dedupe
+  perf) + P2s fixed `0205de4`, delta no P0/P1 (P2 expiry single edge/
+  unreadable dedupe re-read fixed `81f8535`; instrumentation coverage gap;
+  `REVIEW.md` §28). Version remains `0.6.0`/9; **v0.7.0 release pending
+  owner**.
 
-**Historical v0.7 Phase 5** at `436c9e4` (docs `3649eca`; 1208 tests/61
-suites; `REVIEW.md` §§24–25): SYNC-11/15 safety brakes, root protection,
-DAV-01 deep probe/share helpers, DAV-10 conditionals/COPY/429 backoff. See R14.
+**Historical v0.7 Phase 6** at `2aaee30` (docs `e83ac33`; 1234 tests/62
+suites; `REVIEW.md` §26): AUTO-04/SEC-08 automation runtime, deep links and
+plugin runtime. See R15. **Historical v0.7 Phase 5** at `436c9e4` (docs
+`3649eca`; 1208 tests/61 suites; `REVIEW.md` §§24–25): SYNC-11/15 safety
+brakes, root protection, DAV-01 deep probe/share helpers, DAV-10 conditionals/
+COPY/429 backoff. See R14.
 
 **Historical v0.7 Phase 4b** at `198d28e` (docs `ffc8d1e`; 1124 tests/56
 suites; `REVIEW.md` §§22–23): transfer dashboard/notification privacy/
@@ -1494,7 +1602,7 @@ protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI) and `95416d5`
   missing 507 code; direct-`<prop>` responses without status line tolerated;
   capability report dropped on edit-and-revert; cert-chain ordering edge; P12
   base64 fingerprint/encode main-thread work; `REVIEW.md` §14 historical).
-  Phase 1 is superseded by historical Phase 2/3/3c/4/4b/5 and current Phase 6 above.
+  Phase 1 is superseded by historical Phase 2/3/3c/4/4b/5/6 and current Phase 7 above.
 
 Previously released baseline **`v0.6.0`** at `f4ce09a` (tag `v0.6.0`;
 release-prep docs `15ae7f8`): 557 tests across 29 suites, live rclone

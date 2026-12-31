@@ -6,7 +6,7 @@ background execution, UI/UX & accessibility, tests/build/CI/release, and
 requirements traceability. This file consolidates their findings, deduplicated
 and ordered by severity. Line numbers refer to commit `d192847`.
 
-> **Historical baseline review; current status is in §26 (Phase 6, `2aaee30`; Phase 5 §§24–25, Phase 4b §§22–23 and Phase 4 backends §§20–21 historical).**
+> **Historical baseline review; current status is in §§27–28 (Phase 7, `81f8535`; Phase 6 §26, Phase 5 §§24–25, Phase 4b §§22–23 and Phase 4 backends §§20–21 historical).**
 
 **Status: not ready for release-grade use.** 1 platform blocker, several
 high-severity data-loss/feedback/security issues, and real gaps in automated
@@ -1287,7 +1287,7 @@ policy.
 (Phase 1a protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI), and
 `95416d5` (review fixes) on plan commit `2ea53d1`; Phase 1 docs were committed
 at `677c09f` (pushed, CI green). At Phase 1 merge time `origin/main` was still
-`2ea53d1`; Phase 2 (§15 historical) followed on `677c09f`, Phase 3 (§§16–18 historical) followed on `4f91d4c`/`e23e95e`, and historical Phase 3c (§19) followed at `d629a1c`/docs `f74e841`; current local HEAD is Phase 6 (§26) at `2aaee30` with `origin/main` `3649eca` pending docs commit/push/CI. Version is still `0.6.0`/9 and `v0.7.0`
+`2ea53d1`; Phase 2 (§15 historical) followed on `677c09f`, Phase 3 (§§16–18 historical) followed on `4f91d4c`/`e23e95e`, and historical Phase 3c (§19) followed at `d629a1c`/docs `f74e841`; current local HEAD is Phase 7 (§§27–28) at `81f8535` with `origin/main` `e83ac33` pending docs commit/push/CI. Version is still `0.6.0`/9 and `v0.7.0`
 release is pending owner. **Review status: Phase 1a 3 independent reviewers +
 Phase 1b 3 independent reviewers complete (6 total); review fixes applied in
 `95416d5`; delta verification complete: no P0/P1, only P2 notes documented**
@@ -1757,7 +1757,7 @@ remediation; `FLAG_SECURE` already baseline global. Historical
 §15 Phase 2 P2s, §16/§17 Phase 3 backend/security P2s and §14/§13 historical
 P2s remain unless superseded.
 
-## 19. v0.7 Phase 3c security UI/integration review: app-lock gate, display redaction and debug bundle export (historical; superseded as current by §26 (Phase 6; Phase 5 §§24–25, Phase 4b §§22–23 and Phase 4 §§20–21 historical); merged locally at `d629a1c`: `f8af5d3` feature, `0836f9c` review fixes, `d260a6f` fix2, `d629a1c` fix3; linear on Phase 3 docs `e23e95e`; 2026-12-30)
+## 19. v0.7 Phase 3c security UI/integration review: app-lock gate, display redaction and debug bundle export (historical; superseded as current by §§27–28 (Phase 7; Phase 6 §26, Phase 5 §§24–25, Phase 4b §§22–23 and Phase 4 §§20–21 historical); merged locally at `d629a1c`: `f8af5d3` feature, `0836f9c` review fixes, `d260a6f` fix2, `d629a1c` fix3; linear on Phase 3 docs `e23e95e`; 2026-12-30)
 
 **Status (historical):** local branch `feature/v1-webdav-sync` at `d629a1c`
 (4 commits ahead of `origin/main` `e23e95e`; docs dirty pending commit/push/CI);
@@ -2075,9 +2075,9 @@ test gaps as listed in Status; historical §19 Phase 3c remains historical.
 
 ---
 
-## 22. v0.7 Phase 4b review: transfer dashboard, notification privacy toggle and SEC-02 configuration backup UI (historical; superseded as current by §26; merged locally via merge `eecc281`: `507eb3c` feature + `82b4aaa` review fixes `feat/v07-phase4-ui-fix`; linear on Phase 4 backend docs `ffc8d1e`; 2026-12-30)
+## 22. v0.7 Phase 4b review: transfer dashboard, notification privacy toggle and SEC-02 configuration backup UI (historical; superseded as current by §§27–28; merged locally via merge `eecc281`: `507eb3c` feature + `82b4aaa` review fixes `feat/v07-phase4-ui-fix`; linear on Phase 4 backend docs `ffc8d1e`; 2026-12-30)
 
-**Status (historical; superseded as current by §26):** local branch `feature/v1-webdav-sync` at `198d28e`
+**Status (historical; superseded as current by §§27–28):** local branch `feature/v1-webdav-sync` at `198d28e`
 (6 commits ahead of `origin/main` `ffc8d1e`; docs dirty pending commit/push/CI);
 version `0.6.0`/9; `v0.7.0` release pending owner. **Main live-rclone verification on `198d28e` passed** (`/tmp/opencode/v07-phase4b-live.log`, `EXIT:0`): **1124 total = 1123 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 56 suites**. **UI fix worktree `/tmp/opencode/wt/v07-phase4-ui-fix`: 1092 total = 1087 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 54 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built. **Review status:** 3 specialist reviews of `507eb3c` found a P0 merge-import secret wipe (MERGE import without secrets cleared existing saved secrets on retained/skipped entries) plus P1s (job generation tokens allowed stale snapshot/non-atomic import; APPLYING phase cancellation race; Settings stale baseline/drafts could overwrite imported settings) and P2s; fixed in `82b4aaa` (preserve secrets and make import atomic/fresh-state/race-safe). Focused delta verification complete: **no P0/P1**. P2/limits notes: active-sync guard's final check inside the store transaction is process-local (not cross-process); no Compose/device instrumentation tests; no backup scheduling or separate encryption settings; no interactive warning reconciliation; archive v1 only/no migration; pending SAF/import state in Activity-scoped ViewModel is not process-death durable; PBKDF2 mid-call is non-abortable; Kotlin String passphrase/payload zeroization limitation; Store single-transaction M3 caveat documented; UX-01 dashboard remains active-transfer only.
 
@@ -2150,9 +2150,9 @@ automation contract suites (§23).
 
 ---
 
-## 23. v0.7 Phase 4b review: AUTO-04/SEC-08 automation contract core (Partial, pure contract only; historical; superseded as current by §26; merged locally via merge `198d28e`: `507570e` contract + `cf9f062` review fixes `feat/v07-automation-fix`; linear on Phase 4 backend docs `ffc8d1e`; 2026-12-30)
+## 23. v0.7 Phase 4b review: AUTO-04/SEC-08 automation contract core (Partial, pure contract only; historical; superseded as current by §§27–28; merged locally via merge `198d28e`: `507570e` contract + `cf9f062` review fixes `feat/v07-automation-fix`; linear on Phase 4 backend docs `ffc8d1e`; 2026-12-30)
 
-**Status (historical; superseded as current by §26):** local branch `feature/v1-webdav-sync` at `198d28e`
+**Status (historical; superseded as current by §§27–28):** local branch `feature/v1-webdav-sync` at `198d28e`
 (6 commits ahead of `origin/main` `ffc8d1e`; docs dirty pending commit/push/CI);
 version `0.6.0`/9; `v0.7.0` release pending owner. **Automation fix worktree
 `/tmp/opencode/wt/v07-automation-fix`: 1086 total = 1081 passed + 5
@@ -2224,9 +2224,9 @@ pending owner.
 
 
 
-## 24. v0.7 Phase 5 review: SYNC-11/15 mass-delete safety brakes and rule-root/never-synced protection (historical; superseded as current by §26; Done-with-limits; merged locally at `436c9e4`; 2026-12-31)
+## 24. v0.7 Phase 5 review: SYNC-11/15 mass-delete safety brakes and rule-root/never-synced protection (historical; superseded as current by §§27–28; Done-with-limits; merged locally at `436c9e4`; 2026-12-31)
 
-**Status (historical; superseded as current by §26):** local mainline `feature/v1-webdav-sync` at `436c9e4`
+**Status (historical; superseded as current by §§27–28):** local mainline `feature/v1-webdav-sync` at `436c9e4`
 (5 commits ahead of `origin/main` `92c9d3a`; docs dirty pending commit/push/
 CI); version `0.6.0`/9; `v0.7.0` release pending owner. **Main live-rclone
 verification on `436c9e4` passed** (`/tmp/opencode/v07-phase5-live.log`,
@@ -2309,9 +2309,9 @@ Safety-only worktree live-less 1174/59 (1169 passed + 5 skipped).
 
 ---
 
-## 25. v0.7 Phase 5 review: DAV-10 remaining conditionals/COPY/global 429 backoff and DAV-01 deep probe/share helpers (historical; superseded as current by §26; DAV-10 Partial/Done-with-limits; DAV-01 Partial updated; merged locally at `436c9e4`; 2026-12-31)
+## 25. v0.7 Phase 5 review: DAV-10 remaining conditionals/COPY/global 429 backoff and DAV-01 deep probe/share helpers (historical; superseded as current by §§27–28; DAV-10 Partial/Done-with-limits; DAV-01 Partial updated; merged locally at `436c9e4`; 2026-12-31)
 
-**Status (historical; superseded as current by §26):** local mainline `feature/v1-webdav-sync` at `436c9e4`
+**Status (historical; superseded as current by §§27–28):** local mainline `feature/v1-webdav-sync` at `436c9e4`
 (5 commits ahead of `origin/main` `92c9d3a`; docs dirty pending commit/push/
 CI); version `0.6.0`/9; `v0.7.0` release pending owner. **Main live-rclone
 verification on `436c9e4` passed** (`/tmp/opencode/v07-phase5-live.log`,
@@ -2401,9 +2401,9 @@ live on `436c9e4`: 1208 total = 1207 passed + 1 rclone skip, 61 suites
 
 ---
 
-## 26. v0.7 Phase 6 review: AUTO-04/SEC-08 automation runtime wiring, deep links and plugin runtime (AUTO-04/SEC-08 Done-with-limits; merged locally at `2aaee30`; 2026-12-31)
+## 26. v0.7 Phase 6 review: AUTO-04/SEC-08 automation runtime wiring, deep links and plugin runtime (historical; superseded as current by §§27–28; AUTO-04/SEC-08 Done-with-limits; merged locally at `2aaee30`; 2026-12-31)
 
-**Status (current):** local mainline `feature/v1-webdav-sync` at `2aaee30`
+**Status (historical):** local mainline `feature/v1-webdav-sync` at `2aaee30`
 (4 commits ahead of `origin/main` `3649eca`; docs dirty pending commit/push/
 CI); version `0.6.0`/9; `v0.7.0` release pending owner. **Main live-rclone
 verification on `2aaee30` passed** (`/tmp/opencode/v07-phase6-live.log`,
@@ -2526,5 +2526,175 @@ failure assertions; `AutomationContractTest` 18 and
 `AutomationLinksAndPluginTest` 14 unchanged. Combined main live on `2aaee30`:
 1234 total = 1233 passed + 1 rclone skip, 62 suites (+26 tests/+1 suite vs
 Phase 5 1208/61); fix2 worktree live-less 1229 passed + 5 skipped, 62 suites.
+
+---
+
+## 27. v0.7 Phase 7 review: QA-07 release checklist automation (`scripts/release-check.sh`, `scripts/release-check-test.sh`, manual `.github/workflows/release-check.yml`) — QA-07 Done-with-limits/Partial; merged locally at `c359c13`/`ab57250`; 2026-12-31
+
+**Status (current):** local mainline `feature/v1-webdav-sync` at `81f8535`
+(7 commits ahead of `origin/main` `e83ac33`; docs dirty pending commit/push/
+CI); version `0.6.0`/9; `v0.7.0` release pending owner. QA commits linear on
+Phase 6 docs `e83ac33`: `1ce6c86` feature (`feat/v07-release-check`),
+`ab57250` review fixes (`feat/v07-release-check-fix`), merge `c359c13`.
+Self-tests `scripts/release-check-test.sh`: **172 assertions passed, 0
+failed** (stub binaries). Review deltas complete: **no P0/P1**.
+
+**Review status:** 3 specialist reviews of the release checklist script
+found:
+- **P1:** host-specific `apk-build/env.sh` (NixOS/QEMU aapt2 setup) broke
+  the GitHub Actions workflow that has no such host layout.
+- **P2s:** checksum verification alias/renamed APK handling, environment
+  rollback coverage, live readiness diagnostics, parser edge cases, ambient
+  toolchain strictness, secret printing/atomic report hardening and Windows/
+  shell portability details.
+
+All findings fixed in `ab57250`:
+- workflow explicitly opts into `--ambient-env`; script prefers/validates an
+  ambient `JAVA_HOME` + `ANDROID_HOME` toolchain (build-tools `aapt2`, and a
+  set `WEBDAV_AAPT2_OVERRIDE` must point to an existing path), only falls
+  back to sourcing `apk-build/env.sh` when ambient is incomplete, and rolls
+  back five env vars + `PATH` if sourcing fails or yields an invalid
+  toolchain.
+- checksum verification binds the filename as well as hash (`base`,
+  `app-release.apk` alias, `./`/`*` markers) and supports `--apk`.
+- live readiness uses `curl --fail`, reports exit/status/timeout/error
+  diagnostics, picks a free port, and ensures TERM→KILL cleanup/trap cleanup
+  even on stubborn servers/signals; passwords/secrets are never printed.
+- version parser is comment/quote-aware; docs freshness/overrides, clean git
+  tracked/untracked, tag/HEAD agreement, changelog non-empty version section,
+  Gradle task matrix (release only when signing non-blank configured),
+  test XML totals/failures/errors/skipped, portable numeric build-tools
+  apksigner selection with CN `WebDAV Sync` override + cert/APK SHA-256,
+  atomic report and manual-only owner gate verified by tests.
+
+**Delta review:** complete — no P0/P1. Remaining P2 notes/limits:
+- Self-tests use stub binaries; no real GitHub Actions run, real Gradle/
+  Android SDK build, or real `apksigner` invocation.
+- Checksum filename alias `app-release.apk` is accepted for a renamed APK.
+- Environment rollback covers only the five `env.sh` vars (`JAVA_HOME`,
+  `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `WEBDAV_AAPT2_OVERRIDE`, `PATH`).
+- Live readiness diagnostics do not include the rclone log.
+- Version parser handles no nested block comments or triple-quoted strings.
+- Ambient mode requires `JAVA_HOME`/java + `ANDROID_HOME` with build-tools
+  `aapt2`; any set `WEBDAV_AAPT2_OVERRIDE` must be valid.
+- Manual workflow skips live/APK signing; it uploads the report and never
+  commits/pushes/tags/signs/publishes.
+
+**Scope delivered:** `scripts/release-check.sh` (executable bash, 1305
+lines) with flags `--help`, `--tag`, `--apk`, `--root`, `--report`,
+`--expected-cn`, `--skip-gradle`, `--skip-build`, `--skip-live`,
+`--skip-apk`, `--skip-docs-version`, `--allow-unreleased`, `--ambient-env`/
+`--no-project-env` (`RELEASE_CHECK_AMBIENT_ENV=1`); `scripts/release-check-test.sh`
+(996 lines, 172 assertions); `.github/workflows/release-check.yml` manual
+`workflow_dispatch` with optional tag/allow-unreleased, pinned actions,
+read-only permissions, `--ambient-env --skip-live --skip-apk --report`, and
+report artifact upload. Checks clean git tracked/untracked (non-git fixture
+WARN), comment/quote-aware versionName/versionCode parsing, `--tag` ==
+`v<versionName>`/HEAD tag agreement, CHANGELOG non-empty version section,
+docs freshness README/PLAN/HANDOFF/TESTING mention version (overrides),
+Gradle ambient/env handling, unit/lintDebug/lintRelease/assembleDebug/
+assembleDebugAndroidTest (+assembleRelease only when signing configured and
+no `--apk`), test XML totals/failures/errors/skipped, optional live rclone
+matrix readiness (`curl --fail` 200/207 timeouts diagnostics free port/start/
+stop TERM→KILL bounded trap cleanup/auth), APK discovery/`--apk`, latest
+build-tools apksigner portable numeric selection/CN `WebDAV Sync` env
+override/print cert SHA256, APK SHA256 + `SHA256SUMS` filename+hash binding,
+atomic report, secrets never printed; manual owner release gate remains.
+
+---
+
+## 28. v0.7 Phase 7 review: AUTO-09 MediaStore camera backup source/template + fixes — AUTO-09 Done-with-limits; merged locally at `81f8535`/`ba0445c`; 2026-12-31
+
+**Status (current):** local mainline `feature/v1-webdav-sync` at `81f8535`
+(7 commits ahead of `origin/main` `e83ac33`; docs dirty pending commit/push/
+CI); version `0.6.0`/9; `v0.7.0` release pending owner. Media commits linear
+on QA merge `c359c13`: `1036c8b` feature (`feat/v07-media`), `0205de4`
+review fixes (`feat/v07-media-fix`), merge `ba0445c`, fast-forward
+`81f8535` (`feat/v07-media-fix2` P2 guards). Worktree fix2
+`/tmp/opencode/wt/v07-media-fix2` XML: **1272 total = 1267 passed + 5
+`LiveWebDavTest` skipped, 0 failures/errors, 63 suites**; **main combined
+live-rclone verification on `81f8535` passed** (`/tmp/opencode/v07-phase7-live2.log`,
+`EXIT:0`): **1272 total = 1271 passed + 1 rclone skip, 0 failures/errors,
+63 suites**; lint debug+release clean
+(6 pre-existing hints); debug+androidTest APKs built. Review deltas complete:
+**no P0/P1**.
+
+**Review status:** 3 specialist reviews of the MediaStore feature/fixes
+found **no P0**, with P1s:
+- hash dedupe could skip local files/records unsafely (two-way/deletion
+  propagation/toggle paths) and re-read/hash cost/perf;
+- Android 14 partial media access (`READ_MEDIA_VISUAL_USER_SELECTED`) could
+  be treated as full library access;
+- `RecoverableSecurityException`/ownership failures and expiry lookup/
+  delete failures could throw uncaught;
+- MIME/collection corruption and API 26–28 write behavior (JPEG coercion,
+  wrong Images/Videos collection, pending flags, top-level dirs);
+- camera_backup template claims didn't match upload-only/dedupe behavior;
+- dedupe performance on repeated/unreadable reads.
+
+All findings fixed in `0205de4`:
+- dedupe after filters before planning keeps lexicographically smallest,
+  logs count/example, unreadable files unique via null sentinel, reuses
+  persisted `localHash` on unchanged records, persists computed hashes;
+  skipped duplicate paths stay in local presence maps and suppress all
+  actions/expiry/conflicts while their records are inert/protected (not
+  tombstoned/pruned/migrated/baseline-refreshed; safe TWO_WAY+
+  propagateDeletions/UPLOAD_ONLY/toggle); local-within-run only, disable per
+  rule.
+- Android 14 partial selection fails closed with clear IOException + UI
+  full-access/settings guidance; runtime permission request includes
+  `VISUAL_USER_SELECTED`, status refresh/deny guidance/app-settings button;
+  rules savable without permission and sync fails clearly.
+- media writes/renames/deletes map `RecoverableSecurityException`/
+  ownership failures to distinct clear messages (consent flow not
+  implemented, fails safely; delete no throw from API); API<29 writes/
+  downloads fail with distinct Android 10+/upload-only/SAF guidance and no
+  `WRITE_EXTERNAL_STORAGE`; exact MIME from target extension (PNG/MP4,
+  unknown rejected, no JPEG coercion), correct collection, `IS_PENDING`
+  set/clear/cleanup, allowed top-level dirs, virtual root fail-closed, rename
+  collision/MIME/`RELATIVE_PATH`/cross-collection rejection.
+- expiry per-item guards (`single()`/delete failures log error/protect
+  record/continue/count failures so completed records merge); MediaStore
+  expiry conservatively skipped while any other enabled rule exists.
+- template `camera_backup` upload-only photos+videos temp exclusions dedupe
+  on clears deleteAfterDays/propagateDeletions/propagateEdits/verifyContents/
+  conflict copies; SAF templates clear source; destructive MediaStore
+  warnings + API<29 warning; source selector UI/cards/inspector labels/
+  dedupe switch.
+- `MediaStoreLayout` pure mapping API 29 `RELATIVE_PATH`/legacy `DATA`
+  rejecting empty segments, MIME/source filtering, Unicode/safe segments,
+  deterministic collision disambiguation, duplicate display names
+  `name (id).ext`, per-collection 50k cap+1 overflow clear error, mutation-
+  invalidated cache, permission check before cache; `AndroidLocalFs`
+  composite routes `mediastore://` + `content://media/...` to MediaStore
+  else SAF; `MediaStoreSource` sentinels/StateCodec normalization/ConfigArchive
+  rejection/`RuleIdentity` source-not-dedupe/`RuleOverlap` shared media
+  overlays.
+
+**Delta review:** complete — no P0/P1. Remaining P2 notes/limits:
+- Expiry single-item edge and unreadable dedupe re-read were fixed in
+  `81f8535`.
+- No device/instrumented MediaStore tests — pure JVM `MediaStoreLayoutTest`
+  14 (layout/filtering/collision/cap/permissions) and fake-FS
+  `EngineSafetyTest` 33 only; instrumented APK compiled, not run.
+- Android 14 partial access unsupported for sync; `RecoverableSecurityException`
+  consent flow absent (fails safely with clear message); API<29 writes
+  unsupported; allowed top-level dirs limited to DCIM/Pictures/Movies/
+  Download; 50k per-collection cap; cross-rule SAF↔MediaStore overlap not
+  auto-detected (MediaStore expiry skipped with any other rule); skipped
+  duplicates unrecorded and may be rehashed later if no record exists;
+  legacy `DATA` deprecation.
+
+**Files/tests:** new main file `sync/MediaStoreFs.kt`; changed
+`AndroidManifest.xml`, `data/Models.kt`, `data/StateCodec.kt`,
+`sync/ConfigArchive.kt`, `sync/LocalFs.kt`, `sync/RuleOverlap.kt`,
+`sync/Safety.kt`, `sync/SyncEngine.kt`, `ui/App.kt`,
+`ui/RuleTemplatesUi.kt`. Tests: worktree fix2 XML **1272 total = 1267
+passed + 5 skipped, 63 suites**; +38 tests/+1 suite vs Phase 6 1234/62 (new
+`MediaStoreLayoutTest` 14; changed `WebDavUrlAndCodecTest` 23→27,
+`ConfigArchiveTest` 41→42, `AutomationRuntimeTest` 25 unchanged count with
+MediaStore assertions, `RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21,
+`EngineSafetyTest` 20→33); feature +22/+1 (1256), fix `0205de4` +14 (1270),
+fix2 `81f8535` +2 (1272); QA self-tests 172 assertions.
 
 ---

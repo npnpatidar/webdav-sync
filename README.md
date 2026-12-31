@@ -10,22 +10,50 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
 merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
 
-**v0.7 Phase 6 automation runtime wiring + fixes is merged into local mainline**
-at **`2aaee30`** (branch `feature/v1-webdav-sync`, 4 commits ahead of
-`origin/main` **`3649eca`**): feature `569734e`
-(`feat/v07-automation-runtime`), review fixes `c077603`, fix2 `74e8499`,
-merge `2aaee30` (automation onto docs `3649eca`). Docs are dirty pending
-commit/push/CI; version stays **`0.6.0`/9** and the **v0.7.0 release is
-pending owner**. **Main live-rclone verification on `2aaee30` passed**
-(`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`): **1234 total = 1233 passed +
-1 rclone `LiveWebDavTest` skip, 0 failures/errors, 62 suites**. Fix2 worktree
-equivalent `/tmp/opencode/wt/v07-automation-runtime-fix2`: **1234 total =
-1229 passed + 5 `LiveWebDavTest` skipped, 62 suites**. +26 tests/+1 suite vs
-Phase 5 baseline 1208/61 (new `AutomationRuntimeTest` 25; changed
-`ConfigArchiveUiTest` 21→22; `RulesAndWorkerTest` 44 unchanged count with
-automation busy/failure assertions). `lintDebug` + `lintRelease` clean (6
-pre-existing hints); debug + androidTest APKs built.
-Phase 6 delivers:
+**v0.7 Phase 7 QA-07 release checklist automation + AUTO-09 MediaStore camera backup source/template + fixes is merged into local mainline**
+at **`81f8535`** (branch `feature/v1-webdav-sync`, 7 commits ahead of
+`origin/main` **`e83ac33`**): QA `1ce6c86` feature (`feat/v07-release-check`),
+review fixes `ab57250`, merge `c359c13`; Media `1036c8b` feature
+(`feat/v07-media`), review fixes `0205de4`, merge `ba0445c`, fast-forward
+`81f8535` (`feat/v07-media-fix2`). Docs are dirty pending commit/push/CI;
+version stays **`0.6.0`/9** and the **v0.7.0 release is pending owner**.
+**Worktree fix2 `/tmp/opencode/wt/v07-media-fix2` XML: 1272 total = 1267
+passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 63 suites**; **main
+combined live-rclone verification on `81f8535` passed**
+(`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): **1272 total = 1271 passed + 1 rclone skip, 0 failures/errors, 63 suites**. +38
+tests/+1 suite vs Phase 6 1234/62: new `MediaStoreLayoutTest` 14; changed
+`WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
+`AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
+`RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33;
+media feature +22/+1 (1256), fix `0205de4` +14 (1270), fix2 `81f8535` +2
+(1272). QA release-check self-tests **172 assertions passed**. `lintDebug` +
+`lintRelease` clean (6 pre-existing hints); debug + androidTest APKs built.
+Phase 7 delivers:
+- **AUTO-09 MediaStore camera backup (Done-with-limits)**: read-only camera
+  roll source (`mediastore://images|videos|images-videos`) with
+  **Camera backup (photos & videos)** upload-only template, read permissions
+  (`READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO`/`READ_MEDIA_VISUAL_USER_SELECTED`
+  + maxSdk32 `READ_EXTERNAL_STORAGE`, no write/manage storage), Android 14
+  partial access fail-closed, exact MIME/collection/`IS_PENDING`/top-level
+  dir validation, fail-safe `RecoverableSecurityException`/API<29 guidance,
+  expiry per-item guards and skipped while other rules exist, and
+  local-within-run hash dedupe (lexicographically smallest, unreadable unique,
+  persisted hash reuse, skipped duplicate records inert/protected, per-rule
+  toggle). Limits: no device/instrumented MediaStore tests, partial access
+  unsupported, consent flow absent, API<29 writes unsupported, limited
+  top-level dirs/50k cap/cross-rule overlap undetected/skipped duplicate
+  rehash caveat.
+- **QA-07 release checklist automation (Done-with-limits/Partial)**:
+  read-only `scripts/release-check.sh` (version/tag, changelog, docs
+  freshness, clean git, Gradle tests/lint/APKs, test XML, optional live
+  rclone matrix, APK CN/SHA-256/`SHA256SUMS`, atomic report, never
+  commit/push/tag/sign/publish), `scripts/release-check-test.sh` (172
+  assertions) and manual `Release Check` workflow uploading the report.
+  Limits: stub self-tests, checksum filename alias, rollback five env vars +
+  PATH, readiness diagnostics without rclone log, parser limits, ambient
+  strictness, workflow skips live/APK signing (`REVIEW.md` §§27–28).
+
+**Historical Phase 6** delivered:
 - **AUTO-04 automation runtime wiring (Done-with-limits)** and
   **SEC-08 Done-with-limits**: manifest signature permission
   `com.webdavsync.permission.TRIGGER_AUTOMATION` on an exported
@@ -111,8 +139,8 @@ export. **Historical Phase 3** (`4f91d4c`, docs `e23e95e`; 892/46;
 `REVIEW.md` §§16–18): flexible schedules, expanded conditions, background
 reliability, pure security/privacy helpers, schedule/conditions UI.
 Historical Phase 2 (`64d5a2e`; 709/37; §15) and Phase 1 (`95416d5`; 631/34;
-§14). See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for Phase 6 (current)
-and Phase 5/4b/4/3c/3/2/1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0,
+§14). See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for Phase 7 (current)
+and Phase 6/5/4b/4/3c/3/2/1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0,
 and `[0.5.1] - 2026-12-28` for prior history.
 
 ## Features
@@ -252,6 +280,64 @@ and `[0.5.1] - 2026-12-28` for prior history.
   denial audit cooldown, pending confirmation saved-state only, approval clear
   outside atomic import transaction/import warning nuance, no instrumentation
   tests (`REVIEW.md` §26).
+- **MediaStore camera backup (v0.7 Phase 7, AUTO-09 done-with-limits)**:
+  a rule can use a read-only device MediaStore source — camera photos, videos
+  or both (`mediastore://images`, `mediastore://videos`,
+  `mediastore://images-videos`) instead of a SAF folder. The
+  **Camera backup (photos & videos)** template creates an upload-only,
+  recursive rule with photo/video extensions, temp exclusions (`*.tmp`,
+  `*.part`), hash dedupe on, and delete-after-sync/edit/deletion/verify/
+  conflict-copy propagation cleared; SAF templates switch back to a SAF source
+  and UI cards/selector/inspector show the source clearly. Permissions are
+  read-only: `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO` (Android 13+) plus
+  `READ_MEDIA_VISUAL_USER_SELECTED`, and `READ_EXTERNAL_STORAGE` only up to
+  API 32 — no write/manage-storage permission. Full library access is
+  required: Android 14 partial "selected photos/videos" access is unsupported
+  for sync and fails closed with clear guidance (the runtime permission
+  request still includes `VISUAL_USER_SELECTED`, with status refresh, deny
+  guidance and an app-settings button). Rules can be saved without permission;
+  sync then fails clearly. Local-within-run SHA-256 dedupe (after filters,
+  before planning) keeps the lexicographically smallest path, logs count/example,
+  leaves unreadable files unique, reuses persisted record hashes when path +
+  strict size/mtime match, suppresses duplicate actions/expiry/conflicts and
+  keeps skipped records inert/protected; per-rule switch to disable. Writes,
+  renames and deletes target the correct Images/Videos collection with exact
+  MIME from the target extension (PNG/MP4; unknown rejected, no JPEG coercion),
+  `IS_PENDING` set/clear/cleanup, allowed top-level dirs
+  (DCIM/Pictures/Movies/Download) validation, and clear fail-safe errors for
+  `RecoverableSecurityException`/ownership failures (consent flow not
+  implemented) or API<29 writes/downloads (upload-only/SAF guidance, no
+  `WRITE_EXTERNAL_STORAGE`). MediaStore expiry is skipped while any other
+  enabled rule exists (cross-rule SAF↔MediaStore overlap not auto-detected),
+  and per-item expiry failures protect the record, continue, and count without
+  losing completed records. Limits: no device/instrumented MediaStore tests
+  (pure JVM layout/permission/fake-FS tests; instrumented APK compiled),
+  partial access unsupported, no `RecoverableSecurityException` consent flow,
+  API<29 writes unsupported, limited allowed top-level dirs, 50k per-collection
+  cap (clear overflow error, no silent truncation), no cross-rule SAF↔MediaStore
+  overlap detection, MediaStore expiry skipped with any other rule, skipped
+  duplicates are unrecorded and may be rehashed later if no record exists, and
+  legacy `DATA` is deprecated. Details `REVIEW.md` §28.
+- **Release checklist automation (v0.7 Phase 7, QA-07 done-with-limits)**:
+  `scripts/release-check.sh` runs a read-only pre-release checklist — clean
+  git, comment/quote-aware version/tag matching, non-empty CHANGELOG section
+  for the version, README/PLAN/HANDOFF/TESTING freshness, Gradle unit tests,
+  lint debug/release, debug/androidTest builds (plus release build only when
+  release signing is configured and no `--apk`), test XML totals, optional
+  live rclone matrix, APK signature CN `WebDAV Sync` + cert/APK SHA-256 +
+  `SHA256SUMS` filename/hash binding, atomic report — and never commits,
+  pushes, tags, signs or publishes (manual owner release gate). It prefers a
+  valid ambient toolchain, supports `--ambient-env`/`--no-project-env`,
+  validates/sources `apk-build/env.sh` with rollback on failure, and prints no
+  secrets. `scripts/release-check-test.sh` covers it with 172 stub-binary
+  assertions; the manual `Release Check` GitHub workflow runs the checklist
+  (skipping live/APK signing) and uploads the report. Limits: self-tests use
+  stub binaries (no real Actions/Gradle run), checksum alias
+  `app-release.apk` accepted for renamed APKs, rollback covers only five
+  `env.sh` vars + PATH, readiness diagnostics omit rclone logs, parser handles
+  no nested block comments/triple quotes, and ambient mode requires
+  `JAVA_HOME`/java + `ANDROID_HOME` with build-tools `aapt2` (any set
+  `WEBDAV_AAPT2_OVERRIDE` must be valid). Details `REVIEW.md` §27.
 - **Phase 4 backend foundations (historical at `5b1729a`; exposed by Phase 4b
   UI where listed above)**: encrypted configuration archive engine (SEC-02
   v1 format, PBKDF2 310k/AES-256-GCM/AAD, strict parser/caps, NFC passphrase,
@@ -956,6 +1042,24 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   (existing Store 200-log cap), pending export state is in-memory only (not
   process-death durable), and `SyncViewModel.consumeMessage` has no direct
   unit test (UI wiring/clear helper tested).
+- **Phase 7 limits**: MediaStore camera backup — no device/instrumented
+  MediaStore tests (pure JVM layout/permission/fake-FS only; instrumented APK
+  compiled), Android 14 partial media selection unsupported for sync,
+  `RecoverableSecurityException`/ownership consent flow not implemented (fails
+  safely with clear message), API<29 writes/downloads unsupported (upload-only/
+  SAF guidance, no `WRITE_EXTERNAL_STORAGE`), allowed top-level dirs limited
+  to DCIM/Pictures/Movies/Download, 50k per-collection cap with clear overflow
+  error, cross-rule SAF↔MediaStore overlap not auto-detected, MediaStore
+  expiry conservatively skipped while any other enabled rule exists, hash
+  dedupe local-within-run only (no cross-run or remote hash dedupe; skipped
+  duplicates are unrecorded and may be rehashed later if no record), legacy
+  `DATA` deprecated. Release checklist — self-tests use stub binaries (no real
+  GitHub Actions/Gradle), checksum filename alias `app-release.apk` accepted
+  for renamed APK, rollback covers only five `env.sh` vars + PATH, readiness
+  diagnostics have no rclone log, parser has no nested block comments/triple
+  quotes, ambient requires `JAVA_HOME`/java + `ANDROID_HOME` build-tools
+  `aapt2` (and any set `WEBDAV_AAPT2_OVERRIDE` must exist), workflow skips
+  live/APK signing. P2 notes `REVIEW.md` §§27–28.
 - **Phase 6 limits**: AUTO-04/SEC-08 — signature permission only protects
   same-signer/privileged/granted apps; pre-Android14 sender package unresolved
   (manifest signature permission is the control; audit shows
@@ -1078,6 +1182,30 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
+Release checklist (read-only; manual owner gate for commit/tag/push/sign/
+publish):
+
+```sh
+# On a prepared host (ambient JAVA_HOME/ANDROID_HOME or validated apk-build/env.sh)
+scripts/release-check.sh --tag v0.7.0 --apk app/build/outputs/apk/release/app-release.apk \
+  --report release-check-report.txt
+
+# Static checks only (skip Gradle/live/APK; relax version checks for dev)
+scripts/release-check.sh --skip-gradle --skip-apk --skip-live --allow-unreleased \
+  --report release-check-report.txt
+scripts/release-check.sh --help
+
+# Self-tests for the checklist scripts (stub binaries, 172 assertions)
+scripts/release-check-test.sh
+```
+
+`--skip-build` reuses existing unit test XML; `--skip-live` skips rclone;
+`--ambient-env`/`--no-project-env` forbid sourcing `apk-build/env.sh`;
+`--skip-docs-version` overrides docs freshness; `--allow-unreleased` relaxes
+version/tag/changelog/docs checks to warnings. The manual GitHub **Release
+Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
+--skip-apk` and uploads the report artifact.
+
 ## Docs
 
 - [REQUIREMENTS.md](REQUIREMENTS.md) — refined requirements
@@ -1090,33 +1218,41 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 
 ## Testing status
 
-**1234 tests on current Phase 6 mainline (`2aaee30`)** — live-rclone
-verification on main passed (`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`):
-**1234 total = 1233 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors
-across 62 suites**. Fix2 worktree equivalent
-`/tmp/opencode/wt/v07-automation-runtime-fix2` = **1234 total = 1229 passed +
-5 opt-in `LiveWebDavTest` skipped, 62 suites**. +26 tests/+1 suite vs Phase 5
-baseline 1208/61: new `AutomationRuntimeTest` 25; changed
-`ConfigArchiveUiTest` 21→22 (+1, import disables automation plugins);
-`RulesAndWorkerTest` 44 unchanged count with automation busy/failure
-assertions; `AutomationContractTest` 18 and `AutomationLinksAndPluginTest` 14
-unchanged. `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug +
-androidTest APKs built. Phase 6 commits are linear on Phase 5 docs `3649eca`
-on branch `feature/v1-webdav-sync` (4 ahead); **`origin/main` is `3649eca`**
-(docs dirty pending commit/push/CI). Version stays `0.6.0`/9; **v0.7.0
-release pending owner**. Review: automation runtime 3 specialist reviews (P0
-async receivers using receiver-level setResult after goAsync crash + P1s
-plugin crafted bundle/bypass, API<34 identity fail-open, queue KEEP drops,
-plugin log spam, deep-link/editor issues, ConfigArchive opt-in import; fixed
-`c077603`); delta found P1 chain drop on failure + P2s fixed `74e8499`;
-final delta complete no P0/P1 (P2 notes 5s enqueue timeout-but-runs audit
-caveat, import warning direct/merge nuance, best-effort approval clear outside
-transaction/shared prefs apply, no app queue cap/UUID names, pure-helper-only
-Android wiring tests; `REVIEW.md` §26). P2/test gaps: pure-JVM/helper tests
-only (no Compose/Android instrumentation; `androidTest` compile only);
-pre-Android14 sender identity unresolved; plugin replay/bypass opt-in model;
-saved-state-only pending confirmations; no app queue cap; OPEN_RULE launch
-restrictions.
+**1272 tests on current Phase 7 worktree (`81f8535`; 63 suites)** —
+`/tmp/opencode/wt/v07-media-fix2` XML: **1272 total = 1267 passed + 5 opt-in
+`LiveWebDavTest` skipped, 0 failures/errors, 63 suites**. **Main combined
+live-rclone verification on `81f8535` passed** (`/tmp/opencode/v07-phase7-live2.log`,
+`EXIT:0`): **1272 total = 1271 passed + 1 rclone `LiveWebDavTest` skip,
+0 failures/errors, 63 suites**. +38 tests/+1 suite vs Phase 6
+baseline 1234/62: new `MediaStoreLayoutTest` 14; changed
+`WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
+`AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
+`RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33
+(media feature +22/+1 = 1256; review fix `0205de4` +14 = 1270; fix2
+`81f8535` +2 = 1272). QA release-check self-tests: **172 assertions passed**.
+`lintDebug` + `lintRelease` clean (6 pre-existing hints); debug + androidTest
+APKs built. Phase 7 commits on branch `feature/v1-webdav-sync` (7 ahead of
+`origin/main` `e83ac33`; docs dirty pending commit/push/CI): QA `1ce6c86`,
+`ab57250`, merge `c359c13`; Media `1036c8b`, `0205de4`, merge `ba0445c`,
+fast-forward `81f8535`. Version stays `0.6.0`/9; **v0.7.0 release pending
+owner**. Reviews: QA-07 3 specialist reviews found P1 host-specific `env.sh`
+breaking the GH workflow + P2s fixed `ab57250`, delta complete no P0/P1
+(`REVIEW.md` §27); MediaStore 3 specialist reviews found no P0, P1s (dedupe
+skipped locals/records, Android 14 partial access, RecoverableSecurityException/
+expiry uncaught, MIME/collection corruption/API 26–28 writes, template claim
+mismatch, dedupe perf) + P2s fixed `0205de4`, delta complete no P0/P1 (P2
+notes expiry single edge/unreadable dedupe re-read fixed `81f8535`;
+instrumentation coverage gap; `REVIEW.md` §28). P2/test gaps: no device/
+instrumented MediaStore tests (JVM layout/permission/fake FS only;
+`androidTest` compile only); partial media access unsupported; consent flow
+absent; API<29 writes unsupported; top-level dirs limited/50k cap/cross-rule
+overlap undetected/MediaStore expiry skipped with any other rule; skipped
+duplicate rehash caveat; release-check stub self-tests/checksum alias/
+rollback/readiness-log/parser/ambient limits.
+Historical Phase 6 (`2aaee30`, docs `e83ac33`): **1234 total = 1233 passed +
+1 rclone skip, 62 suites** (worktree fix2 1229 passed + 5 skipped, 62 suites;
+main live-rclone passed; automation runtime P0/P1 fixed `c077603`/`74e8499`,
+delta no P0/P1; `REVIEW.md` §26).
 Historical Phase 5 (`436c9e4`, docs `92c9d3a`): **1208 total = 1207 passed +
 1 rclone skip, 61 suites** (worktree safety fix 1174/59, DAV fix 1158/58);
 review deltas no P0/P1; `REVIEW.md` §§24–25.
@@ -1155,24 +1291,26 @@ skipped, lint clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests
 `af0315e`: 468 tests = 467 passed + 1 skipped with live rclone, 25 suites;
 `v0.5.0` at `a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone.
 Coverage includes pure-JVM logic, MockWebServer WebDAV client tests (72),
-config archive engine/UI (41+22), transfer progress/control/UI (15+8+14),
-automation contract/link/plugin/runtime (18+14+25), Phase 5 safety/engine/UI (19+20+9),
+config archive engine/UI (42+22), transfer progress/control/UI (15+8+14),
+automation contract/link/plugin/runtime (18+14+25), Phase 5 safety/engine/UI (21+33+9),
 DAV conditionals/backoff (5+7), notification/worker helpers,
 capability probe/UI helpers, TLS/CA/client-cert/proxy tests,
 transport/status hardening, parser/codec/presentation helpers, schedule/
 cron/condition evaluator+UI helpers, redaction/diagnostics bundle/app-lock
 policy + security UI/export tests, advanced filter engine/UI/template/health
-helpers (`FileFilterTest` 19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 8,
+helpers (`FileFilterTest` 19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 12,
 `SyncPresentationTest` 29, `RulesAndWorkerTest` 44,
 `RuleConditionsTest` 7, `RuleOverlapTest` 7, `CronExpressionTest` 8,
 `ScheduleEvaluatorTest` 26, `ExpandedConditionsTest` 9, `LogRedactionTest`
 58, `DiagnosticsBundleTest` 22, `AppLockPolicyTest` 15, `AppLockUiTest` 16,
 `SecurityUiTest` 13, `DebugBundleExportTest` 10,
-`ScheduleFormUiTest` 20, `ConditionFormUiTest` 5, `DiagnosticsUiTest` 6),
+`ScheduleFormUiTest` 20, `ConditionFormUiTest` 5, `DiagnosticsUiTest` 6,
+MediaStore layout/permissions/fake FS (`MediaStoreLayoutTest` 14)),
+release-check shell script self-tests (172 assertions),
 Keystore blob framing, trash/retention (40), Range resume (40), download caps
 (4), encrypted folders/padding (29), final review fixes (43), planner (30),
 hash hardening (25), content hash (3), verify contents (30), cross-run resume
-(30), replace fallback (9), weak ETag compatibility (17), URL/codec (22),
+(30), replace fallback (9), weak ETag compatibility (17), URL/codec (27),
 paths (9), and end-to-end `SyncEngine` tests (87) against in-memory
 SAF/WebDAV fakes. Lint debug + release (`abortOnError`,
 `warningsAsErrors`), R8 release builds and `:app:assembleDebugAndroidTest`
