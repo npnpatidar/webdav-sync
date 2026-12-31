@@ -1,0 +1,73 @@
+name: Release Check (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Expected release tag (e.g. v0.7.0); leave empty to skip tag check'
+        required: false
+        type: string
+        default: ''
+      allow_unreleased:
+        description: 'Relax version/tag/changelog/docs checks for pre-release dev builds'
+        required: false
+        type: boolean
+        default: false
+
+# Read-only pre-release checklist; publishing is handled by release.yml on tags.
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (wrapper validation + cache)
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          validate-wrappers: true
+          cache-read-only: true
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools
+
+      - name: Install Android platform and build tools
+        run: sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Run release checklist (docs/version/unit/lint/build)
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALLOW_UNRELEASED: ${{ inputs.allow_unreleased }}
+        run: |
+          set -euo pipefail
+          args=(--ambient-env --skip-live --skip-apk --report release-check-report.txt)
+          if [ -n "$INPUT_TAG" ]; then
+            args+=(--tag "$INPUT_TAG")
+          fi
+          if [ "$INPUT_ALLOW_UNRELEASED" = "true" ]; then
+            args+=(--allow-unreleased)
+          fi
+          scripts/release-check.sh "${args[@]}"
+
+      - name: Upload release check report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-check-report
+          path: release-check-report.txt
+          if-no-files-found: warn
+          retention-days: 14
