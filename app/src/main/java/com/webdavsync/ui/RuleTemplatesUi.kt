@@ -40,6 +40,17 @@ object RuleTemplatesUi {
         val excludePatterns: List<String> = emptyList(),
         /** AUTO-09: non-null selects a device MediaStore collection source. */
         val mediaStoreSource: MediaStoreSource? = null,
+        /**
+         * Optional destructive-setting overrides (null = preserve current).
+         * The camera template explicitly sets delete-after=0 and disables
+         * propagation/conflict copies so its "never deletes or downloads local
+         * media" claim stays true even when applied over an edited rule.
+         */
+        val deleteAfterDays: Int? = null,
+        val propagateEdits: Boolean? = null,
+        val verifyContents: Boolean? = null,
+        val propagateDeletions: Boolean? = null,
+        val keepBothConflictCopies: Boolean? = null,
     )
 
     /**
@@ -62,6 +73,11 @@ object RuleTemplatesUi {
         val localTreeUri: String = "",
         val localLabel: String = "",
         val mediaStoreDedupeByHash: Boolean = true,
+        val deleteDaysText: String = "0",
+        val propagateEdits: Boolean = false,
+        val verifyContents: Boolean = false,
+        val propagateDeletions: Boolean = false,
+        val keepBothConflictCopies: Boolean = false,
     )
 
     val templates: List<RuleTemplate> = listOf(
@@ -123,6 +139,11 @@ object RuleTemplatesUi {
             includeHidden = false,
             excludePatterns = listOf("*.tmp", "*.part"),
             mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+            deleteAfterDays = 0,
+            propagateEdits = false,
+            verifyContents = false,
+            propagateDeletions = false,
+            keepBothConflictCopies = false,
         ),
     )
 
@@ -154,6 +175,18 @@ object RuleTemplatesUi {
                 else -> current.localLabel
             },
             mediaStoreDedupeByHash = if (media != null) true else current.mediaStoreDedupeByHash,
+            deleteDaysText = template.deleteAfterDays?.toString() ?: current.deleteDaysText,
+            propagateEdits = template.propagateEdits ?: current.propagateEdits,
+            verifyContents = when {
+                template.propagateEdits == false || template.verifyContents == false -> false
+                else -> template.verifyContents ?: current.verifyContents
+            },
+            propagateDeletions = template.propagateDeletions ?: current.propagateDeletions,
+            keepBothConflictCopies = if (template.mode != SyncMode.TWO_WAY) {
+                false
+            } else {
+                template.keepBothConflictCopies ?: current.keepBothConflictCopies
+            },
         )
     }
 

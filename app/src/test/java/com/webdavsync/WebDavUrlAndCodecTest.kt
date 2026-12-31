@@ -985,4 +985,39 @@ class WebDavUrlAndCodecTest {
         // Same source + sentinel, toggling dedupe keeps records.
         assertTrue(RuleIdentity.sameIdentity(images, images.copy(mediaStoreDedupeByHash = false)))
     }
+
+    @Test
+    fun unknownMediaStoreSentinelsAreRejectedByCodecEvenWithoutSource() {
+        val decoded = StateCodec.decodeRules(
+            """[
+              {"id":"r1","profileId":"p1","name":"Bogus","localTreeUri":"mediastore://bogus","localLabel":"X","remotePath":"a"}
+            ]""",
+        )
+        assertFalse(decoded.ok)
+        assertTrue(decoded.value.isEmpty())
+
+        val bogusWithSource = StateCodec.decodeRules(
+            """[
+              {"id":"r2","profileId":"p1","name":"Bogus source","localTreeUri":"mediastore://bogus","localLabel":"X","remotePath":"b","mediaStoreSource":"IMAGES"}
+            ]""",
+        )
+        assertFalse(bogusWithSource.ok)
+        assertTrue(bogusWithSource.value.isEmpty())
+
+        val malformed = StateCodec.decodeRules(
+            """[
+              {"id":"r3","profileId":"p1","name":"Extra","localTreeUri":"mediastore://images/extra","localLabel":"X","remotePath":"c","mediaStoreSource":null}
+            ]""",
+        )
+        assertFalse(malformed.ok)
+        // Valid legacy sentinel without source still normalizes to a valid rule.
+        val legacy = StateCodec.decodeRules(
+            """[
+              {"id":"r4","profileId":"p1","name":"Legacy","localTreeUri":"mediaSTORE://images/","localLabel":"X","remotePath":"d"}
+            ]""",
+        )
+        assertTrue(legacy.ok)
+        assertEquals(MediaStoreSource.IMAGES, legacy.value.single().mediaStoreSource)
+        assertEquals(MediaStoreSource.IMAGES.treeUri, legacy.value.single().localTreeUri)
+    }
 }

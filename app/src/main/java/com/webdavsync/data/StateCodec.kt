@@ -85,7 +85,10 @@ object StateCodec {
      *   made consistent using the source sentinel; a source paired with a real
      *   SAF tree URI drops the stray source so the SAF folder wins;
      * - a legacy `mediastore://...` tree URI without a source infers the
-     *   matching source.
+     *   matching source;
+     * - any remaining invalid/unknown MediaStore sentinel or malformed combo is
+     *   rejected fail-closed (`ok=false`, empty list) via
+     *   [com.webdavsync.sync.MediaStoreRuleConfig.validate].
      */
     fun decodeRules(raw: String?): Decoded<List<FolderRule>> {
         if (raw == null) return Decoded(emptyList(), ok = true)
@@ -99,6 +102,12 @@ object StateCodec {
                 ListSerializer(FolderRule.serializer()),
                 normalized,
             )
+            // Final fail-closed validation: unknown/malformed MediaStore
+            // sentinels (including `mediastore://bogus` with no source) are
+            // rejected instead of being loaded as nonsense local trees.
+            if (value.any { com.webdavsync.sync.MediaStoreRuleConfig.validate(it) != null }) {
+                return Decoded(emptyList(), ok = false)
+            }
             Decoded(value, ok = true)
         } catch (_: Exception) {
             Decoded(emptyList(), ok = false)

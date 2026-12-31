@@ -7,15 +7,19 @@ import com.webdavsync.sync.MediaDedupe
 import com.webdavsync.sync.MediaRow
 import com.webdavsync.sync.MediaStoreLayout
 import com.webdavsync.sync.MediaStorePermissions
+import com.webdavsync.sync.MediaStoreQueryLimits
 import com.webdavsync.sync.MediaStoreRuleConfig
 import com.webdavsync.sync.MediaStoreUris
+import com.webdavsync.sync.MediaStoreWritePolicy
 import com.webdavsync.sync.RuleOverlap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /** Pure JVM tests for AUTO-09 MediaStore tree mapping, URIs, permissions and dedupe. */
 class MediaStoreLayoutTest {
@@ -280,5 +284,221 @@ class MediaStoreLayoutTest {
         )
         assertEquals(mapOf("b/dup.jpg" to "a/dup.jpg"), selection.duplicateToKept)
         assertTrue(MediaDedupe.selectUnique(emptyList()).duplicateToKept.isEmpty())
+    }
+
+    @Test
+    fun fullAccessIsRequiredAndPartialSelectionIsDetectedFailClosed() {
+        val img = MediaStoreSource.IMAGES
+        val vid = MediaStoreSource.VIDEOS
+        val both = MediaStoreSource.IMAGES_AND_VIDEOS
+        // Requests include the Android 14 selection permission so the system
+        // can show the full/partial choice; sync still accepts only FULL.
+        assertEquals(
+            listOf(MediaStorePermissions.READ_MEDIA_IMAGES),
+            MediaStorePermissions.requestPermissions(33, img),
+        )
+        assertEquals(
+            listOf(
+                MediaStorePermissions.READ_MEDIA_IMAGES,
+                MediaStorePermissions.READ_MEDIA_VIDEO,
+                MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+            ),
+            MediaStorePermissions.requestPermissions(34, both),
+        )
+        assertEquals(
+            listOf(
+                MediaStorePermissions.READ_MEDIA_VIDEO,
+                MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+            ),
+            MediaStorePermissions.requestPermissions(35, vid),
+        )
+        assertEquals(
+            listOf(MediaStorePermissions.READ_EXTERNAL_STORAGE),
+            MediaStorePermissions.requestPermissions(32, img),
+        )
+
+        fun granted(vararg names: String): (String) -> Boolean = { it in names }
+        assertEquals(
+            MediaStorePermissions.Access.FULL,
+            MediaStorePermissions.accessState(34, both, granted(
+                MediaStorePermissions.READ_MEDIA_IMAGES,
+                MediaStorePermissions.READ_MEDIA_VIDEO,
+            )),
+        )
+        assertEquals(
+            MediaStorePermissions.Access.PARTIAL,
+            MediaStorePermissions.accessState(34, both, granted(
+                MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+            )),
+        )
+        // One full permission plus selected access is still only partial for a
+        // combined source that also includes videos.
+        assertEquals(
+            MediaStorePermissions.Access.PARTIAL,
+            MediaStorePermissions.accessState(34, both, granted(
+                MediaStorePermissions.READ_MEDIA_IMAGES,
+                MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+            )),
+        )
+        assertEquals(
+            MediaStorePermissions.Access.DENIED,
+            MediaStorePermissions.accessState(34, both, granted(
+                MediaStorePermissions.READ_MEDIA_IMAGES,
+            )),
+        )
+        // VISUAL_USER_SELECTED is meaningless before Android 14.
+        assertEquals(
+            MediaStorePermissions.Access.DENIED,
+            MediaStorePermissions.accessState(33, both, granted(
+                MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+            )),
+        )
+        assertFalse(MediaStorePermissions.hasPartialAccess(33, both, granted(
+            MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+        )))
+        assertTrue(MediaStorePermissions.hasPartialAccess(34, both, granted(
+            MediaStorePermissions.READ_MEDIA_VISUAL_USER_SELECTED,
+        )))
+        assertTrue(MediaStorePermissions.PARTIAL_PERMISSION_ERROR.contains("partial selection is not supported"))
+        assertTrue(MediaStorePermissions.FULL_ACCESS_GUIDANCE.contains("full"))
+        assertTrue(MediaStorePermissions.guidance(MediaStorePermissions.Access.FULL) == null)
+        assertTrue(MediaStorePermissions.deniedResultMessage(
+            MediaStorePermissions.Access.DENIED, permanentlyDenied = true,
+        )!!.contains("permanently denied"))
+        assertTrue(MediaStorePermissions.deniedResultMessage(
+            MediaStorePermissions.Access.PARTIAL, permanentlyDenied = false,
+        )!!.contains("partial selection is not supported"))
+        assertEquals("Open app settings", MediaStorePermissions.SETTINGS_BUTTON_LABEL)
+        assertEquals("package:com.webdavsync", MediaStorePermissions.appSettingsDataUri("com.webdavsync"))
+    }
+
+    @Test
+    fun mediaStoreWritePolicyRejectsCoercionUnsafeDirsAndOldAndroid() {
+        assertFalse(MediaStoreWritePolicy.supportsWrites(26))
+        assertFalse(MediaStoreWritePolicy.supportsWrites(28))
+        assertTrue(MediaStoreWritePolicy.supportsWrites(29))
+        assertTrue(MediaStoreWritePolicy.supportsWrites(34))
+        assertTrue(MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR.contains("Android 10+"))
+        assertTrue(MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR.contains("upload-only"))
+        assertFalse(MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR == MediaStorePermissions.PERMISSION_ERROR)
+
+        // Exact MIME mapping: no unknown/octet coercion to JPEG.
+        assertEquals("image/png", MediaStoreWritePolicy.resolveMime("photo.png", "application/octet-stream"))
+        assertEquals("video/mp4", MediaStoreWritePolicy.resolveMime("clip.mp4", null))
+        assertEquals("video/mp4", MediaStoreWritePolicy.resolveMime("clip.m4v", null))
+        assertEquals("video/quicktime", MediaStoreWritePolicy.resolveMime("clip.mov", null))
+        assertEquals("image/png", MediaStoreWritePolicy.resolveMime("photo.bin", "image/png"))
+        assertNull(MediaStoreWritePolicy.resolveMime("mystery.bin", "application/octet-stream"))
+        assertNull(MediaStoreWritePolicy.resolveMime("mystery", null))
+
+        val png = MediaStoreWritePolicy.resolveForWrite(
+            MediaStoreSource.IMAGES_AND_VIDEOS, "photo.png", "application/octet-stream",
+        )
+        assertEquals("image/png", png.mime)
+        assertFalse(png.isVideo)
+        val video = MediaStoreWritePolicy.resolveForWrite(
+            MediaStoreSource.IMAGES_AND_VIDEOS, "clip.mp4", "application/octet-stream",
+        )
+        assertEquals("video/mp4", video.mime)
+        assertTrue(video.isVideo)
+        assertThrows(IOException::class.java) {
+            MediaStoreWritePolicy.resolveForWrite(MediaStoreSource.IMAGES, "clip.mp4", "video/mp4")
+        }
+        assertThrows(IOException::class.java) {
+            MediaStoreWritePolicy.resolveForWrite(MediaStoreSource.VIDEOS, "photo.png", "image/png")
+        }
+        assertThrows(IOException::class.java) {
+            MediaStoreWritePolicy.resolveForWrite(
+                MediaStoreSource.IMAGES_AND_VIDEOS, "mystery.bin", "application/octet-stream",
+            )
+        }
+
+        assertTrue(MediaStoreWritePolicy.isAllowedRelativeDir("DCIM/Camera"))
+        assertTrue(MediaStoreWritePolicy.isAllowedRelativeDir("Pictures/Trip 2026/"))
+        assertTrue(MediaStoreWritePolicy.isAllowedRelativeDir("Movies"))
+        assertTrue(MediaStoreWritePolicy.isAllowedRelativeDir("Download"))
+        assertFalse(MediaStoreWritePolicy.isAllowedRelativeDir(""))
+        assertFalse(MediaStoreWritePolicy.isAllowedRelativeDir("Android/data"))
+        assertFalse(MediaStoreWritePolicy.isAllowedRelativeDir("DCIM/../escape"))
+        assertFalse(MediaStoreWritePolicy.isAllowedRelativeDir("DCIM//Camera"))
+        assertTrue(MediaStoreWritePolicy.relativeDirError("Android/data").contains("DCIM"))
+
+        val consent = MediaStoreWritePolicy.writeSecurityMessage(true, "delete", "photo.png")
+        val ownership = MediaStoreWritePolicy.writeSecurityMessage(false, "rename", "photo.png")
+        assertTrue(consent.contains("needs user consent"))
+        assertTrue(consent.contains("background sync cannot grant"))
+        assertTrue(ownership.contains("ownership/consent"))
+        assertTrue(ownership.contains("not a read-permission problem"))
+        assertFalse(consent.contains(MediaStorePermissions.PERMISSION_ERROR))
+        assertFalse(ownership.contains(MediaStorePermissions.PERMISSION_ERROR))
+    }
+
+    @Test
+    fun mediaStoreQueryCapBoundaryReportsOverflowInsteadOfSilentTruncation() {
+        assertEquals(50_000, MediaStoreQueryLimits.MAX_LISTED_ROWS)
+        assertFalse(MediaStoreQueryLimits.exceedsCap(0))
+        assertFalse(MediaStoreQueryLimits.exceedsCap(50_000))
+        assertTrue(MediaStoreQueryLimits.exceedsCap(50_001))
+        assertNull(MediaStoreQueryLimits.errorForOverflow("images", 50_000))
+        val error = MediaStoreQueryLimits.errorForOverflow("videos", 50_001)
+        assertNotNull(error)
+        assertTrue(error!!.message!!.contains("more than 50000"))
+        assertTrue(error.message!!.contains("stopped safely"))
+        assertTrue(error.message!!.contains("videos"))
+    }
+
+    @Test
+    fun layoutDisambiguatesFileAgainstVirtualFolderAndRejectsLegacyEmptySegments() {
+        val rows = listOf(
+            row(1, "foo", relativePath = "DCIM/", mime = "image/jpeg"),
+            row(2, "inside.jpg", relativePath = "DCIM/foo/"),
+            row(3, "bar.jpg", relativePath = "DCIM/"),
+            row(4, "bar.jpg", relativePath = "DCIM/bar.jpg/"),
+        )
+        val tree = MediaStoreLayout.build(MediaStoreSource.IMAGES, rows)
+        val dcim = tree.dirAt("DCIM")!!
+        val dirNames = dcim.dirs.map { it.name }
+        val fileNames = dcim.files.map { it.name }
+        // Folder "foo" keeps its name; file "foo" is deterministically renamed.
+        assertTrue("foo" in dirNames)
+        assertEquals("foo (1)", dcim.files.first { it.rowId == 1L }.name)
+        // Folder "bar.jpg" exists as a directory; the file of that name is renamed.
+        assertEquals("bar.jpg", tree.dirAt("DCIM/bar.jpg")!!.name)
+        assertTrue("bar (3).jpg" in fileNames)
+        // No child path is shared by a directory and a file.
+        val childPaths = (dcim.dirs.map { it.path } + dcim.files.map { it.path })
+        assertEquals(childPaths.size, childPaths.toSet().size)
+        assertNull(tree.fileAt("DCIM/foo"))
+        assertNull(tree.fileAt("DCIM/bar.jpg"))
+        assertTrue(tree.fileAt("DCIM/foo (1)") != null)
+        assertEquals(tree, MediaStoreLayout.build(MediaStoreSource.IMAGES, rows.reversed()))
+
+        // Legacy DATA paths with empty internal segments are rejected (not filtered/collapsed).
+        val legacy = MediaStoreLayout.build(
+            MediaStoreSource.IMAGES,
+            listOf(
+                row(10, "a.jpg", absolutePath = "/storage/emulated/0//DCIM/a.jpg"),
+                row(11, "b.jpg", absolutePath = "/storage/emulated/0/DCIM//b.jpg"),
+                row(12, "c.jpg", absolutePath = "/storage/emulated/0/DCIM/Camera/c.jpg"),
+                row(13, "d.jpg", absolutePath = "//storage/emulated/0/DCIM/d.jpg"),
+            ),
+        )
+        assertEquals(listOf("DCIM/Camera/c.jpg"), legacy.files.map { it.path })
+    }
+
+    @Test
+    fun ruleConfigRejectsUnknownSentinelsEvenWithoutSource() {
+        fun rule(uri: String, source: MediaStoreSource?) = FolderRule(
+            id = "r1", profileId = "p1", name = "Media",
+            localTreeUri = uri, localLabel = "Media", remotePath = "photos",
+            mode = SyncMode.UPLOAD_ONLY, mediaStoreSource = source,
+        )
+        assertNotNull(MediaStoreRuleConfig.validate(rule("mediastore://bogus", null)))
+        assertNotNull(MediaStoreRuleConfig.validate(rule("mediastore://bogus/", null)))
+        assertNotNull(MediaStoreRuleConfig.validate(rule("mediastore://images/extra", null)))
+        assertNotNull(MediaStoreRuleConfig.validate(rule("mediastore://bogus", MediaStoreSource.IMAGES)))
+        assertNotNull(MediaStoreRuleConfig.validate(rule("mediastore://images/", MediaStoreSource.IMAGES)))
+        assertNull(MediaStoreRuleConfig.validate(rule("content://tree/x", null)))
+        assertNull(MediaStoreRuleConfig.validate(rule("", null)))
     }
 }

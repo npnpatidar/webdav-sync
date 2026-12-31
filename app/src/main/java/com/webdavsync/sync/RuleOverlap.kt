@@ -28,6 +28,13 @@ import java.net.URLDecoder
  * disjoint extensions still cannot move the same file, and rules with
  * overlapping extensions remain flagged even if advanced filters might be
  * disjoint (false positives are safe; no new false negatives are introduced).
+ *
+ * MediaStore vs SAF overlap limitation: a MediaStore rule covers a virtual
+ * photo/video collection while a SAF rule may point at device folders (for
+ * example DCIM) containing the same physical files. These are treated as
+ * distinct local sources here (no save-time conflict), so the UI documents the
+ * limitation and MediaStore delete-after-sync expiry is conservatively skipped
+ * while any other enabled rule exists.
  */
 object RuleOverlap {
 

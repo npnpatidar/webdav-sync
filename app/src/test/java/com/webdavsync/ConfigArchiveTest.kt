@@ -2273,5 +2273,15 @@ class ConfigArchiveTest {
             mediaStoreSource = MediaStoreSource.IMAGES,
         )
         assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(sourceOnSaf).error)
+        val unknownSentinel = mediaRule.copy(
+            localTreeUri = "mediastore://bogus",
+            mediaStoreSource = null,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(unknownSentinel).error)
+        val malformedSentinel = mediaRule.copy(
+            localTreeUri = "mediastore://images/extra",
+            mediaStoreSource = MediaStoreSource.IMAGES,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(malformedSentinel).error)
     }
 }

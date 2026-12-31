@@ -187,6 +187,7 @@ import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.ImportMode
 import com.webdavsync.sync.LogRedactionLevel
 import com.webdavsync.sync.MediaStorePermissions
+import com.webdavsync.sync.MediaStoreWritePolicy
 import com.webdavsync.sync.MergeConflictPolicy
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
@@ -5416,6 +5417,7 @@ private fun FolderForm(
         mutableStateOf(existing?.mediaStoreDedupeByHash ?: true)
     }
     var mediaPermissionRefresh by remember { mutableIntStateOf(0) }
+    var mediaPermissionRequested by rememberSaveable { mutableStateOf(false) }
     var remotePath by rememberSaveable { mutableStateOf(existing?.remotePath ?: "") }
     var mode by rememberSaveable { mutableStateOf(existing?.mode ?: SyncMode.TWO_WAY) }
     var includeText by rememberSaveable { mutableStateOf(existing?.includeExtensions?.joinToString(",") ?: "") }
@@ -5588,24 +5590,58 @@ private fun FolderForm(
         formLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { formLifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    fun isMediaPermissionPermanentlyDenied(source: MediaStoreSource): Boolean {
+        if (!mediaPermissionRequested) return false
+        val activity = context.findActivity() ?: return false
+        val required = MediaStorePermissions.required(Build.VERSION.SDK_INT, source)
+        return required.isNotEmpty() && required.none { permission ->
+            runCatching { activity.shouldShowRequestPermissionRationale(permission) }.getOrDefault(false)
+        }
+    }
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         mediaPermissionRefresh++
         val source = mediaStoreSource
-        if (source != null && !MediaStorePermissions.has(context, source)) {
-            setStatus("Photo/video access was not granted — grant it to back up device media.")
+        if (source != null) {
+            val state = MediaStorePermissions.accessState(context, source)
+            MediaStorePermissions.deniedResultMessage(
+                state,
+                isMediaPermissionPermanentlyDenied(source),
+            )?.let { setStatus(it) }
         }
     }
     val permissionSource = mediaStoreSource
-    val mediaPermissionsGranted = remember(permissionSource, mediaPermissionRefresh) {
-        permissionSource?.let { MediaStorePermissions.has(context, it) } ?: true
+    val mediaPermissionState = remember(permissionSource, mediaPermissionRefresh) {
+        permissionSource?.let { MediaStorePermissions.accessState(context, it) }
+            ?: MediaStorePermissions.Access.FULL
+    }
+    val mediaPermissionsGranted = mediaPermissionState == MediaStorePermissions.Access.FULL
+    val mediaPermissionPermanentlyDenied = remember(
+        permissionSource, mediaPermissionRefresh, mediaPermissionRequested,
+    ) {
+        permissionSource?.let { source ->
+            mediaPermissionState != MediaStorePermissions.Access.FULL &&
+                isMediaPermissionPermanentlyDenied(source)
+        } ?: false
+    }
+    fun openAppSettings() {
+        runCatching {
+            context.startActivity(
+                Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(MediaStorePermissions.appSettingsDataUri(context.packageName).toUri())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure {
+            setStatus("Could not open app settings — open App info manually.")
+        }
     }
     fun requestMediaPermissions(source: MediaStoreSource) {
-        if (MediaStorePermissions.has(context, source)) return
-        val required = MediaStorePermissions.required(Build.VERSION.SDK_INT, source)
-        if (required.isNotEmpty()) {
-            runCatching { mediaPermissionLauncher.launch(required.toTypedArray()) }
+        if (MediaStorePermissions.hasFullAccess(context, source)) return
+        mediaPermissionRequested = true
+        val requested = MediaStorePermissions.requestPermissions(Build.VERSION.SDK_INT, source)
+        if (requested.isNotEmpty()) {
+            runCatching { mediaPermissionLauncher.launch(requested.toTypedArray()) }
         }
     }
     fun selectLocalSource(source: MediaStoreSource?) {
@@ -5869,6 +5905,11 @@ private fun FolderForm(
         localTreeUri = localTreeUri,
         localLabel = localLabel,
         mediaStoreDedupeByHash = mediaStoreDedupeByHash,
+        deleteDaysText = deleteDaysText,
+        propagateEdits = propagateEdits,
+        verifyContents = verifyContents && propagateEdits,
+        propagateDeletions = propagateDeletions,
+        keepBothConflictCopies = keepBothConflictCopies && mode == SyncMode.TWO_WAY,
     )
 
     fun clearTemplateSelection() {
@@ -5897,6 +5938,11 @@ private fun FolderForm(
         localTreeUri = applied.localTreeUri
         localLabel = applied.localLabel
         mediaStoreDedupeByHash = applied.mediaStoreDedupeByHash
+        deleteDaysText = applied.deleteDaysText
+        propagateEdits = applied.propagateEdits
+        verifyContents = applied.verifyContents && applied.propagateEdits
+        propagateDeletions = applied.propagateDeletions
+        keepBothConflictCopies = applied.keepBothConflictCopies && applied.mode == SyncMode.TWO_WAY
         if (applied.mediaStoreSource != null) {
             requestMediaPermissions(applied.mediaStoreSource)
         }
@@ -6523,38 +6569,82 @@ private fun FolderForm(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Uses Android's media library instead of a picked folder. Camera backup uses upload-only " +
-                        "so photos and videos on this phone are never deleted or overwritten.",
+                    "Uses Android's media library instead of a picked folder. The Camera backup template uses " +
+                        "upload-only with duplicate skipping so device photos and videos are not deleted or replaced. " +
+                        "If you enable two-way/download, edit/deletion propagation or delete-after-sync, this rule " +
+                        "can modify or delete device media (subject to the safety brake).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (!MediaStoreWritePolicy.supportsWrites(Build.VERSION.SDK_INT)) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR + ". " +
+                            "On this Android version use upload-only or pick a SAF folder for two-way/download.",
+                    )
+                }
                 if (!mediaPermissionsGranted) {
                     Spacer(Modifier.height(8.dp))
+                    val stateLabel = if (mediaPermissionState == MediaStorePermissions.Access.PARTIAL) {
+                        MediaStorePermissions.PARTIAL_PERMISSION_ERROR
+                    } else {
+                        MediaStorePermissions.FULL_ACCESS_GUIDANCE
+                    }
                     WarningCard(
-                        "Photo/video access is required to list and back up this media source. " +
-                            "You can save the rule, but sync fails with a permission error until access is granted.",
+                        "$stateLabel You can save the rule, but sync fails with a permission error until " +
+                            "full photo/video library access is granted.",
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
-                        enabled = !busy && !saving,
-                        onClick = { requestMediaPermissions(source) },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Grant photo/video access")
+                        OutlinedButton(
+                            enabled = !busy && !saving,
+                            onClick = { requestMediaPermissions(source) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Grant full photo/video access")
+                        }
+                        if (mediaPermissionPermanentlyDenied || mediaPermissionRequested) {
+                            OutlinedButton(
+                                enabled = !busy && !saving,
+                                onClick = { openAppSettings() },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(MediaStorePermissions.SETTINGS_BUTTON_LABEL)
+                            }
+                        }
+                    }
+                    if (mediaPermissionPermanentlyDenied) {
+                        Text(
+                            "Permission is permanently denied — Android will not show the prompt again. " +
+                                "Open App info / settings and allow Photos and videos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                 } else {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Photo/video access granted.",
+                        "Full photo/video access granted.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
                 Text(
-                    "On Android 14+, if you grant access only to selected photos/videos, only those selected " +
-                        "items are backed up. MediaStore rules need Android's media read permission.",
+                    "Android 14+ selected/partial photo access is not supported for sync: partial selection " +
+                        "is rejected fail-closed to avoid propagating deletions for unseen media. Grant full " +
+                        "library access or use a SAF folder.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Cross-rule note: a SAF folder rule covering the same device folders is not detected as " +
+                        "overlapping a MediaStore rule. MediaStore delete-after-sync is skipped while any other " +
+                        "enabled rule exists.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -7162,6 +7252,32 @@ private fun FolderForm(
                     "unless the server copy changes.",
                 isError = false,
             )
+            if (mediaStoreSource != null) {
+                val destructiveMediaSettings = mode != SyncMode.UPLOAD_ONLY ||
+                    (deleteDays ?: 0) > 0 || propagateDeletions || propagateEdits ||
+                    (keepBothConflictCopies && mode == SyncMode.TWO_WAY)
+                if (destructiveMediaSettings) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        "MediaStore rule with non-upload-only or destructive settings: sync can download into, " +
+                            "replace, trash or expiry-delete device media (subject to the safety brake and " +
+                            "Android 10+ write support). The Camera backup template keeps these disabled.",
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                WarningCard(
+                    "MediaStore delete-after-sync is conservatively skipped while any other enabled rule exists " +
+                        "because cross-rule SAF/MediaStore overlap cannot be verified safely.",
+                    isError = false,
+                )
+                if (!MediaStoreWritePolicy.supportsWrites(Build.VERSION.SDK_INT)) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR +
+                            " on this Android version — enable only upload or pick a SAF folder.",
+                    )
+                }
+            }
 
             Spacer(Modifier.height(12.dp))
             Text("Trash retention", style = MaterialTheme.typography.labelLarge)

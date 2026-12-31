@@ -277,6 +277,13 @@ class RuleTemplatesUiTest {
         assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.treeUri, applied.localTreeUri)
         assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.displayLabel, applied.localLabel)
         assertTrue(applied.mediaStoreDedupeByHash)
+        // Camera template explicitly clears destructive settings so its claim
+        // matches even when applied over an edited rule.
+        assertEquals("0", applied.deleteDaysText)
+        assertFalse(applied.propagateEdits)
+        assertFalse(applied.verifyContents)
+        assertFalse(applied.propagateDeletions)
+        assertFalse(applied.keepBothConflictCopies)
         // Non-template fields are untouched.
         assertEquals(customValues.name, applied.name)
         assertEquals(customValues.remotePath, applied.remotePath)
@@ -355,5 +362,49 @@ class RuleTemplatesUiTest {
                 fresh.copy(localTreeUri = "content://tree/primary%3ADCIM", localLabel = "DCIM"),
             ),
         )
+    }
+
+    @Test
+    fun cameraTemplateClearsDestructiveSettingsFromEditedRule() {
+        val destructive = RuleTemplatesUi.FormValues(
+            mode = SyncMode.TWO_WAY,
+            deleteDaysText = "7",
+            propagateEdits = true,
+            verifyContents = true,
+            propagateDeletions = true,
+            keepBothConflictCopies = true,
+            mediaStoreDedupeByHash = false,
+        )
+        val camera = RuleTemplatesUi.templateById("camera_backup")!!
+        val applied = RuleTemplatesUi.apply(camera, destructive)
+        assertEquals(SyncMode.UPLOAD_ONLY, applied.mode)
+        assertEquals("0", applied.deleteDaysText)
+        assertFalse(applied.propagateEdits)
+        assertFalse(applied.verifyContents)
+        assertFalse(applied.propagateDeletions)
+        assertFalse(applied.keepBothConflictCopies)
+        assertTrue(applied.mediaStoreDedupeByHash)
+        assertEquals(camera.id, RuleTemplatesUi.activeTemplate(camera.id, applied)?.id)
+        // Re-enabling a destructive MediaStore setting manually clears the
+        // active template chip (the UI shows a warning).
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                camera.id,
+                applied.copy(propagateDeletions = true),
+            ),
+        )
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                camera.id,
+                applied.copy(deleteDaysText = "1"),
+            ),
+        )
+        // SAf/other templates preserve existing destructive settings.
+        val other = RuleTemplatesUi.apply(
+            RuleTemplatesUi.templateById("photos_backup")!!,
+            destructive.copy(mediaStoreSource = null, localTreeUri = "", localLabel = ""),
+        )
+        assertEquals("7", other.deleteDaysText)
+        assertTrue(other.propagateDeletions)
     }
 }

@@ -337,9 +337,15 @@ data class FolderRule(
     val mediaStoreSource: MediaStoreSource? = null,
     /**
      * AUTO-09 content-hash dedupe for MediaStore rules. When true (default)
-     * each selected local media item is hashed before planning and identical
-     * content is uploaded once, keeping the lexicographically smallest path.
-     * Has no effect for SAF rules; not part of [com.webdavsync.sync.RuleIdentity].
+     * each selected local media item is hashed before planning (reusing an
+     * existing record's localHash when path+size+mtime still match) and
+     * identical content is uploaded once, keeping the lexicographically
+     * smallest path. Dedupe-skipped duplicates remain in local presence maps
+     * but all planned actions for them are suppressed (both sides and records
+     * stay untouched; not recorded/tombstoned/expired). First run/read-cost is
+     * one stream per changed/unknown media item; unchanged recorded items are
+     * not re-read. Has no effect for SAF rules; not part of
+     * [com.webdavsync.sync.RuleIdentity].
      */
     val mediaStoreDedupeByHash: Boolean = true,
 )
