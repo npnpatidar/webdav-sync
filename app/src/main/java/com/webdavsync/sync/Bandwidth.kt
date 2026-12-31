@@ -31,6 +31,26 @@ import java.io.OutputStream
  *   bodies) and are shared across transfers within one rule run. Control
  *   requests are never throttled. Existing rule schedules decide when sync
  *   runs; there is no separate bandwidth schedule.
+ * - The Wi-Fi/metered profile is sampled ONCE per rule run (at run start from
+ *   the network snapshot/worker hint) and the resulting effective limits are
+ *   passed unchanged to that run's client. A mid-run network handoff (e.g.
+ *   Wi-Fi -> mobile) does not re-sample the profile until the next run.
+ * - Cooperative pause/cancel releases throttling (bypasses remaining waits)
+ *   so the in-flight PUT/GET finishes at full link speed to the next safe
+ *   file boundary; it never aborts a PUT mid-body. This protects remote PUT
+ *   integrity and keeps download temp/resume sidecars coherent. Residual
+ *   limitation: the current file still transfers its remaining bytes at
+ *   link speed (bounded by the network, not by the configured cap), and the
+ *   engine stops before the next file; a resume/fresh run picks up the next
+ *   rules. Hard cancellation (thread interrupt or the test-only cancelled
+ *   predicate) aborts a wait promptly after refunding reserved debt.
+ * - Limited fail-open limitation (unchanged, documented explicitly):
+ *   corrupt persisted bandwidth values never fail sync. StateCodec drops
+ *   corrupt/out-of-range rule overrides to null (inherit the app-wide value)
+ *   and normalizes corrupt/out-of-range global values to 0 (unlimited) or
+ *   MAX, so a damaged settings blob can effectively disable a cap until the
+ *   user re-enters a valid limit. This is intentional fail-open availability,
+ *   not a security boundary.
  */
 object Bandwidth {
     const val BYTES_PER_KIB = 1024L
@@ -69,6 +89,9 @@ object Bandwidth {
      * Resolves effective limits for [rule] (null = settings only), [settings]
      * and the current network's metered state. Each profile independently
      * applies the rule override when non-null, otherwise the global field.
+     * Corrupt persisted values were already normalized fail-open by StateCodec
+     * (invalid rule override -> null/inherit, invalid global -> 0/unlimited or
+     * MAX), so this function always returns non-negative safe rates.
      */
     fun resolve(
         rule: FolderRule?,
@@ -159,6 +182,28 @@ object Bandwidth {
 }
 
 /**
+ * Per-rule-run runtime controls wired into a [WebDavClient]'s shared bandwidth
+ * limiters. Production supplies cooperative [released] (TransferControl pause/
+ * cancel -> finish current file at full speed to the safe boundary) and hard
+ * [cancelled] (cancelled worker coroutine; WebDavClient applies it as release
+ * for uploads so PUT bodies never abort mid-write, and as a hard wait abort
+ * for downloads whose temp/resume cleanup already handles partial bodies).
+ * Tests can inject deterministic [clockNanos]/[sleepNanos]. The default has
+ * no controls and real time so existing call sites behave unchanged.
+ */
+class BandwidthRuntime(
+    val released: () -> Boolean = { false },
+    val cancelled: () -> Boolean = { false },
+    val clockNanos: () -> Long = { System.nanoTime() },
+    val sleepNanos: (Long) -> Unit = BandwidthLimiter.DEFAULT_SLEEP_NANOS,
+) {
+    companion object {
+        /** Shared inert default so data-class config equality stays stable. */
+        val NONE: BandwidthRuntime = BandwidthRuntime()
+    }
+}
+
+/**
  * Thread-safe token-bucket byte rate limiter.
  *
  * The bucket holds up to `min(rateBytesPerSecond, maxBurstBytes)` bytes
@@ -180,7 +225,21 @@ class BandwidthLimiter(
     maxBurstBytes: Long = Bandwidth.DEFAULT_MAX_BURST_BYTES,
     private val clockNanos: () -> Long = { System.nanoTime() },
     private val sleepNanos: (Long) -> Unit = DEFAULT_SLEEP_NANOS,
+    /**
+     * Hard cancellation: throws [InterruptedIOException] promptly (after
+     * refunding the reserved debt for the aborted acquire). Used for tests
+     * and non-cooperative stops; production cooperative pause/cancel uses
+     * [released] instead so an in-flight PUT is never aborted mid-body.
+     */
     private val cancelled: () -> Boolean = { false },
+    /**
+     * Cooperative throttle release (pause/cancel/system stop): stops waiting
+     * and bypasses the remaining pacing without throwing. Checked before each
+     * reserve and before every <=50 ms sleep slice. The current chunk's
+     * unserved reservation debt is refunded before returning so a resumed
+     * limiter is not left over-throttled.
+     */
+    private val released: () -> Boolean = { false },
 ) {
     val bytesPerSecond: Long = requestedBytesPerSecond.coerceAtLeast(0L)
     private val burstCapBytes: Long = maxBurstBytes.coerceAtLeast(1L)
@@ -197,17 +256,54 @@ class BandwidthLimiter(
 
     /**
      * Reserves [bytes] and waits until their pacing time has elapsed.
-     * No-op for unlimited limiters or non-positive byte counts.
+     * No-op for unlimited limiters or non-positive byte counts. Returns
+     * immediately when [released] is true (throttle bypass), and refunds all
+     * reservations made by this call if a wait is cancelled/interrupted/
+     * throws so a reused limiter never carries phantom debt.
      */
     fun acquire(bytes: Long) {
         if (!isLimited || bytes <= 0L) return
+        // Cooperative release wins over pacing, but an explicit hard-cancel
+        // predicate still aborts (cancelled checked before released in waits).
+        if (released() && !cancelled()) return
         var remaining = bytes
-        while (remaining > 0L) {
-            val chunk = minOf(remaining, MAX_ACQUIRE_CHUNK_BYTES)
-            val waitNanos = reserveWaitNanos(chunk)
-            if (waitNanos > 0L) sleepWait(waitNanos)
-            remaining -= chunk
+        var reservedCost = 0L
+        try {
+            while (remaining > 0L) {
+                if (released() && !cancelled()) return
+                val chunk = minOf(remaining, MAX_ACQUIRE_CHUNK_BYTES)
+                val waitNanos = reserveWaitNanos(chunk)
+                reservedCost = saturatedAdd(
+                    reservedCost,
+                    saturatedMul(chunk, NANOS_PER_SECOND),
+                )
+                if (waitNanos > 0L) {
+                    if (!sleepWait(waitNanos)) return
+                }
+                remaining -= chunk
+            }
+        } catch (t: Throwable) {
+            // Aborted mid-acquire: undo the full reservation(s) from this
+            // call. Elapsed time will still refill the bucket on the next
+            // reserve (capped to one burst), so subsequent transfers are not
+            // double-charged for bytes that were never handed to a delegate.
+            refundReserved(reservedCost)
+            throw t
         }
+    }
+
+    @Synchronized
+    private fun refundReserved(cost: Long) {
+        if (cost <= 0L) return
+        credit = saturatedAdd(credit, cost).coerceAtMost(creditCap)
+    }
+
+    /** Refunds only the unserved wait portion of a released current chunk. */
+    @Synchronized
+    private fun refundPartialWait(remainingNanos: Long) {
+        if (remainingNanos <= 0L || bytesPerSecond <= 0L) return
+        val refund = saturatedMul(remainingNanos, bytesPerSecond)
+        credit = saturatedAdd(credit, refund).coerceAtMost(creditCap)
     }
 
     @Synchronized
@@ -228,11 +324,20 @@ class BandwidthLimiter(
         return quotient + if (remainder > 0L) 1L else 0L
     }
 
-    private fun sleepWait(totalNanos: Long) {
+    /**
+     * Sleeps up to [totalNanos] in <=50 ms slices checking cancellation and
+     * release each slice. Returns true when the full wait completed, false
+     * when cooperation released the throttle (partial debt refunded).
+     */
+    private fun sleepWait(totalNanos: Long): Boolean {
         var remaining = totalNanos
         while (remaining > 0L) {
             if (cancelled()) {
                 throw InterruptedIOException("Bandwidth limit wait cancelled")
+            }
+            if (released()) {
+                refundPartialWait(remaining)
+                return false
             }
             if (Thread.currentThread().isInterrupted) {
                 throw InterruptedIOException("Bandwidth limit wait interrupted")
@@ -246,6 +351,7 @@ class BandwidthLimiter(
             }
             remaining -= chunk
         }
+        return true
     }
 
     companion object {
@@ -276,6 +382,7 @@ class BandwidthLimiter(
             clockNanos: () -> Long = { System.nanoTime() },
             sleepNanos: (Long) -> Unit = DEFAULT_SLEEP_NANOS,
             cancelled: () -> Boolean = { false },
+            released: () -> Boolean = { false },
         ): BandwidthLimiter? = if (bytesPerSecond <= 0L) {
             null
         } else {
@@ -285,6 +392,7 @@ class BandwidthLimiter(
                 clockNanos = clockNanos,
                 sleepNanos = sleepNanos,
                 cancelled = cancelled,
+                released = released,
             )
         }
 
@@ -317,7 +425,14 @@ class ThrottledOutputStream(
     }
 
     override fun write(b: ByteArray, off: Int, len: Int) {
-        if (len <= 0) return
+        // Validate the OutputStream contract BEFORE any pacing/sleep or
+        // delegate mutation. off > b.size - len avoids int overflow.
+        if (off < 0 || len < 0 || off > b.size - len) {
+            throw IndexOutOfBoundsException(
+                "write bounds out of range: off=$off, len=$len, size=${b.size}",
+            )
+        }
+        if (len == 0) return
         active?.acquire(len.toLong())
         delegate.write(b, off, len)
     }
@@ -328,8 +443,15 @@ class ThrottledOutputStream(
 }
 
 /**
- * Java-IO download stream wrapper: paces bytes read from the delegate.
- * Null/unlimited limiter is a no-op fast path.
+ * Java-IO download stream wrapper: paces bytes read or skipped from the
+ * delegate. Null/unlimited limiter is a no-op fast path.
+ *
+ * `skip` delegates the skip to the underlying stream and paces the number of
+ * bytes actually skipped (same accounting as reads), so callers cannot bypass
+ * the download rate by skipping. `mark`/`markSupported`/`reset` pass through
+ * to the delegate: resetting a mark lets the caller re-read bytes, and those
+ * re-reads are paced again (pacing is per returned/skipped byte, so reset
+ * never bypasses the limiter; it can only charge the same bytes twice).
  */
 class ThrottledInputStream(
     private val delegate: InputStream,
@@ -349,7 +471,11 @@ class ThrottledInputStream(
         return n
     }
 
-    override fun skip(n: Long): Long = delegate.skip(n)
+    override fun skip(n: Long): Long {
+        val skipped = delegate.skip(n)
+        if (skipped > 0L) active?.acquire(skipped)
+        return skipped
+    }
 
     override fun available(): Int = delegate.available()
 

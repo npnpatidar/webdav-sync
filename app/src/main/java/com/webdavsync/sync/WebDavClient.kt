@@ -187,7 +187,20 @@ class WebDavClient(
     /** Injectable monotonic clock/sleep/cancellation for deterministic bandwidth tests. */
     private val bandwidthClockNanos: () -> Long = { System.nanoTime() },
     private val bandwidthSleepNanos: (Long) -> Unit = BandwidthLimiter.DEFAULT_SLEEP_NANOS,
+    /**
+     * Hard wait cancellation predicate. On downloads it aborts a throttled
+     * wait with [java.io.InterruptedIOException] (the engine's temp/resume
+     * cleanup handles the partial body). On uploads it is treated as
+     * cooperative release so an in-flight PUT is never aborted mid-body and
+     * cannot leave a partial remote overwrite.
+     */
     private val bandwidthCancelled: () -> Boolean = { false },
+    /**
+     * Cooperative pause/cancel predicate: stops waiting and bypasses
+     * remaining pacing without throwing, so the current PUT/GET finishes at
+     * full link speed and the engine stops at the next safe file boundary.
+     */
+    private val bandwidthReleased: () -> Boolean = { false },
 ) : RemoteApi {
 
     private val retryTracker: RetryAfterTracker = RetryAfterTracker(
@@ -201,13 +214,18 @@ class WebDavClient(
         uploadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
         clockNanos = bandwidthClockNanos,
         sleepNanos = bandwidthSleepNanos,
-        cancelled = bandwidthCancelled,
+        // Never abort an in-flight PUT mid-body: pause/cancel/system-stop all
+        // release pacing so the body finishes completely, then the engine
+        // stops at the next safe boundary.
+        cancelled = { false },
+        released = { bandwidthReleased() || bandwidthCancelled() },
     )
     private val downloadLimiter: BandwidthLimiter? = BandwidthLimiter.forRate(
         downloadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
         clockNanos = bandwidthClockNanos,
         sleepNanos = bandwidthSleepNanos,
         cancelled = bandwidthCancelled,
+        released = bandwidthReleased,
     )
 
     private val effectiveRetries: Int = retries.coerceIn(MIN_RETRIES, MAX_RETRIES)

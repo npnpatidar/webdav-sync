@@ -45,6 +45,14 @@ data class WebDavClientConfig(
      */
     val uploadLimitBytesPerSec: Long = 0L,
     val downloadLimitBytesPerSec: Long = 0L,
+    /**
+     * Runtime pause/cancel/system-stop controls + optional deterministic
+     * clock/sleep for this client's shared bandwidth limiters. Defaults to an
+     * inert real-time runtime so profile/form/connection-test clients keep
+     * working; per-run production factories replace it with the engine's
+     * TransferControl + coroutine-job checks.
+     */
+    val bandwidthRuntime: BandwidthRuntime = BandwidthRuntime.NONE,
 ) {
     fun create(): WebDavClient = WebDavClient(
         baseUrl = baseUrl,
@@ -74,6 +82,10 @@ data class WebDavClientConfig(
         proxyPassword = proxyPassword,
         uploadLimitBytesPerSec = uploadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
         downloadLimitBytesPerSec = downloadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
+        bandwidthClockNanos = bandwidthRuntime.clockNanos,
+        bandwidthSleepNanos = bandwidthRuntime.sleepNanos,
+        bandwidthReleased = bandwidthRuntime.released,
+        bandwidthCancelled = bandwidthRuntime.cancelled,
     )
 
     companion object {

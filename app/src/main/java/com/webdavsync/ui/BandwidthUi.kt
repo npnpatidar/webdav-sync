@@ -13,6 +13,16 @@ import com.webdavsync.sync.Bandwidth
  * or a whole number 1..MAX. Invalid input is rejected before saving and never
  * coerced silently by the UI; StateCodec/ConfigArchive have their own safe
  * persisted/import normalization rules documented in those files.
+ *
+ * Documented limitations (unchanged behavior):
+ * - The Wi-Fi/metered profile is sampled once per rule run; a mid-run network
+ *   handoff keeps the sampled profile until the next run.
+ * - Corrupt persisted bandwidth settings fail open: invalid rule overrides
+ *   drop to inherit and invalid global values normalize to 0 (unlimited) or
+ *   MAX, never blocking sync. Re-enter a valid limit to restore the cap.
+ * - Pause/cancel releases throttling for the current file (finishes at link
+ *   speed to the next safe boundary); it never aborts an in-flight PUT
+ *   mid-body. The current file may send/consume its remaining bytes.
  */
 object BandwidthUi {
     const val MAX_KIBPS = Bandwidth.MAX_LIMIT_KIBPS
@@ -20,10 +30,12 @@ object BandwidthUi {
     const val HELP_TEXT =
         "Limits pace file body transfers only (uploads/downloads). Control requests, metadata, " +
             "checksums and progress reporting are not throttled. Limits are shared across transfers " +
-            "within each rule run; 0 means unlimited."
+            "within each rule run; 0 means unlimited. The Wi-Fi/mobile profile is chosen once per " +
+            "run, and pause/cancel finishes the current file at full speed before stopping."
     const val SCHEDULE_NOTE =
         "Bandwidth limits do not have a separate schedule or time window. Sync runs only when your " +
-            "existing app/rule schedule and conditions allow, and limits apply to those transfers."
+            "existing app/rule schedule and conditions allow, and limits apply to those transfers. " +
+            "Corrupt saved bandwidth values fail open to unlimited/inherit until re-entered."
     const val OVERRIDE_HELP =
         "Leave a field blank to inherit the app-wide limit, or enter 0 for unlimited on this rule."
     const val UNIT_HINT = "Values are KiB/s (1024 bytes/second); 0 = unlimited."

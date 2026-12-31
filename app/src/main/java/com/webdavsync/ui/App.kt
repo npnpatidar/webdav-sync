@@ -11249,6 +11249,7 @@ private fun LogsScreen(
                             ruleId = ruleId,
                             relativePaths = rawLog.conflicts.map { it.relativePath }.toSet(),
                             choice = choice,
+                            meteredNetwork = SyncViewModel.currentNetworkMetered(resolveContext),
                         )
                         resolveBusy = false
                         result.onSuccess { count ->

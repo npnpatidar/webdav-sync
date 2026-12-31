@@ -132,18 +132,10 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
      * network. Missing capability/service/network (unknown) is treated as
      * metered conservatively so mobile bandwidth limits still apply; the
      * worker re-reads live capabilities at execution time and prefers them.
+     * Conflict resolution in the UI also uses this hint for its effective
+     * bandwidth profile.
      */
-    @SuppressLint("MissingPermission")
-    fun currentNetworkMetered(): Boolean = runCatching {
-        val cm = appContext.getSystemService(ConnectivityManager::class.java)
-            ?: return@runCatching true
-        val network = cm.activeNetwork ?: return@runCatching true
-        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching true
-        Bandwidth.meteredFromCapabilities(
-            notMeteredCapabilityPresent = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-            connected = true,
-        )
-    }.getOrDefault(true)
+    fun currentNetworkMetered(): Boolean = currentNetworkMetered(appContext)
 
     /**
      * User confirmed "Delete and sync once" for [model]: builds a short-lived
@@ -243,6 +235,43 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         const val MANUAL_WORK_NAME = "webdav-sync-manual"
         private const val MANUAL_TAG = "manual-sync"
+
+        /**
+         * Pure conservative metered decision used by [currentNetworkMetered]:
+         * missing active network/capabilities (unknown) is metered; otherwise
+         * map NET_CAPABILITY_NOT_METERED through [Bandwidth.meteredFromCapabilities].
+         */
+        internal fun networkMeteredFromState(
+            activeNetworkPresent: Boolean,
+            capabilitiesPresent: Boolean,
+            notMeteredCapabilityPresent: Boolean?,
+        ): Boolean = if (!activeNetworkPresent || !capabilitiesPresent) {
+            true
+        } else {
+            Bandwidth.meteredFromCapabilities(
+                notMeteredCapabilityPresent = notMeteredCapabilityPresent,
+                connected = true,
+            )
+        }
+
+        /**
+         * XFER-04 network-state helper usable from composables (manual sync
+         * enqueue + conflict-resolution engine creation). Conservative on any
+         * missing/exception path: unknown is treated as metered.
+         */
+        @SuppressLint("MissingPermission")
+        fun currentNetworkMetered(context: Context): Boolean = runCatching {
+            val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+            val network = cm?.activeNetwork
+            val caps = network?.let { cm.getNetworkCapabilities(it) }
+            networkMeteredFromState(
+                activeNetworkPresent = network != null,
+                capabilitiesPresent = caps != null,
+                notMeteredCapabilityPresent = caps?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_NOT_METERED,
+                ),
+            )
+        }.getOrDefault(true)
     }
 }
 

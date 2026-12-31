@@ -1742,6 +1742,24 @@ class RulesAndWorkerTest {
         assertNoticeRetryWorkNameIsDistinct()
     }
 
+    @Test
+    fun workerMeteredNetworkHintFallbackAndLiveSnapshotPrecedence() {
+        assertEquals("metered_network", SyncWorker.KEY_METERED_NETWORK)
+        val wifi = RuleConditions.NetworkSnapshot(connected = true, unmetered = true, metered = false)
+        val mobile = RuleConditions.NetworkSnapshot(connected = true, unmetered = false, metered = true)
+        val conflicting = RuleConditions.NetworkSnapshot(connected = true, unmetered = true, metered = true)
+        val unavailable = RuleConditions.NetworkSnapshot(connected = false)
+
+        // Live connected snapshot always wins over the UI/manual-sync hint.
+        assertFalse(SyncWorker.resolveMeteredNetwork(wifi, inputHint = true))
+        assertTrue(SyncWorker.resolveMeteredNetwork(mobile, inputHint = false))
+        assertTrue(SyncWorker.resolveMeteredNetwork(conflicting, inputHint = false))
+        // No live network/capabilities -> hint fallback, else conservative metered.
+        assertFalse(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = false))
+        assertTrue(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = true))
+        assertTrue(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = null))
+    }
+
     private fun assertNoticeRetryWorkNameIsDistinct() {
         assertTrue(SyncScheduler.RETRY_WORK_NAME.isNotBlank())
         assertTrue(SyncScheduler.RETRY_WORK_NAME != SyncScheduler.CATCH_UP_WORK_NAME)

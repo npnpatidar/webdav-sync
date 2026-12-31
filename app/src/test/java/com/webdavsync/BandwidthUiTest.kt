@@ -206,7 +206,10 @@ class BandwidthUiTest {
 
         assertTrue(BandwidthUi.HELP_TEXT.contains("file body"))
         assertTrue(BandwidthUi.HELP_TEXT.contains("0 means unlimited"))
+        assertTrue(BandwidthUi.HELP_TEXT.contains("once per run"))
+        assertTrue(BandwidthUi.HELP_TEXT.contains("pause/cancel"))
         assertTrue(BandwidthUi.SCHEDULE_NOTE.contains("existing"))
+        assertTrue(BandwidthUi.SCHEDULE_NOTE.contains("Corrupt"))
         assertTrue(BandwidthUi.OVERRIDE_HELP.contains("blank"))
         assertTrue(BandwidthUi.UNIT_HINT.contains("KiB/s"))
         assertEquals(Bandwidth.MAX_LIMIT_KIBPS, BandwidthUi.MAX_KIBPS)
