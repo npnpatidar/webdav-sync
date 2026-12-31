@@ -5,16 +5,18 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** **0.6.0 (versionCode 9)** — `v0.6.0` is **released** at
-`f4ce09a` (tag `v0.6.0`; changelog `[0.6.0] - 2026-12-29`). `v0.5.1` was
-released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
-merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
+**Current version:** **0.7.0 (versionCode 10)** — **v0.7.0 release prepared
+2026-12-31** (tag/release pending supervisor; release-prep docs dirty pending
+supervisor commit/tag/release). Code/docs base is `399e1a8` (pushed
+`origin/main`, CI green run `52918185552` — build + live-webdav jobs success). Prior `v0.6.0` was **released**
+2026-12-29 at `f4ce09a` (tag `v0.6.0`; changelog `[0.6.0] - 2026-12-29`).
+`v0.5.1` was released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1
+setup-gradle SHA bump merged as `f3502ad` with CI green; PR #3 Gradle wrapper
++ 10 deps deferred).
 
-**v0.7 Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is merged into local mainline**
-at **`b6c80b1`** (branch `feature/v1-webdav-sync`, 2 commits ahead of
-`origin/main` **`255d73f`**): feature `20d9ed6` (`feat/v07-polish`), merge
-`b6c80b1` onto Phase 7 docs `255d73f`. Docs are dirty pending commit/push/CI;
-version stays **`0.6.0`/9** and the **v0.7.0 release decision is pending owner**.
+**v0.7 "Everyday power & server compatibility" — Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is included in v0.7.0 release prep**
+at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto
+Phase 7 docs `255d73f`).
 **Worktree polish `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed
 + 5 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
 live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 1272/63: new
@@ -161,13 +163,14 @@ export. **Historical Phase 3** (`4f91d4c`, docs `e23e95e`; 892/46;
 `REVIEW.md` §§16–18): flexible schedules, expanded conditions, background
 reliability, pure security/privacy helpers, schedule/conditions UI.
 Historical Phase 2 (`64d5a2e`; 709/37; §15) and Phase 1 (`95416d5`; 631/34;
-§14). See [CHANGELOG.md](CHANGELOG.md) `[Unreleased]` for Phase 7 (current)
-and Phase 6/5/4b/4/3c/3/2/1 (historical), `[0.6.0] - 2026-12-29` for released v0.6.0,
-and `[0.5.1] - 2026-12-28` for prior history.
+§14). See [CHANGELOG.md](CHANGELOG.md) `[0.7.0] - 2026-12-31` for v0.7
+phases 1–8 (Phase 8 current/release-prep; Phases 7/6/5/4b/4/3c/3/2/1
+historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
+2026-12-28` for prior history.
 
 ## Features
 
-- **Certificate expiry warnings & capability report copy/share (v0.7 Phase 8, current)**: Server settings TLS section shows informational expiry warnings for custom CA bundles and client certificate chains (parsed off-main from PEM/DER/Base64/PKCS#12 via existing TLS helpers with injected clock, 30-day default threshold, statuses OK/EXPIRING_SOON/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains, earliest expiry for CA bundles, malformed/blank never throws; pinned SHA-256 fingerprint only is UNKNOWN/no warning); server cards also show an async off-main custom CA expiry warning. Warnings never block saving and rotation stays manual via existing import/replace/remove; informational only (no push/automated rotation). The capability report dialog has **Copy** and **Share** actions using the sanitized allowlisted report builders (no URLs/credentials/server free text, Unicode/surrogate/caps), hidden when no report exists, with clipboard/`ACTION_SEND` chooser `runCatching`, share-failure clipboard fallback, accessible `liveRegion` feedback and FlowRow layout. Limits: EXPIRING_SOON red error styling, stale CA warning brief linger on same-profile CA change, direct huge-input `CertExpiryUi` cap after trim/isBlank, share-failure fallback error color, no Compose instrumentation tests.
+- **Certificate expiry warnings & capability report copy/share (v0.7.0, Phase 8)**: Server settings TLS section shows informational expiry warnings for custom CA bundles and client certificate chains (parsed off-main from PEM/DER/Base64/PKCS#12 via existing TLS helpers with injected clock, 30-day default threshold, statuses OK/EXPIRING_SOON/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains, earliest expiry for CA bundles, malformed/blank never throws; pinned SHA-256 fingerprint only is UNKNOWN/no warning); server cards also show an async off-main custom CA expiry warning. Warnings never block saving and rotation stays manual via existing import/replace/remove; informational only (no push/automated rotation). The capability report dialog has **Copy** and **Share** actions using the sanitized allowlisted report builders (no URLs/credentials/server free text, Unicode/surrogate/caps), hidden when no report exists, with clipboard/`ACTION_SEND` chooser `runCatching`, share-failure clipboard fallback, accessible `liveRegion` feedback and FlowRow layout. Limits: EXPIRING_SOON red error styling, stale CA warning brief linger on same-profile CA change, direct huge-input `CertExpiryUi` cap after trim/isBlank, share-failure fallback error color, no Compose instrumentation tests.
 - **Multiple WebDAV accounts** — add as many server profiles as you need
   (home NAS, office Nextcloud, …). Every folder rule chooses its own
   account, and one sync run covers enabled rules across *all* accounts.
@@ -1251,16 +1254,18 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1279 tests on current Phase 8 polish worktree (`b6c80b1`; 64 suites)** —
+**1279 tests on v0.7.0 release-prep Phase 8 worktree (`b6c80b1`; 64 suites)** —
 `/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5 opt-in
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**. **Main combined
 live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 baseline
 1272/63: new `CertExpiryUiTest` 6; changed `ServerSettingsUiHelpersTest`
 12→13 (+1). `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug +
-androidTest APKs built. Phase 8 commits on branch `feature/v1-webdav-sync`
-(2 ahead of `origin/main` `255d73f`; docs dirty pending commit/push/CI):
-feature `20d9ed6`, merge `b6c80b1`. Version stays `0.6.0`/9; **v0.7.0 release
-decision pending owner**. Reviews: 2 specialist reviews found no P0/P1 (P2
+androidTest APKs built. Phase 8 commits: feature `20d9ed6`, merge `b6c80b1`
+onto Phase 7 docs `255d73f`. Code/docs base `399e1a8` (pushed `origin/main`,
+CI green run `52918185552`); release-prep docs dirty pending supervisor
+commit/tag/release. Version is **`0.7.0`/10**; **v0.7.0 release prepared
+2026-12-31** (tag/release pending supervisor); prior `v0.6.0` released
+2026-12-29 at `f4ce09a`. Reviews: 2 specialist reviews found no P0/P1 (P2
 notes: EXPIRING_SOON warning uses error red styling; stale CA warning lingers
 briefly when same profile CA changes; `CertExpiryUi` huge-input size cap
 after trim/isBlank; share-failure clipboard fallback marked error color; no

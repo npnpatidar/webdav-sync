@@ -942,8 +942,8 @@ Refined into two layers:
   non-live equivalents safety fix `1174 total = 1169 passed + 5 skipped, 59
   suites`, DAV fix `1158 total = 1153 passed + 5 skipped, 58 suites`; +84
   tests/+5 suites vs Phase 4b 1124/56; lint debug+release clean (6 pre-existing
-  hints); debug+androidTest APKs built. Version remains `0.6.0`/9;
-  `v0.7.0` release pending owner.
+  hints); debug+androidTest APKs built. At that historical stage version was
+  `0.6.0`/9; included in v0.7.0 release prep.
 
 ## R15. v0.7 Phase 6 external automation runtime, permissions, audit and emulator limits
 
@@ -1072,8 +1072,9 @@ Refined into two layers:
   `camera_backup` template + fixes) and QA-07 **Done-with-limits/Partial**
   (`scripts/release-check.sh` + `scripts/release-check-test.sh` + manual
   `.github/workflows/release-check.yml`) merged locally at `81f8535` on Phase 6
-  docs `e83ac33`; branch `feature/v1-webdav-sync` 7 ahead; docs dirty pending
-  commit/push/CI; version `0.6.0`/9 until owner-approved v0.7.0 release.
+  docs `e83ac33`; branch `feature/v1-webdav-sync` 7 ahead at the time; docs
+  dirty pending commit/push/CI then; at that historical stage version was
+  `0.6.0`/9; later included in v0.7.0 release prep.
 - **AUTO-09 source/model:** `MediaStoreSource` enum `IMAGES`/`VIDEOS`/
   `IMAGES_AND_VIDEOS` with sentinels `mediastore://images`/`videos`/
   `images-videos`; `FolderRule.mediaStoreSource?` + `mediaStoreDedupeByHash=true`;
@@ -1179,15 +1180,17 @@ Refined into two layers:
 ## R17. v0.7 Phase 8 polish: certificate expiry warnings and capability report copy/share UI (SEC-05 / UX-06 / DAV-01)
 
 - **Status:** SEC-05 **Done-with-limits**, UX-06 **Done-with-limits**, DAV-01
-  **Partial** updated; merged locally at `b6c80b1` on Phase 7 docs `255d73f`
-  (feature `20d9ed6`, merge `b6c80b1`); branch `feature/v1-webdav-sync` 2 ahead;
-  `origin/main` still `255d73f`; docs dirty pending commit/push/CI;
+  **Partial** updated; merged at `b6c80b1` on Phase 7 docs `255d73f`
+  (feature `20d9ed6`, merge `b6c80b1`); included in **v0.7.0 release prepared
+  2026-12-31** (version `0.7.0`/10; code/docs base `399e1a8` pushed
+  `origin/main`, CI green `52918185552`; release-prep docs dirty pending
+  supervisor commit/tag/release; tag/GitHub release/signed artifact
+  verification pending supervisor);
   worktree polish `/tmp/opencode/wt/v07-polish` XML **1279 total = 1274 passed
   + 5 live skipped, 0 failures/errors, 64 suites**; main combined live-rclone
   verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278
   passed + 1 rclone skip, 64 suites; +7 tests/+1 suite vs Phase 7 1272/63;
-  version `0.6.0`/9 until owner-approved v0.7.0 release; 2 specialist reviews
-  no P0/P1 (`REVIEW.md` §29).
+  2 specialist reviews no P0/P1 (`REVIEW.md` §29).
 - **Certificate expiry warnings (`ui/CertExpiryUi.kt`, `ui/App.kt`,
   `ui/ServerSettingsUi.kt`):** pure X.509 expiry helpers parse PEM/DER/bare
   Base64/PKCS#12 client chains through existing TLS helpers/fixtures with an
@@ -1240,11 +1243,11 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.7 Phase 8 polish certificate expiry warnings + capability report copy/share UI merged locally at `b6c80b1` on 2026-12-31 on Phase 7 docs `255d73f`; branch `feature/v1-webdav-sync` 2 ahead; `origin/main` still `255d73f`; docs dirty pending commit/push/CI; worktree polish `/tmp/opencode/wt/v07-polish` XML 1279 total = 1274 passed + 5 live skipped, 0 failures/errors, 64 suites; main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; 2 specialist reviews no P0/P1; version `0.6.0`/9 until v0.7.0 release decision; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
+## Status (v0.7.0 release prepared 2026-12-31, version `0.7.0`/10; code/docs base `399e1a8` pushed `origin/main`, CI green run `52918185552`; tag/release pending supervisor; release-prep docs dirty pending supervisor commit/tag/release; Phase 8 polish at `b6c80b1` — certificate expiry warnings + capability report copy/share UI; worktree polish `/tmp/opencode/wt/v07-polish` XML 1279 total = 1274 passed + 5 live skipped, 0 failures/errors, 64 suites; main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; 2 specialist reviews no P0/P1; prior v0.6.0 released 2026-12-29 at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`; tag/GitHub release/signed artifact verification pending supervisor)
 
 Implemented: all R1–R17 above, plus **v0.7 Phase 8** at `b6c80b1`
 (commits linear on Phase 7 docs `255d73f`: feature `20d9ed6`
-`feat/v07-polish`, merge `b6c80b1`):
+`feat/v07-polish`, merge `b6c80b1`; included in v0.7.0 release prep):
 - **SEC-05 Done-with-limits / UX-06 Done-with-limits / DAV-01 Partial updated**
   certificate expiry warnings + capability report copy/share UI: see R17
   (pure `CertExpiryUi`, server settings/cards warnings, pinned UNKNOWN, manual
@@ -1262,8 +1265,10 @@ Implemented: all R1–R17 above, plus **v0.7 Phase 8** at `b6c80b1`
 - **Review:** 2 specialist reviews no P0/P1 (P2 notes EXPIRING_SOON red
   styling, stale CA warning brief linger, direct huge-input cap ordering,
   share-failure clipboard fallback error color, no Compose instrumentation
-  tests, pinned fingerprint UNKNOWN; `REVIEW.md` §29). Version remains
-  `0.6.0`/9; **v0.7.0 release decision pending owner**.
+  tests, pinned fingerprint UNKNOWN; `REVIEW.md` §29). Included in
+  **v0.7.0 release prepared 2026-12-31** (version `0.7.0`/10; tag/release
+  pending supervisor; release-prep docs dirty pending supervisor
+  commit/tag/release).
 
 **Historical v0.7 Phase 7** at `81f8535` (docs `255d73f` was its docs commit;
 1272 tests/63 suites; QA `1ce6c86`/`ab57250`/merge `c359c13`, Media
@@ -1701,10 +1706,21 @@ protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI) and `95416d5`
   missing 507 code; direct-`<prop>` responses without status line tolerated;
   capability report dropped on edit-and-revert; cert-chain ordering edge; P12
   base64 fingerprint/encode main-thread work; `REVIEW.md` §14 historical).
-  Phase 1 is superseded by historical Phase 2/3/3c/4/4b/5/6 and current Phase 7 above.
+  Phase 1 is superseded by historical Phase 2/3/3c/4/4b/5/6/7 and current Phase 8 above.
+
+**Final v0.7.0 release summary:** **v0.7.0 "Everyday power & server
+compatibility" release prepared 2026-12-31** (version `0.7.0`/10; code/docs
+base `399e1a8` pushed `origin/main`, CI green run `52918185552`; release-prep
+docs dirty pending supervisor commit/tag/release; tag/GitHub release/signed
+artifact verification pending supervisor). All v0.7 phases 1–8 complete and
+reviewed with no open P0/P1; **1279 tests across 64 suites** (live rclone
+1278 passed + 1 skip; non-live 1274 passed + 5 skipped, 0 failures/errors);
+`lintDebug`/`lintRelease` clean (6 pre-existing hints); debug + androidTest
+APKs built. Documented per-phase limitations remain in the sections above and
+`REVIEW.md` §§14–29.
 
 Previously released baseline **`v0.6.0`** at `f4ce09a` (tag `v0.6.0`;
-release-prep docs `15ae7f8`): 557 tests across 29 suites, live rclone
+release-prep docs `15ae7f8`; released 2026-12-29): 557 tests across 29 suites, live rclone
 verification 556 passed + 1 skipped, 0 failures; without live env 552 passed
 + 5 skipped. `v0.6.0` includes `verifyContents` content verification (requires
 Propagate edits), BASELINE records for newly seen matching files, fail-closed

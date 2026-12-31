@@ -6,7 +6,7 @@ background execution, UI/UX & accessibility, tests/build/CI/release, and
 requirements traceability. This file consolidates their findings, deduplicated
 and ordered by severity. Line numbers refer to commit `d192847`.
 
-> **Historical baseline review; current status is in §§27–28 (Phase 7, `81f8535`; Phase 6 §26, Phase 5 §§24–25, Phase 4b §§22–23 and Phase 4 backends §§20–21 historical).**
+> **Historical baseline review; current status is in §29 (v0.7 Phase 8, `b6c80b1`; included in v0.7.0 release prepared 2026-12-31, version `0.7.0`/10, code/docs base `399e1a8` pushed `origin/main`, CI green `52918185552`, tag/release pending supervisor; release-prep docs dirty pending supervisor commit/tag/release). Historical: §§27–28 Phase 7 (`81f8535`), §26 Phase 6 (`2aaee30`), §§24–25 Phase 5 (`436c9e4`), §§22–23 Phase 4b (`198d28e`), §§20–21 Phase 4 backends (`5b1729a`).**
 
 **Status: not ready for release-grade use.** 1 platform blocker, several
 high-severity data-loss/feedback/security issues, and real gaps in automated
@@ -2703,16 +2703,18 @@ fix2 `81f8535` +2 (1272); QA self-tests 172 assertions.
 
 ---
 
-## 29. v0.7 Phase 8 polish review: certificate expiry warnings + capability report copy/share UI — SEC-05 Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated; merged locally at `b6c80b1`; 2026-12-31
+## 29. v0.7 Phase 8 polish review: certificate expiry warnings + capability report copy/share UI — SEC-05 Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated; merged at `b6c80b1`; included in v0.7.0 release prepared 2026-12-31
 
-**Status (current):** local mainline `feature/v1-webdav-sync` at `b6c80b1`
-(2 commits ahead of `origin/main` `255d73f`; docs dirty pending commit/push/
-CI); version `0.6.0`/9; `v0.7.0` release decision pending owner. Commits
-linear on Phase 7 docs `255d73f`: feature `20d9ed6` (`feat/v07-polish`),
-merge `b6c80b1`. Worktree polish `/tmp/opencode/wt/v07-polish` XML:
-**1279 total = 1274 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors,
-64 suites**; **main combined live-rclone verification on `b6c80b1`
-passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7
+**Status (current release prep):** code/docs base `399e1a8` (Phase 8 docs
+pushed `origin/main`, CI green run `52918185552`; release-prep docs dirty
+pending supervisor commit/tag/release); version `0.7.0`/10;
+**v0.7.0 release prepared 2026-12-31** (tag/GitHub release/signed artifact
+verification pending supervisor); prior v0.6.0 released 2026-12-29 at
+`f4ce09a`. Phase 8 commits linear on Phase 7 docs `255d73f`: feature
+`20d9ed6` (`feat/v07-polish`), merge `b6c80b1`. Worktree polish
+`/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5
+`LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
+live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7
 tests/+1 suite vs Phase 7 1272/63: new `CertExpiryUiTest` 6, changed
 `ServerSettingsUiHelpersTest` 12→13 (+1). Lint debug+release clean (6
 pre-existing hints); debug + androidTest APKs built. **Review complete: no
@@ -2762,3 +2764,7 @@ advertised-only/no REPORT trial remain).
 `ServerSettingsUiHelpersTest.kt` (12→13). Worktree polish XML **1279 total =
 1274 passed + 5 skipped, 64 suites**; main combined live-rclone verification
 on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites.
+Release-prep metadata: version `0.7.0`/10; code/docs base `399e1a8` (pushed
+`origin/main`, CI green `52918185552`); release-prep docs dirty pending
+supervisor commit/tag/release; tag/GitHub release/signed artifact
+verification pending supervisor.

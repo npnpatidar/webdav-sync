@@ -63,21 +63,17 @@ is skipped on rclone and passes on servers that enforce preconditions
 
 ## Current suite: 1279 tests (1274 worktree-passed + 5 opt-in `LiveWebDavTest` skipped; 64 suites)
 
-**Current local mainline: v0.7 Phase 8 polish at `b6c80b1`** (branch
-`feature/v1-webdav-sync`, 2 commits ahead of `origin/main` `255d73f`; docs
-dirty pending commit/push/CI). Commits since Phase 7 docs `255d73f`: feature
-`20d9ed6` (`feat/v07-polish`), merge `b6c80b1` (certificate expiry warnings +
-capability report copy/share UI). **Worktree polish
+**Current release prep: v0.7.0 (2026-12-31, version `0.7.0`/10; tag/release pending supervisor)** on code/docs base **`399e1a8`** (pushed `origin/main`, CI green run `52918185552`; release-prep docs dirty pending supervisor commit/tag/release). Phase 8 polish code at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto Phase 7 docs `255d73f`; certificate expiry warnings + capability report copy/share UI). **Worktree polish
 `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**.
 **Main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)**
 (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7
 baseline 1272/63: new `CertExpiryUiTest` 6; changed
 `ServerSettingsUiHelpersTest` 12→13 (+1). `lintDebug` + `lintRelease` clean
-(6 pre-existing hints); debug + androidTest APKs built. Version remains
-**`0.6.0`/9**; `v0.6.0` is **released** at `f4ce09a` (tag `v0.6.0`; 557 tests
-across 29 suites). Prior **`v0.5.1` released 2026-12-28 at `727cb39`** (468
-tests; historical). Historic Phase 7 (`81f8535`, docs `e83ac33`, 1272/63),
+(6 pre-existing hints); debug + androidTest APKs built. Version is
+**`0.7.0`/10**; prior `v0.6.0` is **released** at `f4ce09a` (tag `v0.6.0`;
+2026-12-29; 557 tests across 29 suites). Prior **`v0.5.1` released 2026-12-28
+at `727cb39`** (468 tests; historical). Historic Phase 7 (`81f8535`, docs `e83ac33`, 1272/63),
 Phase 6 (`2aaee30`, docs `e83ac33`, 1234/62), Phase 5 (`436c9e4`,
 docs `92c9d3a`, 1208/61), Phase 4b (`198d28e`, docs `ffc8d1e`, 1124/56),
 Phase 4 backends (`5b1729a`, docs `ffc8d1e`, 1054/52), Phase 3c
@@ -85,7 +81,8 @@ Phase 4 backends (`5b1729a`, docs `ffc8d1e`, 1054/52), Phase 3c
 (`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
 (`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e`, docs `3b8c3c8`, 709/37)
 and Phase 1 (`5f4442a`/`68dbb61`/`95416d5`, docs `677c09f`, 631/34) are
-historical. **`origin/main` is `255d73f`** until Phase 8 docs commit/push/CI.
+historical. Code/docs base is **`399e1a8`** (pushed `origin/main`, CI green
+`52918185552`); release-prep docs dirty pending supervisor commit/tag/release.
 
 **Reviews:** Phase 8 polish 2 specialist reviews found **no P0/P1** (P2
 notes: EXPIRING_SOON warning uses error red styling; stale CA expiry warning
@@ -715,11 +712,12 @@ no nested block comments/triple quotes in parser, ambient strictness.
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Current local HEAD: **v0.7 Phase 8 polish at `b6c80b1`** (branch
-  `feature/v1-webdav-sync`, 2 ahead of `origin/main` `255d73f`): feature
-  `20d9ed6` (`feat/v07-polish`), merge `b6c80b1`; `origin/main` still
-  `255d73f` (docs dirty pending commit/push/CI); version **`0.6.0`/9**;
-  **v0.7.0 release decision pending owner**. **Worktree polish
+- Current release-prep base: **`399e1a8`** (Phase 8 docs pushed `origin/main`,
+  CI green `52918185552`; release-prep docs dirty pending supervisor
+  commit/tag/release); Phase 8 code at **`b6c80b1`** (feature `20d9ed6`,
+  merge `b6c80b1` on Phase 7 docs `255d73f`); version **`0.7.0`/10**;
+  **v0.7.0 release prepared 2026-12-31** (tag/release pending supervisor).
+  **Worktree polish
   `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
   `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
   live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)**: 1279
