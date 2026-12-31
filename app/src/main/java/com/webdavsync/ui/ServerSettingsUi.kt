@@ -29,6 +29,15 @@ data class CapabilitySummary(
     val recommendations: List<String>,
 )
 
+/** Pure labels/availability for the capability report copy/share actions. */
+data class CapabilityReportActionUi(
+    val visible: Boolean,
+    val copyLabel: String,
+    val copyContentDescription: String,
+    val shareLabel: String,
+    val shareContentDescription: String,
+)
+
 data class TransportInputs(
     val connectTimeoutSeconds: Int,
     val readTimeoutSeconds: Int,
@@ -475,6 +484,30 @@ object ServerSettingsUi {
         serverName: String? = null,
         probedAtEpochMs: Long? = null,
     ): String = buildShareText(caps, serverName, probedAtEpochMs)
+
+    const val CAPABILITY_REPORT_CLIP_LABEL = "WebDAV capability report"
+    const val CAPABILITY_REPORT_SHARE_TITLE = "Share capability report"
+
+    /** Copy/Share buttons are hidden when no capability report exists. */
+    fun capabilityReportActionUi(caps: ServerCapabilities?): CapabilityReportActionUi =
+        CapabilityReportActionUi(
+            visible = caps != null,
+            copyLabel = "Copy",
+            copyContentDescription = "Copy capability report",
+            shareLabel = "Share",
+            shareContentDescription = "Share capability report",
+        )
+
+    /** Feedback strings contain static text only (never report/server data). */
+    fun capabilityReportCopiedFeedback(): String = "Copied"
+
+    fun capabilityReportCopyFailureFeedback(): String = "Could not copy capability report."
+
+    fun capabilityReportShareFallbackFeedback(): String =
+        "Could not open share sheet. Report copied instead."
+
+    fun capabilityReportShareFailureFeedback(): String =
+        "Could not share or copy capability report."
 
     private fun sanitizeShareLine(raw: String, maxChars: Int): String {
         val boundedRaw = capInputSafe(raw, MAX_SHARE_SOURCE_CHARS)

@@ -342,6 +342,45 @@ class ServerSettingsUiHelpersTest {
     }
 
     @Test
+    fun capabilityReportActionUiHidesWithoutReportAndUsesSafeLabels() {
+        val hidden = ServerSettingsUi.capabilityReportActionUi(null)
+        assertFalse(hidden.visible)
+
+        val caps = ServerCapabilities(
+            serverHeader = "Evil/1.0 https://alice:s3cret@host.example/private",
+            propfindRootOk = true,
+            depth0Supported = true,
+        )
+        val actions = ServerSettingsUi.capabilityReportActionUi(caps)
+        assertTrue(actions.visible)
+        assertEquals("Copy", actions.copyLabel)
+        assertEquals("Share", actions.shareLabel)
+        assertTrue(actions.copyContentDescription.contains("capability report"))
+        assertTrue(actions.shareContentDescription.contains("capability report"))
+        for (text in listOf(
+            actions.copyLabel,
+            actions.copyContentDescription,
+            actions.shareLabel,
+            actions.shareContentDescription,
+            ServerSettingsUi.CAPABILITY_REPORT_CLIP_LABEL,
+            ServerSettingsUi.CAPABILITY_REPORT_SHARE_TITLE,
+            ServerSettingsUi.capabilityReportCopiedFeedback(),
+            ServerSettingsUi.capabilityReportCopyFailureFeedback(),
+            ServerSettingsUi.capabilityReportShareFallbackFeedback(),
+            ServerSettingsUi.capabilityReportShareFailureFeedback(),
+        )) {
+            assertFalse(text.contains("http"))
+            assertFalse(text.contains("s3cret"))
+            assertFalse(text.contains("host.example"))
+        }
+        assertEquals("Copied", ServerSettingsUi.capabilityReportCopiedFeedback())
+        assertTrue(
+            ServerSettingsUi.capabilityReportShareFallbackFeedback()
+                .contains("copied", ignoreCase = true),
+        )
+    }
+
+    @Test
     fun capabilityReportLinesAreCappedAndSanitized() {
         val huge = List(50) { i -> "line$i " + "x".repeat(600) + "\nINJECT" }
         val capped = ServerSettingsUi.capReportLines(huge)

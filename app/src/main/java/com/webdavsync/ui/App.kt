@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -2637,6 +2639,18 @@ private fun ServerCard(
     val colors = MaterialTheme.colorScheme
     var menuExpanded by remember(profile.id) { mutableStateOf(false) }
     val isHttps = profile.baseUrl.startsWith("https://", ignoreCase = true)
+    var customCaExpiryWarning by remember(profile.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(profile.id, profile.customCaPem) {
+        val pem = profile.customCaPem
+        customCaExpiryWarning = if (pem.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                val result = CertExpiryUi.evaluateCustomCaPem(pem)
+                CertExpiryUi.warningMessage(result, CertExpiryUi.LABEL_CUSTOM_CA)
+            }
+        }
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
         shape = RoundedCornerShape(16.dp),
@@ -2729,6 +2743,10 @@ private fun ServerCard(
                         colors.surfaceContainerHighest,
                         colors.onSurfaceVariant,
                     )
+                }
+                customCaExpiryWarning?.let { warning ->
+                    Spacer(Modifier.height(8.dp))
+                    WarningCard(warning)
                 }
             }
             Box {
@@ -3061,6 +3079,10 @@ private fun ServerForm(
     }
     val caError = caImportError ?: caParseState?.error
     val caInfos = caParseState?.infos?.takeIf { it.isNotEmpty() }
+    val caExpiryWarning = CertExpiryUi.warningMessage(
+        CertExpiryUi.evaluateCustomCaInfo(caInfos),
+        CertExpiryUi.LABEL_CUSTOM_CA,
+    )
 
     // Stored secrets are decrypted off the main thread; UI actions that need
     // them stay disabled until loading completes.
@@ -3163,6 +3185,10 @@ private fun ServerForm(
         else -> null
     }
     val clientCertInfos = clientCertValidation?.getOrNull()
+    val clientCertExpiryWarning = CertExpiryUi.warningMessage(
+        CertExpiryUi.evaluateLeafInfo(clientCertInfos),
+        CertExpiryUi.LABEL_CLIENT_CERTIFICATE,
+    )
 
     // Proxy (DAV-05).
     var proxyType by rememberSaveable { mutableStateOf(normalizedProxyType(existing?.proxyType)) }
@@ -3515,6 +3541,10 @@ private fun ServerForm(
                     title = if ((caInfos?.size ?: 0) > 1) "CA certificate ${index + 1}" else null,
                 )
             }
+            caExpiryWarning?.let {
+                Spacer(Modifier.height(6.dp))
+                WarningCard(it)
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -3573,6 +3603,10 @@ private fun ServerForm(
                         null
                     },
                 )
+            }
+            clientCertExpiryWarning?.let {
+                Spacer(Modifier.height(6.dp))
+                WarningCard(it)
             }
             if (clientP12Base64 != null || certStoredUnreadable) {
                 Field(
@@ -4118,9 +4152,59 @@ private fun CertificateInfoBlock(info: CertificateInfo, title: String? = null) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CapabilityReportDialog(report: CapabilityReportUi, onDismiss: () -> Unit) {
+    val context = LocalContext.current
     val summary = remember(report.caps) { ServerSettingsUi.capabilitySummary(report.caps) }
+    val actionUi = remember(report.caps) { ServerSettingsUi.capabilityReportActionUi(report.caps) }
+    val clipboardText = remember(report.caps, report.serverName, report.probedAt) {
+        ServerSettingsUi.capabilityReportClipboardText(report.caps, report.serverName, report.probedAt)
+    }
+    val shareText = remember(report.caps, report.serverName, report.probedAt) {
+        ServerSettingsUi.capabilityReportShareText(report.caps, report.serverName, report.probedAt)
+    }
+    val canCopy = actionUi.visible && clipboardText.isNotBlank()
+    val canShare = actionUi.visible && shareText.isNotBlank()
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
+
+    fun copyReport(): Boolean {
+        if (!canCopy) return false
+        return runCatching {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: error("Clipboard unavailable")
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText(ServerSettingsUi.CAPABILITY_REPORT_CLIP_LABEL, clipboardText),
+            )
+        }.isSuccess
+    }
+
+    fun shareReport() {
+        if (!canShare) return
+        val launched = runCatching {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareText)
+            }
+            val chooser = Intent.createChooser(send, ServerSettingsUi.CAPABILITY_REPORT_SHARE_TITLE)
+            if (context.findActivity() == null) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        }.isSuccess
+        if (launched) {
+            feedback = null
+            feedbackIsError = false
+        } else {
+            val copied = copyReport()
+            feedback = if (copied) {
+                ServerSettingsUi.capabilityReportShareFallbackFeedback()
+            } else {
+                ServerSettingsUi.capabilityReportShareFailureFeedback()
+            }
+            feedbackIsError = true
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
@@ -4128,46 +4212,91 @@ private fun CapabilityReportDialog(report: CapabilityReportUi, onDismiss: () -> 
         },
         title = { Text("Server capability report") },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 480.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(report.serverName, style = MaterialTheme.typography.titleSmall)
-                Text(
-                    "Last probed: ${formatTime(report.probedAt)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                summary.sections.forEach { section ->
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(Modifier.fillMaxWidth()) {
+                feedback?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (feedbackIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        modifier = Modifier
+                            .padding(bottom = 8.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(report.serverName, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Last probed: ${formatTime(report.probedAt)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    summary.sections.forEach { section ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                section.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            section.lines.forEach { line ->
+                                Text(line, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                    if (summary.recommendations.isNotEmpty()) {
+                        HorizontalDivider()
                         Text(
-                            section.title,
+                            "Recommended actions",
                             style = MaterialTheme.typography.labelLarge,
                             modifier = Modifier.semantics { heading() },
                         )
-                        section.lines.forEach { line ->
-                            Text(line, style = MaterialTheme.typography.bodyMedium)
+                        summary.recommendations.forEach { action ->
+                            Text("• $action", style = MaterialTheme.typography.bodyMedium)
                         }
-                    }
-                }
-                if (summary.recommendations.isNotEmpty()) {
-                    HorizontalDivider()
-                    Text(
-                        "Recommended actions",
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    summary.recommendations.forEach { action ->
-                        Text("• $action", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (canCopy) {
+                    TextButton(
+                        onClick = {
+                            if (copyReport()) {
+                                feedback = ServerSettingsUi.capabilityReportCopiedFeedback()
+                                feedbackIsError = false
+                            } else {
+                                feedback = ServerSettingsUi.capabilityReportCopyFailureFeedback()
+                                feedbackIsError = true
+                            }
+                        },
+                        modifier = Modifier.semantics {
+                            contentDescription = actionUi.copyContentDescription
+                        },
+                    ) { Text(actionUi.copyLabel) }
+                }
+                if (canShare) {
+                    TextButton(
+                        onClick = { shareReport() },
+                        modifier = Modifier.semantics {
+                            contentDescription = actionUi.shareContentDescription
+                        },
+                    ) { Text(actionUi.shareLabel) }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
         },
     )
 }
