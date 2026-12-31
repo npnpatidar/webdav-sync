@@ -21,6 +21,7 @@ import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.RemoteApi
 import com.webdavsync.sync.RemoteStat
+import com.webdavsync.sync.ResumeKeyProvider
 import com.webdavsync.sync.SecretCrypto
 import com.webdavsync.sync.ServerChecksum
 import com.webdavsync.sync.WebDavPaths
@@ -751,6 +752,9 @@ class FakeSecrets : SecretCrypto {
     }
 }
 
+/** Deterministic 32-byte HMAC key injected by the JVM engine fixture (SYNC-03). */
+val testResumeKey: ByteArray = ByteArray(32) { i -> ((i * 7 + 3) and 0xFF).toByte() }
+
 /** Common fixture helpers for engine tests. */
 private val testFolderKeys = ConcurrentHashMap<String, SecretKey>()
 
@@ -782,6 +786,8 @@ class EngineFixture(
     val remote: FakeRemote = FakeRemote(),
     val store: InMemorySyncStore = InMemorySyncStore(),
     val secrets: FakeSecrets = FakeSecrets(),
+    val resumeKey: ByteArray? = testResumeKey,
+    private val resumeKeyProvider: ResumeKeyProvider = ResumeKeyProvider { resumeKey },
 ) {
     var now: Long = 10_000_000_000L
     var monotonicNow: Long = 1_000_000L
@@ -792,6 +798,7 @@ class EngineFixture(
         secrets = secrets,
         clock = EngineClock { now },
         monotonicClockMs = { monotonicNow },
+        resumeKeyProvider = resumeKeyProvider,
     )
     init {
         // Provider-created files inherit the fixture clock's mtime so

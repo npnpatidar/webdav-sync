@@ -38,7 +38,6 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import javax.crypto.SecretKey
@@ -158,6 +157,13 @@ data class EngineDeps(
      * timing (default process monotonic time; tests advance it deterministically).
      */
     val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    /**
+     * SYNC-03 device-local HMAC key provider for resume sidecars. Defaults to
+     * fail-closed (no key -> no new cross-run sidecar, legacy/forged sidecars
+     * rejected and discarded, full redownload); production injects the
+     * Android Keystore-backed provider and tests inject a deterministic key.
+     */
+    val resumeKeyProvider: ResumeKeyProvider = ResumeAuth.FAIL_CLOSED,
 )
 
 /**
@@ -212,6 +218,7 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
         remotes = productionRemoteFactory(secretCrypto),
         secrets = secretCrypto,
         clock = { System.currentTimeMillis() },
+        resumeKeyProvider = AndroidResumeKeyProvider(context.applicationContext),
     )
 }
 
@@ -1838,7 +1845,7 @@ class SyncEngine(
             var downloadRetries = 0
             try {
                 val result = downloadFile(
-                    client, rule, root, relativePath, passphrase,
+                    client, rule, profile, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
                     folderNameKey = folderNameKey,
                     listing = listing,
@@ -2028,7 +2035,7 @@ class SyncEngine(
                 }
                 val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
                 val result = downloadFile(
-                    client, rule, root, relativePath, passphrase,
+                    client, rule, profile, root, relativePath, passphrase,
                     fileNameKey = fileNameKey,
                     folderNameKey = folderNameKey,
                     listing = listing,
@@ -2459,7 +2466,7 @@ class SyncEngine(
                 var restoreDownloadRetries = 0
                 val result = try {
                     downloadFile(
-                        client, rule, root, relativePath, passphrase,
+                        client, rule, profile, root, relativePath, passphrase,
                         fileNameKey = fileNameKey,
                         folderNameKey = folderNameKey,
                         listing = listing,
@@ -3644,30 +3651,32 @@ class SyncEngine(
     private fun strongEtagOrNull(etag: String?): String? =
         etag?.trim()?.takeIf { isStrongEtag(it) }
 
-    private data class ResumeSidecar(
-        val size: Long,
-        val etag: String,
-        val encrypted: Boolean,
+    private data class VerifiedResumePair(
+        val metadata: ResumeSidecar.Metadata,
+        val digest: ResumeSidecar.DigestAccumulator,
     )
 
-    /**
-     * Small versioned local resume sidecar. It never contains plaintext names
-     * or file content: only the expected wire size, base64url encoded strong
-     * ETag and encryption flag.
-     */
-    private fun encodeResumeSidecar(size: Long, etag: String, encrypted: Boolean): ByteArray {
-        val encodedEtag = Base64.getUrlEncoder().withoutPadding()
-            .encodeToString(etag.toByteArray(Charsets.UTF_8))
-        return buildString {
-            append("v=1\n")
-            append("size=").append(size).append('\n')
-            append("etag=").append(encodedEtag).append('\n')
-            append("enc=").append(if (encrypted) 1 else 0).append('\n')
-        }.toByteArray(Charsets.UTF_8)
+    private fun resolveResumeAuthKey(): ByteArray? {
+        val raw = try {
+            deps.resumeKeyProvider.key()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        return ResumeAuth.sanitizeKey(raw)
     }
 
-    private fun readResumeSidecar(node: FsNode): ResumeSidecar? {
-        val input = runCatching { deps.fs.openInput(node) }.getOrNull() ?: return null
+    private fun readResumeSidecarBytes(node: FsNode): ByteArray? {
+        val reported = runCatching { node.size }.getOrDefault(-1L)
+        if (reported > ResumeSidecar.MAX_BYTES) return null
+        val input = try {
+            deps.fs.openInput(node)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
         return try {
             input.use { inp ->
                 val out = java.io.ByteArrayOutputStream()
@@ -3676,41 +3685,11 @@ class SyncEngine(
                     val n = inp.read(buffer)
                     if (n < 0) break
                     if (n > 0) {
+                        if (out.size() + n > ResumeSidecar.MAX_BYTES) return null
                         out.write(buffer, 0, n)
-                        if (out.size() > MAX_RESUME_SIDECAR_BYTES) return null
                     }
                 }
-                val text = String(out.toByteArray(), Charsets.UTF_8)
-                val map = HashMap<String, String>()
-                for (raw in text.split('\n')) {
-                    val line = raw.trimEnd('\r')
-                    if (line.isEmpty()) continue
-                    val idx = line.indexOf('=')
-                    if (idx <= 0) return null
-                    val key = line.substring(0, idx)
-                    if (key !in RESUME_SIDECAR_KEYS || map.containsKey(key)) return null
-                    map[key] = line.substring(idx + 1)
-                }
-                if (map.size != RESUME_SIDECAR_KEYS.size || map.keys != RESUME_SIDECAR_KEYS) return null
-                if (map["v"] != "1") return null
-                val sizeText = map["size"] ?: return null
-                if (sizeText.isEmpty() || !sizeText.all { it in '0'..'9' }) return null
-                val size = sizeText.toLongOrNull() ?: return null
-                if (size < 0L) return null
-                val encodedEtag = map["etag"] ?: return null
-                if (encodedEtag.isEmpty() || !encodedEtag.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
-                    return null
-                }
-                val etag = runCatching {
-                    String(Base64.getUrlDecoder().decode(encodedEtag), Charsets.UTF_8)
-                }.getOrNull() ?: return null
-                if (etag.isEmpty() || etag.contains('\n') || etag.contains('\r')) return null
-                val encrypted = when (map["enc"]) {
-                    "0" -> false
-                    "1" -> true
-                    else -> return null
-                }
-                ResumeSidecar(size, etag, encrypted)
+                out.toByteArray()
             }
         } catch (e: CancellationException) {
             throw e
@@ -3719,7 +3698,17 @@ class SyncEngine(
         }
     }
 
-    private fun isValidResumePair(
+    /**
+     * SYNC-03: verifies a cross-run temp/sidecar pair before any splice or
+     * append. The sidecar must decode as authentic v2 metadata (valid HMAC,
+     * matching strong ETag/size/encrypted flag/file binding), the temp's
+     * reported/streamed byte count must equal the sidecar's exact received
+     * count, and the streaming SHA-256 over those wire bytes must match
+     * constant-time. Any mismatch, legacy v1/invalid sidecar, missing/wrong
+     * key or I/O failure returns null so the caller discards both files and
+     * restarts a full download.
+     */
+    private suspend fun verifyResumePair(
         temp: FsNode,
         sidecar: FsNode,
         expectedTempName: String,
@@ -3727,23 +3716,56 @@ class SyncEngine(
         expectedSize: Long,
         expectedEtag: String,
         encrypted: Boolean,
+        expectedBinding: String,
+        key: ByteArray?,
         nowMs: Long,
-    ): Boolean {
-        if (!temp.exists() || !temp.isFile || temp.name != expectedTempName) return false
-        if (!sidecar.exists() || !sidecar.isFile || sidecar.name != expectedSidecarName) return false
-        val parsed = readResumeSidecar(sidecar) ?: return false
-        if (parsed.size != expectedSize || parsed.etag != expectedEtag ||
-            parsed.encrypted != encrypted
-        ) {
-            return false
+    ): VerifiedResumePair? {
+        if (key == null) return null
+        if (!temp.exists() || !temp.isFile || temp.name != expectedTempName) return null
+        if (!sidecar.exists() || !sidecar.isFile || sidecar.name != expectedSidecarName) return null
+        val bytes = readResumeSidecarBytes(sidecar) ?: return null
+        val metadata = when (val decoded = ResumeSidecar.decode(bytes, key)) {
+            is ResumeSidecar.DecodeResult.Valid -> decoded.metadata
+            is ResumeSidecar.DecodeResult.Invalid -> return null
         }
-        val tempSize = temp.size
-        if (tempSize <= 0L || tempSize > expectedSize) return false
+        if (metadata.expectedSize != expectedSize || metadata.etag != expectedEtag ||
+            metadata.encrypted != encrypted || metadata.bindingId != expectedBinding
+        ) {
+            return null
+        }
+        if (metadata.receivedBytes <= 0L || metadata.receivedBytes > expectedSize) return null
+        val reportedTempSize = runCatching { temp.size }.getOrDefault(-1L)
+        if (reportedTempSize >= 0L && reportedTempSize != metadata.receivedBytes) return null
         val tempModified = temp.lastModified
         val sidecarModified = sidecar.lastModified
-        if (tempModified <= 0L || sidecarModified <= 0L) return false
+        if (tempModified <= 0L || sidecarModified <= 0L) return null
         val age = nowMs - maxOf(tempModified, sidecarModified)
-        return age <= MAX_RESUME_AGE_MS
+        if (age > MAX_RESUME_AGE_MS) return null
+        val context = currentCoroutineContext()
+        val input = try {
+            deps.fs.openInput(temp)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val digest = try {
+            input.use {
+                ResumeSidecar.DigestAccumulator.read(
+                    input = it,
+                    maxBytes = metadata.receivedBytes,
+                    onRead = { context.ensureActive() },
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        if (digest.bytesRead != metadata.receivedBytes) return null
+        val actualHex = digest.snapshotHex() ?: return null
+        if (!ResumeSidecar.sha256Matches(metadata.sha256, actualHex)) return null
+        return VerifiedResumePair(metadata, digest)
     }
 
     /** SHA-256 hex of a local node's current stream, or null when unreadable. */
@@ -3918,6 +3940,7 @@ class SyncEngine(
     private suspend fun downloadFile(
         client: RemoteApi,
         rule: FolderRule,
+        profile: ServerProfile,
         root: FsNode,
         relativePath: String,
         passphrase: String,
@@ -4022,17 +4045,27 @@ class SyncEngine(
         val canRangeResume = strongResumeEtag != null
 
         // Cross-run resume is limited to strong quoted ETags plus a known
-        // listing size, and uses stable names derived from the rule/path so a
-        // later run can find and validate the partial temp + sidecar.
+        // listing size. Stable temp/sidecar names use the rule/path identity;
+        // the sidecar HMAC-covered binding additionally includes canonical
+        // profile/account identity and local tree so a re-pointed profile/rule
+        // rejects (discards) an old-account pair and redownloads in full.
         val crossRunEligible = strongResumeEtag != null && knownExpected
         val resumeKey = if (crossRunEligible) {
             resumeKeyFor(rule.id, relativePath, remotePath)
         } else {
             null
         }
+        val resumeBinding = if (crossRunEligible) {
+            resumeBindingFor(rule, profile, relativePath, remotePath)
+        } else {
+            null
+        }
         val resumeTempName = resumeKey?.let { TEMP_PREFIX + it + mediaExtensionSuffix }
         val resumeSidecarName = resumeKey?.let { RESUME_PREFIX + it + mediaExtensionSuffix }
         val resumeEncrypted = rule.encryptionEnabled
+        // Missing/wrong-sized device key fails closed: existing pairs are
+        // discarded and no new sidecar is created (full download, no splice).
+        val resumeAuthKey = if (crossRunEligible) resolveResumeAuthKey() else null
 
         var promotedNode: FsNode? = null
         val temps = mutableListOf<TempRef>()
@@ -4040,6 +4073,8 @@ class SyncEngine(
         var crossRunActive = false
         var resumableWireTemp: FsNode? = null
         var sidecarNode: FsNode? = null
+        var resumeDigest: ResumeSidecar.DigestAccumulator? = null
+        var lastCheckpointReceived = -1L
         var retryableExhausted = false
         var resumeUsed = false
         var checksumVerified = false
@@ -4059,11 +4094,32 @@ class SyncEngine(
             }
             deleteNamed(resumeSidecarName)
             sidecarNode = null
+            lastCheckpointReceived = -1L
         }
-        fun writeSidecarNode(): FsNode? {
-            val name = resumeSidecarName ?: return null
-            val etag = strongResumeEtag ?: return null
+        fun disableResumeDurability() {
+            deleteSidecar()
+            crossRunActive = false
+            resumableWireTemp = null
+            lastCheckpointReceived = -1L
+        }
+        fun sidecarMetadata(received: Long, digestHex: String): ResumeSidecar.Metadata? {
             val size = expectedRemoteSize ?: return null
+            val etag = strongResumeEtag ?: return null
+            val binding = resumeBinding ?: return null
+            return ResumeSidecar.Metadata(
+                expectedSize = size,
+                receivedBytes = received,
+                etag = etag,
+                encrypted = resumeEncrypted,
+                sha256 = digestHex,
+                bindingId = binding,
+            )
+        }
+        fun createSidecarNode(received: Long, digestHex: String): FsNode? {
+            val name = resumeSidecarName ?: return null
+            val key = resumeAuthKey ?: return null
+            val meta = sidecarMetadata(received, digestHex) ?: return null
+            val bytes = ResumeSidecar.encode(meta, key) ?: return null
             deleteNamed(name)
             var created: FsNode? = null
             return try {
@@ -4074,7 +4130,6 @@ class SyncEngine(
                     runCatching { if (node.exists()) deps.fs.delete(node) }
                     return null
                 }
-                val bytes = encodeResumeSidecar(size, etag, resumeEncrypted)
                 val output = deps.fs.openOutput(node, "wt")
                     ?: throw IOException("Cannot write resume sidecar")
                 output.use { it.write(bytes) }
@@ -4089,6 +4144,103 @@ class SyncEngine(
                 created?.let { node -> runCatching { if (node.exists()) deps.fs.delete(node) } }
                 null
             }
+        }
+        fun updateSidecarNode(node: FsNode?, received: Long, digestHex: String): FsNode? {
+            val name = resumeSidecarName ?: return null
+            val key = resumeAuthKey ?: return null
+            val meta = sidecarMetadata(received, digestHex) ?: return null
+            val bytes = ResumeSidecar.encode(meta, key) ?: return null
+            val target = node?.takeIf { it.exists() && it.isFile && it.name == name } ?: return null
+            return try {
+                val output = deps.fs.openOutput(target, "wt")
+                    ?: throw IOException("Cannot write resume sidecar")
+                output.use { it.write(bytes) }
+                deps.fs.children(parent)
+                    .firstOrNull { it.isFile && it.name == name && (it === target || it.uri == target.uri) }
+                    ?: throw IOException("Resume sidecar missing after write")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        fun checkpointResumeSidecar(received: Long): Boolean {
+            if (!crossRunActive) return true
+            val digest = resumeDigest ?: run {
+                disableResumeDurability()
+                return false
+            }
+            if (digest.bytesRead != received || received < 0L) {
+                disableResumeDurability()
+                return false
+            }
+            val side = sidecarNode ?: run {
+                disableResumeDurability()
+                return false
+            }
+            if (!runCatching { side.exists() && side.isFile }.getOrDefault(false)) {
+                disableResumeDurability()
+                return false
+            }
+            // Zero-progress retries must not rewrite/touch the sidecar mtime:
+            // that would extend the 7-day retention window indefinitely.
+            if (received == lastCheckpointReceived) return true
+            if (received < lastCheckpointReceived) {
+                disableResumeDurability()
+                return false
+            }
+            val hex = digest.snapshotHex() ?: run {
+                disableResumeDurability()
+                return false
+            }
+            val updated = updateSidecarNode(side, received, hex)
+            if (updated == null) {
+                disableResumeDurability()
+                return false
+            }
+            sidecarNode = updated
+            lastCheckpointReceived = received
+            return true
+        }
+        fun refreshResumeSidecarOnAbort(): Boolean {
+            if (!crossRunActive) return false
+            val wire = resumableWireTemp ?: return false
+            val side = sidecarNode ?: return false
+            val digest = resumeDigest ?: return false
+            val expected = expectedRemoteSize ?: return false
+            if (!runCatching {
+                    wire.exists() && wire.isFile && side.exists() && side.isFile
+                }.getOrDefault(false)
+            ) {
+                return false
+            }
+            val received = digest.bytesRead
+            if (received <= 0L || received > expected) return false
+            val reported = runCatching { wire.size }.getOrDefault(-1L)
+            if (reported >= 0L && reported != received) {
+                disableResumeDurability()
+                return false
+            }
+            // If no bytes were appended since the last persisted checkpoint,
+            // keep the existing valid partial/sidecar untouched (including its
+            // mtime) so repeated failed retries cannot extend 7-day retention.
+            if (received == lastCheckpointReceived) return true
+            if (received < lastCheckpointReceived) {
+                disableResumeDurability()
+                return false
+            }
+            val hex = digest.snapshotHex() ?: run {
+                disableResumeDurability()
+                return false
+            }
+            val updated = updateSidecarNode(side, received, hex)
+            if (updated == null) {
+                disableResumeDurability()
+                return false
+            }
+            sidecarNode = updated
+            lastCheckpointReceived = received
+            return true
         }
         fun registerTemp(node: FsNode, name: String) {
             val uri = runCatching { node.uri }.getOrDefault(name)
@@ -4170,10 +4322,17 @@ class SyncEngine(
             if (keepNode == null) deleteSidecar()
         }
 
-        fun adoptExistingOrCreateTemp(): Pair<FsNode, Long> {
+        suspend fun adoptExistingOrCreateTemp(): Pair<FsNode, Long> {
             if (resumeTempName != null && resumeSidecarName != null &&
                 strongResumeEtag != null && expectedRemoteSize != null
             ) {
+                val binding = resumeBinding ?: run {
+                    // Every download temp (cross-run or not) gets a streaming
+                    // wire digest so resumed ranged retries are always
+                    // re-verified before promotion.
+                    resumeDigest = ResumeSidecar.DigestAccumulator.empty()
+                    return newTemp() to 0L
+                }
                 val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
                 val existingTemp = children.firstOrNull {
                     it.isFile && it.name == resumeTempName && it.exists()
@@ -4181,38 +4340,69 @@ class SyncEngine(
                 val existingSidecar = children.firstOrNull {
                     it.isFile && it.name == resumeSidecarName && it.exists()
                 }
-                if (existingTemp != null && existingSidecar != null &&
-                    isValidResumePair(
-                        existingTemp, existingSidecar,
-                        resumeTempName, resumeSidecarName,
-                        expectedRemoteSize, strongResumeEtag, resumeEncrypted,
-                        deps.clock.now(),
-                    )
-                ) {
+                if (existingTemp != null && existingSidecar != null) {
+                    // Register the candidate temp before suspending for the
+                    // streaming digest verification: cancellation during
+                    // verification must clean it (and the sidecar) instead of
+                    // leaving an orphan large temp behind.
                     registerTemp(existingTemp, resumeTempName)
-                    sidecarNode = existingSidecar
-                    crossRunActive = true
-                    resumableWireTemp = existingTemp
-                    resumeUsed = true
-                    return existingTemp to existingTemp.size
+                    val verified = if (resumeAuthKey != null) {
+                        verifyResumePair(
+                            temp = existingTemp,
+                            sidecar = existingSidecar,
+                            expectedTempName = resumeTempName,
+                            expectedSidecarName = resumeSidecarName,
+                            expectedSize = expectedRemoteSize,
+                            expectedEtag = strongResumeEtag,
+                            encrypted = resumeEncrypted,
+                            expectedBinding = binding,
+                            key = resumeAuthKey,
+                            nowMs = deps.clock.now(),
+                        )
+                    } else {
+                        null
+                    }
+                    if (verified != null) {
+                        sidecarNode = existingSidecar
+                        crossRunActive = true
+                        resumableWireTemp = existingTemp
+                        resumeDigest = verified.digest
+                        lastCheckpointReceived = verified.metadata.receivedBytes
+                        resumeUsed = true
+                        return existingTemp to verified.metadata.receivedBytes
+                    }
                 }
-                // Invalid/orphan stable pair: clear both and start fresh.
+                // Invalid/tampered/legacy/orphan stable pair (or unavailable
+                // key): clear both safely and restart a full download.
                 deleteNamed(resumeTempName)
                 deleteNamed(resumeSidecarName)
-                val stable = createStableTemp()
-                if (stable != null) {
-                    val side = writeSidecarNode()
-                    if (side != null) {
-                        sidecarNode = side
-                        crossRunActive = true
-                        resumableWireTemp = stable
-                        return stable to 0L
+                sidecarNode = null
+                lastCheckpointReceived = -1L
+                if (resumeAuthKey != null) {
+                    val stable = createStableTemp()
+                    if (stable != null) {
+                        resumeDigest = ResumeSidecar.DigestAccumulator.empty()
+                        val side = createSidecarNode(0L, ResumeSidecar.SHA256_EMPTY)
+                        if (side != null) {
+                            sidecarNode = side
+                            crossRunActive = true
+                            resumableWireTemp = stable
+                            lastCheckpointReceived = 0L
+                            return stable to 0L
+                        } else {
+                            sidecarNode = null
+                            lastCheckpointReceived = -1L
+                        }
+                        runCatching { if (stable.exists()) deps.fs.delete(stable) }
+                        temps.removeAll { it.node === stable }
+                        tempNames.remove(resumeTempName)
+                        resumeDigest = null
                     }
-                    runCatching { if (stable.exists()) deps.fs.delete(stable) }
-                    temps.removeAll { it.node === stable }
-                    tempNames.remove(resumeTempName)
                 }
             }
+            // Non-cross-run / key-unavailable fallback temp also tracks its
+            // wire digest for resumed-ranged-retry final re-verification.
+            resumeDigest = ResumeSidecar.DigestAccumulator.empty()
             return newTemp() to 0L
         }
 
@@ -4365,30 +4555,44 @@ class SyncEngine(
                     deleteSidecar()
                     val stable = createStableTemp()
                     if (stable != null) {
-                        val side = writeSidecarNode()
+                        resumeDigest = ResumeSidecar.DigestAccumulator.empty()
+                        val side = createSidecarNode(0L, ResumeSidecar.SHA256_EMPTY)
                         if (side != null) {
                             sidecarNode = side
+                            crossRunActive = true
                             temp = stable
                             resumableWireTemp = stable
+                            lastCheckpointReceived = 0L
                         } else {
                             runCatching { if (stable.exists()) deps.fs.delete(stable) }
                             temps.removeAll { it.node === stable }
                             tempNames.remove(resumeTempName)
+                            resumeDigest = ResumeSidecar.DigestAccumulator.empty()
                             crossRunActive = false
                             resumableWireTemp = null
+                            lastCheckpointReceived = -1L
                             deleteSidecar()
                             temp = newTemp()
                         }
                     } else {
+                        resumeDigest = ResumeSidecar.DigestAccumulator.empty()
                         crossRunActive = false
                         resumableWireTemp = null
+                        lastCheckpointReceived = -1L
                         deleteSidecar()
                         temp = newTemp()
                     }
                 } else {
+                    if (crossRunActive) disableResumeDurability()
+                    // Every new temp starts with a fresh wire digest (including
+                    // non-cross-run/key-unavailable ranged retries).
+                    resumeDigest = ResumeSidecar.DigestAccumulator.empty()
+                    lastCheckpointReceived = -1L
                     temp = newTemp()
                 }
                 offset = 0L
+                // A reset discards all resumed bytes and performs a full GET.
+                resumeUsed = false
                 observedTotal = null
             }
 
@@ -4441,17 +4645,33 @@ class SyncEngine(
                 maxResponseBytes: Long,
             ): WriteAttempt {
                 val mode = if (startOffset > 0) "wa" else "wt"
-                val output = try {
-                    deps.fs.openOutput(temp, mode)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
-                } ?: throw LocalWriteException("Cannot write temp file for $baseName")
+                val activeDigest = resumeDigest
+                    ?: throw LocalWriteException("Cannot verify download temp digest for $baseName")
+                var output: OutputStream? = null
+                fun openOutputOrThrow(): OutputStream {
+                    output?.let { return it }
+                    val opened = try {
+                        deps.fs.openOutput(temp, mode)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw LocalWriteException(
+                            "Cannot write temp file for $baseName: ${e.message}",
+                            e,
+                        )
+                    } ?: throw LocalWriteException("Cannot write temp file for $baseName")
+                    output = opened
+                    return opened
+                }
                 var written = 0L
                 val buffer = ByteArray(COPY_BUFFER_SIZE)
                 return try {
-                    output.use { out ->
+                    try {
+                        // Fresh overwrite opens eagerly so an empty response
+                        // still truncates the temp. Resumed appends open
+                        // lazily only on the first new byte, avoiding zero-byte
+                        // `wa` opens that can bump temp mtime/retention.
+                        if (startOffset == 0L) openOutputOrThrow()
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val n = try {
@@ -4470,13 +4690,39 @@ class SyncEngine(
                                         "download range length mismatch for $baseName (more than $maxResponseBytes bytes)",
                                     )
                                 }
+                                val out = openOutputOrThrow()
                                 try {
                                     out.write(buffer, 0, n)
                                 } catch (e: IOException) {
-                                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
+                                    throw LocalWriteException(
+                                        "Cannot write temp file for $baseName: ${e.message}",
+                                        e,
+                                    )
                                 }
+                                activeDigest.update(buffer, 0, n)
                                 written += n
                             }
+                        }
+                    } catch (e: Throwable) {
+                        val out = output
+                        output = null
+                        try {
+                            out?.close()
+                        } catch (_: Throwable) {
+                            // Preserve the primary failure while closing.
+                        }
+                        throw e
+                    }
+                    val out = output
+                    output = null
+                    if (out != null) {
+                        try {
+                            out.close()
+                        } catch (e: IOException) {
+                            throw LocalWriteException(
+                                "Cannot write temp file for $baseName: ${e.message}",
+                                e,
+                            )
                         }
                     }
                     WriteAttempt(written)
@@ -4565,6 +4811,7 @@ class SyncEngine(
                             val w = writeRaw(limited, 0L, capTotal)
                             if (!verifyTempSize(w.written, 0L)) return false
                             offset = w.written
+                            checkpointResumeSidecar(offset)
                             if (w.sourceError != null) {
                                 throw RetryableDownloadException(
                                     "download $baseName interrupted: ${w.sourceError.message ?: "read error"}",
@@ -4652,6 +4899,7 @@ class SyncEngine(
                                 return false
                             }
                             offset = newOffset
+                            checkpointResumeSidecar(offset)
                             if (w.sourceError != null) {
                                 throw RetryableDownloadException(
                                     "download $baseName interrupted: ${w.sourceError.message ?: "read error"}",
@@ -4727,6 +4975,68 @@ class SyncEngine(
                 )
             }
 
+            // Close the concurrent local-tamper window: re-verify the final
+            // raw wire temp (ciphertext for encrypted rules, wire bytes for
+            // plain) against the streaming accumulator/sidecar digest before
+            // checksum/decrypt/promote. Every temp maintains a wire digest
+            // (cross-run stable pair, non-cross-run, or key-unavailable), so
+            // any ranged retry/resume (resumeUsed) is always re-verified; a
+            // missing digest fails closed instead of skipping. A full 200
+            // reset clears resumeUsed and allocates a fresh accumulator. One
+            // bounded-memory streaming pass with cooperative cancellation;
+            // mismatch fails safe (temp+sidecar discarded by outer cleanup,
+            // old local file/record untouched).
+            val expectedDigest = resumeDigest
+            if (resumeUsed) {
+                if (expectedDigest == null) {
+                    throw IOException("download temp digest mismatch for $baseName (digest unavailable)")
+                }
+                val expectedBytes = expectedDigest.bytesRead
+                if (expectedBytes != wireSize) {
+                    throw IOException(
+                        "download temp digest mismatch for $baseName (got $wireSize bytes, expected $expectedBytes)",
+                    )
+                }
+                val expectedHex = expectedDigest.snapshotHex()
+                    ?: throw IOException("download temp digest mismatch for $baseName (digest unavailable)")
+                val digestContext = currentCoroutineContext()
+                digestContext.ensureActive()
+                val digestInput = try {
+                    deps.fs.openInput(temp)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException(
+                        "download temp digest mismatch for $baseName (cannot open temp: ${e.message ?: "I/O error"})",
+                        e,
+                    )
+                } ?: throw IOException("download temp digest mismatch for $baseName (temp unavailable)")
+                val actualDigest = try {
+                    digestInput.use { input ->
+                        ResumeSidecar.DigestAccumulator.read(
+                            input = input,
+                            maxBytes = expectedBytes,
+                            onRead = { digestContext.ensureActive() },
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException(
+                        "download temp digest mismatch for $baseName (read failed: ${e.message ?: "I/O error"})",
+                        e,
+                    )
+                }
+                val actualHex = if (actualDigest.bytesRead == expectedBytes) {
+                    actualDigest.snapshotHex()
+                } else {
+                    null
+                }
+                if (actualHex == null || !ResumeSidecar.sha256Matches(expectedHex, actualHex)) {
+                    throw IOException("download temp digest mismatch for $baseName")
+                }
+            }
+
             // DAV-09: verify server checksum metadata over raw wire bytes
             // BEFORE decryption/promotion (encrypted rules checksum ciphertext;
             // unencrypted rules match plaintext). Mismatch discards the temp
@@ -4753,6 +5063,7 @@ class SyncEngine(
                 // Once decryption starts the wire partial is no longer kept
                 // for cross-run resume; the cipher temp is removed in finally.
                 resumableWireTemp = null
+                resumeDigest = null
                 currentCoroutineContext().ensureActive()
                 val plainTemp = newTemp()
                 try {
@@ -5006,11 +5317,17 @@ class SyncEngine(
                 resumeUsed = resumeUsed,
             )
         } catch (e: CancellationException) {
-            val keep = canKeepResumablePartial()
+            val refreshed = runCatching { refreshResumeSidecarOnAbort() }.getOrDefault(false)
+            val keep = refreshed && canKeepResumablePartial()
             cleanupTemps(keepResumable = keep)
             throw e
         } catch (e: Exception) {
-            val keep = retryableExhausted && canKeepResumablePartial()
+            val refreshed = if (retryableExhausted && canKeepResumablePartial()) {
+                runCatching { refreshResumeSidecarOnAbort() }.getOrDefault(false)
+            } else {
+                false
+            }
+            val keep = retryableExhausted && refreshed && canKeepResumablePartial()
             cleanupTemps(keepResumable = keep)
             throw e
         }
@@ -5771,20 +6088,74 @@ class SyncEngine(
         internal fun retryAfterDelayMs(seconds: Long?): Long? =
             seconds?.let { minOf(maxOf(it, 0L), 2L) * 1_000L }
 
-        /** Stable resume identity: first 32 hex chars (128-bit) of SHA-256(ruleId, relativePath, remotePath). */
+        /** Stable opaque temp/sidecar filename identity: 128-bit hash of rule/path. */
         internal fun resumeKeyFor(ruleId: String, relativePath: String, remotePath: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest("$ruleId\n$relativePath\n$remotePath".toByteArray(Charsets.UTF_8))
             return ContentHash.hex(digest).take(32)
         }
 
+        /**
+         * HMAC-covered sidecar binding identity: first 32 hex chars (128-bit)
+         * of SHA-256 over the rule id, profile id, canonical profile base URL,
+         * username, auth scheme, local tree URI, relative path and remote path.
+         * Hashed only (no plaintext identity/names in the sidecar). Stable
+         * across restarts/runs and rule/server renames, changes when the
+         * profile account/URL or local tree changes, fails closed to a full
+         * redownload on mismatch.
+         */
+        internal fun resumeBindingFor(
+            ruleId: String,
+            profileId: String,
+            profileBaseUrl: String,
+            profileUsername: String,
+            profileAuth: String,
+            localTreeUri: String,
+            relativePath: String,
+            remotePath: String,
+        ): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update("wds-resume-binding-v3\n".toByteArray(Charsets.US_ASCII))
+            fun update(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                digest.update("${bytes.size}:".toByteArray(Charsets.US_ASCII))
+                digest.update(bytes)
+                digest.update('\n'.code.toByte())
+            }
+            update(ruleId)
+            update(profileId)
+            val canonicalBase = WebDavUrl.validateAndNormalize(profileBaseUrl).normalized
+                ?: profileBaseUrl.trim().trimEnd('/')
+            update(canonicalBase.lowercase(Locale.ROOT))
+            update(profileUsername.trim())
+            update(profileAuth.trim().uppercase(Locale.ROOT))
+            update(localTreeUri.trim())
+            update(relativePath)
+            update(remotePath)
+            return ContentHash.hex(digest.digest()).take(32)
+        }
+
+        internal fun resumeBindingFor(
+            rule: FolderRule,
+            profile: ServerProfile,
+            relativePath: String,
+            remotePath: String,
+        ): String = resumeBindingFor(
+            ruleId = rule.id,
+            profileId = profile.id,
+            profileBaseUrl = profile.baseUrl,
+            profileUsername = profile.username,
+            profileAuth = profile.auth.name,
+            localTreeUri = rule.localTreeUri,
+            relativePath = relativePath,
+            remotePath = remotePath,
+        )
+
         private val runMutex = Mutex()
         private const val TEMP_MAX_AGE_MS = 60L * 60L * 1000L
         internal const val MAX_RESUME_AGE_MS = 7L * 24L * 60L * 60L * 1000L
         private const val TEMP_PREFIX = ".wds-part-"
         private const val RESUME_PREFIX = ".wds-resume-"
-        private const val MAX_RESUME_SIDECAR_BYTES = 1024
-        private val RESUME_SIDECAR_KEYS = setOf("v", "size", "etag", "enc")
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
         private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)
