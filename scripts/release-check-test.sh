@@ -206,10 +206,43 @@ if [ -n "${APKSIGNER_FAIL:-}" ]; then
   echo "stub apksigner: verification failed" >&2
   exit 1
 fi
+format="${FAKE_SIGNER_FORMAT:-legacy}"
 cn="${FAKE_CERT_CN:-WebDAV Sync}"
 sha="${FAKE_CERT_SHA:-b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d}"
-printf 'Signer #1 certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
-printf 'Signer #1 certificate SHA-256 digest: %s\n' "$sha"
+sha1="d410be0759828a418b40d6b9c60f162e133e6f51"
+md5="47eb2e155b960f0e83ef9ef310a0a621"
+case "$format" in
+  legacy)
+    printf 'Signer #1 certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
+    printf 'Signer #1 certificate SHA-256 digest: %s\n' "$sha"
+    ;;
+  v3)
+    printf 'V3.0 Signer: certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
+    printf 'V3.0 Signer: certificate SHA-256 digest: %s\n' "$sha"
+    printf 'V3.0 Signer: certificate SHA-1 digest: %s\n' "$sha1"
+    printf 'V3.0 Signer: certificate MD5 digest: %s\n' "$md5"
+    ;;
+  mixed)
+    printf 'Signer #1 certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
+    printf 'Signer #1 certificate SHA-256 digest: %s\n' "$sha"
+    printf 'V3.0 Signer: certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
+    printf 'V3.0 Signer: certificate SHA-256 digest: %s\n' "$sha"
+    printf 'V3.0 Signer: certificate SHA-1 digest: %s\n' "$sha1"
+    printf 'V3.0 Signer: certificate MD5 digest: %s\n' "$md5"
+    ;;
+  sha1only)
+    printf 'Signer #1 certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "$cn"
+    printf 'Signer #1 certificate SHA-1 digest: %s\n' "$sha1"
+    printf 'Signer #1 certificate MD5 digest: %s\n' "$md5"
+    ;;
+  none)
+    printf 'Verified using v3 scheme (APK Signature Scheme v3): true\n'
+    ;;
+  *)
+    echo "stub apksigner: unknown FAKE_SIGNER_FORMAT=$format" >&2
+    exit 2
+    ;;
+esac
 EOF
   chmod +x "$FIX/bin/apksigner"
 
@@ -273,7 +306,8 @@ EOF
   export ENV_MARKER="$FIX/env.marker"
   export FAKE_CERT_CN="WebDAV Sync"
   export FAKE_CERT_SHA="b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d"
-  unset GRADLE_EXIT GRADLE_LIVE_EXIT APKSIGNER_FAIL 2>/dev/null || true
+  unset FAKE_SIGNER_FORMAT GRADLE_EXIT GRADLE_LIVE_EXIT APKSIGNER_FAIL 2>/dev/null || true
+  unset RELEASE_CHECK_EXPECTED_CN 2>/dev/null || true
   unset WEBDAV_RELEASE_STORE_FILE WEBDAV_RELEASE_STORE_PASSWORD \
     WEBDAV_RELEASE_KEY_ALIAS WEBDAV_RELEASE_KEY_PASSWORD 2>/dev/null || true
   unset CURL_MODE RCLONE_IGNORE_TERM RELEASE_CHECK_AMBIENT_ENV \
@@ -304,6 +338,7 @@ run_help() {
 run_help
 assert_rc 0 "help exits 0"
 assert_contains "help lists options" "--expected-cn"
+assert_contains "help documents expected CN env" "RELEASE_CHECK_EXPECTED_CN"
 assert_contains "help documents skip flags" "--skip-build"
 assert_contains "help documents exit codes" "Exit status"
 
@@ -642,6 +677,176 @@ mv "$FIX/app/build/outputs/apk/release/app-release.apk" "$FIX/custom.apk"
 run_check "$FIX" --skip-build --skip-live --apk "$FIX/custom.apk"
 assert_rc 0 "--apk custom path verified"
 assert_contains "custom apk path printed" "APK: $FIX/custom.apk"
+
+# ---- 6b. apksigner output formats, multi-signer and digest parsing --------
+
+# Legacy v1 `Signer #1 certificate ...` fixture still passes.
+new_fixture
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "Signer #1 certificate fixture passes"
+assert_contains "Signer #1 DN printed" "Cert DN: CN=WebDAV Sync, OU=Release, O=Test, L=Test, C=IN"
+assert_contains "Signer #1 pass mentions signer count" "matches for 1 signer(s)"
+
+# V3.0-only output (real apksigner 37 V3-only/no-v1 shape) passes.
+new_fixture
+export FAKE_SIGNER_FORMAT=v3
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "V3.0-only signer output passes"
+assert_contains "V3.0 DN printed" "Cert DN: CN=WebDAV Sync, OU=Release, O=Test, L=Test, C=IN"
+assert_contains "V3.0 SHA-256 printed" "Cert SHA-256: $FAKE_CERT_SHA"
+assert_contains "V3.0 pass mentions signer count" "matches for 1 signer(s)"
+assert_not_contains "V3.0 SHA-1 digest not printed" "d410be0759828a418b40d6b9c60f162e133e6f51"
+assert_not_contains "V3.0 MD5 digest not printed" "47eb2e155b960f0e83ef9ef310a0a621"
+
+# Exact real-ish v0.7.0 release APK apksigner sample.
+new_fixture
+cat > "$FIX/realish-apksigner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' 'V3.0 Signer: certificate DN: CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN'
+printf '%s\n' 'V3.0 Signer: certificate SHA-256 digest: b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d'
+printf '%s\n' 'V3.0 Signer: certificate SHA-1 digest: d410be0759828a418b40d6b9c60f162e133e6f51'
+printf '%s\n' 'V3.0 Signer: certificate MD5 digest: 47eb2e155b960f0e83ef9ef310a0a621'
+EOF
+chmod +x "$FIX/realish-apksigner"
+export APKSIGNER="$FIX/realish-apksigner"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "real-ish v0.7.0 apksigner output passes"
+assert_contains "real-ish DN extracted" "Cert DN: CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN"
+assert_contains "real-ish SHA-256 extracted" "Cert SHA-256: b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d"
+assert_not_contains "real-ish SHA-1 value omitted" "d410be0759828a418b40d6b9c60f162e133e6f51"
+assert_not_contains "real-ish MD5 value omitted" "47eb2e155b960f0e83ef9ef310a0a621"
+
+# Both legacy and V3.0 lines for the same certificate are de-duplicated.
+new_fixture
+export FAKE_SIGNER_FORMAT=mixed
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "mixed Signer #1 and V3.0 output passes"
+assert_contains "mixed format dedupe signer count" "matches for 1 signer(s)"
+if [ "$(printf '%s\n' "$OUT" | grep -c '^Cert DN:')" -eq 1 ]; then
+  pass "mixed format prints Cert DN once"
+else
+  fail "mixed format prints Cert DN once"
+  dump_out
+fi
+if [ "$(printf '%s\n' "$OUT" | grep -c '^Cert SHA-256:')" -eq 1 ]; then
+  pass "mixed format prints Cert SHA-256 once"
+else
+  fail "mixed format prints Cert SHA-256 once"
+  dump_out
+fi
+
+# Spacing variants in both signer line formats are accepted.
+new_fixture
+cat > "$FIX/spacing-apksigner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '  Signer # 1 certificate  DN : CN=WebDAV Sync, OU=Release, C=IN\n'
+printf 'Signer#1 certificate SHA - 256 digest: %s\n' "${FAKE_CERT_SHA}"
+printf '   V3.1  Signer :  certificate   DN :  CN=WebDAV Sync, OU=Release, C=IN\n'
+printf 'V3.1 Signer:certificate SHA256 digest:%s\n' "${FAKE_CERT_SHA}"
+EOF
+chmod +x "$FIX/spacing-apksigner"
+export APKSIGNER="$FIX/spacing-apksigner"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "spacing variants in signer output pass"
+assert_contains "spacing variants dedupe signer count" "matches for 1 signer(s)"
+if [ "$(printf '%s\n' "$OUT" | grep -c '^Cert DN:')" -eq 1 ]; then
+  pass "spacing variants print Cert DN once"
+else
+  fail "spacing variants print Cert DN once"
+  dump_out
+fi
+
+# CN extraction handles reordered RDNs and escaped commas.
+new_fixture
+cat > "$FIX/cn-apksigner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'V3.0 Signer: certificate DN: OU=Release, C=IN, CN=WebDAV\\, Sync\n'
+printf 'V3.0 Signer: certificate SHA-256 digest: %s\n' "${FAKE_CERT_SHA}"
+EOF
+chmod +x "$FIX/cn-apksigner"
+export APKSIGNER="$FIX/cn-apksigner"
+run_check "$FIX" --skip-build --skip-live --expected-cn "WebDAV, Sync"
+assert_rc 0 "CN extraction handles reordered RDN and escaped comma"
+assert_contains "escaped-comma CN matches expected" "certificate CN 'WebDAV, Sync' matches for 1 signer(s)"
+
+# Multiple signers: every signer is checked and all matching CNs pass.
+new_fixture
+cat > "$FIX/multi-ok-apksigner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'V3.0 Signer: certificate DN: CN=WebDAV Sync, OU=Release, O=First, C=IN\n'
+printf 'V3.0 Signer: certificate SHA-256 digest: 1111111111111111111111111111111111111111111111111111111111111111\n'
+printf 'V3.0 Signer: certificate DN: CN=WebDAV Sync, OU=Release, O=Second, C=IN\n'
+printf 'V3.0 Signer: certificate SHA-256 digest: 2222222222222222222222222222222222222222222222222222222222222222\n'
+EOF
+chmod +x "$FIX/multi-ok-apksigner"
+export APKSIGNER="$FIX/multi-ok-apksigner"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "multiple matching signers pass"
+assert_contains "multiple signers count reported" "matches for 2 signer(s)"
+assert_contains "multiple signer first digest printed" "Cert SHA-256: 1111111111111111111111111111111111111111111111111111111111111111"
+assert_contains "multiple signer second digest printed" "Cert SHA-256: 2222222222222222222222222222222222222222222222222222222222222222"
+assert_contains "multiple signer digests in pass detail" "cert SHA-256=1111111111111111111111111111111111111111111111111111111111111111, 2222222222222222222222222222222222222222222222222222222222222222"
+
+# Mixed duplicate + second mismatching signer: dedupe yet check every signer.
+new_fixture
+cat > "$FIX/multi-mismatch-apksigner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'Signer #1 certificate DN: CN=WebDAV Sync, OU=Release, O=First, C=IN\n'
+printf 'Signer #1 certificate SHA-256 digest: 1111111111111111111111111111111111111111111111111111111111111111\n'
+printf 'V3.0 Signer: certificate DN: CN=WebDAV Sync, OU=Release, O=First, C=IN\n'
+printf 'V3.0 Signer: certificate SHA-256 digest: 1111111111111111111111111111111111111111111111111111111111111111\n'
+printf 'V3.0 Signer: certificate DN: CN=Rogue Signer, OU=Release, O=Second, C=IN\n'
+printf 'V3.0 Signer: certificate SHA-256 digest: 2222222222222222222222222222222222222222222222222222222222222222\n'
+EOF
+chmod +x "$FIX/multi-mismatch-apksigner"
+export APKSIGNER="$FIX/multi-mismatch-apksigner"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 1 "multi-signer mismatch fails"
+assert_contains "multi-signer mismatch message" "certificate CN mismatch"
+assert_contains "multi-signer lists all actual CNs" "got 'WebDAV Sync, Rogue Signer'"
+assert_contains "multi-signer reports checked count" "(2 signer(s)"
+assert_contains "multi-signer prints rogue DN" "Cert DN: CN=Rogue Signer, OU=Release, O=Second, C=IN"
+if [ "$(printf '%s\n' "$OUT" | grep -c '^Cert DN:')" -eq 2 ]; then
+  pass "multi-signer dedupe prints two unique DNs"
+else
+  fail "multi-signer dedupe prints two unique DNs"
+  dump_out
+fi
+
+# SHA-1/MD5-only output must not be mistaken for a SHA-256 digest.
+new_fixture
+export FAKE_SIGNER_FORMAT=sha1only
+run_check "$FIX" --skip-build --skip-live
+assert_rc 1 "SHA-1-only signer output fails"
+assert_contains "SHA-1-only reports missing SHA-256" "no signer certificate SHA-256 digest"
+assert_contains "SHA-1-only explains ignored digests" "SHA-1/MD5"
+assert_not_contains "SHA-1-only prints no Cert SHA-256 line" "Cert SHA-256:"
+assert_not_contains "SHA-1-only does not print SHA-1 value" "d410be0759828a418b40d6b9c60f162e133e6f51"
+
+# Output lacking any recognized signer certificate lines fails clearly.
+new_fixture
+export FAKE_SIGNER_FORMAT=none
+run_check "$FIX" --skip-build --skip-live
+assert_rc 1 "output without signer certificate lines fails"
+assert_contains "missing DN message names recognized formats" "no signer certificate DN"
+assert_contains "missing DN message shows V3 format" "Vx.y Signer: certificate DN:"
+
+# RELEASE_CHECK_EXPECTED_CN env default and --expected-cn flag precedence.
+new_fixture
+export RELEASE_CHECK_EXPECTED_CN="Env Signer"
+export FAKE_CERT_CN="Env Signer"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "RELEASE_CHECK_EXPECTED_CN env matches certificate CN"
+assert_contains "env expected CN in pass message" "certificate CN 'Env Signer' matches for 1 signer(s)"
+run_check "$FIX" --skip-build --skip-live --expected-cn "WebDAV Sync"
+assert_rc 1 "--expected-cn flag overrides env"
+assert_contains "flag override expected value" "expected 'WebDAV Sync'"
+assert_contains "flag override actual value" "got 'Env Signer'"
 
 # ---- 7. Repository cleanliness in a git fixture ---------------------------
 

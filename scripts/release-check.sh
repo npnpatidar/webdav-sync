@@ -28,7 +28,7 @@ Options:
   --report <path>       Write the pass/fail checklist to this file
                         (relative paths are resolved from the current dir).
   --expected-cn <CN>    Expected APK signing certificate CN
-                        (default: "WebDAV Sync").
+                        (default: "WebDAV Sync"; env: RELEASE_CHECK_EXPECTED_CN).
   --skip-gradle         Skip all Gradle invocations (build/tests/lint and
                         live WebDAV tests) and skip parsing test XML.
   --skip-build          Skip all Gradle invocations, including live tests,
@@ -76,11 +76,14 @@ Checks:
     is given.
   * APK verification: requires the APK unless --skip-apk. Picks the latest
     $ANDROID_HOME/build-tools/*/apksigner (override: APKSIGNER), runs
-    `apksigner verify --print-certs`, verifies the signer certificate CN
-    matches --expected-cn, prints the certificate SHA-256 and the APK
-    SHA-256, and verifies a sibling SHA256SUMS or .SHA256SUMS file when one
-    exists. (apksigner is invoked through bash when its shebang uses bash,
-    matching the NixOS note in BUILDING.md.)
+    `apksigner verify --print-certs`, verifies every signer certificate CN
+    matches --expected-cn (or $RELEASE_CHECK_EXPECTED_CN), prints each
+    certificate SHA-256 and the APK SHA-256, and verifies a sibling
+    SHA256SUMS or .SHA256SUMS file when one exists. Accepts both
+    `Signer #N certificate ...` (v1) and `Vx.y Signer: certificate ...`
+    (v2/v3) output formats, ignores SHA-1/MD5 lines, and de-duplicates
+    repeated signer DN/SHA-256 entries. (apksigner is invoked through bash
+    when its shebang uses bash, matching the NixOS note in BUILDING.md.)
 
 Exit status: 0 when all checks pass (warnings/skips allowed), 1 on any
 failed check, 2 on invalid arguments. Passwords and signing secrets are
@@ -100,7 +103,7 @@ ROOT="."
 TAG=""
 APK_ARG=""
 REPORT=""
-EXPECTED_CN="WebDAV Sync"
+EXPECTED_CN="${RELEASE_CHECK_EXPECTED_CN:-WebDAV Sync}"
 SKIP_GRADLE=0
 SKIP_BUILD=0
 SKIP_LIVE=0
@@ -1165,6 +1168,126 @@ verify_apk_checksum_files() {
   done
 }
 
+parse_apksigner_cert_lines() {
+  # Parses `apksigner verify --print-certs` stdout on stdin and emits unique
+  # signer certificate lines as tab-separated records:
+  #   DN<TAB><CN><TAB><full DN>
+  #   SHA256<TAB><digest>
+  # Supports both `Signer #N certificate ...` (v1) and
+  # `Vx.y Signer: certificate ...` (v2/v3) formats, accepts spacing variants,
+  # ignores SHA-1/MD5 digest lines, and de-duplicates repeated DNs/digests
+  # (e.g. when apksigner prints both v1 and v3 signer blocks for one cert).
+  awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function hexval(h,    i, c, v, n) {
+      n = 0
+      for (i = 1; i <= length(h); i++) {
+        c = tolower(substr(h, i, 1))
+        if (c >= "0" && c <= "9") v = index("0123456789", c) - 1
+        else if (c >= "a" && c <= "f") v = index("abcdef", c) + 9
+        else return -1
+        n = n * 16 + v
+      }
+      return n
+    }
+    function unescape_value(s,    out, i, n, c, pair, val) {
+      out = ""
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\" && i < n) {
+          pair = substr(s, i + 1, 2)
+          if (length(pair) == 2 && pair ~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) {
+            val = hexval(pair)
+            if (val > 0) out = out sprintf("%c", val)
+            i += 3
+            continue
+          }
+          out = out substr(s, i + 1, 1)
+          i += 2
+          continue
+        }
+        out = out c
+        i++
+      }
+      return out
+    }
+    function extract_cn(dn,    i, n, c, esc, quote, start, part, eq, name, val) {
+      n = length(dn)
+      esc = 0
+      quote = 0
+      start = 1
+      for (i = 1; i <= n + 1; i++) {
+        c = (i <= n ? substr(dn, i, 1) : ",")
+        if (esc) { esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (c == "\"") { quote = !quote; continue }
+        if ((c == "," || c == "+") && !quote) {
+          part = trim(substr(dn, start, i - start))
+          start = i + 1
+          eq = index(part, "=")
+          if (eq > 0) {
+            name = trim(substr(part, 1, eq - 1))
+            val = trim(substr(part, eq + 1))
+            if (tolower(name) == "cn") {
+              val = unescape_value(val)
+              if (length(val) >= 2 && substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") {
+                val = substr(val, 2, length(val) - 2)
+              }
+              return val
+            }
+          }
+        }
+      }
+      return ""
+    }
+    function normalize_dn(dn,    s) {
+      s = trim(dn)
+      gsub(/[[:space:]]*,[[:space:]]*/, ",", s)
+      return s
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      low = tolower(line)
+      kind = ""
+      tail = ""
+      if (match(low, /^[[:space:]]*signer[[:space:]]*#[[:space:]]*[0-9]+[[:space:]]+certificate[[:space:]]+dn[[:space:]]*:/)) {
+        kind = "DN"
+        tail = substr(line, RLENGTH + 1)
+      } else if (match(low, /^[[:space:]]*v[0-9]+(\.[0-9]+)*[[:space:]]+signer[[:space:]]*:[[:space:]]*certificate[[:space:]]+dn[[:space:]]*:/)) {
+        kind = "DN"
+        tail = substr(line, RLENGTH + 1)
+      } else if (match(low, /^[[:space:]]*signer[[:space:]]*#[[:space:]]*[0-9]+[[:space:]]+certificate[[:space:]]+sha[[:space:]-]*256[[:space:]]+digest[[:space:]]*:/)) {
+        kind = "SHA256"
+        tail = substr(line, RLENGTH + 1)
+      } else if (match(low, /^[[:space:]]*v[0-9]+(\.[0-9]+)*[[:space:]]+signer[[:space:]]*:[[:space:]]*certificate[[:space:]]+sha[[:space:]-]*256[[:space:]]+digest[[:space:]]*:/)) {
+        kind = "SHA256"
+        tail = substr(line, RLENGTH + 1)
+      }
+      if (kind == "") next
+      value = trim(tail)
+      if (value == "") next
+      if (kind == "DN") {
+        key = normalize_dn(value)
+        if (key in dn_seen) next
+        dn_seen[key] = 1
+        printf "DN\t%s\t%s\n", extract_cn(value), value
+      } else {
+        key = tolower(value)
+        if (key in sha_seen) next
+        sha_seen[key] = 1
+        printf "SHA256\t%s\n", value
+      }
+    }
+  '
+}
+
 if [ "$SKIP_APK" -eq 1 ]; then
   record SKIP "APK verification" "--skip-apk"
 else
@@ -1198,55 +1321,49 @@ else
         signer_output=""
         signer_rc=0
         if signer_output="$(run_apksigner_verify "$apksigner_bin" "$APK_PATH" 2>&1)"; then
-          dn_lines="$(printf '%s\n' "$signer_output" | grep -E '^Signer #[0-9]+ certificate DN:' || true)"
-          digest_lines="$(printf '%s\n' "$signer_output" | grep -Ei '^Signer #[0-9]+ certificate SHA-?256 digest:' || true)"
-          if [ -z "$dn_lines" ]; then
-            record FAIL "APK signature" "apksigner output contained no signer certificate DN"
-          elif [ -z "$digest_lines" ]; then
-            record FAIL "APK signature" "apksigner output contained no signer certificate SHA-256 digest"
+          parsed_signers="$(printf '%s\n' "$signer_output" | parse_apksigner_cert_lines)"
+          dn_count=0
+          sha_count=0
+          cert_ok=1
+          actual_cns=""
+          cert_sha_lines=""
+          while IFS=$'\t' read -r rec_kind rec_val rec_dn; do
+            case "$rec_kind" in
+              DN)
+                cn="$rec_val"
+                dn="$rec_dn"
+                printf 'Cert DN: %s\n' "$dn"
+                if [ -n "$actual_cns" ]; then
+                  actual_cns="$actual_cns, $cn"
+                else
+                  actual_cns="$cn"
+                fi
+                dn_count=$((dn_count + 1))
+                if [ -z "$cn" ] || [ "$cn" != "$EXPECTED_CN" ]; then
+                  cert_ok=0
+                fi
+                ;;
+              SHA256)
+                digest="$rec_val"
+                printf 'Cert SHA-256: %s\n' "$digest"
+                if [ -n "$cert_sha_lines" ]; then
+                  cert_sha_lines="$cert_sha_lines, $digest"
+                else
+                  cert_sha_lines="$digest"
+                fi
+                sha_count=$((sha_count + 1))
+                ;;
+            esac
+          done <<< "$parsed_signers"
+
+          if [ "$dn_count" -eq 0 ]; then
+            record FAIL "APK signature" "apksigner output contained no signer certificate DN (recognized 'Signer #N certificate DN:' and 'Vx.y Signer: certificate DN:')"
+          elif [ "$sha_count" -eq 0 ]; then
+            record FAIL "APK signature" "apksigner output contained no signer certificate SHA-256 digest (SHA-1/MD5 digest lines are ignored)"
+          elif [ "$cert_ok" -eq 1 ]; then
+            record PASS "APK signature" "certificate CN '$EXPECTED_CN' matches for $dn_count signer(s); cert SHA-256=$cert_sha_lines; apksigner=$apksigner_bin"
           else
-            cert_ok=1
-            actual_cns=""
-            while IFS= read -r line; do
-              if [ -z "$line" ]; then continue; fi
-              dn="${line#*certificate DN:}"
-              dn="${dn# }"
-              dn="${dn%$'\r'}"
-              printf 'Cert DN: %s\n' "$dn"
-              cn="$(printf '%s\n' "$dn" | awk -F', *' '{
-                for (i = 1; i <= NF; i++) {
-                  if ($i ~ /^CN=/) { sub(/^CN=/, "", $i); print $i; exit }
-                }
-              }')"
-              if [ -n "$actual_cns" ]; then
-                actual_cns="$actual_cns, $cn"
-              else
-                actual_cns="$cn"
-              fi
-              if [ -z "$cn" ] || [ "$cn" != "$EXPECTED_CN" ]; then
-                cert_ok=0
-              fi
-            done <<< "$dn_lines"
-
-            cert_sha_lines=""
-            while IFS= read -r line; do
-              if [ -z "$line" ]; then continue; fi
-              digest="${line#*digest:}"
-              digest="${digest# }"
-              digest="${digest%$'\r'}"
-              printf 'Cert SHA-256: %s\n' "$digest"
-              if [ -n "$cert_sha_lines" ]; then
-                cert_sha_lines="$cert_sha_lines, $digest"
-              else
-                cert_sha_lines="$digest"
-              fi
-            done <<< "$digest_lines"
-
-            if [ "$cert_ok" -eq 1 ]; then
-              record PASS "APK signature" "certificate CN '$EXPECTED_CN' matches; cert SHA-256=$cert_sha_lines; apksigner=$apksigner_bin"
-            else
-              record FAIL "APK signature" "certificate CN mismatch: expected '$EXPECTED_CN', got '$actual_cns' (cert SHA-256=$cert_sha_lines)"
-            fi
+            record FAIL "APK signature" "certificate CN mismatch: expected '$EXPECTED_CN', got '$actual_cns' ($dn_count signer(s); cert SHA-256=$cert_sha_lines)"
           fi
         else
           signer_rc=$?
