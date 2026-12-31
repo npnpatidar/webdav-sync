@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.Store
 import com.webdavsync.ui.AutomationUi
@@ -55,6 +56,11 @@ import com.webdavsync.ui.theme.WebDavSyncTheme
 @Suppress("DEPRECATION")
 private fun pluginBundleMap(bundle: Bundle?): Map<*, *>? {
     if (bundle == null) return null
+    // Reject oversized bundles before keySet() copies every key. Android
+    // Parcel already bounds the blob size; this enforces the stricter cap.
+    if (BoundedKeys.exceedsLimit(bundle.size(), AutomationPlugin.MAX_BUNDLE_ENTRIES)) {
+        return BoundedKeys.overflowMarker(AutomationPlugin.MAX_BUNDLE_ENTRIES)
+    }
     val out = LinkedHashMap<String, Any?>()
     val keys = runCatching {
         BoundedKeys.take(bundle.keySet(), AutomationPlugin.MAX_BUNDLE_ENTRIES + 1)
@@ -182,26 +188,23 @@ private fun PluginEditorGateHost(
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
-    var alreadyUnlocked by rememberSaveable { mutableStateOf(false) }
-    var authFailed by rememberSaveable { mutableStateOf(false) }
+    // Unlock-gate state lives in an Activity-scoped ViewModel: rotation keeps
+    // it unlocked, while a fresh process starts locked/needing unlock again.
+    val gateVm: AutomationPluginGateViewModel = viewModel()
+    val gateSession by gateVm.session.collectAsStateWithLifecycle()
     val deviceSecure = remember { isDeviceSecure(context) }
     val appLockEnabled = state?.settings?.appLockEnabled == true
     val phase = AutomationPluginGate.phaseFor(
         settingsLoaded = state != null,
         appLockEnabled = appLockEnabled,
         deviceSecure = deviceSecure,
-        alreadyUnlocked = alreadyUnlocked,
+        alreadyUnlocked = gateSession.alreadyUnlocked,
     )
+    val authFailed = gateSession.authFailed
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val next = AutomationPluginGate.onAuthResult(result.resultCode == Activity.RESULT_OK)
-        if (next == AutomationPluginGate.Phase.UNLOCKED) {
-            alreadyUnlocked = true
-            authFailed = false
-        } else {
-            authFailed = true
-        }
+        gateVm.onAuthResult(result.resultCode == Activity.RESULT_OK)
     }
     when (phase) {
         AutomationPluginGate.Phase.UNLOCKED -> AutomationPluginEditor(
@@ -226,10 +229,10 @@ private fun PluginEditorGateHost(
                     }.getOrNull()
                     val intent = runCatching { createPluginUnlockIntent(keyguard) }.getOrNull()
                     if (intent == null) {
-                        authFailed = true
+                        gateVm.onAuthLaunchFailure()
                     } else {
                         val launched = runCatching { authLauncher.launch(intent) }.isSuccess
-                        if (!launched) authFailed = true
+                        if (!launched) gateVm.onAuthLaunchFailure()
                     }
                 }
             } else {

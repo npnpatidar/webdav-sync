@@ -35,12 +35,17 @@ object AutomationUi {
             "confirm/cancel/not-found outcomes; navigation links, invalid links and plugin editor " +
             "interactions are not audited. Logs never include secrets or raw extras. Deep links " +
             "(webdavsync://) never sync automatically: sync links always require in-app " +
-            "confirmation after app lock. Tasker/MacroDroid/Locale plugin actions are disabled by " +
+            "confirmation after app lock. Pending deep-link confirmations are kept only in " +
+            "Android saved instance state; if the task is cleared or the system kills the process, " +
+            "the pending confirmation is lost and the link must be opened again. " +
+            "Tasker/MacroDroid/Locale plugin actions are disabled by " +
             "default and only bundles explicitly saved in the plugin editor are accepted; plugin " +
             "hosts have no caller authentication, so when enabled any installed app can replay an " +
             "approved bundle you configured. Keep the toggle off if you do not use automation " +
-            "plugins. Importing a configuration archive always disables automation plugins; " +
-            "re-enable the toggle explicitly in Settings if needed."
+            "plugins. Importing a configuration archive always disables automation plugins and " +
+            "clears saved plugin approvals; turning the plugin toggle off and saving also clears " +
+            "saved approvals. Re-enable the toggle explicitly in Settings and save plugin actions " +
+            "again in the plugin editor if needed."
 
     const val PLUGIN_SETTING_SUBTITLE: String =
         "Allow Locale/Tasker/MacroDroid-compatible plugins to run actions you saved in the " +
@@ -258,8 +263,19 @@ object AutomationUi {
      * Pure decision for a deep-link `rule/<id>` when a folder-rule form may be
      * open. A dirty form must never be silently discarded: consume the event
      * and prompt the discard confirmation instead of clearing editingId.
+     * When a form is open but its dirty state has not been emitted yet after
+     * rotation/recreation ([formDirtyKnown] false), defer the decision without
+     * consuming the event so restored editingId/ruleToInspect are not cleared
+     * before the dirty prompt can be shown.
      */
-    fun ruleOpenDecision(ruleExists: Boolean, dirtyFormOpen: Boolean): RuleOpenDecision = when {
+    fun ruleOpenDecision(
+        ruleExists: Boolean,
+        dirtyFormOpen: Boolean,
+        formOpen: Boolean = false,
+        formDirtyKnown: Boolean = true,
+    ): RuleOpenDecision = when {
+        formOpen && !formDirtyKnown ->
+            RuleOpenDecision(consume = false, openInspector = false, promptDiscard = false)
         !ruleExists -> RuleOpenDecision(consume = true, openInspector = false, promptDiscard = false)
         dirtyFormOpen -> RuleOpenDecision(consume = true, openInspector = false, promptDiscard = true)
         else -> RuleOpenDecision(consume = true, openInspector = true, promptDiscard = false)

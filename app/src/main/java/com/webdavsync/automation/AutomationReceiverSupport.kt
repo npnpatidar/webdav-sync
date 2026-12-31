@@ -31,8 +31,22 @@ class AutomationResultFinisher(private val sink: AutomationResultSink?) {
     }
 }
 
-/** Bounded key iteration helper; avoids materializing unbounded Bundle keys. */
+/**
+ * Bounded key iteration helper; avoids materializing unbounded Bundle keys.
+ * Android Parcel IPC already bounds a Bundle's serialized size, but callers
+ * still check `Bundle.size()` with [exceedsLimit] BEFORE `Bundle.keySet()`
+ * (which copies every key into a new Set) and map oversized bundles to
+ * [overflowMarker] so strict parsers reject them with their limit error.
+ */
 object BoundedKeys {
+    fun exceedsLimit(size: Int, limit: Int): Boolean = size > limit
+
+    /** Small bounded map that exceeds [limit] entries and carries no raw data. */
+    fun overflowMarker(limit: Int): Map<String, Any?> {
+        val safeLimit = limit.coerceAtLeast(0)
+        return (0..safeLimit).associate { "overflow_$it" to null }
+    }
+
     fun <K> take(keys: Set<K>, limit: Int): List<K> = take(keys.iterator(), limit)
 
     fun <K> take(iterator: Iterator<K>, limit: Int): List<K> {

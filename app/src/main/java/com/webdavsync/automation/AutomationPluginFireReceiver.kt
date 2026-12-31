@@ -17,6 +17,11 @@ import kotlinx.coroutines.withContext
 
 @Suppress("DEPRECATION")
 private fun Bundle.toPluginRawMap(): Map<*, *> {
+    // Reject oversized bundles before keySet() copies every key. Android
+    // Parcel already bounds the blob size; this enforces the stricter cap.
+    if (BoundedKeys.exceedsLimit(size(), AutomationPlugin.MAX_BUNDLE_ENTRIES)) {
+        return BoundedKeys.overflowMarker(AutomationPlugin.MAX_BUNDLE_ENTRIES)
+    }
     val out = LinkedHashMap<String, Any?>()
     val keys = runCatching {
         BoundedKeys.take(keySet(), AutomationPlugin.MAX_BUNDLE_ENTRIES + 1)

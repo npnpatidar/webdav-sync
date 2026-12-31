@@ -1122,6 +1122,30 @@ class ConfigArchiveUiTest {
         )
         val opened = ConfigArchive.openArchive(archive, "correct horse battery staple")
         val preEncrypted = ConfigArchiveUi.preEncryptImportedSecrets(opened.secrets) { _, _ -> "enc" }
+        // Direct helper surfaces the reset warning when either side had plugins
+        // enabled (production uses the merge path below).
+        val directEnabled = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = true)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        )
+        assertFalse(directEnabled.state.settings.automationPluginsEnabled)
+        assertEquals(listOf(ConfigArchiveUi.AUTOMATION_PLUGINS_IMPORT_RESET_WARNING), directEnabled.warnings)
+        assertTrue(directEnabled.warnings.single().contains("approvals were cleared"))
+        val directImportedEnabled = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = false)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = true)),
+        )
+        assertEquals(listOf(ConfigArchiveUi.AUTOMATION_PLUGINS_IMPORT_RESET_WARNING), directImportedEnabled.warnings)
+        val directNeither = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = false)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        )
+        assertTrue(directNeither.warnings.isEmpty())
+        assertEquals(directEnabled.state, ConfigArchiveUi.applyImportedConfig(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = true)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        ))
+
         val appliedMerge = ConfigArchiveUi.mergeAndApplyImportedConfig(
             freshExisting = ConfigState(),
             opened = opened,

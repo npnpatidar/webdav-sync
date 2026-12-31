@@ -15,6 +15,7 @@ import com.webdavsync.automation.AutomationPluginBypassPolicy
 import com.webdavsync.automation.AutomationPluginGate
 import com.webdavsync.automation.AutomationPluginPolicy
 import com.webdavsync.automation.AutomationResultFinisher
+import com.webdavsync.automation.PluginGateSession
 import com.webdavsync.automation.AutomationResultSink
 import com.webdavsync.automation.AuditRateLimiter
 import com.webdavsync.automation.BoundedKeys
@@ -821,8 +822,19 @@ class AutomationRuntimeTest {
     }
 
     @Test
-    fun schedulerAutomationUsesAppendOrReplaceAndKeepsDistinctInputs() {
-        assertEquals("APPEND_OR_REPLACE", SyncScheduler.AUTOMATION_WORK_POLICY.name)
+    fun schedulerAutomationUsesIndependentPerRequestWorkAndKeepsDistinctInputs() {
+        // Each accepted request gets its own unique KEEP work name: no
+        // APPEND_OR_REPLACE dependency chain means an earlier failure/cancel
+        // can never drop a queued automation request.
+        assertEquals("KEEP", SyncScheduler.AUTOMATION_WORK_POLICY.name)
+        val nameA = SyncScheduler.automationWorkName("token-a")
+        val nameB = SyncScheduler.automationWorkName("token-b")
+        assertTrue(nameA.startsWith(SyncScheduler.AUTOMATION_WORK_NAME))
+        assertFalse(nameA == nameB)
+        assertEquals(SyncScheduler.AUTOMATION_WORK_NAME + "-fixed", SyncScheduler.automationWorkName("fixed"))
+        val tokens = (1..50).map { SyncScheduler.newAutomationToken() }.toSet()
+        assertEquals("tokens must be unique per request", 50, tokens.size)
+
         val first = SyncScheduler.automationInputValues("r-1", false)
         val second = SyncScheduler.automationInputValues("r-2", false)
         val bypass = SyncScheduler.automationInputValues("r-1", true)
@@ -832,6 +844,43 @@ class AutomationRuntimeTest {
         assertEquals(false, first[SyncWorker.KEY_BYPASS_CONDITIONS])
         assertTrue(first[SyncWorker.KEY_AUTOMATION] == true)
         assertEquals("", SyncScheduler.automationInputValues(null, false)[SyncWorker.KEY_RULE_ID])
+        // Automation retries busy with a short linear backoff.
+        assertTrue(SyncScheduler.AUTOMATION_BACKOFF_SECONDS in 10L..30L)
+        assertTrue(SyncScheduler.AUTOMATION_ENQUEUE_TIMEOUT_MS in 1_000L..10_000L)
+    }
+
+    @Test
+    fun automationDispatchOnlyAuditsTriggeredAfterAcceptedEnqueue() {
+        val failedRule = AutomationDispatcher.syncDispatchResult(
+            enqueueAccepted = false,
+            bypassConditions = false,
+            syncAll = false,
+        )
+        assertEquals(AuditOutcome.FAILED, failedRule.outcome)
+        assertEquals(AutomationDispatcher.ENQUEUE_FAILED_DETAIL, failedRule.detail)
+        val failedAll = AutomationDispatcher.syncDispatchResult(
+            enqueueAccepted = false,
+            bypassConditions = true,
+            syncAll = true,
+        )
+        assertEquals(AuditOutcome.FAILED, failedAll.outcome)
+        assertTrue(failedAll.detail!!.contains("Could not enqueue"))
+
+        val triggeredRule = AutomationDispatcher.syncDispatchResult(
+            enqueueAccepted = true,
+            bypassConditions = false,
+            syncAll = false,
+        )
+        assertEquals(AuditOutcome.TRIGGERED, triggeredRule.outcome)
+        assertTrue(triggeredRule.detail!!.contains("conditions will be evaluated"))
+        val triggeredBypass = AutomationDispatcher.syncDispatchResult(
+            enqueueAccepted = true,
+            bypassConditions = true,
+            syncAll = true,
+        )
+        assertEquals(AuditOutcome.TRIGGERED, triggeredBypass.outcome)
+        assertTrue(triggeredBypass.detail!!.contains("Sync all requested"))
+        assertTrue(triggeredBypass.detail!!.contains("bypassed"))
     }
 
     @Test
@@ -1043,6 +1092,28 @@ class AutomationRuntimeTest {
             AutomationPluginGate.Phase.NEED_UNLOCK,
             AutomationPluginGate.phaseFor(true, appLockEnabled = true, deviceSecure = true, alreadyUnlocked = false),
         )
+        // Gate session is ViewModel-held (rotation survives, process death
+        // resets): fresh sessions and auth failures stay locked.
+        val freshSession = PluginGateSession()
+        assertFalse(freshSession.alreadyUnlocked)
+        assertFalse(freshSession.authFailed)
+        val unlockedSession = freshSession.afterAuthResult(true)
+        assertTrue(unlockedSession.alreadyUnlocked)
+        assertFalse(unlockedSession.authFailed)
+        val failedSession = freshSession.afterAuthResult(false)
+        assertTrue(failedSession.authFailed)
+        assertFalse(failedSession.alreadyUnlocked)
+        val launchFailure = freshSession.afterLaunchFailure()
+        assertTrue(launchFailure.authFailed)
+        assertEquals(
+            AutomationPluginGate.Phase.NEED_UNLOCK,
+            AutomationPluginGate.phaseFor(
+                settingsLoaded = true,
+                appLockEnabled = true,
+                deviceSecure = true,
+                alreadyUnlocked = PluginGateSession().alreadyUnlocked,
+            ),
+        )
         val lockedInsecure = AutomationPluginGate.phaseFor(
             true,
             appLockEnabled = true,
@@ -1140,6 +1211,37 @@ class AutomationRuntimeTest {
         assertTrue(missing.consume)
         assertFalse(missing.promptDiscard)
         assertFalse(missing.openInspector)
+
+        // Rotation/recreation: editingId is restored before FolderForm emits
+        // its dirty state; the open-rule event must be deferred, not consumed
+        // as if the form were clean.
+        val uninitializedClean = AutomationUi.ruleOpenDecision(
+            ruleExists = true,
+            dirtyFormOpen = false,
+            formOpen = true,
+            formDirtyKnown = false,
+        )
+        assertFalse(uninitializedClean.consume)
+        assertFalse(uninitializedClean.promptDiscard)
+        assertFalse(uninitializedClean.openInspector)
+        val uninitializedDirty = AutomationUi.ruleOpenDecision(
+            ruleExists = true,
+            dirtyFormOpen = true,
+            formOpen = true,
+            formDirtyKnown = false,
+        )
+        assertFalse(uninitializedDirty.consume)
+        assertFalse(uninitializedDirty.promptDiscard)
+        assertTrue(AutomationUi.ruleOpenDecision(
+            ruleExists = true,
+            dirtyFormOpen = true,
+            formOpen = true,
+            formDirtyKnown = true,
+        ).let { it.consume && it.promptDiscard && !it.openInspector })
+        // Deep-link caveat documented and approval clearing policy is explicit.
+        assertTrue(AutomationUi.SETTINGS_SECURITY_HELP.contains("saved instance state"))
+        assertTrue(AutomationUi.SETTINGS_SECURITY_HELP.contains("process"))
+        assertTrue(AutomationUi.SETTINGS_SECURITY_HELP.contains("clears saved plugin approvals"))
     }
 
     @Test
@@ -1167,7 +1269,23 @@ class AutomationRuntimeTest {
     }
 
     @Test
+    fun pluginApprovalsClearPolicyCoversDisableAndImport() {
+        assertTrue(AutomationPluginApprovals.shouldClearOnDisable(previousEnabled = true, newEnabled = false))
+        assertFalse(AutomationPluginApprovals.shouldClearOnDisable(previousEnabled = true, newEnabled = true))
+        assertFalse(AutomationPluginApprovals.shouldClearOnDisable(previousEnabled = false, newEnabled = false))
+        assertFalse(AutomationPluginApprovals.shouldClearOnDisable(previousEnabled = false, newEnabled = true))
+    }
+
+    @Test
     fun boundedKeysIterationStopsAtLimitWithoutMaterializingAll() {
+        assertFalse(BoundedKeys.exceedsLimit(size = 8, limit = 8))
+        assertTrue(BoundedKeys.exceedsLimit(size = 9, limit = 8))
+        assertTrue(BoundedKeys.exceedsLimit(size = 1, limit = 0))
+        val marker = BoundedKeys.overflowMarker(8)
+        assertEquals(9, marker.size)
+        assertTrue(marker.values.all { it == null })
+        assertEquals(1, BoundedKeys.overflowMarker(0).size)
+        assertEquals(1, BoundedKeys.overflowMarker(-5).size)
         var nextCalls = 0
         val iterator = object : Iterator<Int> {
             var current = 0

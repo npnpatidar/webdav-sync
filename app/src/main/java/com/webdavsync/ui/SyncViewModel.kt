@@ -10,6 +10,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.webdavsync.automation.AutomationPluginApprovalStore
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.data.AppState
 import com.webdavsync.data.Store
@@ -899,6 +900,14 @@ class ConfigArchiveViewModel(application: Application) : AndroidViewModel(applic
                             }
                         }
                         return@applyBlock
+                    }
+                    // Import success always clears stored plugin approvals in
+                    // addition to forcing automationPluginsEnabled=false, so
+                    // old bundles cannot be replayed after re-enabling.
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            AutomationPluginApprovalStore(appContext).clear()
+                        }
                     }
                     runCatching {
                         SyncScheduler.schedule(

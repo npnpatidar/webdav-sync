@@ -254,6 +254,14 @@ class RulesAndWorkerTest {
         val busy = RunSummary(skippedBusy = true)
         assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(busy, 0))
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(busy, 2))
+        // Automation requests are independent accepted work items: busy must
+        // never become SUCCESS and drop the request, no matter the attempt.
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(busy, 0, automation = true))
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(busy, 2, automation = true))
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(busy, 100, automation = true))
+        // Real sync errors remain bounded but cannot cancel other independent
+        // automation work items.
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(failed, 2, automation = true))
         // Battery deferral: retry twice then let the next period run.
         assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(0))
         assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decideDeferred(1))

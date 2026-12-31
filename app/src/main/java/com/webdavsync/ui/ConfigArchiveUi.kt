@@ -45,8 +45,9 @@ object ConfigArchiveUi {
     const val IMPORT_SYNC_ACTIVE_MESSAGE =
         "Finish or stop the active sync before importing the configuration."
     const val AUTOMATION_PLUGINS_IMPORT_RESET_WARNING =
-        "Automation plugins were disabled by this import for security. Re-enable the plugin " +
-            "toggle explicitly in Settings if you still need it."
+        "Automation plugins were disabled and saved plugin approvals were cleared by this " +
+            "import for security. Re-enable the plugin toggle explicitly in Settings and save " +
+            "plugin actions again in the plugin editor if you still need it."
 
     const val SECRETS_NOT_INCLUDED_NOTE =
         "The archive did not include saved secrets. Saved server passwords, client certificates, " +
@@ -556,17 +557,53 @@ object ConfigArchiveUi {
     }
 
     /**
+     * Direct imported-config apply result including the security warnings that
+     * the production merge path reports in [ImportResult.warnings].
+     */
+    data class AppliedImportedConfig(
+        val state: AppState,
+        val warnings: List<String>,
+    )
+
+    /**
+     * Direct-apply helper that also surfaces the automation-plugin reset
+     * warning. Production imports always run through
+     * [mergeAndApplyImportedConfig] inside the atomic Store transaction (which
+     * emits the same warning in the import summary); this helper exists for
+     * pure/direct callers so they cannot silently lose the warning channel.
+     */
+    fun applyImportedConfigWithWarnings(
+        current: AppState,
+        imported: ConfigState,
+    ): AppliedImportedConfig {
+        val pluginsWereEnabled = current.settings.automationPluginsEnabled ||
+            imported.settings.automationPluginsEnabled
+        val warnings = if (pluginsWereEnabled) {
+            listOf(AUTOMATION_PLUGINS_IMPORT_RESET_WARNING)
+        } else {
+            emptyList()
+        }
+        return AppliedImportedConfig(
+            state = current.copy(
+                profiles = imported.profiles,
+                rules = imported.rules,
+                settings = imported.settings.copy(automationPluginsEnabled = false),
+                syncedFiles = imported.syncedFiles,
+                // logs, lastSeenLogId, corruptKeys and storeReset are local-only and stay untouched.
+            ),
+            warnings = warnings,
+        )
+    }
+
+    /**
      * Applies imported config collections while preserving local-only state.
      * Importing never re-enables automation plugins: the opted-in plugin fire
      * surface is forced off and must be explicitly re-enabled in Settings.
+     * Production import uses [mergeAndApplyImportedConfig]; direct callers
+     * that need the security warning should use [applyImportedConfigWithWarnings].
      */
-    fun applyImportedConfig(current: AppState, imported: ConfigState): AppState = current.copy(
-        profiles = imported.profiles,
-        rules = imported.rules,
-        settings = imported.settings.copy(automationPluginsEnabled = false),
-        syncedFiles = imported.syncedFiles,
-        // logs, lastSeenLogId, corruptKeys and storeReset are local-only and stay untouched.
-    )
+    fun applyImportedConfig(current: AppState, imported: ConfigState): AppState =
+        applyImportedConfigWithWarnings(current, imported).state
 
     // ---- Summaries ---------------------------------------------------------
 

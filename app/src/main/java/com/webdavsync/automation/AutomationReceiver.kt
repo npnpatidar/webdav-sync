@@ -102,10 +102,35 @@ object AutomationDispatcher {
         "Rule open requested (best-effort; the system may block a background launch)."
     const val OPEN_RULE_FAILED_DETAIL: String = "Could not request opening rule in app."
 
+    const val ENQUEUE_FAILED_DETAIL: String = "Could not enqueue sync worker."
+
     data class DispatchResult(
         val outcome: AuditOutcome,
         val detail: String?,
     )
+
+    /**
+     * Pure result mapping for accepted sync triggers: TRIGGERED is audited
+     * only after the awaited WorkManager enqueue succeeded; rejection/timeout
+     * maps to FAILED with no "requested" detail.
+     */
+    fun syncDispatchResult(
+        enqueueAccepted: Boolean,
+        bypassConditions: Boolean,
+        syncAll: Boolean,
+    ): DispatchResult = if (!enqueueAccepted) {
+        DispatchResult(AuditOutcome.FAILED, ENQUEUE_FAILED_DETAIL)
+    } else {
+        val prefix = if (syncAll) "Sync all requested" else "Sync requested"
+        DispatchResult(
+            AuditOutcome.TRIGGERED,
+            if (bypassConditions) {
+                "$prefix with conditions bypassed."
+            } else {
+                "$prefix; conditions will be evaluated."
+            },
+        )
+    }
 
     suspend fun executeAndAudit(
         context: Context,
@@ -167,33 +192,31 @@ object AutomationDispatcher {
             when {
                 rule == null -> DispatchResult(AuditOutcome.NOT_FOUND, "Target rule was not found.")
                 !rule.enabled -> DispatchResult(AuditOutcome.NO_OP, "Target rule is disabled.")
-                SyncScheduler.enqueueAutomation(context, request.ruleId, request.bypassConditions) ->
-                    DispatchResult(
-                        AuditOutcome.TRIGGERED,
-                        if (request.bypassConditions) {
-                            "Sync requested with conditions bypassed."
-                        } else {
-                            "Sync requested; conditions will be evaluated."
-                        },
-                    )
-                else -> DispatchResult(AuditOutcome.FAILED, "Could not enqueue sync worker.")
+                else -> syncDispatchResult(
+                    enqueueAccepted = SyncScheduler.enqueueAutomation(
+                        context,
+                        request.ruleId,
+                        request.bypassConditions,
+                    ),
+                    bypassConditions = request.bypassConditions,
+                    syncAll = false,
+                )
             }
         }
         is AutomationRequest.SyncAll -> {
             val state = loadState(store) ?: return DispatchResult(AuditOutcome.FAILED, "App state is unavailable.")
             if (state.rules.none { it.enabled }) {
                 DispatchResult(AuditOutcome.NO_OP, "No enabled rules.")
-            } else if (SyncScheduler.enqueueAutomation(context, null, request.bypassConditions)) {
-                DispatchResult(
-                    AuditOutcome.TRIGGERED,
-                    if (request.bypassConditions) {
-                        "Sync all requested with conditions bypassed."
-                    } else {
-                        "Sync all requested; conditions will be evaluated."
-                    },
-                )
             } else {
-                DispatchResult(AuditOutcome.FAILED, "Could not enqueue sync worker.")
+                syncDispatchResult(
+                    enqueueAccepted = SyncScheduler.enqueueAutomation(
+                        context,
+                        null,
+                        request.bypassConditions,
+                    ),
+                    bypassConditions = request.bypassConditions,
+                    syncAll = true,
+                )
             }
         }
         AutomationRequest.PauseSync -> {
@@ -261,6 +284,11 @@ object AutomationDispatcher {
 
 @Suppress("DEPRECATION")
 private fun Bundle.toAutomationMap(): Map<String, Any?> {
+    // Reject oversized extras before keySet() copies every key. Android Parcel
+    // already bounds the blob size; this enforces the stricter contract cap.
+    if (BoundedKeys.exceedsLimit(size(), AutomationContract.MAX_EXTRAS_COUNT)) {
+        return BoundedKeys.overflowMarker(AutomationContract.MAX_EXTRAS_COUNT)
+    }
     val out = LinkedHashMap<String, Any?>()
     val keys = runCatching {
         BoundedKeys.take(keySet(), AutomationContract.MAX_EXTRAS_COUNT + 1)

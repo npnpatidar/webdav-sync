@@ -1,6 +1,27 @@
 package com.webdavsync.automation
 
 /**
+ * Ephemeral unlock-gate session state for the plugin editor. Held in an
+ * Activity-scoped ViewModel (survives rotation/configuration changes, resets
+ * on process death) instead of saved instance state so a restored
+ * `alreadyUnlocked=true` can never bypass device-credential confirmation after
+ * process death.
+ */
+data class PluginGateSession(
+    val alreadyUnlocked: Boolean = false,
+    val authFailed: Boolean = false,
+) {
+    fun afterAuthResult(success: Boolean): PluginGateSession =
+        if (success) {
+            PluginGateSession(alreadyUnlocked = true, authFailed = false)
+        } else {
+            copy(authFailed = true)
+        }
+
+    fun afterLaunchFailure(): PluginGateSession = copy(authFailed = true)
+}
+
+/**
  * Pure gate state for the exported plugin editor activity. When app lock is
  * enabled the activity requires a fresh system device-credential confirmation
  * before showing rule names or the editor; insecure/failed/cancelled states

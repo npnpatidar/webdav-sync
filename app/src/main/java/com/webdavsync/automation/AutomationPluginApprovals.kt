@@ -52,6 +52,14 @@ object AutomationPluginApprovals {
     fun isApproved(existing: Collection<String>, request: PluginRequest): Boolean =
         approvedBundleHash(request) in existing
 
+    /**
+     * Security policy for the plugin opt-in toggle: turning the opt-in off
+     * clears all saved bundle approvals, so re-enabling starts fail-closed and
+     * requires saving/approving plugin actions again.
+     */
+    fun shouldClearOnDisable(previousEnabled: Boolean, newEnabled: Boolean): Boolean =
+        previousEnabled && !newEnabled
+
     /** Newline-separated storage codec (SharedPreferences string, bounded). */
     fun encodeHashes(hashes: Collection<String>): String =
         prune(hashes).joinToString("\n")

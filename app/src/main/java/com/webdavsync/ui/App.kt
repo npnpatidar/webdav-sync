@@ -204,6 +204,8 @@ import com.webdavsync.automation.AutomationAction
 import com.webdavsync.automation.AutomationCaller
 import com.webdavsync.automation.AutomationDeepLinkEvent
 import com.webdavsync.automation.AutomationDispatcher
+import com.webdavsync.automation.AutomationPluginApprovalStore
+import com.webdavsync.automation.AutomationPluginApprovals
 import com.webdavsync.automation.AutomationRequest
 import com.webdavsync.automation.DeepLink
 import com.webdavsync.automation.DeepLinkIntentResult
@@ -312,7 +314,10 @@ fun WebDavSyncApp(
     }
     // Pending deep-link events are stored as saveable primitives (id +
     // canonical route/error code) so rotation/process recreation preserves
-    // them without re-emitting already-consumed intents.
+    // them without re-emitting already-consumed intents. This is saved
+    // instance state only: if Android clears the task or kills the process
+    // without restoring state, a pending link/confirmation is lost and the
+    // link must be opened again (never auto-replayed from a stale Intent).
     var pendingDeepLinkId by rememberSaveable { mutableLongStateOf(0L) }
     var pendingDeepLinkPayload by rememberSaveable { mutableStateOf("") }
     val pendingDeepLink = remember(pendingDeepLinkId, pendingDeepLinkPayload) {
@@ -4214,6 +4219,11 @@ private fun FoldersScreen(
     var pendingOpenRuleId by rememberSaveable { mutableStateOf<String?>(null) }
     var formSaving by remember { mutableStateOf(false) }
     var formDirty by remember { mutableStateOf(false) }
+    // Tracks that the open FolderForm has emitted its restored dirty state.
+    // Deliberately not saveable: after rotation/process recreation it resets
+    // until the recreated form re-emits, so a deep-link rule-open decision
+    // never treats an unknown dirty state as clean and drops editingId.
+    var formDirtyInitialized by remember { mutableStateOf(false) }
     val hasServer = state.profiles.isNotEmpty()
 
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
@@ -4258,11 +4268,13 @@ private fun FoldersScreen(
 
     val editing = state.rules.firstOrNull { it.id == editingId }
     val formOpen = (adding && hasServer) || editing != null
-    LaunchedEffect(openRuleId, state.rules, formDirty, formOpen) {
+    LaunchedEffect(openRuleId, state.rules, formDirty, formOpen, formDirtyInitialized) {
         val id = openRuleId ?: return@LaunchedEffect
         val decision = AutomationUi.ruleOpenDecision(
             ruleExists = state.rules.any { it.id == id },
             dirtyFormOpen = formDirty && formOpen,
+            formOpen = formOpen,
+            formDirtyKnown = formDirtyInitialized,
         )
         when {
             decision.promptDiscard -> {
@@ -4289,6 +4301,8 @@ private fun FoldersScreen(
         } else {
             adding = false
             editingId = null
+            formDirty = false
+            formDirtyInitialized = false
         }
     }
 
@@ -4297,9 +4311,10 @@ private fun FoldersScreen(
             FolderForm(
                 store = store, state = state, existing = null, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDirtyChange = { formDirty = it },
+                onDirtyChange = { formDirty = it; formDirtyInitialized = true },
                 onDone = {
                     adding = false; formSaving = false; formDirty = false
+                    formDirtyInitialized = false
                     onFormOpenChange(false); onChanged()
                 },
                 setStatus = setStatus,
@@ -4310,9 +4325,10 @@ private fun FoldersScreen(
             FolderForm(
                 store = store, state = state, existing = editing, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDirtyChange = { formDirty = it },
+                onDirtyChange = { formDirty = it; formDirtyInitialized = true },
                 onDone = {
                     editingId = null; formSaving = false; formDirty = false
+                    formDirtyInitialized = false
                     onFormOpenChange(false); onChanged()
                 },
                 setStatus = setStatus,
@@ -4464,6 +4480,7 @@ private fun FoldersScreen(
                         adding = false
                         editingId = null
                         formDirty = false
+                        formDirtyInitialized = false
                         onFormOpenChange(false)
                         if (openAfterDiscard != null &&
                             state.rules.any { it.id == openAfterDiscard }
@@ -8550,6 +8567,15 @@ private fun SettingsScreen(
         scope.launch {
             try {
                 store.saveSettings(newSettings)
+                if (AutomationPluginApprovals.shouldClearOnDisable(
+                        previousEnabled = settings.automationPluginsEnabled,
+                        newEnabled = newSettings.automationPluginsEnabled,
+                    )
+                ) {
+                    runCatching {
+                        AutomationPluginApprovalStore(context.applicationContext).clear()
+                    }
+                }
                 applyCanonicalFormState(newSettings)
                 SyncScheduler.schedule(context, newSettings, state.rules)
                 setStatus("Settings saved and schedule applied.")

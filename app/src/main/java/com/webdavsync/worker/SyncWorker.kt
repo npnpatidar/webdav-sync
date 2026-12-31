@@ -54,7 +54,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 object WorkerDecision {
     enum class Outcome { SUCCESS, RETRY, FAILURE }
 
-    fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
+    fun decide(
+        summary: RunSummary,
+        runAttemptCount: Int,
+        automation: Boolean = false,
+    ): Outcome = when {
         // Safety-blocked runs with no other errors already logged an
         // actionable error and made no destructive changes; return success so
         // WorkManager does not retry and flood logs/notifications. Mixed
@@ -65,7 +69,17 @@ object WorkerDecision {
         // so the periodic schedule stays intact; Resume/Retry enqueues a fresh
         // immediate one-time worker separately.
         summary.paused || summary.cancelled -> Outcome.SUCCESS
-        summary.skippedBusy -> if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.SUCCESS
+        // Automation requests are independent accepted requests, not periodic
+        // ticks: busy must never turn into SUCCESS and silently drop the
+        // request. Retry with the worker's short backoff until the mutex is
+        // free (user/task cancellation still cancels the WorkManager job).
+        summary.skippedBusy -> when {
+            automation -> Outcome.RETRY
+            runAttemptCount < MAX_DEFERRALS -> Outcome.RETRY
+            else -> Outcome.SUCCESS
+        }
+        // Automation requests have independent work items, so a real sync
+        // error still retries only boundedly and cannot cancel other requests.
         summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 ->
             if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
         else -> Outcome.SUCCESS
@@ -538,7 +552,7 @@ class SyncWorker(
                 }
                 !manual -> notifyResult(store, summary)
             }
-            when (WorkerDecision.decide(summary, runAttemptCount)) {
+            when (WorkerDecision.decide(summary, runAttemptCount, automation = automation)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success(safetyOutputData(summary))
                 WorkerDecision.Outcome.RETRY -> Result.retry()
                 WorkerDecision.Outcome.FAILURE -> Result.failure()
