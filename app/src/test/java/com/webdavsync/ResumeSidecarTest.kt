@@ -187,16 +187,37 @@ class ResumeSidecarTest {
         assertInvalid(flipHexInLine("bind="), label = "binding tamper")
         assertInvalid(flipHexInLine("mac="), label = "tag tamper")
 
-        // Re-encode a tampered metadata field with a tag computed for the ORIGINAL
-        // metadata: decode sees the original tag mismatch.
-        val data = decodeValid(valid)
-        val tampered = data.copy(etag = "\"e2\"")
-        val different = encodeOrFail(tampered)
+        // Re-encode tampered metadata with a tag computed for that metadata,
+        // then put the ORIGINAL tag back: decoding the tampered metadata against
+        // the original tag must be rejected (not merely a byte-comparison).
+        val originalMacLine = text.lines().first { it.startsWith("mac=") }
+        fun withOriginalTag(m: ResumeSidecar.Metadata): ByteArray {
+            val encoded = String(encodeOrFail(m), Charsets.US_ASCII)
+            val swapped = encoded.lines().joinToString("\n", postfix = "\n") { line ->
+                if (line.startsWith("mac=")) originalMacLine else line
+            }
+            return swapped.toByteArray(Charsets.US_ASCII)
+        }
+        val original = decodeValid(valid)
+        val tamperedMetadata = listOf(
+            "etag" to original.copy(etag = "\"e2\""),
+            "sha" to original.copy(sha256 = ResumeSidecar.sha256Hex("abcdef".toByteArray())),
+            "bind" to original.copy(bindingId = "fedcba9876543210fedcba9876543210"),
+            "size" to original.copy(expectedSize = 17L),
+            "recv" to original.copy(receivedBytes = 5L),
+            "enc" to original.copy(encrypted = true),
+        )
+        for ((label, tampered) in tamperedMetadata) {
+            val bytes = withOriginalTag(tampered)
+            assertFalse("$label changes payload", bytes.contentEquals(valid))
+            assertInvalid(bytes, label = "$label tampered metadata with original tag")
+        }
+        val different = encodeOrFail(original.copy(etag = "\"e2\""))
+        assertFalse(valid.contentEquals(different))
         val lastMac = valid.copyOf()
         val pos = lastMac.size - 3
         lastMac[pos] = (if (lastMac[pos] == '0'.code.toByte()) '1' else '0').code.toByte()
         assertInvalid(lastMac, label = "last mac char")
-        assertFalse(valid.contentEquals(different))
     }
 
     @Test
@@ -336,6 +357,42 @@ class ResumeSidecarTest {
         assertTrue("extra stream bytes must fail digest verification", threw)
         val short = ResumeSidecar.DigestAccumulator.read(ByteArrayInputStream(ByteArray(8)), maxBytes = 16L)
         assertEquals(8L, short.bytesRead)
+    }
+
+    @Test
+    fun resumeAuthPureHelpersHandleCorruptionAndCommitFailuresClosed() {
+        val keyBytes = ByteArray(32) { (it + 1).toByte() }
+        val encoded = Base64.getEncoder().encodeToString(keyBytes)
+
+        // Decode helper: accepts only valid-size decodable keys; corrupt/legacy/throwing fail closed.
+        val decoded = ResumeAuth.decodeStoredKey("wrapped") { encoded }
+        assertNotNull(decoded)
+        assertArrayEquals(keyBytes, decoded)
+        assertNull(ResumeAuth.decodeStoredKey(null) { encoded })
+        assertNull(ResumeAuth.decodeStoredKey("") { encoded })
+        assertNull(ResumeAuth.decodeStoredKey("wrapped") { throw IllegalStateException("keystore lost") })
+        assertNull(ResumeAuth.decodeStoredKey("wrapped") { "!!!not-base64" })
+        assertNull(ResumeAuth.decodeStoredKey("wrapped") { Base64.getEncoder().encodeToString(ByteArray(31)) })
+        decoded!![0] = (decoded[0].toInt() xor 1).toByte()
+        assertArrayEquals(keyBytes, ResumeAuth.decodeStoredKey("wrapped") { encoded })
+
+        // Encode helper: rejects wrong sizes/encryption failures and empty wraps.
+        val wrapped = ResumeAuth.encodeKeyForStorage(keyBytes) { "wrapped:$it" }
+        assertEquals("wrapped:$encoded", wrapped)
+        assertNull(ResumeAuth.encodeKeyForStorage(ByteArray(31)) { "never" })
+        assertNull(ResumeAuth.encodeKeyForStorage(keyBytes) { throw IllegalStateException("keystore") })
+        assertNull(ResumeAuth.encodeKeyForStorage(keyBytes) { "" })
+
+        // Commit helper: false/throw on commit or read-back mismatch/throw fails closed.
+        val stored = linkedMapOf<String, String?>()
+        assertTrue(ResumeAuth.commitWrappedKey("w", commit = { stored["k"] = it; true }, readBack = { stored["k"] }))
+        assertFalse(ResumeAuth.commitWrappedKey("w", commit = { false }, readBack = { "w" }))
+        assertFalse(ResumeAuth.commitWrappedKey("w", commit = { throw IllegalStateException("disk full") }, readBack = { "w" }))
+        assertFalse(ResumeAuth.commitWrappedKey("w", commit = { true }, readBack = { "other" }))
+        assertFalse(ResumeAuth.commitWrappedKey("w", commit = { true }, readBack = { null }))
+        assertFalse(ResumeAuth.commitWrappedKey("w", commit = { true }, readBack = { throw IllegalStateException("io") }))
+        assertFalse(ResumeAuth.commitWrappedKey(null, commit = { true }, readBack = { null }))
+        assertFalse(ResumeAuth.commitWrappedKey("", commit = { true }, readBack = { "" }))
     }
 
     @Test
