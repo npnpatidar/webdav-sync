@@ -2529,11 +2529,12 @@ Phase 5 1208/61); fix2 worktree live-less 1229 passed + 5 skipped, 62 suites.
 
 ---
 
-## 27. v0.7 Phase 7 review: QA-07 release checklist automation (`scripts/release-check.sh`, `scripts/release-check-test.sh`, manual `.github/workflows/release-check.yml`) — QA-07 Done-with-limits/Partial; merged locally at `c359c13`/`ab57250`; 2026-12-31
+## 27. v0.7 Phase 7 review: QA-07 release checklist automation (`scripts/release-check.sh`, `scripts/release-check-test.sh`, manual `.github/workflows/release-check.yml`) — QA-07 Done-with-limits/Partial; merged locally at `c359c13`/`ab57250`; 2026-12-31 (historical; superseded as current by §29)
 
-**Status (current):** local mainline `feature/v1-webdav-sync` at `81f8535`
-(7 commits ahead of `origin/main` `e83ac33`; docs dirty pending commit/push/
-CI); version `0.6.0`/9; `v0.7.0` release pending owner. QA commits linear on
+**Status at Phase 7 (historical; superseded by Phase 8 at `b6c80b1`):** local
+mainline `feature/v1-webdav-sync` at `81f8535` (7 commits ahead of
+`origin/main` `e83ac33` at the time; docs dirty pending commit/push/CI);
+version `0.6.0`/9; `v0.7.0` release pending owner. QA commits linear on
 Phase 6 docs `e83ac33`: `1ce6c86` feature (`feat/v07-release-check`),
 `ab57250` review fixes (`feat/v07-release-check-fix`), merge `c359c13`.
 Self-tests `scripts/release-check-test.sh`: **172 assertions passed, 0
@@ -2603,12 +2604,13 @@ atomic report, secrets never printed; manual owner release gate remains.
 
 ---
 
-## 28. v0.7 Phase 7 review: AUTO-09 MediaStore camera backup source/template + fixes — AUTO-09 Done-with-limits; merged locally at `81f8535`/`ba0445c`; 2026-12-31
+## 28. v0.7 Phase 7 review: AUTO-09 MediaStore camera backup source/template + fixes — AUTO-09 Done-with-limits; merged locally at `81f8535`/`ba0445c`; 2026-12-31 (historical; superseded as current by §29)
 
-**Status (current):** local mainline `feature/v1-webdav-sync` at `81f8535`
-(7 commits ahead of `origin/main` `e83ac33`; docs dirty pending commit/push/
-CI); version `0.6.0`/9; `v0.7.0` release pending owner. Media commits linear
-on QA merge `c359c13`: `1036c8b` feature (`feat/v07-media`), `0205de4`
+**Status at Phase 7 (historical; superseded by Phase 8 at `b6c80b1`):** local
+mainline `feature/v1-webdav-sync` at `81f8535` (7 commits ahead of
+`origin/main` `e83ac33` at the time; docs dirty pending commit/push/CI);
+version `0.6.0`/9; `v0.7.0` release pending owner. Media commits linear on QA
+merge `c359c13`: `1036c8b` feature (`feat/v07-media`), `0205de4`
 review fixes (`feat/v07-media-fix`), merge `ba0445c`, fast-forward
 `81f8535` (`feat/v07-media-fix2` P2 guards). Worktree fix2
 `/tmp/opencode/wt/v07-media-fix2` XML: **1272 total = 1267 passed + 5
@@ -2698,3 +2700,65 @@ MediaStore assertions, `RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21,
 fix2 `81f8535` +2 (1272); QA self-tests 172 assertions.
 
 ---
+
+---
+
+## 29. v0.7 Phase 8 polish review: certificate expiry warnings + capability report copy/share UI — SEC-05 Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated; merged locally at `b6c80b1`; 2026-12-31
+
+**Status (current):** local mainline `feature/v1-webdav-sync` at `b6c80b1`
+(2 commits ahead of `origin/main` `255d73f`; docs dirty pending commit/push/
+CI); version `0.6.0`/9; `v0.7.0` release decision pending owner. Commits
+linear on Phase 7 docs `255d73f`: feature `20d9ed6` (`feat/v07-polish`),
+merge `b6c80b1`. Worktree polish `/tmp/opencode/wt/v07-polish` XML:
+**1279 total = 1274 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors,
+64 suites**; **main combined live-rclone verification on `b6c80b1`
+passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7
+tests/+1 suite vs Phase 7 1272/63: new `CertExpiryUiTest` 6, changed
+`ServerSettingsUiHelpersTest` 12→13 (+1). Lint debug+release clean (6
+pre-existing hints); debug + androidTest APKs built. **Review complete: no
+P0/P1.**
+
+**Review status:** 2 specialist reviews of the Phase 8 polish found **no
+P0/P1**. Remaining P2 notes/limits:
+- `EXPIRING_SOON` warning uses the error red styling rather than a warning/
+  amber color.
+- Stale custom CA expiry warning can linger briefly when the same profile's
+  CA changes (could clear before reparse; no session cache, cards reparse in
+  `LazyColumn` on dispose/re-enter).
+- `CertExpiryUi` direct huge-input size cap is applied after `trim`/
+  `isBlank` (App paths are bounded so this is a direct-call edge).
+- Share-failure clipboard fallback is marked with error color even though the
+  copy succeeded.
+- No Compose instrumentation tests for warnings, clipboard, share chooser,
+  Activity-context `FLAG_ACTIVITY_NEW_TASK` branch or liveRegion feedback.
+- Pinned server certificate stores only a SHA-256 fingerprint, so its expiry
+  is reported `UNKNOWN` with no warning (documented limitation).
+
+**Scope delivered:** new pure `ui/CertExpiryUi.kt` helpers parse X.509 expiry
+from PEM/DER/bare Base64/PKCS#12 client chains through existing `TlsCertificates`
+helpers/fixtures with an injected clock, configurable 30-day default
+threshold, statuses OK/EXPIRING_SOON(days)/EXPIRED/UNPARSEABLE/UNKNOWN, leaf
+selection for chains, earliest expiry for custom CA bundles, ceil-day/
+boundary/overflow guards; malformed/blank input never throws; warning strings
+carry only safe labels/local dates. Server settings TLS section shows
+informational (non-save-blocking) warnings for custom CA bundles and client
+cert chains after off-main decrypt/validation; server cards show an async
+off-main custom CA warning (no client cert there); rotation remains manual
+via existing import/replace/remove; pinned fingerprint-only is UNKNOWN.
+`CapabilityReportDialog` adds Copy/Share buttons using sanitized
+`capabilityReportClipboardText`/`capabilityReportShareText` builders
+(allowlisted structured data, no URLs/credentials/server free text,
+Unicode/surrogate/caps), hidden when no report exists; clipboard/
+`ACTION_SEND` chooser uses `runCatching` and `FLAG_ACTIVITY_NEW_TASK` only
+when no Activity; share failure falls back to clipboard with inline accessible
+`liveRegion` feedback/error color; FlowRow labels/descriptions and pure
+`ServerSettingsUi` action/feedback helpers. Statuses: SEC-05
+Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated (copy/share
+UI limitation removed; deep probe/partial PUT/digest/sync-collection
+advertised-only/no REPORT trial remain).
+
+**Files/tests:** new main `ui/CertExpiryUi.kt`, new test
+`CertExpiryUiTest.kt` (6); changed `ui/App.kt`, `ui/ServerSettingsUi.kt`,
+`ServerSettingsUiHelpersTest.kt` (12→13). Worktree polish XML **1279 total =
+1274 passed + 5 skipped, 64 suites**; main combined live-rclone verification
+on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites.

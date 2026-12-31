@@ -61,45 +61,40 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 1272 tests (1267 worktree-passed + 5 opt-in `LiveWebDavTest` skipped; 63 suites)
+## Current suite: 1279 tests (1274 worktree-passed + 5 opt-in `LiveWebDavTest` skipped; 64 suites)
 
-**Current local mainline: v0.7 Phase 7 at `81f8535`** (branch
-`feature/v1-webdav-sync`, 7 commits ahead of `origin/main` `e83ac33`; docs
-dirty pending commit/push/CI). Commits since Phase 6 docs `e83ac33`:
-QA `1ce6c86` feature (`feat/v07-release-check`), `ab57250` review fixes
-(`feat/v07-release-check-fix`), merge `c359c13`; Media `1036c8b` feature
-(`feat/v07-media`), `0205de4` review fixes (`feat/v07-media-fix`), merge
-`ba0445c`, fast-forward `81f8535` (`feat/v07-media-fix2` P2 guards).
-**Worktree fix2 `/tmp/opencode/wt/v07-media-fix2` XML: 1272 total = 1267
-passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 63 suites**.
-**Main combined live-rclone verification on `81f8535` passed**
-(`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): **1272 total = 1271 passed
-+ 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 63 suites**. +38 tests/+1 suite vs Phase 6 baseline 1234/62: new
-`MediaStoreLayoutTest` 14; changed `WebDavUrlAndCodecTest` 23→27 (+4),
-`ConfigArchiveTest` 41→42 (+1), `AutomationRuntimeTest` 25 unchanged count
-with MediaStore assertions, `RuleTemplatesUiTest` 8→12 (+4), `SafetyTest`
-19→21 (+2), `EngineSafetyTest` 20→33 (+13). Media feature `1036c8b`:
-1256 total (+22/+1: `MediaStoreLayoutTest` 9, `EngineSafetyTest` 24,
-`RuleTemplatesUiTest` 11, `SafetyTest` 21, `WebDavUrlAndCodecTest` 26,
-`ConfigArchiveTest` 42); review fix `0205de4`: 1270 total (+14:
-`MediaStoreLayoutTest` 14, `EngineSafetyTest` 31, `RuleTemplatesUiTest` 12,
-`WebDavUrlAndCodecTest` 27); fix2 `81f8535`: 1272 total (+2:
-`EngineSafetyTest` 33). QA release-check self-tests
-`scripts/release-check-test.sh`: **172 assertions passed** (stub binaries,
-not a JVM suite). `lintDebug` + `lintRelease` clean (6 pre-existing hints);
-debug + androidTest APKs built. Version remains **`0.6.0`/9**; `v0.6.0` is
-**released** at `f4ce09a` (tag `v0.6.0`; 557 tests across 29 suites).
-Prior **`v0.5.1` released 2026-12-28 at `727cb39`** (468 tests; historical).
-Historic Phase 6 (`2aaee30`, docs `e83ac33`, 1234/62), Phase 5 (`436c9e4`,
+**Current local mainline: v0.7 Phase 8 polish at `b6c80b1`** (branch
+`feature/v1-webdav-sync`, 2 commits ahead of `origin/main` `255d73f`; docs
+dirty pending commit/push/CI). Commits since Phase 7 docs `255d73f`: feature
+`20d9ed6` (`feat/v07-polish`), merge `b6c80b1` (certificate expiry warnings +
+capability report copy/share UI). **Worktree polish
+`/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
+`LiveWebDavTest` skipped, 0 failures/errors, 64 suites**.
+**Main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)**
+(1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7
+baseline 1272/63: new `CertExpiryUiTest` 6; changed
+`ServerSettingsUiHelpersTest` 12→13 (+1). `lintDebug` + `lintRelease` clean
+(6 pre-existing hints); debug + androidTest APKs built. Version remains
+**`0.6.0`/9**; `v0.6.0` is **released** at `f4ce09a` (tag `v0.6.0`; 557 tests
+across 29 suites). Prior **`v0.5.1` released 2026-12-28 at `727cb39`** (468
+tests; historical). Historic Phase 7 (`81f8535`, docs `e83ac33`, 1272/63),
+Phase 6 (`2aaee30`, docs `e83ac33`, 1234/62), Phase 5 (`436c9e4`,
 docs `92c9d3a`, 1208/61), Phase 4b (`198d28e`, docs `ffc8d1e`, 1124/56),
 Phase 4 backends (`5b1729a`, docs `ffc8d1e`, 1054/52), Phase 3c
 (`f8af5d3`/`0836f9c`/`d260a6f`/`d629a1c`, docs `f74e841`, 947/49), Phase 3
 (`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
 (`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e`, docs `3b8c3c8`, 709/37)
 and Phase 1 (`5f4442a`/`68dbb61`/`95416d5`, docs `677c09f`, 631/34) are
-historical. **`origin/main` is `e83ac33`** until Phase 7 docs commit/push/CI.
+historical. **`origin/main` is `255d73f`** until Phase 8 docs commit/push/CI.
 
-**Reviews:** QA-07 3 specialist reviews found P1 host-specific `env.sh`
+**Reviews:** Phase 8 polish 2 specialist reviews found **no P0/P1** (P2
+notes: EXPIRING_SOON warning uses error red styling; stale CA expiry warning
+lingers briefly when same profile CA changes because server cards reparse in
+LazyColumn on dispose/re-enter with no session cache; `CertExpiryUi` size cap
+applied after trim/isBlank for direct huge input (App paths bounded);
+share-failure clipboard fallback is marked error color; no Compose
+instrumentation tests; pinned cert fingerprint expiry UNKNOWN; `REVIEW.md`
+§29). Historical Phase 7 reviews: QA-07 3 specialist reviews found P1 host-specific `env.sh`
 breaking the GH workflow + P2s, fixed `ab57250`; delta complete **no P0/P1**
 (P2 notes: checksum filename alias `app-release.apk` allowed for renamed APK,
 rollback only five `env.sh` vars/PATH, readiness diagnostics lacks rclone
@@ -235,7 +230,8 @@ passed) unless marked historical.
 | `WebDavTransportAndStatusTest` | 22 | DAV-06/DAV-10: timeouts/protocols applied+clamped, HTTPS-only rejects plain HTTP/accepts HTTPS, Expect only on PUT when enabled, retries disabled (1 attempt) and clamped at 10 attempts, retry interceptor honours delta/HTTP-date Retry-After without long sleep, Retry-After parser seconds/HTTP dates/invalid/cap, 413/423/424/507/429 status messages with HTTP-date, MOVE 207 per-resource failures, DELETE/PUT 207 failures, risky Unicode/path encoding exactly once, root-prefix/multiple slashes/long names; Phase 5 global cancellable 429 backoff tracker monotonic deadline/seconds/HTTP-date cap 60s/0 disables/fallback 1s/extend-only/50ms cancellation slices OkHttp cancel+interrupt+concurrent extension, conditional client overloads If/If-Match/If-Unmodified-Since precedence+validation before network+omitted If-Unmodified-Since, COPY Destination base+encoded path/Overwrite default F/optional T/not retried/201-204-412-409-207 strict all-2xx or capped failure/423-424-507 mapping, RemoteApi default methods backward-compatible, strict IMF-fixdate GMT formatter |
 | `TlsProxyTest` | 15 | DAV-03/DAV-05/SEC-05: custom CA PEM parsing (multiple DER + metadata), PKCS#12 metadata/clear errors, chain info + private-key validation, parser caps in core, pinned fingerprint 64-hex + time validity, TOFU fetch uses client cert/proxy and is cancellable, secret resolver contexts/unreadable secrets, custom CA trusts test server and pin takes precedence, mTLS client cert required server works with PKCS#12/fails without, HTTP proxy absolute-URI + 407 Basic challenge, direct proxy without credentials no auth header, persistent 407 stops without loop, TLS CONNECT through proxy with custom CA, SOCKS proxy + invalid proxy validation, profile client factory wires every transport/TLS/proxy/secret field |
 | `Phase1bFixesTest` | 17 | Phase 1 review fixes: mixed propstat non-2xx except 404 combined reasons, missing href/status rejected + malformed status, 207 failure message sanitization/cap, capability headers merged only successful/405, strict quoted strong/weak ETag strength, non-collection/404 root props, probe never throws for malformed/relative URL, HTTP-date literal GMT/UTC/ISO-Z only, Expect 417 retried once preserving create-only, putReplace 417 fallback/persistent 417 message, all non-retryable 4xx/207 real HTTP failures never recovered, timeout/5xx/network upload remain ambiguous/recoverable, injected OkHttp timeouts/no redirect enforcement, maxRequestAttempts semantics + profile clamping, strict listing status lines, multistatus failure count/detail caps, HTTPS/embedded credentials validated before TLS/proxy/key material |
-| `ServerSettingsUiHelpersTest` | 12 | UX-06/SEC-05 UI helpers: capability summary sections/quota/notes/errors, weak/missing ETag + missing Depth-0 recommendations, report lines capped/sanitized, capped stream read + cancellation, form draft validation normalizes and handles proxy/TLS errors, capability save resolution uses only matching fingerprint and clears stale, formatting helpers stable, transport parsing clamps like client/rejects invalid fields, proxy parsing matches client validation; Phase 5 deep capability sections/recommendations and share/copy helper sanitization/caps/aliases without credentials/URLs/usernames |
+| `ServerSettingsUiHelpersTest` | 13 | UX-06/SEC-05 UI helpers: capability summary sections/quota/notes/errors, weak/missing ETag + missing Depth-0 recommendations, report lines capped/sanitized, capped stream read + cancellation, form draft validation normalizes and handles proxy/TLS errors, capability save resolution uses only matching fingerprint and clears stale, formatting helpers stable, transport parsing clamps like client/rejects invalid fields, proxy parsing matches client validation; Phase 5 deep capability sections/recommendations and share/copy helper sanitization/caps/aliases without credentials/URLs/usernames; Phase 8 capability report action UI hidden without report, safe static copy/share labels/descriptions/feedback without leaking server data |
+| `CertExpiryUiTest` | 6 | Phase 8 SEC-05 cert expiry warnings: injected clock + configurable threshold boundaries/day ceiling/overflow guards, PEM/DER/Base64/PKCS#12 fixtures parse expiry, malformed/blank never throw, custom CA bundle earliest expiry + client chain leaf selection, warning messages only actionable states and safe/local-date strings, pinned SHA-256 fingerprint-only UNKNOWN with no warning |
 | `WebDavPathsTest` | 9 | DAV-12: normalization trim/collapse/traversal drop, URL join segment encoding, `.enc` suffix round-trip, edge segments encoded exactly once, dot/slash traversal safe, whitespace semantics trim root/preserve segments, root prefix/Unicode/leading slashes preserved, very long names encoded without truncation |
 | `PropfindParserTest` | 19 | linear tokenizer parser: namespaces/prefixes, encoded names, real HTTP-date formats GMT, self-closing lengths, propstat 404-before-200, missing status, Nextcloud fixture, truncation/garbage rejection, hostile-input linear time, 5000 entries, decoy properties, single XML unescape, multistatus outcome per-resource/status failures, root capability props self-entry reports/quota; Phase 5 supportedlock parsing 200 propstat/write scopes only and malformed/negative quota null |
 | `WebDavUrlAndCodecTest` | 27 | URL validation/normalisation (scheme, userinfo, query/fragment), legacy URL userinfo detection/stripping, state JSON codec round-trips incl. trash/padding/folder flags, `localHash` (and legacy default null) + legacy defaults, legacy log defaults, unknown keys, corrupt fallback; `verifyContents`/`allowWeakServerEtags` legacy defaults/round-trip/not identity; TLS fingerprint/auth fields, profile transport controls + legacy defaults, TLS/proxy/capability fields + legacy defaults, legacy `retryCount`→`maxRequestAttempts` migration/encode; Phase 2 advanced filter fields round-trip + legacy defaults; Phase 3 schedule/condition/priority fields round-trip + legacy defaults; Phase 3c app-lock/redaction fields round-trip/legacy defaults/safe normalization of corrupt persisted timeout/flags/unknown redaction, form preservation keeps security/privacy fields; Phase 4 `hideNotificationContent` legacy default false/round-trip/corrupt non-boolean fails closed true preserving other fields/corrupt whole settings JSON fallback true with ok=false; baseUrl Unicode/edge encoding exactly once; Phase 5 safety global defaults/override round-trip/legacy defaults/safe normalization, allowMassDeletes/approval bounds, capability legacy JSON defaults; Phase 5 worker safety-blocked SUCCESS vs mixed errors + Explainable safety branch; Phase 7 MediaStore fields/sentinel normalization, invalid sentinel fail-closed, ConfigArchive rejects invalid source/sentinel, source in RuleIdentity not dedupe |
@@ -399,7 +395,20 @@ no nested block comments/triple quotes in parser, ambient strictness.
 
 ## Not yet covered (needs a real device; follow-up)
 
-- v0.7 Phase 7 MediaStore + release checklist: covered by JVM
+- v0.7 Phase 8 polish certificate expiry warnings + report copy/share:
+  covered by JVM `CertExpiryUiTest` 6 and `ServerSettingsUiHelpersTest` 13
+  (pure-helper labels/no-leak/action visibility); worktree polish XML 1279
+  total = 1274 passed + 5 skipped, 64 suites; main combined live-rclone
+  verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278
+  passed + 1 rclone skip, 0 failures/errors, 64 suites. Not covered on this host: real Compose
+  rendering/layout of warning cards and report dialog, clipboard service,
+  `ACTION_SEND` chooser launch + `FLAG_ACTIVITY_NEW_TASK` Activity-context
+  branch, share-failure clipboard fallback/liveRegion feedback/error color,
+  EXPIRING_SOON red styling, stale CA warning brief linger, direct huge-input
+  `CertExpiryUi` cap ordering, custom CA/client cert warning integration with
+  real Keystore/PKCS#12 decrypt on device, pinned fingerprint expiry
+  (UNKNOWN by design), no push/automated rotation. P2 notes `REVIEW.md` §29.
+- Historical v0.7 Phase 7 MediaStore + release checklist: covered by JVM
   `MediaStoreLayoutTest` 14 and fake-FS `EngineSafetyTest` (33 total) plus
   `scripts/release-check-test.sh` 172 stub assertions; worktree fix2 XML 1272
   total = 1267 passed + 5 skipped, 63 suites; main combined live-rclone
@@ -425,19 +434,20 @@ no nested block comments/triple quotes in parser, ambient strictness.
   `ServerSettingsUiHelpersTest` 9; test-only TLS fixtures under
   `app/src/test/resources/tls/`, valid to 2036, not packaged). Not covered on
   this host: real-device certificate/Keystore import and PKCS#12 re-import
-  after restore; UX-06 report rendering/copy/share (copy/share not
-  implemented); live proxy/SOCKS/mTLS servers; capability probe against diverse
+  after restore; UX-06 report rendering/copy/share (Phase 8 wires copy/share
+  UI and adds expiry warnings; no Compose/device tests); live proxy/SOCKS/mTLS servers; capability probe against diverse
   real servers (rclone live suite passed on main 630 passed + 1 skipped, 34
   suites, but no multi-server live matrix); deep
-  csync/checksum/partial-PUT (not implemented); automated cert expiry
-  warning/rotation (not implemented); hostname verification policy override
+  csync/checksum/partial-PUT (not implemented); cert expiry warnings were
+  added in Phase 8 UI for custom CA/client cert (pinned UNKNOWN; manual
+  rotation, no automated rotation); hostname verification policy override
   (always on); TLS version hints (not implemented); keep-alive tuning (not
   implemented); `Expect` against servers that silently ignore it (can wait up
   to read timeout); HTTP-date Retry-After long sleeps (capped 2 s);
   `If`/lock tokens, COPY 207, `If-Unmodified-Since`, global 429 backoff (not
   implemented then; Phase 5 at `436c9e4` adds these as exposed hooks/helpers,
   still not engine-wired; share/copy pure helpers added but report dialog not
-  wired).
+  wired then; Phase 8 wires the dialog Copy/Share buttons).
 - v0.7 Phase 2 filters/templates/health: covered by JVM tests (`FileFilterTest`
   19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 8; expanded `PlannerTest`
   30, `RuleConditionsTest` 7, `RuleOverlapTest` 7, `RulesAndWorkerTest` 12,
@@ -490,8 +500,9 @@ no nested block comments/triple quotes in parser, ambient strictness.
   SAF; DAV conditionals/COPY/If-Unmodified-Since are exposed hooks not
   engine-wired and not exercised against a live server; global 429 cooldown
   persistence/reset API absent and cancellation of real OkHttp calls/task
-  interruption tested via pure helpers; share/copy builders not wired into
-  report dialog (no Compose copy/share button); supplementary Unicode Cf tag
+  interruption tested via pure helpers; share/copy builders were not wired
+  into report dialog at Phase 5 (Phase 8 wires Copy/Share buttons; no Compose
+  copy/share test); supplementary Unicode Cf tag
   controls not stripped; empty entity-tag strictness intentional; P2 notes
   `REVIEW.md` §§24–25.
 - Historical v0.7 Phase 4b UI/backup/automation contract: covered by JVM tests
@@ -704,36 +715,26 @@ no nested block comments/triple quotes in parser, ambient strictness.
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Current local HEAD: **v0.7 Phase 7 at `81f8535`** (branch
-  `feature/v1-webdav-sync`, 7 ahead of `origin/main` `e83ac33`): QA `1ce6c86`
-  feature, `ab57250` review fixes, merge `c359c13`; Media `1036c8b` feature,
-  `0205de4` review fixes, merge `ba0445c`, fast-forward `81f8535`;
-  `origin/main` still `e83ac33` (docs dirty pending commit/push/CI); version
-  **`0.6.0`/9**; **v0.7.0 release pending owner**. **Worktree fix2
-  `/tmp/opencode/wt/v07-media-fix2` XML: 1272 total = 1267 passed + 5
-  `LiveWebDavTest` skipped, 0 failures/errors, 63 suites**; **main combined
-  live-rclone verification on `81f8535` passed** (`/tmp/opencode/v07-phase7-live2.log`,
-  `EXIT:0`): **1272 total = 1271 passed + 1 rclone skip, 0 failures/errors,
-  63 suites**; +38 tests/+1 suite vs
-  Phase 6 1234/62 (new `MediaStoreLayoutTest` 14; changed
-  `WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
-  `AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
-  `RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33);
-  media feature +22/+1 (1256), fix +14 (1270), fix2 +2 (1272); QA
-  release-check self-tests **172 assertions passed**; lint debug+release
-  clean (6 pre-existing hints); debug+androidTest APKs built. Reviews: QA 3
-  specialist reviews P1 host-specific env.sh breaking GH workflow + P2s
-  fixed `ab57250`, delta no P0/P1 (P2 notes: checksum alias/rollback only
-  five env vars+PATH/readiness log/parser limits/ambient strictness;
-  `REVIEW.md` §27); Media 3 specialist reviews no P0, P1 dedupe skipped
-  locals/records/Android14 partial access/RecoverableSecurityException+
-  expiry uncaught/MIME+collection corruption+API26-28 writes/template claim
-  mismatch/dedupe perf + P2s fixed `0205de4`, delta no P0/P1 (P2 expiry
-  single edge/unreadable dedupe re-read fixed `81f8535`; instrumentation
-  coverage gap; `REVIEW.md` §28). Historical Phase 6 (`2aaee30`, docs
-  `e83ac33`): 1234/62 (worktree 1229+5); historical Phase 5 (`436c9e4`,
-  docs `92c9d3a`): 1208/61 (worktrees safety 1174/59, DAV 1158/58; deltas no
-  P0/P1); historical Phase 4b (`198d28e`, docs `ffc8d1e`):
+- Current local HEAD: **v0.7 Phase 8 polish at `b6c80b1`** (branch
+  `feature/v1-webdav-sync`, 2 ahead of `origin/main` `255d73f`): feature
+  `20d9ed6` (`feat/v07-polish`), merge `b6c80b1`; `origin/main` still
+  `255d73f` (docs dirty pending commit/push/CI); version **`0.6.0`/9**;
+  **v0.7.0 release decision pending owner**. **Worktree polish
+  `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
+  `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
+  live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)**: 1279
+  total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; +7 tests/+1 suite vs Phase 7 1272/63 (new
+  `CertExpiryUiTest` 6, `ServerSettingsUiHelpersTest` 12→13); lint
+  debug+release clean (6 pre-existing hints); debug+androidTest APKs built.
+  Reviews: Phase 8 2 specialist reviews no P0/P1 (P2 notes EXPIRING_SOON red
+  styling, stale CA warning brief linger, direct huge-input cap ordering,
+  share-failure clipboard fallback error color, no Compose instrumentation
+  tests, pinned fingerprint UNKNOWN; `REVIEW.md` §29). Historical Phase 7
+  (`81f8535`, docs `e83ac33`): 1272/63 (worktree 1267+5; main live 1271+1;
+  QA + Media review deltas no P0/P1; `REVIEW.md` §§27–28); historical Phase 6
+  (`2aaee30`, docs `e83ac33`): 1234/62 (worktree 1229+5); historical Phase 5
+  (`436c9e4`, docs `92c9d3a`): 1208/61 (worktrees safety 1174/59, DAV
+  1158/58; deltas no P0/P1); historical Phase 4b (`198d28e`, docs `ffc8d1e`):
   1124/56 (worktrees UI 1092/54, automation 1086/54; P0/P1 fixed
   `82b4aaa`/`cf9f062`, deltas no P0/P1); historical Phase 4 backends
   (`5b1729a`, docs `ffc8d1e`): 1054/52; historical Phase 3c (`d629a1c`, docs
@@ -744,17 +745,29 @@ no nested block comments/triple quotes in parser, ambient strictness.
   rclone passed 556 passed + 1 skipped, without live env 552 passed + 5
   skipped; prior v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged
   `f3502ad`, PR #3 deferred.
-- Current v0.7 Phase 7 limitations: MediaStore no device/instrumented tests
-  (JVM layout/permission/fake-FS only; instrumented APK compiled), Android 14
-  partial access unsupported for sync (fail-closed), RecoverableSecurityException
-  consent flow absent (fails safely), API<29 writes/downloads unsupported,
-  allowed top-level dirs limited, 50k per-collection cap, cross-rule
-  SAF↔MediaStore overlap not detected (MediaStore expiry skipped while any
-  other enabled rule exists), skipped duplicate unrecorded rehash-later
-  caveat, legacy DATA deprecated; release-check stub-binary self-tests,
-  checksum filename alias app-release.apk, rollback only five env vars+PATH,
-  readiness diagnostics no rclone log, parser no nested block comments/triple
-  quotes, ambient strictness, workflow skips live/APK signing.
+- Current v0.7 Phase 8 limitations: certificate expiry warnings are
+  informational UI only for custom CA/client cert chains (pinned SHA-256
+  fingerprint only → UNKNOWN no warning; rotation remains manual
+  import/replace/remove, no push/automated rotation); EXPIRING_SOON uses error
+  red styling; stale CA warning can linger briefly when same profile CA
+  changes (cards reparse in LazyColumn on dispose/re-enter, no session cache);
+  direct huge `CertExpiryUi` input size cap after trim/isBlank (App paths
+  bounded); report share failure clipboard fallback marked error color; no
+  Compose/device instrumentation tests for warnings, clipboard, share chooser,
+  Activity-context NEW_TASK branch or liveRegion feedback; P2 notes
+  `REVIEW.md` §29.
+- Historical v0.7 Phase 7 limitations: MediaStore no device/instrumented
+  tests (JVM layout/permission/fake-FS only; instrumented APK compiled),
+  Android 14 partial access unsupported for sync (fail-closed),
+  RecoverableSecurityException consent flow absent (fails safely), API<29
+  writes/downloads unsupported, allowed top-level dirs limited, 50k
+  per-collection cap, cross-rule SAF↔MediaStore overlap not detected
+  (MediaStore expiry skipped while any other enabled rule exists), skipped
+  duplicate unrecorded rehash-later caveat, legacy DATA deprecated;
+  release-check stub-binary self-tests, checksum filename alias
+  app-release.apk, rollback only five env vars+PATH, readiness diagnostics no
+  rclone log, parser no nested block comments/triple quotes, ambient
+  strictness, workflow skips live/APK signing.
 - Historical v0.7 Phase 6 limitations: automation pre-Android14 sender package
   unresolved (manifest signature permission is the control; audit shows
   `permission-verified`/`unknown`); plugin opt-in default-off but any
@@ -790,7 +803,9 @@ no nested block comments/triple quotes in parser, ambient strictness.
   device-bound re-import after restore; per-profile proxy only, SOCKS auth
   stored but unsupported by OkHttp, HTTP Basic proxy auth only; no keep-alive
   tuning, ignored Expect waits up to read timeout, retry sleep capped 2 s;
-  no automated cert expiry warning/rotation; remaining DAV-10
+  no automated cert expiry warning/rotation at Phase 1 (Phase 8 adds UI expiry
+  warnings for custom CA/client cert; pinned fingerprint UNKNOWN; manual
+  rotation, no push/automated rotation; report Copy/Share wired); remaining DAV-10
   If/lock tokens, COPY 207, If-Unmodified-Since, global 429 backoff; DAV-13
   recommendations only.
 - Earlier v0.6.0 P2/limitations remain (unencrypted

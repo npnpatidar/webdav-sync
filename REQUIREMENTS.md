@@ -25,7 +25,17 @@ Source wish-list (Christmas wish 2027 screenshot): an Android app that
   disables trust/hostname only to show the fingerprint; no server credentials
   sent). Limits: PKCS#12 Keystore entries are device-bound (re-import after
   restore/device change); TLS version hints not implemented; no automated
-  certificate expiry warning/rotation.
+  certificate expiry warning/rotation in Phase 1 (Phase 8 adds pure
+  `CertExpiryUi` UI expiry warnings for custom CA bundles and client certificate
+  chains with injected clock, 30-day configurable threshold, statuses
+  OK/EXPIRING_SOON(days)/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains,
+  earliest expiry for CA bundles, ceil-day/boundary/overflow guards and
+  malformed/blank never throws; server settings TLS section and async server
+  cards show informational non-blocking warnings; pinned SHA-256 fingerprint
+  only is UNKNOWN/no warning; rotation remains manual import/replace/remove;
+  limits: no push notification/automated rotation, no Compose instrumentation
+  tests, P2s EXPIRING_SOON error-red styling/stale warning brief linger/direct
+  huge-input cap ordering; `REVIEW.md` §29).
 - **Proxy (v0.7 Phase 1)**: per-profile HTTP or SOCKS proxy host/port and
   optional username/password (proxy password encrypted in Keystore; clearing
   username clears password). Applies to all WebDAV calls, connection tests,
@@ -90,11 +100,19 @@ Source wish-list (Christmas wish 2027 screenshot): an Android app that
   bidi/format stripping (BMP; supplementary Cf tag controls limitation),
   surrogate-safe truncation/caps, aliases same pipeline, no credentials/URLs/
   usernames. Report is tied to config fingerprint and persisted per profile
-  only on committed save; shown in server settings/health UI. Limits: share/
-  copy builders not wired into `CapabilityReportDialog`/`App.kt` (report
-  dialog still lacks copy/share UI); partial PUT/digest unknown (no unsafe
-  trial); `sync-collection` advertised-only; no REPORT trial; recommendations
-  only (no automatic fallback/presets).
+  only on committed save; shown in server settings/health UI. Phase 8 at
+  `b6c80b1` wires **Copy** and **Share** buttons in `CapabilityReportDialog`
+  using the sanitized `capabilityReportClipboardText`/
+  `capabilityReportShareText` builders (allowlisted structured data, no URLs/
+  credentials/server free text, Unicode/surrogate/caps), hidden when no report
+  exists; clipboard/`ACTION_SEND` chooser uses `runCatching` and
+  `FLAG_ACTIVITY_NEW_TASK` only when no Activity; share-failure falls back to
+  clipboard with inline accessible `liveRegion` feedback/error color; FlowRow
+  labels/descriptions and pure `ServerSettingsUi` action/feedback helpers.
+  Limits: partial PUT/digest unknown (no unsafe trial); `sync-collection`
+  advertised-only; no REPORT trial; no Compose instrumentation tests;
+  share-failure clipboard fallback marked error color P2; recommendations only
+  (no automatic fallback/presets).
 - Base URL validated and normalised (http/https only, no userinfo/query/
   fragment). HTTPS strongly recommended; plain HTTP allowed with a visible
   warning (LAN use). Redirects are never followed automatically
@@ -904,7 +922,9 @@ Refined into two layers:
   intentional; tests adapted not weakened; DAV review delta complete no P0/P1
   (P2: share-text supplementary Cf tag controls not stripped, empty tag
   strictness, builders unwired; `REVIEW.md` §25).
-- **DAV-01 Partial updated**: deep probe fields `unlockSupported`,
+- **DAV-01 Partial updated (Phase 5; Phase 8 at `b6c80b1` wires report dialog
+  Copy/Share UI and removes the copy/share UI limitation; deep probe/partial
+  PUT/digest/sync-collection advertised-only/no REPORT trial remain)**: deep probe fields `unlockSupported`,
   `partialPutSupported`/`digestChecksumSupported` null=unknown (no unsafe
   trial), computed `copyMoveSupported` legacy compat, supportedlock 200/write
   scopes, quota malformed/negative null, extended recommendations, pure
@@ -913,9 +933,9 @@ Refined into two layers:
   `worker/NotificationContent.kt`; tests `DavConditionalTest` 5,
   `RetryBackoffTest` 7, expanded `WebDavTransportAndStatusTest` 22,
   `ServerCapabilitiesTest` 16, `ServerSettingsUiHelpersTest` 12,
-  `PropfindParserTest` 19; limits report dialog copy/share not wired, partial
-  PUT/digest unknown, sync-collection advertised-only/no REPORT trial,
-  supplementary Cf tag controls limitation.
+  `PropfindParserTest` 19; limits at Phase 5 were report dialog copy/share not
+  wired (wired in Phase 8), partial PUT/digest unknown, sync-collection
+  advertised-only/no REPORT trial, supplementary Cf tag controls limitation.
 - **Phase 5 verification:** main live-rclone on `436c9e4` passed
   (`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`): **1208 total = 1207 passed
   + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 61 suites**; worktree
@@ -1156,6 +1176,57 @@ Refined into two layers:
   single edge/unreadable dedupe re-read fixed `81f8535`; instrumentation gap;
   `REVIEW.md` §28).
 
+## R17. v0.7 Phase 8 polish: certificate expiry warnings and capability report copy/share UI (SEC-05 / UX-06 / DAV-01)
+
+- **Status:** SEC-05 **Done-with-limits**, UX-06 **Done-with-limits**, DAV-01
+  **Partial** updated; merged locally at `b6c80b1` on Phase 7 docs `255d73f`
+  (feature `20d9ed6`, merge `b6c80b1`); branch `feature/v1-webdav-sync` 2 ahead;
+  `origin/main` still `255d73f`; docs dirty pending commit/push/CI;
+  worktree polish `/tmp/opencode/wt/v07-polish` XML **1279 total = 1274 passed
+  + 5 live skipped, 0 failures/errors, 64 suites**; main combined live-rclone
+  verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278
+  passed + 1 rclone skip, 64 suites; +7 tests/+1 suite vs Phase 7 1272/63;
+  version `0.6.0`/9 until owner-approved v0.7.0 release; 2 specialist reviews
+  no P0/P1 (`REVIEW.md` §29).
+- **Certificate expiry warnings (`ui/CertExpiryUi.kt`, `ui/App.kt`,
+  `ui/ServerSettingsUi.kt`):** pure X.509 expiry helpers parse PEM/DER/bare
+  Base64/PKCS#12 client chains through existing TLS helpers/fixtures with an
+  injected clock, configurable 30-day default threshold, statuses
+  OK/EXPIRING_SOON(days)/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for
+  chains, earliest expiry for custom CA bundles, ceil-day/boundary/overflow
+  guards, malformed/blank never throws, warning strings carry only safe labels
+  and local dates. Server settings TLS section shows informational
+  (non-save-blocking) warnings for custom CA bundles and client cert chains
+  after off-main decrypt/validation; server cards show an async off-main
+  custom CA warning (no client cert there). Rotation remains manual via
+  existing import/replace/remove; pinned SHA-256 fingerprint only reports
+  UNKNOWN (no warning).
+- **Capability report copy/share UI (`ui/App.kt`, `ui/ServerSettingsUi.kt`):**
+  `CapabilityReportDialog` Copy/Share buttons use sanitized
+  `capabilityReportClipboardText`/`capabilityReportShareText` builders
+  (allowlisted structured output, no URLs/credentials/server free text,
+  Unicode/surrogate/caps), hidden when no report exists; clipboard/
+  `ACTION_SEND` chooser with `runCatching` and `FLAG_ACTIVITY_NEW_TASK` only
+  when no Activity; share-failure clipboard fallback + inline accessible
+  `liveRegion` feedback/error color; FlowRow labels/descriptions and pure
+  `ServerSettingsUi.capabilityReportActionUi`/feedback helpers. DAV-01
+  copy/share UI limitation removed (deep probe/partial PUT/digest/
+  sync-collection advertised-only/no REPORT trial remain).
+- **Limits/P2:** pinned cert fingerprint expiry UNKNOWN/no warning; no push
+  notification/automated rotation; EXPIRING_SOON warning uses error red
+  styling; stale CA warning lingers briefly when same profile CA changes
+  (no session cache; LazyColumn cards reparse on dispose/re-enter);
+  `CertExpiryUi` direct huge-input size cap applied after trim/isBlank (App
+  paths bounded); share-failure clipboard fallback marked error color; no
+  Compose/device instrumentation tests for warnings/clipboard/share chooser/
+  Activity-context flag/liveRegion feedback; P2 notes `REVIEW.md` §29.
+- **Files/tests:** new main `ui/CertExpiryUi.kt`, new test
+  `CertExpiryUiTest.kt` (6); changed `ui/App.kt`, `ui/ServerSettingsUi.kt`,
+  `ServerSettingsUiHelpersTest.kt` (12→13). Worktree polish XML 1279 total =
+  1274 passed + 5 skipped, 64 suites; main combined live-rclone verification on
+  `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; lint debug+release clean (6 pre-existing hints); debug +
+  androidTest APKs built.
+
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
   reliable change events). "Insta-sync" = manual immediate run.
@@ -1169,12 +1240,35 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.7 Phase 7 QA-07 release checklist automation + AUTO-09 MediaStore camera backup source/template + fixes merged locally at `81f8535` on 2026-12-31 on Phase 6 docs `e83ac33`; branch `feature/v1-webdav-sync` 7 ahead; `origin/main` still `e83ac33`; docs dirty pending commit/push/CI; worktree fix2 `/tmp/opencode/wt/v07-media-fix2` XML 1272 total = 1267 passed + 5 live skipped, 0 failures/errors, 63 suites; main combined live-rclone verification on `81f8535` passed (`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): 1272 total = 1271 passed + 1 rclone skip, 0 failures/errors, 63 suites; QA self-tests 172 assertions; QA + Media review deltas complete no P0/P1; version `0.6.0`/9 until v0.7.0 release; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
+## Status (v0.7 Phase 8 polish certificate expiry warnings + capability report copy/share UI merged locally at `b6c80b1` on 2026-12-31 on Phase 7 docs `255d73f`; branch `feature/v1-webdav-sync` 2 ahead; `origin/main` still `255d73f`; docs dirty pending commit/push/CI; worktree polish `/tmp/opencode/wt/v07-polish` XML 1279 total = 1274 passed + 5 live skipped, 0 failures/errors, 64 suites; main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; 2 specialist reviews no P0/P1; version `0.6.0`/9 until v0.7.0 release decision; released baseline `v0.6.0` at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
 
-Implemented: all R1–R16 above, plus **v0.7 Phase 7** at `81f8535`
-(commits linear on Phase 6 docs `e83ac33`: QA feature `1ce6c86`, review
-fixes `ab57250`, merge `c359c13`; Media feature `1036c8b`, review fixes
-`0205de4`, merge `ba0445c`, fast-forward `81f8535`):
+Implemented: all R1–R17 above, plus **v0.7 Phase 8** at `b6c80b1`
+(commits linear on Phase 7 docs `255d73f`: feature `20d9ed6`
+`feat/v07-polish`, merge `b6c80b1`):
+- **SEC-05 Done-with-limits / UX-06 Done-with-limits / DAV-01 Partial updated**
+  certificate expiry warnings + capability report copy/share UI: see R17
+  (pure `CertExpiryUi`, server settings/cards warnings, pinned UNKNOWN, manual
+  rotation, `CapabilityReportDialog` Copy/Share sanitized builders, hidden
+  without report, clipboard/chooser runCatching/NewTask only without Activity,
+  share-failure clipboard fallback + liveRegion feedback; limits P2s/no Compose
+  instrumentation tests).
+- **Files:** new `ui/CertExpiryUi.kt`; changed `ui/App.kt`,
+  `ui/ServerSettingsUi.kt`, `ServerSettingsUiHelpersTest.kt`; tests new
+  `CertExpiryUiTest` 6, `ServerSettingsUiHelpersTest` 12→13.
+- **Tests:** worktree polish **1279 total = 1274 passed + 5 skipped, 64
+  suites**; main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites; +7
+  tests/+1 suite vs Phase 7 1272/63; lint debug+release clean (6 pre-existing
+  hints); debug+androidTest APKs built.
+- **Review:** 2 specialist reviews no P0/P1 (P2 notes EXPIRING_SOON red
+  styling, stale CA warning brief linger, direct huge-input cap ordering,
+  share-failure clipboard fallback error color, no Compose instrumentation
+  tests, pinned fingerprint UNKNOWN; `REVIEW.md` §29). Version remains
+  `0.6.0`/9; **v0.7.0 release decision pending owner**.
+
+**Historical v0.7 Phase 7** at `81f8535` (docs `255d73f` was its docs commit;
+1272 tests/63 suites; QA `1ce6c86`/`ab57250`/merge `c359c13`, Media
+`1036c8b`/`0205de4`/merge `ba0445c`/fast-forward `81f8535`; `REVIEW.md`
+§§27–28):
 - **AUTO-09 Done-with-limits** MediaStore camera backup source/template: see
   R16 (`MediaStoreSource` sentinels, `FolderRule.mediaStoreSource?` +
   `mediaStoreDedupeByHash=true`, StateCodec/ConfigArchive/RuleIdentity/
@@ -1550,18 +1644,23 @@ filters backend), `e505a24` (filter UI, templates, rule health), `d772c00`
 **Historical v0.7 Phase 1** merged locally as commits `5f4442a` (Phase 1a
 protocol core), `68dbb61` (Phase 1b TLS/proxy/capability UI) and `95416d5`
 (review fixes) on plan commit `2ea53d1` (docs `677c09f`):
-- **DAV-01 Partial / UX-06 Done-with-limits**: capability probe backend
-  (`ServerCapabilities`, `WebDavClient.probeCapabilities`), persisted per-profile
-  report tied to config fingerprint and saved only on committed save, health UI
-  + recommendations, form validation; limits: no deep csync/checksum/partial-PUT
-  probe, no capability report copy/share, sync-collection advertised-only.
+- **DAV-01 Partial / UX-06 Done-with-limits** (historical Phase 1; Phase 8 at
+  `b6c80b1` wires report dialog Copy/Share UI and adds expiry warnings):
+  capability probe backend (`ServerCapabilities`,
+  `WebDavClient.probeCapabilities`), persisted per-profile report tied to
+  config fingerprint and saved only on committed save, health UI +
+  recommendations, form validation; limits at Phase 1 were: no deep csync/
+  checksum/partial-PUT probe, no capability report copy/share,
+  sync-collection advertised-only.
 - **DAV-03 Done-with-limits / SEC-05 Partial-Done-with-limits**: custom CA PEM
   import + system trust, PKCS#12 client cert encrypted in Keystore, cert
   metadata/remove UI, pin precedence, hostname verification always on,
   expired/future pinned certs rejected, 64-hex pin validation, unreadable
   secret guidance, cert parsing off main thread/debounced, TOFU fetch supports
-  proxy/mTLS/transport; limits: TLS version hints absent, PKCS12 device-bound
-  re-import after restore, no automated expiry warning/rotation.
+  proxy/mTLS/transport; limits at Phase 1: TLS version hints absent, PKCS12
+  device-bound re-import after restore, no automated expiry warning/rotation
+  (Phase 8 adds UI expiry warnings for custom CA/client cert with pinned
+  fingerprint UNKNOWN and manual rotation).
 - **DAV-05 Done-with-limits**: per-profile HTTP/SOCKS proxy + HTTP Basic 407
   proxy auth wired through shared `WebDavClientConfig`; limits: no global
   proxy, SOCKS auth unsupported by OkHttp, HTTP Basic proxy auth only.
@@ -1685,8 +1784,9 @@ verification on main (`64d5a2e`) passed 709 total = 708 passed + 1 rclone skip,
 
 Historical v0.7 Phase 1 limitations: custom CA added to system trust (pin
 takes precedence); hostname verification always on; TLS version hints absent;
-PKCS12 device-bound re-import; no automated cert expiry warning/rotation;
-per-profile proxy only (no global/PAC), SOCKS auth unsupported by OkHttp, HTTP
+PKCS12 device-bound re-import; no automated cert expiry warning/rotation then
+(Phase 8 adds UI expiry warnings; pinned fingerprint UNKNOWN; rotation manual,
+no push/automated rotation); per-profile proxy only (no global/PAC), SOCKS auth unsupported by OkHttp, HTTP
 Basic proxy auth only; no keep-alive tuning; ignored Expect waits up to read
 timeout; retry sleep capped 2 s; capability probe no deep csync/checksum/
 partial-PUT probe, copy/share absent, sync-collection advertised-only,

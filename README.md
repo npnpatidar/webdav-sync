@@ -10,25 +10,47 @@ folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1 setup-gradle SHA bump
 merged as `f3502ad` with CI green; PR #3 Gradle wrapper + 10 deps deferred).
 
-**v0.7 Phase 7 QA-07 release checklist automation + AUTO-09 MediaStore camera backup source/template + fixes is merged into local mainline**
-at **`81f8535`** (branch `feature/v1-webdav-sync`, 7 commits ahead of
-`origin/main` **`e83ac33`**): QA `1ce6c86` feature (`feat/v07-release-check`),
-review fixes `ab57250`, merge `c359c13`; Media `1036c8b` feature
-(`feat/v07-media`), review fixes `0205de4`, merge `ba0445c`, fast-forward
-`81f8535` (`feat/v07-media-fix2`). Docs are dirty pending commit/push/CI;
-version stays **`0.6.0`/9** and the **v0.7.0 release is pending owner**.
-**Worktree fix2 `/tmp/opencode/wt/v07-media-fix2` XML: 1272 total = 1267
-passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 63 suites**; **main
-combined live-rclone verification on `81f8535` passed**
-(`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`): **1272 total = 1271 passed + 1 rclone skip, 0 failures/errors, 63 suites**. +38
-tests/+1 suite vs Phase 6 1234/62: new `MediaStoreLayoutTest` 14; changed
-`WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
-`AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
-`RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33;
-media feature +22/+1 (1256), fix `0205de4` +14 (1270), fix2 `81f8535` +2
-(1272). QA release-check self-tests **172 assertions passed**. `lintDebug` +
-`lintRelease` clean (6 pre-existing hints); debug + androidTest APKs built.
-Phase 7 delivers:
+**v0.7 Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is merged into local mainline**
+at **`b6c80b1`** (branch `feature/v1-webdav-sync`, 2 commits ahead of
+`origin/main` **`255d73f`**): feature `20d9ed6` (`feat/v07-polish`), merge
+`b6c80b1` onto Phase 7 docs `255d73f`. Docs are dirty pending commit/push/CI;
+version stays **`0.6.0`/9** and the **v0.7.0 release decision is pending owner**.
+**Worktree polish `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed
++ 5 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
+live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 1272/63: new
+`CertExpiryUiTest` 6; changed `ServerSettingsUiHelpersTest` 12→13 (+1).
+Lint debug+release clean (6 pre-existing hints); debug + androidTest APKs
+built. Reviews: 2 specialist reviews complete with **no P0/P1** (`REVIEW.md`
+§29). Phase 8 delivers:
+- **Certificate expiry warnings (SEC-05 done-with-limits)**: pure
+  `ui/CertExpiryUi.kt` parses X.509 expiry from PEM/DER/Base64/PKCS#12 via
+  existing TLS helpers/fixtures with injected clock, configurable 30-day
+  default threshold, statuses OK/EXPIRING_SOON(days)/EXPIRED/UNPARSEABLE/
+  UNKNOWN, leaf selection for chains, earliest expiry for CA bundles,
+  ceil-day/boundary/overflow guards; malformed/blank never throws; pinned
+  SHA-256 fingerprint only → UNKNOWN (no warning). Server settings TLS section
+  shows informational (non-blocking) warnings for custom CA bundles and
+  client cert chains after off-main decrypt/validation; server cards show an
+  async off-main custom CA warning (no client cert there); rotation remains
+  manual via existing import/replace/remove. Limits: no push/automated
+  rotation, EXPIRING_SOON uses error red styling P2, stale CA warning lingers
+  briefly on same-profile CA change P2, direct huge-input size cap after
+  trim/isBlank P2 (App paths bounded), no Compose instrumentation tests.
+- **Capability report Copy/Share UI (UX-06 done-with-limits; DAV-01 Partial
+  updated)**: `CapabilityReportDialog` Copy/Share buttons use sanitized
+  `capabilityReportClipboardText`/`capabilityReportShareText` builders
+  (allowlisted structured data, no URLs/credentials/server free text,
+  Unicode/surrogate/caps), hidden when no report exists; clipboard and
+  `ACTION_SEND` chooser with `runCatching` and `FLAG_ACTIVITY_NEW_TASK` only
+  when no Activity; share-failure clipboard fallback + inline accessible
+  `liveRegion` feedback/error color; FlowRow labels/descriptions. Limits: no
+  Compose instrumentation tests, share-failure clipboard fallback marked
+  error color P2; DAV-01 copy/share UI limitation removed (deep probe/partial
+  PUT/digest/sync-collection advertised-only/no REPORT trial remain).
+
+**Historical Phase 7** (merged locally at `81f8535` on Phase 6 docs
+`e83ac33`; 1272 total = 1267 passed + 5 skipped, 63 suites; main live-rclone
+passed 1271 + 1 rclone skip, 63 suites) delivered:
 - **AUTO-09 MediaStore camera backup (Done-with-limits)**: read-only camera
   roll source (`mediastore://images|videos|images-videos`) with
   **Camera backup (photos & videos)** upload-only template, read permissions
@@ -51,7 +73,7 @@ Phase 7 delivers:
   assertions) and manual `Release Check` workflow uploading the report.
   Limits: stub self-tests, checksum filename alias, rollback five env vars +
   PATH, readiness diagnostics without rclone log, parser limits, ambient
-  strictness, workflow skips live/APK signing (`REVIEW.md` §§27–28).
+  strictness, workflow skips live/APK signing (`REVIEW.md` §27).
 
 **Historical Phase 6** delivered:
 - **AUTO-04 automation runtime wiring (Done-with-limits)** and
@@ -145,6 +167,7 @@ and `[0.5.1] - 2026-12-28` for prior history.
 
 ## Features
 
+- **Certificate expiry warnings & capability report copy/share (v0.7 Phase 8, current)**: Server settings TLS section shows informational expiry warnings for custom CA bundles and client certificate chains (parsed off-main from PEM/DER/Base64/PKCS#12 via existing TLS helpers with injected clock, 30-day default threshold, statuses OK/EXPIRING_SOON/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains, earliest expiry for CA bundles, malformed/blank never throws; pinned SHA-256 fingerprint only is UNKNOWN/no warning); server cards also show an async off-main custom CA expiry warning. Warnings never block saving and rotation stays manual via existing import/replace/remove; informational only (no push/automated rotation). The capability report dialog has **Copy** and **Share** actions using the sanitized allowlisted report builders (no URLs/credentials/server free text, Unicode/surrogate/caps), hidden when no report exists, with clipboard/`ACTION_SEND` chooser `runCatching`, share-failure clipboard fallback, accessible `liveRegion` feedback and FlowRow layout. Limits: EXPIRING_SOON red error styling, stale CA warning brief linger on same-profile CA change, direct huge-input `CertExpiryUi` cap after trim/isBlank, share-failure fallback error color, no Compose instrumentation tests.
 - **Multiple WebDAV accounts** — add as many server profiles as you need
   (home NAS, office Nextcloud, …). Every folder rule chooses its own
   account, and one sync run covers enabled rules across *all* accounts.
@@ -374,8 +397,9 @@ and `[0.5.1] - 2026-12-28` for prior history.
   `Expect`, and HTTPS-only enforcement. Transient WebDAV request failures are
   retried (sleep capped at 2 s) and ambiguous upload responses are verified
   with HEAD; `MOVE` is never retried. Limits: no keep-alive tuning, TLS version
-  hints absent, ignored `Expect` may wait up to the read timeout, no automated
-  certificate expiry warning/rotation.
+  hints absent, ignored `Expect` may wait up to the read timeout; certificate
+  expiry warnings are informational UI only for custom CA/client cert (pinned
+  fingerprint UNKNOWN; manual rotation, no push/automated rotation).
 - **Mass-delete safety brakes (v0.7 Phase 5, SYNC-11 done-with-limits)**:
   per-rule/global limits (`massDeleteMaxPercent=25`,
   `massDeleteMaxCount=50`, `massDeleteMinCountForPercent=5`, nullable
@@ -427,9 +451,13 @@ and `[0.5.1] - 2026-12-28` for prior history.
   allowlisted share/copy helpers produce redacted text (raw Server/
   MS-Author-Via reduced to presence flags, counts only, STRICT redaction,
   Unicode bidi/format stripping BMP, surrogate-safe caps, no credentials/URLs/
-  usernames) but are not yet wired into the report dialog. Limits: partial
-  PUT/digest unknown (no unsafe trial); capability report copy/share UI still
-  absent (`CapabilityReportDialog`/App.kt not wired); `sync-collection` is
+  usernames) and (Phase 8) wired into `CapabilityReportDialog` Copy/Share
+  buttons (buttons hidden without a report; clipboard/`ACTION_SEND` chooser
+  with `runCatching` and `FLAG_ACTIVITY_NEW_TASK` only when no Activity;
+  share-failure clipboard fallback with inline accessible `liveRegion`
+  feedback/error color; FlowRow labels/no-leak tests). Limits: partial
+  PUT/digest unknown (no unsafe trial); no Compose instrumentation tests;
+  share-failure clipboard fallback error-color P2; `sync-collection` is
   advertised-only; no REPORT trial.
 - **Protocol/status hardening (v0.7 Phase 1 + Phase 5)**: strict 207
   Multi-Status parsing for MOVE/DELETE/PUT/putReplace/deleteRemoteConditional/
@@ -980,7 +1008,10 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   trust (a pinned leaf overrides the CA); hostname verification is always on;
   TLS version hints are not implemented; PKCS#12 client-certificate Keystore
   entries are device-bound and must be re-imported after backup/restore or
-  device change; there is no automated certificate expiry warning/rotation.
+  device change; certificate expiry warnings are informational UI only for
+  custom CA/client cert (pinned SHA-256 fingerprint only is UNKNOWN/no warning;
+  rotation remains manual via import/replace/remove; no push/automated
+  rotation).
   Proxy is per-profile only (no global proxy or PAC); SOCKS username/password
   fields are stored but OkHttp does not support SOCKS authentication; proxy
   authentication is HTTP Basic on 407 only. Clearing the proxy username clears
@@ -993,10 +1024,11 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   null, no unsafe trial); `sync-collection` support is only what the server
   advertises; no REPORT trial. Pure share/copy helpers are strict allowlisted/
   redacted (no credentials/URLs/usernames, STRICT redaction, Unicode bidi/
-  format stripping BMP) but are not wired into `CapabilityReportDialog`/
-  `App.kt`; report dialog has no copy/share button yet; supplementary Unicode
-  Cf tag controls are not stripped by the share control stripper; empty
-  entity-tag strictness is documented/intentional. Capability-aware behavior
+  format stripping BMP); Phase 8 wires them into Copy/Share buttons in
+  `CapabilityReportDialog`; no
+  Compose instrumentation tests; share-failure clipboard fallback error-color
+  P2; supplementary Unicode Cf tag controls are not stripped by the share
+  control stripper; empty entity-tag strictness is documented/intentional. Capability-aware behavior
   is limited to recommendations (no automatic fallbacks/presets). The
   Trust-server-certificate fetch temporarily disables trust and hostname
   checks only to display the fingerprint and sends no server credentials.
@@ -1042,7 +1074,8 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   (existing Store 200-log cap), pending export state is in-memory only (not
   process-death durable), and `SyncViewModel.consumeMessage` has no direct
   unit test (UI wiring/clear helper tested).
-- **Phase 7 limits**: MediaStore camera backup — no device/instrumented
+- **Phase 8 limits**: certificate expiry warnings are informational only for custom CA bundles/client cert chains parsed in UI (pinned SHA-256 fingerprint only → UNKNOWN no warning, no push notification/automated rotation; rotation remains manual import/replace/remove); EXPIRING_SOON uses error red styling; stale CA warning may linger briefly when the same profile's CA changes because server cards reparse in LazyColumn on dispose/re-entry without a session cache; `CertExpiryUi` direct huge-input size cap is applied after trim/isBlank (App paths bounded); capability report share failure copies to clipboard but is marked with error color; no Compose/device instrumentation tests for warnings, clipboard, share chooser, liveRegion feedback or Activity-context flag handling. P2 notes `REVIEW.md` §29.
+- **Phase 7 limits (historical)**: MediaStore camera backup — no device/instrumented
   MediaStore tests (pure JVM layout/permission/fake-FS only; instrumented APK
   compiled), Android 14 partial media selection unsupported for sync,
   `RecoverableSecurityException`/ownership consent flow not implemented (fails
@@ -1090,9 +1123,9 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   exposed APIs/hooks not auto-wired into `SyncEngine`/locks (DAV-07)/rename/
   mirror; COPY unused by engine; cooldown per-client/process memory no
   persistence/reset API; sync-collection advertised-only; tests adapted not
-  weakened. DAV-01 — share/copy helpers pure only, report dialog not wired;
-  partial PUT/digest unknown; no REPORT trial; supplementary Unicode Cf tag
-  controls not stripped by share stripper. P2 notes `REVIEW.md` §§24–25.
+  weakened. DAV-01 — share/copy helpers wired into report dialog in Phase 8 (Phase 5
+  pure-helper limitation removed); partial PUT/digest unknown; no REPORT
+  trial; supplementary Unicode Cf tag controls not stripped by share stripper. P2 notes `REVIEW.md` §§24–25.
   Main live-rclone verification on `436c9e4` passed
   (`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`): 1208 total = 1207 passed
   + 1 rclone skip, 61 suites.
@@ -1218,37 +1251,29 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1272 tests on current Phase 7 worktree (`81f8535`; 63 suites)** —
-`/tmp/opencode/wt/v07-media-fix2` XML: **1272 total = 1267 passed + 5 opt-in
-`LiveWebDavTest` skipped, 0 failures/errors, 63 suites**. **Main combined
-live-rclone verification on `81f8535` passed** (`/tmp/opencode/v07-phase7-live2.log`,
-`EXIT:0`): **1272 total = 1271 passed + 1 rclone `LiveWebDavTest` skip,
-0 failures/errors, 63 suites**. +38 tests/+1 suite vs Phase 6
-baseline 1234/62: new `MediaStoreLayoutTest` 14; changed
-`WebDavUrlAndCodecTest` 23→27, `ConfigArchiveTest` 41→42,
-`AutomationRuntimeTest` 25 unchanged count with MediaStore manifest-permission assertions,
-`RuleTemplatesUiTest` 8→12, `SafetyTest` 19→21, `EngineSafetyTest` 20→33
-(media feature +22/+1 = 1256; review fix `0205de4` +14 = 1270; fix2
-`81f8535` +2 = 1272). QA release-check self-tests: **172 assertions passed**.
-`lintDebug` + `lintRelease` clean (6 pre-existing hints); debug + androidTest
-APKs built. Phase 7 commits on branch `feature/v1-webdav-sync` (7 ahead of
-`origin/main` `e83ac33`; docs dirty pending commit/push/CI): QA `1ce6c86`,
-`ab57250`, merge `c359c13`; Media `1036c8b`, `0205de4`, merge `ba0445c`,
-fast-forward `81f8535`. Version stays `0.6.0`/9; **v0.7.0 release pending
-owner**. Reviews: QA-07 3 specialist reviews found P1 host-specific `env.sh`
-breaking the GH workflow + P2s fixed `ab57250`, delta complete no P0/P1
-(`REVIEW.md` §27); MediaStore 3 specialist reviews found no P0, P1s (dedupe
-skipped locals/records, Android 14 partial access, RecoverableSecurityException/
-expiry uncaught, MIME/collection corruption/API 26–28 writes, template claim
-mismatch, dedupe perf) + P2s fixed `0205de4`, delta complete no P0/P1 (P2
-notes expiry single edge/unreadable dedupe re-read fixed `81f8535`;
-instrumentation coverage gap; `REVIEW.md` §28). P2/test gaps: no device/
-instrumented MediaStore tests (JVM layout/permission/fake FS only;
-`androidTest` compile only); partial media access unsupported; consent flow
-absent; API<29 writes unsupported; top-level dirs limited/50k cap/cross-rule
-overlap undetected/MediaStore expiry skipped with any other rule; skipped
-duplicate rehash caveat; release-check stub self-tests/checksum alias/
-rollback/readiness-log/parser/ambient limits.
+**1279 tests on current Phase 8 polish worktree (`b6c80b1`; 64 suites)** —
+`/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5 opt-in
+`LiveWebDavTest` skipped, 0 failures/errors, 64 suites**. **Main combined
+live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 baseline
+1272/63: new `CertExpiryUiTest` 6; changed `ServerSettingsUiHelpersTest`
+12→13 (+1). `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug +
+androidTest APKs built. Phase 8 commits on branch `feature/v1-webdav-sync`
+(2 ahead of `origin/main` `255d73f`; docs dirty pending commit/push/CI):
+feature `20d9ed6`, merge `b6c80b1`. Version stays `0.6.0`/9; **v0.7.0 release
+decision pending owner**. Reviews: 2 specialist reviews found no P0/P1 (P2
+notes: EXPIRING_SOON warning uses error red styling; stale CA warning lingers
+briefly when same profile CA changes; `CertExpiryUi` huge-input size cap
+after trim/isBlank; share-failure clipboard fallback marked error color; no
+Compose instrumentation tests; pinned fingerprint expiry UNKNOWN; `REVIEW.md`
+§29). P2/test gaps: warnings and copy/share UI are pure-helper/JVM tested only
+(no Compose/device tests for clipboard, share chooser, Activity context flag,
+liveRegion feedback or warning styling); pinned cert expiry cannot be
+evaluated (fingerprint only); no push/automated rotation.
+Historical Phase 7 (`81f8535`, docs `e83ac33`): **1272 total = 1267 passed +
+5 skipped, 63 suites** worktree; main live passed 1272 total = 1271 passed +
+1 rclone skip, 63 suites; +38 tests/+1 suite vs Phase 6 1234/62; QA release-
+check self-tests **172 assertions passed**; QA + Media review deltas no
+P0/P1 (`REVIEW.md` §§27–28); MediaStore and release-checklist limits remain.
 Historical Phase 6 (`2aaee30`, docs `e83ac33`): **1234 total = 1233 passed +
 1 rclone skip, 62 suites** (worktree fix2 1229 passed + 5 skipped, 62 suites;
 main live-rclone passed; automation runtime P0/P1 fixed `c077603`/`74e8499`,
