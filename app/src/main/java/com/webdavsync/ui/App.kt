@@ -1967,6 +1967,7 @@ private fun HomeScreen(
                 FolderCard(
                     rule = rule,
                     profileName = profileName,
+                    settings = state.settings,
                     health = healthSummary.health,
                     lastRun = displayLastRun,
                     healthSummary = healthSummary,
@@ -2324,6 +2325,7 @@ private fun FolderCard(
     rule: FolderRule,
     profileName: String,
     modifier: Modifier = Modifier,
+    settings: AppSettings? = null,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
@@ -2553,6 +2555,13 @@ private fun FolderCard(
                             contentColor = colors.onSurfaceVariant,
                         )
                     }
+                }
+                settings?.let { BandwidthUi.chipSummary(rule, it) }?.let { chip ->
+                    StatusChip(
+                        text = chip,
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
                 }
                 if (rule.propagateEdits) {
                     StatusChip(
@@ -4735,6 +4744,7 @@ private fun FoldersScreen(
                         FolderCard(
                             rule = rule,
                             profileName = profileName,
+                            settings = state.settings,
                             modifier = Modifier.animateItem(),
                             health = healthSummary.health,
                             lastRun = displayLastRun,
@@ -5291,6 +5301,7 @@ private fun InspectorRules(rule: FolderRule, profileName: String, settings: AppS
             add("Priority" to "${rule.priority} (higher runs first)")
         }
         add("Device & network conditions" to ConditionFormUi.effectiveSummary(rule, settings))
+        add("Bandwidth limits" to BandwidthUi.inspectorSummary(rule, settings))
         add("Subfolders" to if (rule.recursive) "Included" else "Not included")
         rule.mediaStoreSource?.let { source ->
             add("Media source" to source.displayLabel)
@@ -5396,6 +5407,10 @@ internal object FormPreservation {
         val massDeleteMaxPercentText: String = "25",
         val massDeleteMaxCountText: String = "50",
         val massDeleteMinCountText: String = "5",
+        val uploadLimitText: String = "0",
+        val downloadLimitText: String = "0",
+        val meteredUploadLimitText: String = "0",
+        val meteredDownloadLimitText: String = "0",
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -5416,6 +5431,10 @@ internal object FormPreservation {
         massDeleteMaxPercentText = settings.massDeleteMaxPercent.toString(),
         massDeleteMaxCountText = settings.massDeleteMaxCount.toString(),
         massDeleteMinCountText = settings.massDeleteMinCountForPercent.toString(),
+        uploadLimitText = settings.uploadLimitKiBps.toString(),
+        downloadLimitText = settings.downloadLimitKiBps.toString(),
+        meteredUploadLimitText = settings.meteredUploadLimitKiBps.toString(),
+        meteredDownloadLimitText = settings.meteredDownloadLimitKiBps.toString(),
     )
 
     /**
@@ -5460,7 +5479,11 @@ internal object FormPreservation {
             state.automationPluginsEnabled != baseline.automationPluginsEnabled ||
             state.massDeleteMaxPercentText.trim() != baseline.massDeleteMaxPercent.toString() ||
             state.massDeleteMaxCountText.trim() != baseline.massDeleteMaxCount.toString() ||
-            state.massDeleteMinCountText.trim() != baseline.massDeleteMinCountForPercent.toString()
+            state.massDeleteMinCountText.trim() != baseline.massDeleteMinCountForPercent.toString() ||
+            state.uploadLimitText.trim() != baseline.uploadLimitKiBps.toString() ||
+            state.downloadLimitText.trim() != baseline.downloadLimitKiBps.toString() ||
+            state.meteredUploadLimitText.trim() != baseline.meteredUploadLimitKiBps.toString() ||
+            state.meteredDownloadLimitText.trim() != baseline.meteredDownloadLimitKiBps.toString()
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -5605,6 +5628,10 @@ internal object FormPreservation {
         massDeleteMaxPercent: Int = existing.massDeleteMaxPercent,
         massDeleteMaxCount: Int = existing.massDeleteMaxCount,
         massDeleteMinCountForPercent: Int = existing.massDeleteMinCountForPercent,
+        uploadLimitKiBps: Int = existing.uploadLimitKiBps,
+        downloadLimitKiBps: Int = existing.downloadLimitKiBps,
+        meteredUploadLimitKiBps: Int = existing.meteredUploadLimitKiBps,
+        meteredDownloadLimitKiBps: Int = existing.meteredDownloadLimitKiBps,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -5627,6 +5654,10 @@ internal object FormPreservation {
         massDeleteMaxPercent = massDeleteMaxPercent,
         massDeleteMaxCount = massDeleteMaxCount,
         massDeleteMinCountForPercent = massDeleteMinCountForPercent,
+        uploadLimitKiBps = uploadLimitKiBps,
+        downloadLimitKiBps = downloadLimitKiBps,
+        meteredUploadLimitKiBps = meteredUploadLimitKiBps,
+        meteredDownloadLimitKiBps = meteredDownloadLimitKiBps,
     )
 
     /**
@@ -5654,6 +5685,10 @@ internal object FormPreservation {
             allowMassDeletes = existing.allowMassDeletes,
             massDeleteMaxPercent = existing.massDeleteMaxPercent,
             massDeleteMaxCount = existing.massDeleteMaxCount,
+            uploadLimitKiBps = existing.uploadLimitKiBps,
+            downloadLimitKiBps = existing.downloadLimitKiBps,
+            meteredUploadLimitKiBps = existing.meteredUploadLimitKiBps,
+            meteredDownloadLimitKiBps = existing.meteredDownloadLimitKiBps,
         )
     }
 }
@@ -5712,6 +5747,10 @@ private data class FolderFormSnapshot(
     val allowMassDeletes: Boolean,
     val massDeletePercentText: String,
     val massDeleteCountText: String,
+    val bandwidthUploadText: String,
+    val bandwidthDownloadText: String,
+    val bandwidthMeteredUploadText: String,
+    val bandwidthMeteredDownloadText: String,
     val deleteDaysText: String,
     val trashDaysText: String,
     val encryption: Boolean,
@@ -5804,6 +5843,21 @@ private fun FolderForm(
     }
     var massDeleteCountText by rememberSaveable {
         mutableStateOf(existing?.massDeleteMaxCount?.toString() ?: "")
+    }
+    val baselineBandwidthFields = remember(existing?.id) {
+        BandwidthUi.ruleOverrideFields(existing)
+    }
+    var bandwidthUploadText by rememberSaveable(existing?.id) {
+        mutableStateOf(baselineBandwidthFields.uploadText)
+    }
+    var bandwidthDownloadText by rememberSaveable(existing?.id) {
+        mutableStateOf(baselineBandwidthFields.downloadText)
+    }
+    var bandwidthMeteredUploadText by rememberSaveable(existing?.id) {
+        mutableStateOf(baselineBandwidthFields.meteredUploadText)
+    }
+    var bandwidthMeteredDownloadText by rememberSaveable(existing?.id) {
+        mutableStateOf(baselineBandwidthFields.meteredDownloadText)
     }
     var deleteDaysText by rememberSaveable { mutableStateOf((existing?.deleteAfterDays ?: 0).toString()) }
     var trashDaysText by rememberSaveable { mutableStateOf((existing?.trashRetentionDays ?: 30).toString()) }
@@ -6073,6 +6127,12 @@ private fun FolderForm(
     val deleteDays = deleteDaysText.trim().toIntOrNull()
     val trashDays = trashDaysText.trim().toIntOrNull()
     val massDeleteValidation = SafetyUi.validateRuleOverrides(massDeletePercentText, massDeleteCountText)
+    val bandwidthOverrideValidation = BandwidthUi.validateRuleOverrides(
+        bandwidthUploadText,
+        bandwidthDownloadText,
+        bandwidthMeteredUploadText,
+        bandwidthMeteredDownloadText,
+    )
     val ruleMinBattery = ruleMinBatteryText.trim().toIntOrNull()
     val ruleScheduleBuild = rememberScheduleBuild(ruleScheduleDraft)
     val ruleConditionBuild = remember(ruleConditionDraft) { ruleConditionDraft.build() }
@@ -6161,6 +6221,10 @@ private fun FolderForm(
             allowMassDeletes = existing?.allowMassDeletes ?: false,
             massDeletePercentText = existing?.massDeleteMaxPercent?.toString() ?: "",
             massDeleteCountText = existing?.massDeleteMaxCount?.toString() ?: "",
+            bandwidthUploadText = baselineBandwidthFields.uploadText,
+            bandwidthDownloadText = baselineBandwidthFields.downloadText,
+            bandwidthMeteredUploadText = baselineBandwidthFields.meteredUploadText,
+            bandwidthMeteredDownloadText = baselineBandwidthFields.meteredDownloadText,
             deleteDaysText = (existing?.deleteAfterDays ?: 0).toString(),
             trashDaysText = (existing?.trashRetentionDays ?: 30).toString(),
             encryption = existing?.encryptionEnabled ?: false,
@@ -6205,6 +6269,10 @@ private fun FolderForm(
         allowMassDeletes = allowMassDeletes,
         massDeletePercentText = massDeletePercentText,
         massDeleteCountText = massDeleteCountText,
+        bandwidthUploadText = bandwidthUploadText,
+        bandwidthDownloadText = bandwidthDownloadText,
+        bandwidthMeteredUploadText = bandwidthMeteredUploadText,
+        bandwidthMeteredDownloadText = bandwidthMeteredDownloadText,
         deleteDaysText = deleteDaysText,
         trashDaysText = trashDaysText,
         encryption = encryption,
@@ -6324,6 +6392,10 @@ private fun FolderForm(
             setStatus("Fix the safety override errors: ${massDeleteValidation.firstError}")
             return false
         }
+        if (!bandwidthOverrideValidation.valid) {
+            setStatus("Fix the bandwidth override errors: ${bandwidthOverrideValidation.firstError}")
+            return false
+        }
         if (perFolderConditions && (ruleMinBattery == null || ruleMinBattery !in 0..100)) {
             setStatus("Per-folder minimum battery must be 0–100.")
             return false
@@ -6388,6 +6460,12 @@ private fun FolderForm(
         val massDeleteCountV = massDeleteValidation.maxCount
         val massDeleteValidV = massDeleteValidation.valid
         val massDeleteErrorV = massDeleteValidation.firstError
+        val bandwidthUploadV = bandwidthOverrideValidation.uploadKiBps
+        val bandwidthDownloadV = bandwidthOverrideValidation.downloadKiBps
+        val bandwidthMeteredUploadV = bandwidthOverrideValidation.meteredUploadKiBps
+        val bandwidthMeteredDownloadV = bandwidthOverrideValidation.meteredDownloadKiBps
+        val bandwidthOverrideValidV = bandwidthOverrideValidation.valid
+        val bandwidthOverrideErrorV = bandwidthOverrideValidation.firstError
         val daysV = deleteDays
         val trashDaysV = trashDays
         val encV = encryption
@@ -6461,6 +6539,10 @@ private fun FolderForm(
             setStatus("Fix the safety override errors: $massDeleteErrorV")
             return
         }
+        if (!bandwidthOverrideValidV) {
+            setStatus("Fix the bandwidth override errors: $bandwidthOverrideErrorV")
+            return
+        }
         if (perFolderV && (minBatteryValueV == null || minBatteryValueV !in 0..100)) {
             setStatus("Per-folder minimum battery must be 0–100.")
             return
@@ -6515,6 +6597,10 @@ private fun FolderForm(
             allowMassDeletes = allowMassV,
             massDeleteMaxPercent = massDeletePercentV,
             massDeleteMaxCount = massDeleteCountV,
+            uploadLimitKiBps = bandwidthUploadV,
+            downloadLimitKiBps = bandwidthDownloadV,
+            meteredUploadLimitKiBps = bandwidthMeteredUploadV,
+            meteredDownloadLimitKiBps = bandwidthMeteredDownloadV,
             deleteAfterDays = daysV,
             trashRetentionDays = trashDaysV,
             encryptionEnabled = encV,
@@ -6671,6 +6757,10 @@ private fun FolderForm(
         if (allowMassDeletes) append(" · mass deletes allowed (opt-out)")
         if (massDeleteValidation.maxPercent != null) append(" · max deletes ${massDeleteValidation.maxPercent}%")
         if (massDeleteValidation.maxCount != null) append(" · max ${massDeleteValidation.maxCount} deletes")
+        if (bandwidthOverrideValidation.valid) {
+            append(" · bandwidth: ")
+            append(BandwidthUi.previewRuleSummary(state.settings, bandwidthOverrideValidation))
+        }
         if (allowWeakServerEtags) append(" · weak ETag compatibility on")
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         if (mediaStoreSource != null) {
@@ -7520,6 +7610,59 @@ private fun FolderForm(
                 supportingText = massDeleteValidation.countError
                     ?: "1–${com.webdavsync.sync.SafetyLimits.MAX_COUNT}; global is ${state.settings.massDeleteMaxCount}.",
             ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) massDeleteCountText = it }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Bandwidth limits for this rule",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Text(
+                BandwidthUi.OVERRIDE_HELP,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Field(
+                "Wi-Fi / unmetered upload override (blank = inherit global)",
+                bandwidthUploadText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = bandwidthOverrideValidation.uploadError != null,
+                supportingText = bandwidthOverrideValidation.uploadError
+                    ?: "Global: ${state.settings.uploadLimitKiBps} KiB/s (0 = unlimited).",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) bandwidthUploadText = it }
+            Field(
+                "Wi-Fi / unmetered download override (blank = inherit global)",
+                bandwidthDownloadText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = bandwidthOverrideValidation.downloadError != null,
+                supportingText = bandwidthOverrideValidation.downloadError
+                    ?: "Global: ${state.settings.downloadLimitKiBps} KiB/s (0 = unlimited).",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) bandwidthDownloadText = it }
+            Field(
+                "Mobile / metered upload override (blank = inherit global)",
+                bandwidthMeteredUploadText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = bandwidthOverrideValidation.meteredUploadError != null,
+                supportingText = bandwidthOverrideValidation.meteredUploadError
+                    ?: "Global: ${state.settings.meteredUploadLimitKiBps} KiB/s (0 = unlimited).",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) bandwidthMeteredUploadText = it }
+            Field(
+                "Mobile / metered download override (blank = inherit global)",
+                bandwidthMeteredDownloadText,
+                enabled = !busy && !saving,
+                keyboardType = KeyboardType.Number,
+                isError = bandwidthOverrideValidation.meteredDownloadError != null,
+                supportingText = bandwidthOverrideValidation.meteredDownloadError
+                    ?: "Global: ${state.settings.meteredDownloadLimitKiBps} KiB/s (0 = unlimited).",
+            ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) bandwidthMeteredDownloadText = it }
+            if (bandwidthOverrideValidation.valid) {
+                Text(
+                    "Effective: ${BandwidthUi.previewRuleSummary(state.settings, bandwidthOverrideValidation)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             SwitchRow(
                 title = "Allow weak/missing ETag servers",
                 subtitle = "Compatibility for servers with weak/missing ETags or no Depth-0 PROPFIND stat. " +
@@ -8021,6 +8164,14 @@ private fun FolderForm(
                     SettingsSummaryRow("Remote Folder", remoteSummary)
                     SettingsSummaryRow("Direction", modeLabel(mode))
                     SettingsSummaryRow("Sync conditions", conditionsSummary)
+                    SettingsSummaryRow(
+                        "Bandwidth limits",
+                        if (bandwidthOverrideValidation.valid) {
+                            BandwidthUi.previewRuleSummary(state.settings, bandwidthOverrideValidation)
+                        } else {
+                            "Fix bandwidth override errors"
+                        },
+                    )
                     SettingsSummaryRow("Schedule", draftScheduleSummary)
                     SettingsSummaryRow("Advanced filters", filterSummary ?: "None")
                 }
@@ -8977,6 +9128,18 @@ private fun SettingsScreen(
     var massDeleteMinCountText by rememberSaveable {
         mutableStateOf(settings.massDeleteMinCountForPercent.toString())
     }
+    var uploadLimitText by rememberSaveable {
+        mutableStateOf(settings.uploadLimitKiBps.toString())
+    }
+    var downloadLimitText by rememberSaveable {
+        mutableStateOf(settings.downloadLimitKiBps.toString())
+    }
+    var meteredUploadLimitText by rememberSaveable {
+        mutableStateOf(settings.meteredUploadLimitKiBps.toString())
+    }
+    var meteredDownloadLimitText by rememberSaveable {
+        mutableStateOf(settings.meteredDownloadLimitKiBps.toString())
+    }
     var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
     val screenLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(screenLifecycleOwner, context) {
@@ -9026,6 +9189,12 @@ private fun SettingsScreen(
         massDeleteMaxCountText,
         massDeleteMinCountText,
     )
+    val bandwidthValidation = BandwidthUi.validateSettings(
+        uploadLimitText,
+        downloadLimitText,
+        meteredUploadLimitText,
+        meteredDownloadLimitText,
+    )
     val redactionLevel = SecurityUi.parseRedactionLevel(logRedactionLevelName)
     val previewNowMs = rememberTimeBucketMs()
     val dirty = FormPreservation.isSettingsFormDirty(
@@ -9046,10 +9215,16 @@ private fun SettingsScreen(
             massDeleteMaxPercentText = massDeleteMaxPercentText,
             massDeleteMaxCountText = massDeleteMaxCountText,
             massDeleteMinCountText = massDeleteMinCountText,
+            uploadLimitText = uploadLimitText,
+            downloadLimitText = downloadLimitText,
+            meteredUploadLimitText = meteredUploadLimitText,
+            meteredDownloadLimitText = meteredDownloadLimitText,
         ),
         baselineSettings,
     )
-    val draft = if (batteryValid && scheduleValid && conditionValid && appLockValid && safetyValidation.valid) {
+    val draft = if (batteryValid && scheduleValid && conditionValid && appLockValid &&
+        safetyValidation.valid && bandwidthValidation.valid
+    ) {
         FormPreservation.preserveSettings(
             existing = settings,
             scheduleHours = scheduleHours,
@@ -9074,6 +9249,12 @@ private fun SettingsScreen(
             massDeleteMaxCount = safetyValidation.maxCount ?: settings.massDeleteMaxCount,
             massDeleteMinCountForPercent = safetyValidation.minCountForPercent
                 ?: settings.massDeleteMinCountForPercent,
+            uploadLimitKiBps = bandwidthValidation.uploadKiBps ?: settings.uploadLimitKiBps,
+            downloadLimitKiBps = bandwidthValidation.downloadKiBps ?: settings.downloadLimitKiBps,
+            meteredUploadLimitKiBps = bandwidthValidation.meteredUploadKiBps
+                ?: settings.meteredUploadLimitKiBps,
+            meteredDownloadLimitKiBps = bandwidthValidation.meteredDownloadKiBps
+                ?: settings.meteredDownloadLimitKiBps,
         )
     } else {
         null
@@ -9183,6 +9364,10 @@ private fun SettingsScreen(
         massDeleteMaxPercentText = canonical.massDeleteMaxPercentText
         massDeleteMaxCountText = canonical.massDeleteMaxCountText
         massDeleteMinCountText = canonical.massDeleteMinCountText
+        uploadLimitText = canonical.uploadLimitText
+        downloadLimitText = canonical.downloadLimitText
+        meteredUploadLimitText = canonical.meteredUploadLimitText
+        meteredDownloadLimitText = canonical.meteredDownloadLimitText
     }
 
     fun resetDraft() {
@@ -9204,6 +9389,10 @@ private fun SettingsScreen(
         massDeleteMaxPercentText = base.massDeleteMaxPercent.toString()
         massDeleteMaxCountText = base.massDeleteMaxCount.toString()
         massDeleteMinCountText = base.massDeleteMinCountForPercent.toString()
+        uploadLimitText = base.uploadLimitKiBps.toString()
+        downloadLimitText = base.downloadLimitKiBps.toString()
+        meteredUploadLimitText = base.meteredUploadLimitKiBps.toString()
+        meteredDownloadLimitText = base.meteredDownloadLimitKiBps.toString()
     }
 
     LaunchedEffect(settings) {
@@ -9240,6 +9429,7 @@ private fun SettingsScreen(
                     conditionErrors.isNotEmpty() -> "Fix the condition errors: ${conditionErrors.first()}"
                     appLockErrors.isNotEmpty() -> "Fix app lock settings: ${appLockErrors.first()}"
                     !safetyValidation.valid -> "Fix safety settings: ${safetyValidation.firstError}"
+                    !bandwidthValidation.valid -> "Fix bandwidth limits: ${bandwidthValidation.firstError}"
                     else -> "Fix the settings errors before saving."
                 },
             )
@@ -10095,6 +10285,81 @@ private fun SettingsScreen(
                     Spacer(Modifier.height(4.dp))
                     Text(
                         DiagnosticsUi.RELIABILITY_HELP,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Bandwidth limits (XFER-04) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Bandwidth limits",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        BandwidthUi.UNIT_HINT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Field(
+                        "Wi-Fi / unmetered upload limit (KiB/s, 0 = unlimited)",
+                        uploadLimitText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = bandwidthValidation.uploadError != null,
+                        supportingText = bandwidthValidation.uploadError
+                            ?: "Applies to upload file body bytes on unmetered networks (e.g. Wi-Fi/ethernet).",
+                    ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) uploadLimitText = it }
+                    Field(
+                        "Wi-Fi / unmetered download limit (KiB/s, 0 = unlimited)",
+                        downloadLimitText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = bandwidthValidation.downloadError != null,
+                        supportingText = bandwidthValidation.downloadError
+                            ?: "Applies to download file body bytes on unmetered networks.",
+                    ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) downloadLimitText = it }
+                    Field(
+                        "Mobile / metered upload limit (KiB/s, 0 = unlimited)",
+                        meteredUploadLimitText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = bandwidthValidation.meteredUploadError != null,
+                        supportingText = bandwidthValidation.meteredUploadError
+                            ?: "Used when the active network is metered/mobile or its state is unknown.",
+                    ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) meteredUploadLimitText = it }
+                    Field(
+                        "Mobile / metered download limit (KiB/s, 0 = unlimited)",
+                        meteredDownloadLimitText,
+                        enabled = !saving,
+                        keyboardType = KeyboardType.Number,
+                        isError = bandwidthValidation.meteredDownloadError != null,
+                        supportingText = bandwidthValidation.meteredDownloadError
+                            ?: "Used when the active network is metered/mobile or its state is unknown.",
+                    ) { if (it.isEmpty() || it.all { c -> c.isDigit() }) meteredDownloadLimitText = it }
+                    Text(
+                        "Current: " + (draft?.let { BandwidthUi.settingsSummary(it) }
+                            ?: BandwidthUi.settingsSummary(settings)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        BandwidthUi.HELP_TEXT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        BandwidthUi.SCHEDULE_NOTE,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -10984,6 +11249,7 @@ private fun LogsScreen(
                             ruleId = ruleId,
                             relativePaths = rawLog.conflicts.map { it.relativePath }.toSet(),
                             choice = choice,
+                            meteredNetwork = SyncViewModel.currentNetworkMetered(resolveContext),
                         )
                         resolveBusy = false
                         result.onSuccess { count ->

@@ -32,6 +32,7 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.ActiveTransfer
 import com.webdavsync.sync.ActiveTransferSnapshot
 import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.Bandwidth
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SafetyApproval
@@ -497,8 +498,25 @@ class SyncWorker(
 
         return try {
             val approval = readSafetyApproval()
+            // XFER-04: choose the unmetered/Wi-Fi vs metered/mobile bandwidth
+            // profile once per run from the current active network. Live
+            // capabilities win when connected; if the snapshot is unavailable,
+            // use the manual-sync input hint when present, else default
+            // conservatively to the metered profile. The sample is taken once
+            // per run: a mid-run network handoff keeps these effective limits
+            // until the next worker run.
+            val networkAtRun = runCatching { readNetworkSnapshot() }
+                .getOrDefault(RuleConditions.NetworkSnapshot(connected = false))
+            // Missing hint defaults to true (conservative metered), same as null.
+            val meteredHint = inputData.getBoolean(KEY_METERED_NETWORK, true)
+            val meteredNetwork = resolveMeteredNetwork(networkAtRun, meteredHint)
             val summary = SyncEngine(applicationContext, store, tracker, control)
-                .runRules(eligibleIds, eligibleOrder, approval)
+                .runRules(
+                    eligibleIds,
+                    eligibleOrder,
+                    approval,
+                    meteredNetwork = meteredNetwork,
+                )
             // Dedicated quota log hint (path/rule-name free) in addition to the
             // per-rule engine log, so background runs point users to remediation.
             NotificationContentBuilder.quotaRemediationHint(summary)?.let { quotaHint ->
@@ -776,6 +794,23 @@ class SyncWorker(
         const val KEY_SAFETY_FINGERPRINT = "safety_approval_fingerprint"
         const val KEY_SAFETY_EXPIRES_AT = "safety_approval_expires_at"
         const val KEY_SAFETY_NONCE = "safety_approval_nonce"
+        /** UI-computed metered-network hint (fallback when the worker cannot read capabilities). */
+        const val KEY_METERED_NETWORK = "metered_network"
+
+        /**
+         * Pure XFER-04 metered-profile selection: a connected live snapshot
+         * always takes precedence over the UI hint; otherwise (no
+         * network/capabilities) use the hint when present and fail safe to
+         * metered (true) when absent.
+         */
+        internal fun resolveMeteredNetwork(
+            networkAtRun: RuleConditions.NetworkSnapshot,
+            inputHint: Boolean?,
+        ): Boolean = if (networkAtRun.connected) {
+            Bandwidth.meteredFromSnapshot(networkAtRun.unmetered, networkAtRun.metered)
+        } else {
+            inputHint ?: true
+        }
         const val OUTPUT_SAFETY_BLOCKED = "safety_blocked"
         const val OUTPUT_SAFETY_RULE_ID = "safety_rule_id"
         const val OUTPUT_SAFETY_RULE_NAME = "safety_rule_name"

@@ -17,6 +17,7 @@ import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -81,6 +82,31 @@ fun interface SecretCrypto {
 /** Creates a WebDAV client for a profile; tests inject fakes. */
 fun interface RemoteFactory {
     fun create(profile: ServerProfile, password: String): RemoteApi
+
+    /**
+     * XFER-04 per-rule-run effective bandwidth limits. The default delegates
+     * to [create] so existing fakes/tests keep working; the production factory
+     * builds a client whose shared limiters enforce these rates on PUT/GET
+     * body streams only.
+     */
+    fun create(
+        profile: ServerProfile,
+        password: String,
+        limits: Bandwidth.EffectiveLimits,
+    ): RemoteApi = create(profile, password)
+
+    /**
+     * XFER-04 run-control overload: [runtime] carries cooperative pause/cancel
+     * release + hard-cancellation predicates and optional deterministic clock/
+     * sleep. Default delegates to the limits overload so existing fakes keep
+     * working; the production factory wires it into WebDavClientConfig.
+     */
+    fun create(
+        profile: ServerProfile,
+        password: String,
+        limits: Bandwidth.EffectiveLimits,
+        runtime: BandwidthRuntime,
+    ): RemoteApi = create(profile, password, limits)
 }
 
 fun interface EngineClock {
@@ -144,16 +170,46 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
     return EngineDeps(
         store = store,
         fs = AndroidLocalFs(context.applicationContext),
-        remotes = { profile, password ->
-            val extra = ServerSecretResolver.resolve(profile) { encoded, context ->
-                secretCrypto.decrypt(encoded, context)
-            }
-            WebDavClient.fromProfile(profile, password, extra)
-        },
+        remotes = productionRemoteFactory(secretCrypto),
         secrets = secretCrypto,
         clock = { System.currentTimeMillis() },
     )
 }
+
+/**
+ * Production XFER-04 remote factory (pure JVM-testable): maps profile
+ * credentials/secrets/transport fields through [WebDavClientConfig] into a
+ * [WebDavClient] carrying the run's effective bandwidth limits and
+ * [BandwidthRuntime] pause/cancel/system-stop wiring. [secretCrypto] decrypts
+ * optional profile secrets exactly as the engine does.
+ */
+internal fun productionRemoteFactory(secretCrypto: SecretCrypto): RemoteFactory =
+    object : RemoteFactory {
+        override fun create(profile: ServerProfile, password: String): RemoteApi =
+            create(profile, password, Bandwidth.EffectiveLimits(), BandwidthRuntime.NONE)
+
+        override fun create(
+            profile: ServerProfile,
+            password: String,
+            limits: Bandwidth.EffectiveLimits,
+        ): RemoteApi = create(profile, password, limits, BandwidthRuntime.NONE)
+
+        override fun create(
+            profile: ServerProfile,
+            password: String,
+            limits: Bandwidth.EffectiveLimits,
+            runtime: BandwidthRuntime,
+        ): RemoteApi {
+            val extra = ServerSecretResolver.resolve(profile) { encoded, context ->
+                secretCrypto.decrypt(encoded, context)
+            }
+            return WebDavClientConfig.fromProfile(profile, password, extra).copy(
+                uploadLimitBytesPerSec = limits.uploadBytesPerSec,
+                downloadLimitBytesPerSec = limits.downloadBytesPerSec,
+                bandwidthRuntime = runtime,
+            ).create()
+        }
+    }
 
 class SyncEngine(
     private val deps: EngineDeps,
@@ -195,6 +251,21 @@ class SyncEngine(
         }
     }
 
+    /**
+     * XFER-04 runtime controls for one rule run:
+     * - cooperative [TransferControl] pause/cancel -> `released`: bypass
+     *   remaining waits, finish the current file at full link speed, stop at
+     *   the next safe file boundary;
+     * - system/worker coroutine cancellation -> `cancelled`: WebDavClient
+     *   treats this as release for uploads (never abort a PUT mid-body) and
+     *   as a hard wait abort for downloads (temp/resume cleanup keeps the
+     *   partial body coherent and the cancelled coroutine stops promptly).
+     */
+    private fun bandwidthRuntime(job: Job?): BandwidthRuntime = BandwidthRuntime(
+        released = { control?.let { it.isPaused || it.isCancelled } == true },
+        cancelled = { job?.isCancelled == true },
+    )
+
     private fun markProgressStopped(reason: StopReason) {
         when (reason) {
             StopReason.PAUSED -> if (progress?.latest()?.phase != SyncPhase.PAUSED) progress?.markPaused()
@@ -202,8 +273,10 @@ class SyncEngine(
         }
     }
 
-    suspend fun runAll(safetyApproval: SafetyApproval? = null): RunSummary =
-        runRules(null, safetyApproval = safetyApproval)
+    suspend fun runAll(
+        safetyApproval: SafetyApproval? = null,
+        meteredNetwork: Boolean = false,
+    ): RunSummary = runRules(null, safetyApproval = safetyApproval, meteredNetwork = meteredNetwork)
 
     /**
      * Runs enabled rules, optionally restricted to [onlyRuleIds] (used by
@@ -226,6 +299,14 @@ class SyncEngine(
         onlyRuleIds: Set<String>?,
         orderedRuleIds: List<String>? = null,
         safetyApproval: SafetyApproval? = null,
+        /**
+         * XFER-04: true selects the metered/mobile bandwidth profile for each
+         * rule (false = unmetered/Wi-Fi profile). Sampled ONCE per rule run by
+         * the caller (worker live snapshot/hint or UI conflict-resolution
+         * helper): a mid-run Wi-Fi/mobile handoff keeps these effective limits
+         * until the next run. Default false preserves existing behavior/tests.
+         */
+        meteredNetwork: Boolean = false,
     ): RunSummary = withContext(Dispatchers.IO) {
         if (!runMutex.tryLock()) {
             return@withContext RunSummary(
@@ -308,7 +389,7 @@ class SyncEngine(
                     queuedRules = enabledIds.size - index - 1,
                 )
                 val result = try {
-                    runRule(rule, fresh, safetyApproval)
+                    runRule(rule, fresh, safetyApproval, meteredNetwork)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -381,12 +462,15 @@ class SyncEngine(
      * The rule's current filter is validated first; invalid filters fail
      * without mutation, and paths excluded by the current path/metadata
      * filters are left untouched and reported as failures (never trash a
-     * filtered-out file from a stale conflict log).
+     * filtered-out file from a stale conflict log). [meteredNetwork] selects
+     * the rule's effective bandwidth profile (sampled once by the caller; the
+     * UI passes the current network state).
      */
     suspend fun resolveConflicts(
         ruleId: String,
         relativePaths: Set<String>,
         choice: ConflictChoice,
+        meteredNetwork: Boolean = false,
     ): Result<Int> = withContext(Dispatchers.IO) {
         if (relativePaths.isEmpty()) return@withContext Result.success(0)
         if (!runMutex.tryLock()) {
@@ -507,7 +591,12 @@ class SyncEngine(
                             IOException("${rule.name}: encryption passphrase is missing — edit the rule and re-enter it"),
                         )
                     }
-                    val client = deps.remotes.create(profile, password)
+                    val client = deps.remotes.create(
+                        profile,
+                        password,
+                        Bandwidth.resolve(rule, state.settings, meteredNetwork),
+                        bandwidthRuntime(currentCoroutineContext()[Job]),
+                    )
                     profileForRuleCheck = profile
                     val key: SecretKey? = if (rule.encryptionEnabled && rule.encryptFilenames) {
                         EncryptedNames.deriveKey(passphrase)
@@ -802,6 +891,7 @@ class SyncEngine(
         rule: FolderRule,
         state: AppState,
         safetyApproval: SafetyApproval? = null,
+        meteredNetwork: Boolean = false,
     ): RunSummary {
         val sourceError = MediaStoreRuleConfig.validate(rule)
         if (sourceError != null) {
@@ -904,7 +994,13 @@ class SyncEngine(
         }
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
 
-        val client = deps.remotes.create(profile, password)
+        val effectiveBandwidth = Bandwidth.resolve(rule, state.settings, meteredNetwork)
+        val client = deps.remotes.create(
+            profile,
+            password,
+            effectiveBandwidth,
+            bandwidthRuntime(currentCoroutineContext()[Job]),
+        )
         val ensuredDirs = mutableSetOf<String>()
         // Remote directory creation is deferred until AFTER the safety brake
         // allows the run so a blocked run has no remote side effects. Listing

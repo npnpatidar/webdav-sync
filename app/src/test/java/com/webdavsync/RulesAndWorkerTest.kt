@@ -113,6 +113,20 @@ class RulesAndWorkerTest {
     }
 
     @Test
+    fun ruleIdentityIgnoresBandwidthLimitOverrides() {
+        val base = rule()
+        val limited = base.copy(
+            uploadLimitKiBps = 512,
+            downloadLimitKiBps = 0,
+            meteredUploadLimitKiBps = 128,
+            meteredDownloadLimitKiBps = 64,
+        )
+        assertTrue(RuleIdentity.sameIdentity(base, limited))
+        assertTrue(RuleIdentity.sameIdentity(limited, base.copy(uploadLimitKiBps = 0)))
+        assertTrue(RuleIdentity.sameIdentity(limited, limited.copy(meteredDownloadLimitKiBps = null)))
+    }
+
+    @Test
     fun ruleIdentityIncludesSizePaddingAndFolderNameEncryptionFlags() {
         val encrypted = rule(encryption = true)
         assertFalse(
@@ -1726,6 +1740,24 @@ class RulesAndWorkerTest {
         assertTrue(WorkerNotificationPolicy.shouldNotify(listOf(changesOnly), RunSummary(uploaded = 1)))
         assertFalse(WorkerNotificationPolicy.shouldNotify(listOf(changesOnly), RunSummary()))
         assertNoticeRetryWorkNameIsDistinct()
+    }
+
+    @Test
+    fun workerMeteredNetworkHintFallbackAndLiveSnapshotPrecedence() {
+        assertEquals("metered_network", SyncWorker.KEY_METERED_NETWORK)
+        val wifi = RuleConditions.NetworkSnapshot(connected = true, unmetered = true, metered = false)
+        val mobile = RuleConditions.NetworkSnapshot(connected = true, unmetered = false, metered = true)
+        val conflicting = RuleConditions.NetworkSnapshot(connected = true, unmetered = true, metered = true)
+        val unavailable = RuleConditions.NetworkSnapshot(connected = false)
+
+        // Live connected snapshot always wins over the UI/manual-sync hint.
+        assertFalse(SyncWorker.resolveMeteredNetwork(wifi, inputHint = true))
+        assertTrue(SyncWorker.resolveMeteredNetwork(mobile, inputHint = false))
+        assertTrue(SyncWorker.resolveMeteredNetwork(conflicting, inputHint = false))
+        // No live network/capabilities -> hint fallback, else conservative metered.
+        assertFalse(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = false))
+        assertTrue(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = true))
+        assertTrue(SyncWorker.resolveMeteredNetwork(unavailable, inputHint = null))
     }
 
     private fun assertNoticeRetryWorkNameIsDistinct() {

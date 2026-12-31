@@ -365,6 +365,20 @@ data class FolderRule(
      * [com.webdavsync.sync.RuleIdentity].
      */
     val mediaStoreDedupeByHash: Boolean = true,
+    /**
+     * XFER-04 optional per-rule bandwidth overrides in KiB/s (1024 bytes/s).
+     * Null inherits the matching app-wide profile field; an explicit 0 means
+     * unlimited for this rule. Valid values are 0..[com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS].
+     * Non-matching profile fields are ignored for a given network:
+     * unmetered/Wi-Fi uses [uploadLimitKiBps]/[downloadLimitKiBps], metered/
+     * mobile uses [meteredUploadLimitKiBps]/[meteredDownloadLimitKiBps].
+     * Bandwidth limits are not part of RuleIdentity, so changing them never
+     * clears synced records.
+     */
+    val uploadLimitKiBps: Int? = null,
+    val downloadLimitKiBps: Int? = null,
+    val meteredUploadLimitKiBps: Int? = null,
+    val meteredDownloadLimitKiBps: Int? = null,
 )
 
 @Serializable
@@ -433,6 +447,21 @@ data class AppSettings(
     val massDeleteMaxCount: Int = 50,
     /** Minimum destructive operations before the percentage brake applies (1..10000, default 5). */
     val massDeleteMinCountForPercent: Int = 5,
+    /**
+     * XFER-04 app-wide bandwidth limits in KiB/s (1024 bytes/s), applied to file
+     * body transfers (PUT uploads / GET downloads) only — never to control
+     * requests (PROPFIND/HEAD/MKCOL/DELETE/COPY/MOVE/OPTIONS). 0 = unlimited.
+     * Unmetered/Wi-Fi profiles use [uploadLimitKiBps]/[downloadLimitKiBps];
+     * metered/mobile profiles use [meteredUploadLimitKiBps]/
+     * [meteredDownloadLimitKiBps]. Valid values are 0..[com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS].
+     * Quota/checksum/progress streams are unaffected apart from pacing, and
+     * existing rule schedules naturally decide when sync runs (there is no
+     * separate bandwidth schedule/window).
+     */
+    val uploadLimitKiBps: Int = 0,
+    val downloadLimitKiBps: Int = 0,
+    val meteredUploadLimitKiBps: Int = 0,
+    val meteredDownloadLimitKiBps: Int = 0,
 )
 
 @Serializable

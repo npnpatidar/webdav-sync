@@ -175,6 +175,32 @@ class WebDavClient(
     private val backoffWallClockMs: () -> Long = { System.currentTimeMillis() },
     /** Injectable sleep function for the global 429 cooldown (JVM tests; must advance [backoffClockMs]). */
     private val backoffSleepMs: (Long) -> Unit = { ms -> if (ms > 0L) Thread.sleep(ms) },
+    /**
+     * XFER-04 file body rate limits in bytes/second (0 = unlimited). One
+     * upload limiter and one download limiter are created per client and
+     * shared across all transfers (streams/retries) of its rule run, so the
+     * aggregate body rate obeys the configured limit. Control requests are
+     * never wrapped/throttled.
+     */
+    private val uploadLimitBytesPerSec: Long = 0L,
+    private val downloadLimitBytesPerSec: Long = 0L,
+    /** Injectable monotonic clock/sleep/cancellation for deterministic bandwidth tests. */
+    private val bandwidthClockNanos: () -> Long = { System.nanoTime() },
+    private val bandwidthSleepNanos: (Long) -> Unit = BandwidthLimiter.DEFAULT_SLEEP_NANOS,
+    /**
+     * Hard wait cancellation predicate. On downloads it aborts a throttled
+     * wait with [java.io.InterruptedIOException] (the engine's temp/resume
+     * cleanup handles the partial body). On uploads it is treated as
+     * cooperative release so an in-flight PUT is never aborted mid-body and
+     * cannot leave a partial remote overwrite.
+     */
+    private val bandwidthCancelled: () -> Boolean = { false },
+    /**
+     * Cooperative pause/cancel predicate: stops waiting and bypasses
+     * remaining pacing without throwing, so the current PUT/GET finishes at
+     * full link speed and the engine stops at the next safe file boundary.
+     */
+    private val bandwidthReleased: () -> Boolean = { false },
 ) : RemoteApi {
 
     private val retryTracker: RetryAfterTracker = RetryAfterTracker(
@@ -182,6 +208,24 @@ class WebDavClient(
         clockMs = backoffClockMs,
         wallClockMs = backoffWallClockMs,
         sleepMs = backoffSleepMs,
+    )
+
+    private val uploadLimiter: BandwidthLimiter? = BandwidthLimiter.forRate(
+        uploadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
+        clockNanos = bandwidthClockNanos,
+        sleepNanos = bandwidthSleepNanos,
+        // Never abort an in-flight PUT mid-body: pause/cancel/system-stop all
+        // release pacing so the body finishes completely, then the engine
+        // stops at the next safe boundary.
+        cancelled = { false },
+        released = { bandwidthReleased() || bandwidthCancelled() },
+    )
+    private val downloadLimiter: BandwidthLimiter? = BandwidthLimiter.forRate(
+        downloadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
+        clockNanos = bandwidthClockNanos,
+        sleepNanos = bandwidthSleepNanos,
+        cancelled = bandwidthCancelled,
+        released = bandwidthReleased,
     )
 
     private val effectiveRetries: Int = retries.coerceIn(MIN_RETRIES, MAX_RETRIES)
@@ -249,8 +293,15 @@ class WebDavClient(
         }
     }.build()
 
-    private fun request(url: String, method: String, body: RequestBody? = null): Request =
-        Request.Builder()
+    private fun request(url: String, method: String, body: RequestBody? = null): Request {
+        // XFER-04: pace only PUT file body bytes (never control requests or
+        // headers). Unlimited limits leave the body untouched (fast path).
+        val effectiveBody = if (method == "PUT" && uploadLimiter != null && body != null) {
+            body.withBandwidthLimit(uploadLimiter)
+        } else {
+            body
+        }
+        return Request.Builder()
             .url(url)
             .apply { if (auth == WebDavAuth.BASIC) header("Authorization", authHeader) }
             // Identity encoding on every request: OkHttp's transparent gzip
@@ -266,8 +317,14 @@ class WebDavClient(
                 }
             }
             .apply { if (expectContinue && method == "PUT") header("Expect", "100-continue") }
-            .method(method, body)
+            .method(method, effectiveBody)
             .build()
+    }
+
+    private fun throttleDownloadBody(body: ResponseBody): ResponseBody {
+        val limiter = downloadLimiter ?: return body
+        return body.withBandwidthLimit(limiter)
+    }
 
     private fun responseChecksum(resp: Response): ServerChecksum? =
         Checksum.preferred(Checksum.parseDigestHeaders(resp.headers("Digest")))
@@ -672,7 +729,7 @@ class WebDavClient(
             resp.close()
             throw IOException("GET $remoteRelativePath: empty response body")
         }
-        return GetResponse(body, checksum)
+        return GetResponse(throttleDownloadBody(body), checksum)
     }
 
     /**
@@ -715,7 +772,7 @@ class WebDavClient(
             resp.close()
             throw IOException("GET $remoteRelativePath: empty response body")
         }
-        return GetResponse(body, checksum)
+        return GetResponse(throttleDownloadBody(body), checksum)
     }
 
     override fun deleteRemote(remoteRelativePath: String): Boolean =
@@ -811,7 +868,7 @@ class WebDavClient(
                 resp.close()
                 throw InvalidResponseException("GET $remoteRelativePath: empty response body")
             }
-            return RangeGetResult.Full(body, checksum)
+            return RangeGetResult.Full(throttleDownloadBody(body), checksum)
         }
         val parsed = parseContentRange(resp.header("Content-Range"))
         if (parsed == null) {
@@ -852,7 +909,7 @@ class WebDavClient(
             throw InvalidResponseException("GET $remoteRelativePath: empty response body")
         }
         return RangeGetResult.Partial(
-            body = body,
+            body = throttleDownloadBody(body),
             start = start,
             endInclusive = end,
             total = total,
