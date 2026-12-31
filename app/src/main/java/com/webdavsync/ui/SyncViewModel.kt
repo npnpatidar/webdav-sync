@@ -1,7 +1,10 @@
 package com.webdavsync.ui
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,6 +25,7 @@ import com.webdavsync.sync.OpenedConfigArchive
 import com.webdavsync.sync.toConfigState
 import com.webdavsync.sync.ActiveTransfer
 import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.Bandwidth
 import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.TransferState
 import com.webdavsync.worker.SyncScheduler
@@ -100,8 +104,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Enqueues a manual run; ignored while a manual run is already queued/running. */
     fun syncNow(safetyApproval: SafetyApproval? = null) {
+        val meteredNetwork = currentNetworkMetered()
         val input = if (safetyApproval == null) {
-            workDataOf(SyncWorker.KEY_MANUAL to true)
+            workDataOf(
+                SyncWorker.KEY_MANUAL to true,
+                SyncWorker.KEY_METERED_NETWORK to meteredNetwork,
+            )
         } else {
             workDataOf(
                 SyncWorker.KEY_MANUAL to true,
@@ -109,6 +117,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                 SyncWorker.KEY_SAFETY_FINGERPRINT to safetyApproval.fingerprint,
                 SyncWorker.KEY_SAFETY_EXPIRES_AT to safetyApproval.expiresAtEpochMs,
                 SyncWorker.KEY_SAFETY_NONCE to safetyApproval.nonce,
+                SyncWorker.KEY_METERED_NETWORK to meteredNetwork,
             )
         }
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
@@ -117,6 +126,24 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             .build()
         workManager.enqueueUniqueWork(MANUAL_WORK_NAME, ExistingWorkPolicy.KEEP, request)
     }
+
+    /**
+     * XFER-04 manual-sync metered-network hint from the active Android
+     * network. Missing capability/service/network (unknown) is treated as
+     * metered conservatively so mobile bandwidth limits still apply; the
+     * worker re-reads live capabilities at execution time and prefers them.
+     */
+    @SuppressLint("MissingPermission")
+    fun currentNetworkMetered(): Boolean = runCatching {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java)
+            ?: return@runCatching true
+        val network = cm.activeNetwork ?: return@runCatching true
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching true
+        Bandwidth.meteredFromCapabilities(
+            notMeteredCapabilityPresent = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+            connected = true,
+        )
+    }.getOrDefault(true)
 
     /**
      * User confirmed "Delete and sync once" for [model]: builds a short-lived

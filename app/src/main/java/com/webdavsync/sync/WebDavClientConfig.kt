@@ -37,6 +37,14 @@ data class WebDavClientConfig(
     val proxyPort: Int? = null,
     val proxyUsername: String? = null,
     val proxyPassword: String? = null,
+    /**
+     * XFER-04 file body transfer pacing in bytes/second (0 = unlimited;
+     * clamped to 0..[Bandwidth.MAX_LIMIT_BYTES_PER_SEC]). Applies only to PUT
+     * request bodies and GET response bodies; control requests are not
+     * throttled. One client shares a limiter per direction across its streams.
+     */
+    val uploadLimitBytesPerSec: Long = 0L,
+    val downloadLimitBytesPerSec: Long = 0L,
 ) {
     fun create(): WebDavClient = WebDavClient(
         baseUrl = baseUrl,
@@ -64,6 +72,8 @@ data class WebDavClientConfig(
         proxyPort = proxyPort,
         proxyUsername = proxyUsername,
         proxyPassword = proxyPassword,
+        uploadLimitBytesPerSec = uploadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
+        downloadLimitBytesPerSec = downloadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
     )
 
     companion object {

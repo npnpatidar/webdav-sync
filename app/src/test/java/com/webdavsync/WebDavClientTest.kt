@@ -14,6 +14,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1821,5 +1822,182 @@ class WebDavClientTest {
         assertTrue(e206 is InvalidResponseException)
         assertTrue(e206.message!!.contains("invalid expected ETag"))
         server.takeRequest()
+    }
+
+    // ---- XFER-04 bandwidth limits -------------------------------------------
+
+    private class FakeBandwidthTime {
+        var nowNanos = 0L
+        val sleeps = mutableListOf<Long>()
+        val clock: () -> Long = { nowNanos }
+        val sleep: (Long) -> Unit = { nanos ->
+            sleeps += nanos
+            nowNanos += nanos
+        }
+    }
+
+    @Test
+    fun uploadIsThrottledAndProgressStillReportsAllBytes() {
+        val time = FakeBandwidthTime()
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            uploadLimitBytesPerSec = 32L * 1024L,
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        server.enqueue(MockResponse().setResponseCode(201))
+        val payload = ByteArray(64 * 1024) { (it % 251).toByte() }
+        val progress = mutableListOf<Long>()
+        limited.putWithProgress(
+            "upload.bin",
+            payload.toRequestBody("application/octet-stream".toMediaType()),
+        ) { progress += it }
+        // 64 KiB at 32 KiB/s with 32 KiB burst = 1 second.
+        assertEquals(1_000_000_000L, time.nowNanos)
+        assertTrue(time.sleeps.isNotEmpty())
+        assertTrue(time.sleeps.all { it <= 50_000_000L })
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue(progress.zipWithNext().all { (a, b) -> b >= a })
+        val request = server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals("PUT", request.method)
+        assertArrayEquals(payload, request.body.readByteArray())
+    }
+
+    @Test
+    fun downloadBodyIsThrottledAndProgressBytesMatchResponse() {
+        val time = FakeBandwidthTime()
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            downloadLimitBytesPerSec = 32L * 1024L,
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        val payload = ByteArray(64 * 1024) { (it % 241).toByte() }
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(okio.Buffer().write(payload)),
+        )
+        val progress = mutableListOf<Long>()
+        val result = limited.openGetRangeWithProgress(
+            "download.bin", 0L, null, null, null,
+        ) { progress += it }
+        assertTrue(result is RangeGetResult.Full)
+        val read = (result as RangeGetResult.Full).body.byteStream().use { it.readBytes() }
+        assertArrayEquals(payload, read)
+        assertEquals(1_000_000_000L, time.nowNanos)
+        assertTrue(time.sleeps.all { it <= 50_000_000L })
+        assertEquals(payload.size.toLong(), progress.last())
+        assertTrue(progress.zipWithNext().all { (a, b) -> b >= a })
+        assertEquals("GET", server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!.method)
+    }
+
+    @Test
+    fun sharedClientLimiterAggregatesBytesAcrossMultipleUploads() {
+        val time = FakeBandwidthTime()
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            uploadLimitBytesPerSec = 32L * 1024L,
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        val payload = ByteArray(32 * 1024) { 3 }
+        val body = { payload.toRequestBody("application/octet-stream".toMediaType()) }
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(MockResponse().setResponseCode(201))
+        limited.put("one.bin", body())
+        assertTrue(time.sleeps.isEmpty())
+        limited.put("two.bin", body())
+        // Second 32 KiB shares the first transfer's consumed burst bucket.
+        assertEquals(1_000_000_000L, time.nowNanos)
+        assertEquals("PUT", server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!.method)
+        assertEquals("PUT", server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!.method)
+    }
+
+    @Test
+    fun putReplaceWithProgressIsThrottled() {
+        val time = FakeBandwidthTime()
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            uploadLimitBytesPerSec = 32L * 1024L,
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        server.enqueue(MockResponse().setResponseCode(204))
+        val payload = ByteArray(64 * 1024) { 5 }
+        val progress = mutableListOf<Long>()
+        assertTrue(
+            limited.putReplaceWithProgress(
+                "replace.bin",
+                payload.toRequestBody("application/octet-stream".toMediaType()),
+                "\"etag-1\"",
+            ) { progress += it },
+        )
+        assertEquals(1_000_000_000L, time.nowNanos)
+        assertEquals(payload.size.toLong(), progress.last())
+        val request = server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!
+        assertEquals("\"etag-1\"", request.getHeader("If-Match"))
+        assertArrayEquals(payload, request.body.readByteArray())
+    }
+
+    @Test
+    fun controlRequestsAreNeverThrottledOrDownloadLimited() {
+        val time = FakeBandwidthTime()
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            uploadLimitBytesPerSec = 1024L,
+            downloadLimitBytesPerSec = 1024L,
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        server.enqueue(selfOnly("/dav/photos/"))
+        limited.list("photos")
+        server.enqueue(MockResponse().setResponseCode(201))
+        limited.ensureCollection("photos")
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "123"))
+        assertEquals(HeadResult.Size(123L), limited.head("photos/a.bin"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        limited.delete("photos/a.bin")
+        assertTrue(time.sleeps.isEmpty())
+        assertEquals(0L, time.nowNanos)
+        val methods = List(4) {
+            server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!.method
+        }
+        assertEquals(listOf("PROPFIND", "MKCOL", "HEAD", "DELETE"), methods)
+    }
+
+    @Test
+    fun unlimitedClientAddsNoBandwidthSleepsForUploadsAndDownloads() {
+        val time = FakeBandwidthTime()
+        val unlimited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            bandwidthClockNanos = time.clock,
+            bandwidthSleepNanos = time.sleep,
+        )
+        val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
+        server.enqueue(MockResponse().setResponseCode(201))
+        unlimited.put("big.bin", payload.toRequestBody("application/octet-stream".toMediaType()))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(payload)))
+        val read = unlimited.openGet("big.bin").use { it.bytes() }
+        assertArrayEquals(payload, read)
+        assertTrue(time.sleeps.isEmpty())
+        assertEquals(0L, time.nowNanos)
+    }
+
+    @Test
+    fun throttledDownloadExceptionPropagatesToConsumer() {
+        val limited = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret",
+            downloadLimitBytesPerSec = 32L * 1024L,
+            bandwidthClockNanos = { 0L },
+            bandwidthSleepNanos = { throw java.io.InterruptedIOException("cancelled") },
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(okio.Buffer().write(ByteArray(64 * 1024))),
+        )
+        val body = limited.openGet("cancel.bin")
+        val error = assertThrows(IOException::class.java) {
+            body.use { it.byteStream().readBytes() }
+        }
+        assertTrue(error is java.io.InterruptedIOException)
+        assertEquals("GET", server.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS)!!.method)
     }
 }

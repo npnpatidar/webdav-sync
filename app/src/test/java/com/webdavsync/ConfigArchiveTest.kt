@@ -12,6 +12,7 @@ import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.ThemeMode
 import com.webdavsync.data.TimeWindow
 import com.webdavsync.data.WebDavAuth
+import com.webdavsync.sync.Bandwidth
 import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.ConfigArchiveError
 import com.webdavsync.sync.ConfigArchiveException
@@ -912,6 +913,104 @@ class ConfigArchiveTest {
         assertEquals(100, imported.state.rules.single().massDeleteMaxPercent)
         assertEquals(10_000, imported.state.rules.single().massDeleteMaxCount)
         assertTrue(imported.state.rules.single().allowMassDeletes)
+    }
+
+    @Test
+    fun bandwidthLimitsValidateStrictlyAndRoundTrip() {
+        val cleanProfile = cleanProfile()
+        val validRule = cleanRule().copy(
+            uploadLimitKiBps = 0,
+            downloadLimitKiBps = 512,
+            meteredUploadLimitKiBps = null,
+            meteredDownloadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS,
+        )
+        val validSettings = settings().copy(
+            uploadLimitKiBps = 512,
+            downloadLimitKiBps = 0,
+            meteredUploadLimitKiBps = 128,
+            meteredDownloadLimitKiBps = 64,
+        )
+        val archive = export(
+            ConfigState(
+                profiles = listOf(cleanProfile),
+                rules = listOf(validRule),
+                settings = validSettings,
+            ),
+        )
+        val imported = ConfigArchive.importArchive(archive, passphrase)
+        assertEquals(512, imported.state.settings.uploadLimitKiBps)
+        assertEquals(0, imported.state.settings.downloadLimitKiBps)
+        assertEquals(128, imported.state.settings.meteredUploadLimitKiBps)
+        assertEquals(64, imported.state.settings.meteredDownloadLimitKiBps)
+        val importedRule = imported.state.rules.single()
+        assertEquals(0, importedRule.uploadLimitKiBps)
+        assertEquals(512, importedRule.downloadLimitKiBps)
+        assertNull(importedRule.meteredUploadLimitKiBps)
+        assertEquals(Bandwidth.MAX_LIMIT_KIBPS, importedRule.meteredDownloadLimitKiBps)
+
+        fun forgedImport(payload: ConfigPayload): ConfigArchiveException {
+            val sealed = ConfigArchive.sealPayload(payload, passphrase, created, version)
+            return expectError { ConfigArchive.importArchive(sealed, passphrase) }
+        }
+
+        // Strict rejection of invalid global bandwidth values (including
+        // max+1 and negative) for every field.
+        val badSettings = listOf(
+            validSettings.copy(uploadLimitKiBps = -1),
+            validSettings.copy(uploadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validSettings.copy(downloadLimitKiBps = -1),
+            validSettings.copy(downloadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validSettings.copy(meteredUploadLimitKiBps = -1),
+            validSettings.copy(meteredUploadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validSettings.copy(meteredDownloadLimitKiBps = -1),
+            validSettings.copy(meteredDownloadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+        )
+        for (bad in badSettings) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedImport(
+                    ConfigPayload(
+                        profiles = listOf(cleanProfile),
+                        rules = listOf(validRule),
+                        settings = bad,
+                    ),
+                ).error,
+            )
+        }
+        // Strict rejection of invalid per-rule overrides (null and explicit 0
+        // remain valid; negative/above-max are invalid for every field).
+        val badRules = listOf(
+            validRule.copy(uploadLimitKiBps = -1),
+            validRule.copy(uploadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validRule.copy(downloadLimitKiBps = -1),
+            validRule.copy(downloadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validRule.copy(meteredUploadLimitKiBps = -1),
+            validRule.copy(meteredUploadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+            validRule.copy(meteredDownloadLimitKiBps = -1),
+            validRule.copy(meteredDownloadLimitKiBps = Bandwidth.MAX_LIMIT_KIBPS + 1),
+        )
+        for (bad in badRules) {
+            assertEquals(
+                ConfigArchiveError.INVALID_CONFIG,
+                forgedImport(
+                    ConfigPayload(
+                        profiles = listOf(cleanProfile),
+                        rules = listOf(bad),
+                    ),
+                ).error,
+            )
+        }
+        // Explicit export of invalid programmatic state is rejected too.
+        val badExport = expectError {
+            export(
+                ConfigState(
+                    profiles = listOf(cleanProfile),
+                    rules = listOf(validRule),
+                    settings = validSettings.copy(uploadLimitKiBps = -1),
+                ),
+            )
+        }
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, badExport.error)
     }
 
     @Test

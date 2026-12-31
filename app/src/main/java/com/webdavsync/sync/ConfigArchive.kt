@@ -990,6 +990,16 @@ object ConfigArchive {
         if (rule.scheduleHours !in 0..24) invalid("Folder rule schedule setting is invalid.")
         if (rule.minBatteryPercent !in 0..100) invalid("Folder rule battery threshold is invalid.")
         if (rule.minNetworkSpeedKbps < 0) invalid("Folder rule network speed setting is invalid.")
+        for (value in listOf(
+            rule.uploadLimitKiBps,
+            rule.downloadLimitKiBps,
+            rule.meteredUploadLimitKiBps,
+            rule.meteredDownloadLimitKiBps,
+        )) {
+            if (value != null && !Bandwidth.isValidKiBps(value)) {
+                invalid("Folder rule bandwidth limit setting is invalid.")
+            }
+        }
         if (SafetyLimits.validateRule(rule).isNotEmpty()) {
             invalid("Folder rule safety settings are invalid.")
         }
@@ -1001,6 +1011,14 @@ object ConfigArchive {
         if (settings.scheduleHours !in 0..24) invalid("Global schedule setting is invalid.")
         if (settings.minBatteryPercent !in 0..100) invalid("Global battery threshold is invalid.")
         if (settings.minNetworkSpeedKbps < 0) invalid("Global network speed setting is invalid.")
+        for (value in listOf(
+            settings.uploadLimitKiBps,
+            settings.downloadLimitKiBps,
+            settings.meteredUploadLimitKiBps,
+            settings.meteredDownloadLimitKiBps,
+        )) {
+            if (!Bandwidth.isValidKiBps(value)) invalid("Global bandwidth limit setting is invalid.")
+        }
         val levels = LogRedactionLevel.entries.map { it.name }
         if (settings.logRedactionLevel !in levels) invalid("Log redaction setting is invalid.")
         if (settings.appLockTimeoutSeconds !in AppLockPolicy.ALLOWED_TIMEOUT_SECONDS) {

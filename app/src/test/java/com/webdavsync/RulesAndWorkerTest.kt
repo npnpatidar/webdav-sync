@@ -113,6 +113,20 @@ class RulesAndWorkerTest {
     }
 
     @Test
+    fun ruleIdentityIgnoresBandwidthLimitOverrides() {
+        val base = rule()
+        val limited = base.copy(
+            uploadLimitKiBps = 512,
+            downloadLimitKiBps = 0,
+            meteredUploadLimitKiBps = 128,
+            meteredDownloadLimitKiBps = 64,
+        )
+        assertTrue(RuleIdentity.sameIdentity(base, limited))
+        assertTrue(RuleIdentity.sameIdentity(limited, base.copy(uploadLimitKiBps = 0)))
+        assertTrue(RuleIdentity.sameIdentity(limited, limited.copy(meteredDownloadLimitKiBps = null)))
+    }
+
+    @Test
     fun ruleIdentityIncludesSizePaddingAndFolderNameEncryptionFlags() {
         val encrypted = rule(encryption = true)
         assertFalse(

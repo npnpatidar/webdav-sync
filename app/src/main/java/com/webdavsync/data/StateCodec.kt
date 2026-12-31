@@ -1,6 +1,7 @@
 package com.webdavsync.data
 
 import kotlinx.serialization.KSerializer
+import com.webdavsync.sync.Bandwidth
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -190,6 +191,23 @@ object StateCodec {
             if (!isBoolean) set("mediaStoreDedupeByHash", JsonPrimitive(true))
         }
 
+        // XFER-04 per-rule bandwidth overrides: blank/null inherits (null);
+        // explicit 0 is a valid unlimited override. Corrupt/non-numeric or
+        // out-of-range values drop to null (inherit the global profile).
+        for (key in listOf(
+            "uploadLimitKiBps",
+            "downloadLimitKiBps",
+            "meteredUploadLimitKiBps",
+            "meteredDownloadLimitKiBps",
+        )) {
+            if (!copy.containsKey(key)) continue
+            val raw = copy[key]
+            if (raw is kotlinx.serialization.json.JsonNull) continue
+            val primitive = raw as? JsonPrimitive
+            val parsed = primitive?.takeIf { !it.isString }?.content?.toIntOrNull()
+            if (parsed == null || !Bandwidth.isValidKiBps(parsed)) remove(key)
+        }
+
         return if (changed) JsonObject(copy) else element
     }
 
@@ -338,6 +356,25 @@ object StateCodec {
             com.webdavsync.sync.SafetyLimits.DEFAULT_MIN_COUNT_FOR_PERCENT,
             com.webdavsync.sync.SafetyLimits::isValidMinCount,
         )
+        // XFER-04 bandwidth limits (KiB/s): corrupt/non-numeric values become
+        // 0 (unlimited), negative clamps to 0 and above-max clamps to MAX, so a
+        // damaged settings blob never fails to load and never exceeds the
+        // supported cap. (Rule overrides normalize invalid values to null.)
+        for (key in listOf(
+            "uploadLimitKiBps",
+            "downloadLimitKiBps",
+            "meteredUploadLimitKiBps",
+            "meteredDownloadLimitKiBps",
+        )) {
+            val raw = copy[key] ?: continue
+            val primitive = raw as? JsonPrimitive
+            val parsed = primitive?.takeIf { !it.isString }?.content?.toIntOrNull()
+            val normalized = if (parsed == null) 0 else Bandwidth.normalizeKiBps(parsed)
+            if (parsed != normalized) {
+                copy[key] = JsonPrimitive(normalized)
+                changed = true
+            }
+        }
 
         return if (changed) JsonObject(copy) else element
     }

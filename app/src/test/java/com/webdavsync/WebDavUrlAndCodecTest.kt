@@ -1078,4 +1078,111 @@ class WebDavUrlAndCodecTest {
         assertEquals(MediaStoreSource.IMAGES, legacy.value.single().mediaStoreSource)
         assertEquals(MediaStoreSource.IMAGES.treeUri, legacy.value.single().localTreeUri)
     }
+
+    @Test
+    fun bandwidthSettingsRoundTripLegacyDefaultsAndCorruptNormalization() {
+        val settings = AppSettings(
+            uploadLimitKiBps = 512,
+            downloadLimitKiBps = 256,
+            meteredUploadLimitKiBps = 128,
+            meteredDownloadLimitKiBps = 64,
+        )
+        val decoded = StateCodec.decodeSettings(StateCodec.encodeSettings(settings))
+        assertTrue(decoded.ok)
+        assertEquals(settings, decoded.value)
+
+        // Legacy settings without XFER-04 fields keep unlimited defaults.
+        val legacy = StateCodec.decodeSettings(
+            """{"scheduleHours":4,"networkMode":"WIFI_ONLY","themeMode":"DARK"}""",
+        )
+        assertTrue(legacy.ok)
+        assertEquals(0, legacy.value.uploadLimitKiBps)
+        assertEquals(0, legacy.value.downloadLimitKiBps)
+        assertEquals(0, legacy.value.meteredUploadLimitKiBps)
+        assertEquals(0, legacy.value.meteredDownloadLimitKiBps)
+        assertEquals(4, legacy.value.scheduleHours)
+
+        // Corrupt/negative/out-of-range/non-numeric values normalize safely
+        // (negative/wrong type -> 0 unlimited; above max -> clamped max)
+        // without failing the rest of the settings blob.
+        val corrupt = StateCodec.decodeSettings(
+            """{"scheduleHours":6,"uploadLimitKiBps":-5,"downloadLimitKiBps":1000001,"meteredUploadLimitKiBps":"abc","meteredDownloadLimitKiBps":"512"}""",
+        )
+        assertTrue(corrupt.ok)
+        assertEquals(6, corrupt.value.scheduleHours)
+        assertEquals(0, corrupt.value.uploadLimitKiBps)
+        assertEquals(com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS, corrupt.value.downloadLimitKiBps)
+        assertEquals(0, corrupt.value.meteredUploadLimitKiBps)
+        assertEquals(0, corrupt.value.meteredDownloadLimitKiBps)
+
+        val overflow = StateCodec.decodeSettings(
+            """{"uploadLimitKiBps":999999999999999999999,"downloadLimitKiBps":2147483647,"meteredUploadLimitKiBps":null}""",
+        )
+        assertTrue(overflow.ok)
+        assertEquals(0, overflow.value.uploadLimitKiBps)
+        assertEquals(com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS, overflow.value.downloadLimitKiBps)
+        assertEquals(0, overflow.value.meteredUploadLimitKiBps)
+
+        val boundary = StateCodec.decodeSettings(
+            """{"uploadLimitKiBps":1000000,"downloadLimitKiBps":0,"meteredUploadLimitKiBps":1000000,"meteredDownloadLimitKiBps":0}""",
+        )
+        assertTrue(boundary.ok)
+        assertEquals(com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS, boundary.value.uploadLimitKiBps)
+        assertEquals(0, boundary.value.downloadLimitKiBps)
+    }
+
+    @Test
+    fun ruleBandwidthOverridesRoundTripLegacyAndCorruptValuesDropToInherit() {
+        val rule = FolderRule(
+            id = "r1", profileId = "p1", name = "Limited",
+            localTreeUri = "content://tree/x", localLabel = "X", remotePath = "sync",
+            uploadLimitKiBps = 512,
+            downloadLimitKiBps = 0,
+            meteredUploadLimitKiBps = null,
+            meteredDownloadLimitKiBps = com.webdavsync.sync.Bandwidth.MAX_LIMIT_KIBPS,
+        )
+        val decoded = StateCodec.decodeRules(StateCodec.encodeRules(listOf(rule)))
+        assertTrue(decoded.ok)
+        assertEquals(rule, decoded.value.single())
+        assertEquals(0, decoded.value.single().downloadLimitKiBps)
+
+        val legacy = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacy.ok)
+        val old = legacy.value.single()
+        assertNull(old.uploadLimitKiBps)
+        assertNull(old.downloadLimitKiBps)
+        assertNull(old.meteredUploadLimitKiBps)
+        assertNull(old.meteredDownloadLimitKiBps)
+
+        val corrupt = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Corrupt","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync",
+                "uploadLimitKiBps":-1,
+                "downloadLimitKiBps":512,
+                "meteredUploadLimitKiBps":"abc",
+                "meteredDownloadLimitKiBps":1000001}]""",
+        )
+        assertTrue(corrupt.ok)
+        val fixed = corrupt.value.single()
+        assertEquals("Corrupt", fixed.name)
+        assertNull(fixed.uploadLimitKiBps)
+        assertEquals(512, fixed.downloadLimitKiBps)
+        assertNull(fixed.meteredUploadLimitKiBps)
+        assertNull(fixed.meteredDownloadLimitKiBps)
+
+        val explicitZeroAndNull = StateCodec.decodeRules(
+            """[{"id":"r2","profileId":"p1","name":"Nulls","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync",
+                "uploadLimitKiBps":0,
+                "downloadLimitKiBps":null,
+                "meteredUploadLimitKiBps":"512",
+                "meteredDownloadLimitKiBps":999999999999999999999}]""",
+        )
+        assertTrue(explicitZeroAndNull.ok)
+        val fixed2 = explicitZeroAndNull.value.single()
+        assertEquals(0, fixed2.uploadLimitKiBps)
+        assertNull(fixed2.downloadLimitKiBps)
+        assertNull(fixed2.meteredUploadLimitKiBps)
+        assertNull(fixed2.meteredDownloadLimitKiBps)
+    }
 }

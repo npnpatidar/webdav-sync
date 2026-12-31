@@ -32,6 +32,7 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.sync.ActiveTransfer
 import com.webdavsync.sync.ActiveTransferSnapshot
 import com.webdavsync.sync.ActiveTransferControl
+import com.webdavsync.sync.Bandwidth
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.SafetyApproval
@@ -497,8 +498,24 @@ class SyncWorker(
 
         return try {
             val approval = readSafetyApproval()
+            // XFER-04: choose the unmetered/Wi-Fi vs metered/mobile bandwidth
+            // profile from the current active network. If the snapshot is
+            // unavailable, use the manual-sync input hint when present, else
+            // default conservatively to the metered profile.
+            val networkAtRun = runCatching { readNetworkSnapshot() }
+                .getOrDefault(RuleConditions.NetworkSnapshot(connected = false))
+            val meteredNetwork = if (networkAtRun.connected) {
+                Bandwidth.meteredFromSnapshot(networkAtRun.unmetered, networkAtRun.metered)
+            } else {
+                inputData.getBoolean(KEY_METERED_NETWORK, true)
+            }
             val summary = SyncEngine(applicationContext, store, tracker, control)
-                .runRules(eligibleIds, eligibleOrder, approval)
+                .runRules(
+                    eligibleIds,
+                    eligibleOrder,
+                    approval,
+                    meteredNetwork = meteredNetwork,
+                )
             // Dedicated quota log hint (path/rule-name free) in addition to the
             // per-rule engine log, so background runs point users to remediation.
             NotificationContentBuilder.quotaRemediationHint(summary)?.let { quotaHint ->
@@ -776,6 +793,8 @@ class SyncWorker(
         const val KEY_SAFETY_FINGERPRINT = "safety_approval_fingerprint"
         const val KEY_SAFETY_EXPIRES_AT = "safety_approval_expires_at"
         const val KEY_SAFETY_NONCE = "safety_approval_nonce"
+        /** UI-computed metered-network hint (fallback when the worker cannot read capabilities). */
+        const val KEY_METERED_NETWORK = "metered_network"
         const val OUTPUT_SAFETY_BLOCKED = "safety_blocked"
         const val OUTPUT_SAFETY_RULE_ID = "safety_rule_id"
         const val OUTPUT_SAFETY_RULE_NAME = "safety_rule_name"
