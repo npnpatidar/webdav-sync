@@ -211,10 +211,14 @@ class WebDavClient(
     )
 
     /**
-     * Total retries performed by this client's [RetryInterceptor] (plus 417
-     * Expect retries), exposed to the engine through
-     * [RemoteApi.requestRetryCount] for per-transfer diagnostics. Monotonic
-     * process-local counter only; never persisted or sent anywhere.
+     * Total retries performed by this client's [RetryInterceptor], 417 Expect
+     * replays and Digest-auth replays, exposed to the engine through
+     * [RemoteApi.requestRetryCount] for per-transfer diagnostics. Best-effort:
+     * transparent retries performed internally by OkHttp's
+     * RetryAndFollowUpInterceptor (e.g. connection recovery or its own 503
+     * Retry-After handling before our application interceptor sees the
+     * response) are not counted. Monotonic process-local counter only; never
+     * persisted or sent anywhere.
      */
     private val requestRetries = java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -283,7 +287,9 @@ class WebDavClient(
         effectiveReadTimeout?.let { readTimeout(it.toLong(), TimeUnit.SECONDS) }
         effectiveWriteTimeout?.let { writeTimeout(it.toLong(), TimeUnit.SECONDS) }
         if (!http2Enabled) protocols(listOf(Protocol.HTTP_1_1))
-        if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
+        if (auth == WebDavAuth.DIGEST) {
+            authenticator(DigestAuthenticator(username, password) { requestRetries.incrementAndGet() })
+        }
         // Global 429 cooldown is outermost so it observes the final response
         // of a request (including after per-request retries) and applies the
         // cooldown before every subsequent request on this client.
@@ -1771,6 +1777,7 @@ class WebDavClient(
     private class DigestAuthenticator(
         private val username: String,
         private val password: String,
+        private val onRetry: () -> Unit = {},
     ) : Authenticator {
         override fun authenticate(route: Route?, response: Response): Request? {
             if (response.code != 401) return null
@@ -1830,7 +1837,9 @@ class WebDavClient(
                 params["opaque"]?.let { append(", opaque=\"").append(escapeQuoted(it)).append('"') }
                 append(", algorithm=").append(algorithmHeader)
             }
-            return response.request.newBuilder().header("Authorization", header).build()
+            val replay = response.request.newBuilder().header("Authorization", header).build()
+            onRetry()
+            return replay
         }
     }
 
@@ -2183,8 +2192,10 @@ interface RemoteApi {
 
     /**
      * XFER-09: total retry attempts performed by this client so far (HTTP
-     * retry interceptor + 417 Expect retry). Default 0 for fakes/other
-     * implementations; the engine records the before/after delta per transfer.
+     * retry interceptor + 417 Expect retry + Digest-auth replay). Best-effort
+     * application-level count; OkHttp-internal transparent retries are not
+     * counted. Default 0 for fakes/other implementations; the engine records
+     * the before/after delta per transfer.
      */
     fun requestRetryCount(): Long = 0L
 

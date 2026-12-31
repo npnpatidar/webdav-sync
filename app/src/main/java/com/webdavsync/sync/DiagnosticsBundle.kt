@@ -51,8 +51,12 @@ data class DebugBundleInput(
     /** ARCH-08 recent run history metrics (bounded/redacted in the bundle). */
     val runHistory: List<SyncRunMetric> = emptyList(),
     /**
-     * Optional precomputed local metrics summary. When null and [runHistory]
-     * is non-empty the bundle summarizes [runHistory] automatically.
+     * Optional precomputed local metrics summary. When null or an all-zero
+     * default [SyncMetrics.Summary] (legacy/empty state) and [runHistory] is
+     * non-empty the bundle summarizes [runHistory] automatically; with no
+     * diagnostics/history/non-empty summary the observability sections,
+     * counts and truncation keys are omitted entirely so legacy output is
+     * byte-for-byte unchanged.
      */
     val metricsSummary: SyncMetrics.Summary? = null,
 )
@@ -86,6 +90,9 @@ data class DebugBundleInput(
  * - JSON encoding escapes newlines/control characters safely.
  * - Negative [DebugBundleInput.generatedAtEpochMs] values are coerced to `0`
  *   consistently in JSON and exported filenames.
+ * - Observability (`metrics`, `transferDiagnostics`, extra counts/truncation
+ *   keys) is emitted only when diagnostics, history or a non-empty summary is
+ *   present; an empty/legacy state keeps the exact pre-observability shape.
  * - Duplicate settings keys after trimming are resolved deterministically
  *   (the lexicographically smallest value wins), independent of map iteration
  *   order.
@@ -164,6 +171,16 @@ object DiagnosticsBundle {
         } else {
             input.transferDiagnostics
         }
+        if (diagnosticsRaw.any { entry ->
+                entry.relativePath.length > SyncMetrics.MAX_RELATIVE_PATH_CHARS ||
+                    (entry.ruleId?.length ?: 0) > SyncMetrics.MAX_RULE_ID_CHARS ||
+                    entry.direction.length > MAX_METADATA_CHARS ||
+                    entry.outcome.length > MAX_METADATA_CHARS ||
+                    (entry.errorClass?.length ?: 0) > MAX_METADATA_CHARS
+            }
+        ) {
+            fieldsTruncated = true
+        }
         val totalHistory = input.runHistory.size
         val historyRaw = if (totalHistory > MAX_HISTORY_ENTRIES) {
             fieldsTruncated = true
@@ -171,18 +188,28 @@ object DiagnosticsBundle {
         } else {
             input.runHistory
         }
-        val summary = input.metricsSummary
-            ?: if (historyRaw.isNotEmpty()) SyncMetrics.summarize(historyRaw) else null
+        // Treat an all-zero/empty supplied summary as absent so legacy/empty
+        // state exports don't gain observability sections, extra counts or
+        // truncation keys. Non-empty history always yields a summary.
+        val providedSummary = input.metricsSummary
+        val summary = when {
+            providedSummary != null && providedSummary != SyncMetrics.Summary() -> providedSummary
+            historyRaw.isNotEmpty() -> SyncMetrics.summarize(historyRaw)
+            else -> null
+        }
         val includeObservability = diagnosticsRaw.isNotEmpty() || summary != null
         // Diagnostic relative paths join the file-path dictionary so any same
         // path appearing in log prose is redacted consistently at PATHS/STRICT.
+        // Normalize first so an oversized persisted path cannot enter the
+        // dictionary unbounded or bypass input-cap matching.
         val effectiveFilePaths: Collection<String> = if (diagnosticsRaw.isEmpty()) {
             filePaths
         } else {
             val merged = LinkedHashSet<String>()
             merged.addAll(filePaths)
             for (entry in diagnosticsRaw) {
-                if (entry.relativePath.isNotBlank()) merged.add(entry.relativePath)
+                val safePath = SyncMetrics.normalizeDiagnostic(entry).relativePath
+                if (safePath.isNotBlank()) merged.add(safePath)
             }
             merged
         }
@@ -621,6 +648,14 @@ object DiagnosticsBundle {
         onTruncated: () -> Unit,
     ): TransferDiagnosticEntry {
         val normalized = SyncMetrics.normalizeDiagnostic(entry)
+        if (entry.relativePath.length > SyncMetrics.MAX_RELATIVE_PATH_CHARS ||
+            (entry.ruleId?.length ?: 0) > SyncMetrics.MAX_RULE_ID_CHARS ||
+            entry.direction.length > MAX_METADATA_CHARS ||
+            entry.outcome.length > MAX_METADATA_CHARS ||
+            (entry.errorClass?.length ?: 0) > MAX_METADATA_CHARS
+        ) {
+            onTruncated()
+        }
         fun cap(value: String, max: Int): String {
             val out = truncate(value, max)
             if (out.length < value.length) onTruncated()

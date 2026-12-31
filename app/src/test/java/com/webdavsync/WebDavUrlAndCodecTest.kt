@@ -1320,4 +1320,57 @@ class WebDavUrlAndCodecTest {
         assertNull(fixed2.meteredUploadLimitKiBps)
         assertNull(fixed2.meteredDownloadLimitKiBps)
     }
+    @Test
+    fun observabilityStateCodecBoundsOversizedFieldsAndFailsClosedForCorruptEnums() {
+        val hugePath = "dir/" + "x".repeat(20_000) + "/password=hunter2/secret.txt"
+        val hugeRuleId = "r".repeat(5_000)
+        val json = """[{"timestampEpochMs":1,"ruleId":"$hugeRuleId","relativePath":"$hugePath","direction":"SECRET_DIRECTION","outcome":"SECRET_OUTCOME","errorClass":"SECRET_ERROR"}]"""
+        val decoded = StateCodec.decodeTransferDiagnostics(json)
+        assertTrue(decoded.ok)
+        val diag = decoded.value.single()
+        assertTrue(diag.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(diag.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertFalse(diag.relativePath.contains('\n'))
+        assertEquals("UNKNOWN", diag.direction)
+        assertEquals("UNKNOWN", diag.outcome)
+        assertEquals("UNKNOWN", diag.errorClass)
+
+        val encoded = StateCodec.encodeTransferDiagnostics(
+            listOf(
+                TransferDiagnosticEntry(
+                    timestampEpochMs = 1L,
+                    relativePath = "docs/\u0000bad\nname.txt",
+                    direction = "not-a-direction",
+                    outcome = "not-an-outcome",
+                    errorClass = "not-an-error",
+                ),
+            ),
+        )
+        val redecoded = StateCodec.decodeTransferDiagnostics(encoded)
+        assertTrue(redecoded.ok)
+        val safe = redecoded.value.single()
+        assertEquals("docs/badname.txt", safe.relativePath)
+        assertEquals("UNKNOWN", safe.direction)
+        assertEquals("UNKNOWN", safe.outcome)
+        assertEquals("UNKNOWN", safe.errorClass)
+
+        val encodedHistory = StateCodec.encodeRunMetrics(
+            listOf(
+                SyncRunMetric(
+                    timestampEpochMs = 1L,
+                    ruleId = hugeRuleId,
+                    outcome = "SECRET_OUTCOME",
+                    deferredReason = "SECRET_REASON",
+                ),
+            ),
+        )
+        assertFalse(encodedHistory.contains("SECRET_OUTCOME"))
+        assertFalse(encodedHistory.contains("SECRET_REASON"))
+        val history = StateCodec.decodeRunMetrics(encodedHistory)
+        assertTrue(history.ok)
+        val metric = history.value.single()
+        assertTrue(metric.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertEquals("UNKNOWN", metric.outcome)
+        assertEquals("UNKNOWN", metric.deferredReason)
+    }
 }

@@ -453,20 +453,15 @@ object LogRedaction {
         sensitiveValues: Collection<String> = emptyList(),
     ): List<TransferDiagnosticEntry> {
         if (entries.isEmpty()) return entries
-        val allPaths = LinkedHashSet<String>()
-        allPaths.addAll(filePaths)
-        for (entry in entries) {
-            if (entry.relativePath.isNotBlank()) allPaths.add(entry.relativePath)
-        }
         val context = buildContext(
             level,
             knownSecrets,
             ruleNames,
             profileNames,
-            allPaths,
+            filePaths,
             sensitiveValues,
         )
-        return entries.map { entry -> redactDiagnosticWithContext(entry, level, context) }
+        return redactDiagnosticsChunked(entries, level, context)
     }
 
     /** Single-entry convenience variant of [redactDiagnostics]. */
@@ -479,9 +474,10 @@ object LogRedaction {
         filePaths: Collection<String> = emptyList(),
         sensitiveValues: Collection<String> = emptyList(),
     ): TransferDiagnosticEntry {
+        val normalized = SyncMetrics.normalizeDiagnostic(entry)
         val allPaths = LinkedHashSet<String>()
         allPaths.addAll(filePaths)
-        if (entry.relativePath.isNotBlank()) allPaths.add(entry.relativePath)
+        if (normalized.relativePath.isNotBlank()) allPaths.add(normalized.relativePath)
         val context = buildContext(
             level,
             knownSecrets,
@@ -490,7 +486,7 @@ object LogRedaction {
             allPaths,
             sensitiveValues,
         )
-        return redactDiagnosticWithContext(entry, level, context)
+        return redactDiagnosticWithContext(normalized, level, context)
     }
 
     /** Redacts a persisted rule id at STRICT as `<id:hash>`; other levels keep it. */
@@ -520,22 +516,20 @@ object LogRedaction {
 
         /** Redacts one transfer diagnostic using the prepared matchers and its own path. */
         fun redactDiagnostic(entry: TransferDiagnosticEntry): TransferDiagnosticEntry {
-            val paths = if (entry.relativePath.isNotBlank()) listOf(entry.relativePath) else emptyList()
+            val normalized = SyncMetrics.normalizeDiagnostic(entry)
+            val paths = if (normalized.relativePath.isNotBlank()) {
+                listOf(normalized.relativePath)
+            } else {
+                emptyList()
+            }
             val effective = contextWithAdditionalFilePaths(context, paths)
-            return redactDiagnosticWithContext(entry, effective.level, effective)
+            return redactDiagnosticWithContext(normalized, effective.level, effective)
         }
 
-        /** Batch-redacts transfer diagnostics, adding all relative paths to the path dictionary. */
+        /** Batch-redacts transfer diagnostics using bounded path dictionary chunks. */
         fun redactDiagnostics(entries: List<TransferDiagnosticEntry>): List<TransferDiagnosticEntry> {
             if (entries.isEmpty()) return entries
-            val paths = LinkedHashSet<String>()
-            for (entry in entries) {
-                if (entry.relativePath.isNotBlank()) paths.add(entry.relativePath)
-            }
-            val effective = contextWithAdditionalFilePaths(context, paths)
-            return entries.map { entry ->
-                redactDiagnosticWithContext(entry, effective.level, effective)
-            }
+            return redactDiagnosticsChunked(entries, context.level, context)
         }
 
         /** Redacts a rule id at STRICT as `<id:hash>` using the prepared level. */
@@ -695,13 +689,57 @@ object LogRedaction {
         entry: TransferDiagnosticEntry,
         level: LogRedactionLevel,
         context: RedactionContext,
-    ): TransferDiagnosticEntry = entry.copy(
+    ): TransferDiagnosticEntry = redactDiagnosticFieldsWithContext(entry, context).copy(
         ruleId = redactedRuleId(entry.ruleId, level),
+    )
+
+    private fun redactDiagnosticFieldsWithContext(
+        entry: TransferDiagnosticEntry,
+        context: RedactionContext,
+    ): TransferDiagnosticEntry = entry.copy(
         relativePath = redactTextWithContext(entry.relativePath, context),
         direction = redactTextWithContext(entry.direction, context),
         outcome = redactTextWithContext(entry.outcome, context),
         errorClass = entry.errorClass?.let { redactTextWithContext(it, context) },
     )
+
+    /**
+     * Normalizes/bounds diagnostic fields, then applies bounded supplemental
+     * path dictionaries in chunks (same 128 paths / 16 KiB chunk limits as
+     * conflict-path redaction) so oversized or numerous paths are all covered
+     * without unbounded matcher compilation or input-cap bypasses.
+     */
+    private fun redactDiagnosticsChunked(
+        entries: List<TransferDiagnosticEntry>,
+        level: LogRedactionLevel,
+        context: RedactionContext,
+    ): List<TransferDiagnosticEntry> {
+        val normalized = entries.map(SyncMetrics::normalizeDiagnostic)
+        val paths = LinkedHashSet<String>()
+        for (entry in normalized) {
+            if (entry.relativePath.isNotBlank()) paths.add(entry.relativePath)
+        }
+        val chunks = chunkPreparedConflictPaths(
+            paths.toList(),
+            MAX_PREPARED_EXTRA_PATHS,
+            MAX_PREPARED_EXTRA_PATH_CHARS,
+        )
+        if (chunks.isEmpty()) {
+            return normalized.map { entry -> redactDiagnosticWithContext(entry, level, context) }
+        }
+        if (chunks.size == 1) {
+            val effective = contextWithAdditionalFilePaths(context, chunks.single())
+            return normalized.map { entry -> redactDiagnosticWithContext(entry, level, effective) }
+        }
+        var current = normalized
+        for (chunk in chunks) {
+            val effective = contextWithAdditionalFilePaths(context, chunk)
+            current = current.map { entry -> redactDiagnosticFieldsWithContext(entry, effective) }
+        }
+        return current.mapIndexed { index, entry ->
+            entry.copy(ruleId = redactedRuleId(normalized[index].ruleId, level))
+        }
+    }
 
     private val RULE_ID_PLACEHOLDER = Regex("""^<id:[0-9a-f]{12}>$""")
 

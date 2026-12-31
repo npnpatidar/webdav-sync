@@ -696,11 +696,18 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         return next
     }
 
+    /** Optional one-shot exception for persistence-failure/mid-run tests. */
+    var updateSyncedIfRuleError: Exception? = null
+
     override suspend fun updateSyncedIfRule(
         ruleId: String,
         ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean {
+        updateSyncedIfRuleError?.let { error ->
+            updateSyncedIfRuleError = null
+            throw error
+        }
         val fresh = state.rules.firstOrNull { it.id == ruleId }
         if (!ruleMatches(fresh, state.profiles)) return false
         state = state.copy(syncedFiles = transform(state.syncedFiles))
@@ -716,12 +723,14 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         diagnostics: List<com.webdavsync.data.TransferDiagnosticEntry>,
         history: List<com.webdavsync.data.SyncRunMetric>,
     ) {
+        val evicted = SyncMetrics.evictedDiagnosticsCount(state.transferDiagnostics, diagnostics)
+        val historyWithOmitted = SyncMetrics.addDiagnosticsOmitted(history, evicted)
         state = state.copy(
             transferDiagnostics = SyncMetrics.mergeDiagnostics(
                 state.transferDiagnostics,
                 diagnostics,
             ),
-            runMetrics = SyncMetrics.mergeHistory(state.runMetrics, history),
+            runMetrics = SyncMetrics.mergeHistory(state.runMetrics, historyWithOmitted),
         )
     }
 

@@ -365,14 +365,33 @@ class DebugBundleExportTest {
 
     @Test
     fun emptyStateStillBuildsValidSanitizedBundle() {
-        val bundle = DiagnosticsBundle.build(
-            inputFor(AppState(), LogRedactionLevel.NONE),
-        )
+        val input = inputFor(AppState(), LogRedactionLevel.NONE)
+        assertNull(input.metricsSummary)
+        val bundle = DiagnosticsBundle.build(input)
         val root = parse(bundle)
         assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
-        assertEquals(0, root["counts"]!!.jsonObject["profiles"]!!.jsonPrimitive.content.toInt())
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(0, counts["profiles"]!!.jsonPrimitive.content.toInt())
         assertTrue((root["logs"] as JsonArray).isEmpty())
         assertTrue(root["settings"]!!.jsonObject.containsKey("logRedactionLevel"))
+        // Legacy/empty state keeps the exact pre-observability shape.
+        assertFalse(root.containsKey("metrics"))
+        assertFalse(root.containsKey("transferDiagnostics"))
+        assertFalse(counts.containsKey("diagnosticsTotal"))
+        assertFalse(counts.containsKey("diagnosticsIncluded"))
+        assertFalse(counts.containsKey("diagnosticsOmitted"))
+        assertFalse(counts.containsKey("historyTotal"))
+        assertFalse(counts.containsKey("historyIncluded"))
+        assertFalse(counts.containsKey("historyOmitted"))
+        val truncation = root["truncation"]!!.jsonObject
+        assertFalse(truncation.containsKey("maxDiagnosticEntries"))
+        assertFalse(truncation.containsKey("maxHistoryEntries"))
+        // Same output whether legacy state has empty observability lists or
+        // a caller explicitly passes an empty summary.
+        assertEquals(
+            bundle,
+            DiagnosticsBundle.build(input.copy(metricsSummary = SyncMetrics.Summary())),
+        )
     }
 
     @Test

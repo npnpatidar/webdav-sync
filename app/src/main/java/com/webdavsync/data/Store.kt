@@ -118,10 +118,15 @@ private object StoreDataStore {
  * blocks inside DataStore.edit, so the engine and UI can update rules /
  * synced records / logs without clobbering each other's changes.
  */
-class Store(context: Context) : SyncStore {
+class Store private constructor(private val dataStore: DataStore<Preferences>) : SyncStore {
 
-    private val appContext = context.applicationContext
-    private val dataStore: DataStore<Preferences> = StoreDataStore.get(appContext)
+    constructor(context: Context) : this(StoreDataStore.get(context.applicationContext))
+
+    /** Test-only constructor allowing an isolated temp-file DataStore. */
+    internal constructor(
+        dataStore: DataStore<Preferences>,
+        @Suppress("UNUSED_PARAMETER") testOnly: Boolean,
+    ) : this(dataStore)
 
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
@@ -273,23 +278,26 @@ class Store(context: Context) : SyncStore {
     ) {
         if (diagnostics.isEmpty() && history.isEmpty()) return
         dataStore.edit { prefs ->
+            var historyToMerge = history
             if (diagnostics.isNotEmpty()) {
                 val current = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
                 if (!current.ok) {
                     prefs[Keys.backupKeyOf(Keys.transferDiagnostics)] =
                         prefs[Keys.transferDiagnostics] ?: ""
                 }
+                val evicted = SyncMetrics.evictedDiagnosticsCount(current.value, diagnostics)
+                historyToMerge = SyncMetrics.addDiagnosticsOmitted(historyToMerge, evicted)
                 prefs[Keys.transferDiagnostics] = StateCodec.encodeTransferDiagnostics(
                     SyncMetrics.mergeDiagnostics(current.value, diagnostics),
                 )
             }
-            if (history.isNotEmpty()) {
+            if (historyToMerge.isNotEmpty()) {
                 val current = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
                 if (!current.ok) {
                     prefs[Keys.backupKeyOf(Keys.runMetrics)] = prefs[Keys.runMetrics] ?: ""
                 }
                 prefs[Keys.runMetrics] = StateCodec.encodeRunMetrics(
-                    SyncMetrics.mergeHistory(current.value, history),
+                    SyncMetrics.mergeHistory(current.value, historyToMerge),
                 )
             }
         }

@@ -11,12 +11,29 @@ import java.util.Locale
  * History holds at most [MAX_HISTORY_ENTRIES] newest run entries; individual
  * transfer diagnostics hold at most [MAX_DIAGNOSTIC_ENTRIES] newest entries
  * globally (and [TransferDiagnostics.MAX_ENTRIES_PER_RUN] per rule run;
- * omitted entries are still counted in the run metrics summary).
+ * omitted entries are still counted in the run metrics summary). All fields
+ * are normalized/bounded at this persistence boundary: relative paths are
+ * capped to [MAX_RELATIVE_PATH_CHARS] characters, rule ids to
+ * [MAX_RULE_ID_CHARS], control characters are stripped, and enum-like fields
+ * are mapped onto stable allowlisted constants (unknown values become
+ * [TransferDirection.UNKNOWN]/[TransferOutcome.UNKNOWN]/
+ * [TransferErrorClass.UNKNOWN]/[DeferredReason.UNKNOWN]) so corrupt state can
+ * never persist arbitrary prose or oversized strings. Global diagnostic-cap
+ * evictions are counted in [diagnosticsOmitted] on the newest run metric of
+ * the recording batch without double-counting per-run evictions. Repeated
+ * identical per-rule deferred rows are coalesced by [mergeHistory] to one
+ * newest row per rule/reason.
  */
 object SyncMetrics {
 
     const val MAX_DIAGNOSTIC_ENTRIES: Int = 100
     const val MAX_HISTORY_ENTRIES: Int = 50
+
+    /** Persisted field bounds (character counts, surrogate-safe truncation). */
+    const val MAX_RELATIVE_PATH_CHARS: Int = 512
+    const val MAX_RULE_ID_CHARS: Int = 128
+    const val MAX_ENUM_FIELD_CHARS: Int = 64
+    private const val FIELD_TRUNCATION_MARKER = "…[truncated]"
 
     /** Outcome strings stored in [SyncRunMetric.outcome]. */
     object Outcome {
@@ -27,6 +44,21 @@ object SyncMetrics {
         const val CANCELLED = "CANCELLED"
         const val DEFERRED = "DEFERRED"
         const val SAFETY_BLOCKED = "SAFETY_BLOCKED"
+        const val UNKNOWN = "UNKNOWN"
+
+        val ALLOWED: Set<String> = setOf(
+            SUCCESS, CONFLICTS, ERROR, PAUSED, CANCELLED, DEFERRED, SAFETY_BLOCKED, UNKNOWN,
+        )
+    }
+
+    /** Deferral reason strings stored in [SyncRunMetric.deferredReason]. */
+    object DeferredReason {
+        const val UNKNOWN = "UNKNOWN"
+
+        val ALLOWED: Set<String> = buildSet {
+            add(UNKNOWN)
+            for (status in RuleConditions.Status.values()) add(status.name)
+        }
     }
 
     data class Summary(
@@ -149,31 +181,87 @@ object SyncMetrics {
     ): List<TransferDiagnosticEntry> =
         normalizeDiagnostics(existing + incoming, maxEntries)
 
+    /**
+     * Number of diagnostics evicted by the global [maxEntries] cap when
+     * merging [existing] and [incoming]. Per-run evictions are already counted
+     * separately by [TransferDiagnosticsCollector.omittedCount], so this only
+     * counts entries dropped at the global merge boundary.
+     */
+    fun evictedDiagnosticsCount(
+        existing: List<TransferDiagnosticEntry>,
+        incoming: List<TransferDiagnosticEntry>,
+        maxEntries: Int = MAX_DIAGNOSTIC_ENTRIES,
+    ): Int {
+        val total = existing.size.toLong() + incoming.size.toLong()
+        val evicted = (total - maxEntries.coerceAtLeast(0)).coerceAtLeast(0L)
+        return evicted.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /** Adds global diagnostic evictions to the newest incoming run metric. */
+    fun addDiagnosticsOmitted(
+        history: List<SyncRunMetric>,
+        omitted: Int,
+    ): List<SyncRunMetric> {
+        if (omitted <= 0 || history.isEmpty()) return history
+        val lastIndex = history.lastIndex
+        return history.mapIndexed { index, entry ->
+            if (index == lastIndex) {
+                entry.copy(
+                    diagnosticsOmitted = saturatingAddInt(
+                        entry.diagnosticsOmitted.coerceAtLeast(0),
+                        omitted,
+                    ),
+                )
+            } else {
+                entry
+            }
+        }
+    }
+
     fun mergeHistory(
         existing: List<SyncRunMetric>,
         incoming: List<SyncRunMetric>,
         maxEntries: Int = MAX_HISTORY_ENTRIES,
-    ): List<SyncRunMetric> =
-        normalizeHistory(existing + incoming, maxEntries)
+    ): List<SyncRunMetric> {
+        // Coalesce repeated worker deferrals for the same rule/reason into the
+        // latest row so gate retries do not crowd the bounded 50-run history.
+        val result = existing.map(::normalizeMetric).toMutableList()
+        for (raw in incoming) {
+            val entry = normalizeMetric(raw)
+            val lastForRule = result.indexOfLast { it.ruleId == entry.ruleId }
+            if (entry.outcome == Outcome.DEFERRED && lastForRule >= 0) {
+                val previous = result[lastForRule]
+                if (previous.outcome == Outcome.DEFERRED &&
+                    previous.deferredReason == entry.deferredReason
+                ) {
+                    result[lastForRule] = entry
+                    continue
+                }
+            }
+            result.add(entry)
+        }
+        return normalizeHistory(result, maxEntries)
+    }
 
     fun normalizeDiagnostic(entry: TransferDiagnosticEntry): TransferDiagnosticEntry {
         val local = if (entry.localBytes < 0L) -1L else entry.localBytes
         val wire = if (entry.wireBytes < 0L) -1L else entry.wireBytes
         val retries = entry.retries.coerceAtLeast(0).coerceAtMost(Int.MAX_VALUE - 1)
         val attempts = maxOf(entry.attempts.coerceAtLeast(1), retries + 1)
-        val ruleId = entry.ruleId?.trim()?.takeIf { it.isNotEmpty() }
-        val errorClass = entry.errorClass?.trim()?.takeIf { it.isNotEmpty() }
+        val ruleId = sanitizeField(entry.ruleId, MAX_RULE_ID_CHARS)
+        val errorClass = normalizeErrorClass(entry.errorClass)
         val status = entry.statusCode?.takeIf { it in 100..999 }
         return entry.copy(
             timestampEpochMs = entry.timestampEpochMs.coerceAtLeast(0L),
             ruleId = ruleId,
-            direction = entry.direction.trim().ifEmpty { TransferDirection.UPLOAD },
+            relativePath = sanitizeField(entry.relativePath, MAX_RELATIVE_PATH_CHARS) ?: "",
+            direction = normalizeDirection(entry.direction),
             localBytes = local,
             wireBytes = wire,
             durationMs = entry.durationMs.coerceAtLeast(0L),
             attempts = attempts,
             retries = retries,
-            outcome = entry.outcome.trim().ifEmpty { TransferOutcome.SUCCESS },
+            outcome = normalizeTransferOutcome(entry.outcome),
             errorClass = errorClass,
             statusCode = status,
         )
@@ -181,8 +269,8 @@ object SyncMetrics {
 
     fun normalizeMetric(entry: SyncRunMetric): SyncRunMetric = entry.copy(
         timestampEpochMs = entry.timestampEpochMs.coerceAtLeast(0L),
-        ruleId = entry.ruleId?.trim()?.takeIf { it.isNotEmpty() },
-        outcome = entry.outcome.trim().ifEmpty { Outcome.SUCCESS },
+        ruleId = sanitizeField(entry.ruleId, MAX_RULE_ID_CHARS),
+        outcome = normalizeRunOutcome(entry.outcome),
         durationMs = entry.durationMs.coerceAtLeast(0L),
         uploaded = entry.uploaded.coerceAtLeast(0),
         downloaded = entry.downloaded.coerceAtLeast(0),
@@ -191,13 +279,62 @@ object SyncMetrics {
         errors = entry.errors.coerceAtLeast(0),
         retries = entry.retries.coerceAtLeast(0),
         quotaBlocked = entry.quotaBlocked.coerceAtLeast(0),
-        deferredReason = entry.deferredReason?.trim()?.takeIf { it.isNotEmpty() },
+        deferredReason = normalizeDeferredReason(entry.deferredReason),
         bytesUploaded = entry.bytesUploaded.coerceAtLeast(0L),
         bytesDownloaded = entry.bytesDownloaded.coerceAtLeast(0L),
         wireBytesUploaded = entry.wireBytesUploaded.coerceAtLeast(0L),
         wireBytesDownloaded = entry.wireBytesDownloaded.coerceAtLeast(0L),
         diagnosticsOmitted = entry.diagnosticsOmitted.coerceAtLeast(0),
     )
+
+    private fun normalizeDirection(raw: String): String {
+        val value = sanitizeField(raw, MAX_ENUM_FIELD_CHARS) ?: return TransferDirection.UPLOAD
+        return if (value in TransferDirection.ALLOWED) value else TransferDirection.UNKNOWN
+    }
+
+    private fun normalizeTransferOutcome(raw: String): String {
+        val value = sanitizeField(raw, MAX_ENUM_FIELD_CHARS) ?: return TransferOutcome.SUCCESS
+        return if (value in TransferOutcome.ALLOWED) value else TransferOutcome.UNKNOWN
+    }
+
+    private fun normalizeErrorClass(raw: String?): String? {
+        val value = sanitizeField(raw, MAX_ENUM_FIELD_CHARS) ?: return null
+        return if (value in TransferErrorClass.ALLOWED) value else TransferErrorClass.UNKNOWN
+    }
+
+    private fun normalizeRunOutcome(raw: String): String {
+        val value = sanitizeField(raw, MAX_ENUM_FIELD_CHARS) ?: return Outcome.SUCCESS
+        return if (value in Outcome.ALLOWED) value else Outcome.UNKNOWN
+    }
+
+    private fun normalizeDeferredReason(raw: String?): String? {
+        val value = sanitizeField(raw, MAX_ENUM_FIELD_CHARS) ?: return null
+        return if (value in DeferredReason.ALLOWED) value else DeferredReason.UNKNOWN
+    }
+
+    /** Trims, strips ASCII control characters and safely truncates to [maxChars]. */
+    internal fun sanitizeField(raw: String?, maxChars: Int): String? {
+        if (raw == null) return null
+        val cleaned = StringBuilder(raw.length.coerceAtMost(maxChars + 16))
+        for (c in raw) {
+            val code = c.code
+            if (code >= 0x20 && code != 0x7F) cleaned.append(c)
+        }
+        val trimmed = cleaned.toString().trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.length <= maxChars) return trimmed
+        if (maxChars <= FIELD_TRUNCATION_MARKER.length) {
+            return truncateSafe(trimmed, maxChars)
+        }
+        return truncateSafe(trimmed, maxChars - FIELD_TRUNCATION_MARKER.length) + FIELD_TRUNCATION_MARKER
+    }
+
+    private fun truncateSafe(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        var end = maxChars.coerceAtLeast(0)
+        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
+        return text.substring(0, end)
+    }
 
     /** Aggregates a bounded history list into an overflow-safe summary. */
     fun summarize(history: List<SyncRunMetric>): Summary {
@@ -236,6 +373,7 @@ object SyncMetrics {
                 Outcome.CANCELLED -> cancelledRuns = saturatingAddInt(cancelledRuns, 1)
                 Outcome.DEFERRED -> deferredRuns = saturatingAddInt(deferredRuns, 1)
                 Outcome.SAFETY_BLOCKED -> Unit
+                Outcome.UNKNOWN -> Unit
             }
             if (entry.outcome != Outcome.DEFERRED && entry.ruleId != null) {
                 rulesRun = saturatingAddInt(rulesRun, 1)
@@ -301,12 +439,12 @@ object SyncMetrics {
 
     /** Aggregates only history entries belonging to [ruleId]. */
     fun summarizeRule(history: List<SyncRunMetric>, ruleId: String): Summary =
-        summarize(history.filter { it.ruleId == ruleId })
+        summarize(history.filter { normalizeMetric(it).ruleId == ruleId })
 
     /** Newest history entries first (max timestamp, later-index tie-break). */
     fun recent(history: List<SyncRunMetric>, max: Int = 10): List<SyncRunMetric> {
         if (max <= 0) return emptyList()
-        return history.withIndex()
+        return history.map(::normalizeMetric).withIndex()
             .sortedWith(
                 compareByDescending<IndexedValue<SyncRunMetric>> { it.value.timestampEpochMs }
                     .thenByDescending { it.index },
@@ -321,7 +459,7 @@ object SyncMetrics {
         max: Int = 20,
     ): List<TransferDiagnosticEntry> {
         if (max <= 0) return emptyList()
-        return entries.withIndex()
+        return entries.map(::normalizeDiagnostic).withIndex()
             .sortedWith(
                 compareByDescending<IndexedValue<TransferDiagnosticEntry>> { it.value.timestampEpochMs }
                     .thenByDescending { it.index },
@@ -366,7 +504,7 @@ object SyncMetrics {
 
     /** Human-readable label for a persisted RuleConditions.Status deferral reason. */
     fun deferredReasonLabel(reason: String?): String? {
-        val raw = reason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val raw = sanitizeField(reason, MAX_ENUM_FIELD_CHARS) ?: return null
         return when (raw) {
             "NETWORK" -> "waiting for network"
             "VPN" -> "waiting for VPN off"
@@ -378,7 +516,9 @@ object SyncMetrics {
             "SCHEDULE_WEEKDAY" -> "waiting for allowed weekday"
             "SKIP_RECENT" -> "skipped as recent"
             "INVALID_SCHEDULE" -> "invalid schedule"
-            else -> raw.lowercase(Locale.ROOT).replace('_', ' ')
+            "NOT_DUE" -> "not due yet"
+            "MANUAL_ONLY" -> "manual sync only"
+            else -> "Unknown deferral reason"
         }
     }
 

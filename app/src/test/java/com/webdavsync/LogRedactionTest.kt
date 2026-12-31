@@ -5,6 +5,7 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.LogRedaction
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.TransferDirection
 import com.webdavsync.sync.TransferErrorClass
 import com.webdavsync.sync.TransferOutcome
@@ -2466,4 +2467,70 @@ class LogRedactionTest {
         assertEquals(out, redactText(out, LogRedactionLevel.PATHS))
     }
 
+    @Test
+    fun oversizedAndManyDiagnosticPathsAreBoundedChunkedAndRedacted() {
+        val longPath = "SecretDir/SecretReport.pdf/password=hunter2/" +
+            "b".repeat(LogRedaction.MAX_INPUT_CHARS + 2048)
+        val entry = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "secret-rule-id-" + "r".repeat(5000),
+            relativePath = longPath,
+            direction = "SECRET_DIRECTION_PROSE",
+            outcome = "SECRET_OUTCOME_PROSE",
+            errorClass = "SECRET_ERROR_PROSE",
+        )
+        for (level in LogRedactionLevel.values()) {
+            val out = LogRedaction.redactDiagnostic(
+                entry,
+                level,
+                knownSecrets = listOf("hunter2"),
+            )
+            assertTrue(out.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+            assertTrue(out.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+            assertFalse(out.relativePath.contains("hunter2"))
+            assertFalse(out.relativePath.contains("SECRET_"))
+            assertEquals(TransferDirection.UNKNOWN, out.direction)
+            assertEquals(TransferOutcome.UNKNOWN, out.outcome)
+            assertEquals(TransferErrorClass.UNKNOWN, out.errorClass)
+            when (level) {
+                LogRedactionLevel.NONE -> {
+                    assertTrue(out.relativePath.startsWith("SecretDir/SecretReport.pdf"))
+                    assertTrue(out.ruleId!!.startsWith("secret-rule-id-"))
+                    assertEquals(SyncMetrics.MAX_RULE_ID_CHARS, out.ruleId!!.length)
+                }
+                LogRedactionLevel.PATHS -> {
+                    assertTrue(out.relativePath, out.relativePath.contains("<path:"))
+                    assertFalse(out.relativePath.contains("SecretDir"))
+                    assertFalse(out.relativePath.contains("SecretReport.pdf"))
+                    assertTrue(out.ruleId!!.startsWith("secret-rule-id-"))
+                }
+                LogRedactionLevel.STRICT -> {
+                    assertTrue(out.relativePath.contains("<path:"))
+                    assertFalse(out.relativePath.contains("SecretDir"))
+                    assertTrue(idPlaceholder.matches(out.ruleId!!))
+                    assertFalse(out.ruleId!!.contains("secret-rule-id"))
+                }
+            }
+            assertEquals(out, LogRedaction.redactDiagnostic(out, level, knownSecrets = listOf("hunter2")))
+        }
+
+        // More paths than one prepared dictionary chunk: every entry is still
+        // covered and direct/prepared batches match.
+        val many = (0 until 200).map { i ->
+            TransferDiagnosticEntry(
+                timestampEpochMs = i.toLong(),
+                ruleId = "rule-$i",
+                relativePath = "SecretDir$i/UniqueName$i-$i.pdf",
+                direction = TransferDirection.UPLOAD,
+                outcome = TransferOutcome.SUCCESS,
+            )
+        }
+        val direct = LogRedaction.redactDiagnostics(many, LogRedactionLevel.PATHS)
+        val prepared = LogRedaction.prepare(LogRedactionLevel.PATHS).redactDiagnostics(many)
+        assertEquals(direct, prepared)
+        assertTrue(direct.all { pathPlaceholder.matches(it.relativePath) })
+        assertTrue(direct.none { it.relativePath.contains("UniqueName") || it.relativePath.contains("SecretDir") })
+        val strictMany = LogRedaction.redactDiagnostics(many, LogRedactionLevel.STRICT)
+        assertTrue(strictMany.all { idPlaceholder.matches(it.ruleId!!) && pathPlaceholder.matches(it.relativePath) })
+    }
 }

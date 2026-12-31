@@ -503,7 +503,8 @@ object SecurityUi {
         context: RedactionUiContext,
     ): List<SyncRunMetric> {
         val redactor = context.redactor()
-        return history.map { entry ->
+        return history.map { raw ->
+            val entry = SyncMetrics.normalizeMetric(raw)
             entry.copy(
                 ruleId = redactor.redactRuleId(entry.ruleId),
                 outcome = redactor.redactText(entry.outcome),
@@ -595,7 +596,11 @@ object SecurityUi {
             generatedAtEpochMs = nowMs,
             transferDiagnostics = state.transferDiagnostics,
             runHistory = state.runMetrics,
-            metricsSummary = SyncMetrics.summarize(state.runMetrics),
+            metricsSummary = if (state.runMetrics.isEmpty()) {
+                null
+            } else {
+                SyncMetrics.summarize(state.runMetrics)
+            },
         )
     }
 

@@ -11149,6 +11149,7 @@ private fun LogsScreen(
         }
     }
     val logsMetricsSummary = remember(state.runMetrics) { SyncMetrics.summarize(state.runMetrics) }
+    val hasObservability = displayRunMetrics.isNotEmpty() || displayDiagnostics.isNotEmpty()
     val rawLogsById = remember(state.logs) { state.logs.associateBy { it.id } }
     val latestId = SyncPresentation.latestLog(displayLogs)?.id
     LaunchedEffect(latestId) {
@@ -11228,38 +11229,66 @@ private fun LogsScreen(
                 }
             }
         }
-        if (displayRunMetrics.isNotEmpty() || displayDiagnostics.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            LocalObservabilityCard(
-                summary = logsMetricsSummary,
-                history = displayRunMetrics,
-                diagnostics = displayDiagnostics,
-                ruleLabel = logsRuleLabel,
-                maxDiagnostics = 5,
-            )
-        }
         Spacer(Modifier.height(8.dp))
 
         when {
-            state.logs.isEmpty() -> Box(modifier = Modifier.weight(1f)) {
-                EmptyState(
-                    icon = Icons.AutoMirrored.Filled.List,
-                    title = "No sync runs yet",
-                    message = "Tap Sync now (Home or the top bar) or wait for a scheduled run to see activity here.",
-                )
+            state.logs.isEmpty() -> LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(top = 24.dp, bottom = 16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                if (hasObservability) {
+                    item(key = "observability") {
+                        LocalObservabilityCard(
+                            summary = logsMetricsSummary,
+                            history = displayRunMetrics,
+                            diagnostics = displayDiagnostics,
+                            ruleLabel = logsRuleLabel,
+                            maxDiagnostics = 5,
+                        )
+                    }
+                }
+                item(key = "logs-empty") {
+                    EmptyState(
+                        icon = Icons.AutoMirrored.Filled.List,
+                        title = "No sync runs yet",
+                        message = "Tap Sync now (Home or the top bar) or wait for a scheduled run to see activity here.",
+                    )
+                }
             }
-            shown.isEmpty() -> Box(modifier = Modifier.weight(1f)) {
-                EmptyState(
-                    icon = Icons.Filled.CheckCircle,
-                    title = "No runs match",
-                    message = if (query.isNotBlank()) {
-                        "No log entries match your search or filter."
-                    } else {
-                        "No log entries in this category yet."
-                    },
-                    ctaLabel = "Clear filters",
-                    onCta = { query = ""; filterName = SyncPresentation.LogFilter.ALL.name },
-                )
+            shown.isEmpty() -> LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(top = 24.dp, bottom = 16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                if (hasObservability) {
+                    item(key = "observability") {
+                        LocalObservabilityCard(
+                            summary = logsMetricsSummary,
+                            history = displayRunMetrics,
+                            diagnostics = displayDiagnostics,
+                            ruleLabel = logsRuleLabel,
+                            maxDiagnostics = 5,
+                        )
+                    }
+                }
+                item(key = "logs-no-match") {
+                    EmptyState(
+                        icon = Icons.Filled.CheckCircle,
+                        title = "No runs match",
+                        message = if (query.isNotBlank()) {
+                            "No log entries match your search or filter."
+                        } else {
+                            "No log entries in this category yet."
+                        },
+                        ctaLabel = "Clear filters",
+                        onCta = { query = ""; filterName = SyncPresentation.LogFilter.ALL.name },
+                    )
+                }
             }
             else -> LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -11268,6 +11297,17 @@ private fun LogsScreen(
                     .fillMaxWidth()
                     .weight(1f),
             ) {
+                if (hasObservability) {
+                    item(key = "observability") {
+                        LocalObservabilityCard(
+                            summary = logsMetricsSummary,
+                            history = displayRunMetrics,
+                            diagnostics = displayDiagnostics,
+                            ruleLabel = logsRuleLabel,
+                            maxDiagnostics = 5,
+                        )
+                    }
+                }
                 if (attention.isNotEmpty()) {
                     item(key = "attention-header") {
                         Row(

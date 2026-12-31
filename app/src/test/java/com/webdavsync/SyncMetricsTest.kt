@@ -10,6 +10,8 @@ import com.webdavsync.sync.ChecksumAlgorithm
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.RangeGetResult
+import com.webdavsync.worker.SyncWorker
+import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.ServerChecksum
 import com.webdavsync.sync.SyncEngine
@@ -22,6 +24,7 @@ import com.webdavsync.sync.TransferDirection
 import com.webdavsync.sync.TransferErrorClass
 import com.webdavsync.sync.TransferOutcome
 import com.webdavsync.ui.SyncPresentation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -470,7 +473,8 @@ class SyncMetricsTest {
         assertEquals("Other", SyncMetrics.outcomeLabel("UNKNOWN"))
         assertEquals("waiting for network", SyncMetrics.deferredReasonLabel("NETWORK"))
         assertEquals("waiting for battery/charging", SyncMetrics.deferredReasonLabel("BATTERY"))
-        assertEquals("my custom reason", SyncMetrics.deferredReasonLabel("MY_CUSTOM_REASON"))
+        assertEquals("Unknown deferral reason", SyncMetrics.deferredReasonLabel("MY_CUSTOM_REASON"))
+        assertEquals("Unknown deferral reason", SyncMetrics.deferredReasonLabel("SECRET password=hunter2"))
         assertNull(SyncMetrics.deferredReasonLabel("  "))
 
         val entry = metric(
@@ -917,5 +921,335 @@ class SyncMetricsTest {
         assertTrue(state.transferDiagnostics.isEmpty())
         assertTrue(state.runMetrics.isEmpty())
         assertEquals(0, TransferDiagnosticsCollector().snapshot().size)
+    }
+    @Test
+    fun normalizationCapsFieldsStripsControlsAndFailsClosedForUnknownEnums() {
+        val hugePath = "dir/" + "x".repeat(10_000) + "/file.txt"
+        val controlPath = "docs/\u0000evil\n/name\t.txt"
+        val diag = SyncMetrics.normalizeDiagnostic(
+            TransferDiagnosticEntry(
+                timestampEpochMs = 5L,
+                ruleId = "r".repeat(5_000),
+                relativePath = hugePath,
+                direction = "SECRET_DIRECTION",
+                outcome = "SECRET_OUTCOME",
+                errorClass = "SECRET_ERROR",
+                localBytes = 1L,
+                wireBytes = 2L,
+            ),
+        )
+        assertTrue(diag.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(diag.relativePath.endsWith("…[truncated]"))
+        assertTrue(diag.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertEquals(TransferDirection.UNKNOWN, diag.direction)
+        assertEquals(TransferOutcome.UNKNOWN, diag.outcome)
+        assertEquals(TransferErrorClass.UNKNOWN, diag.errorClass)
+
+        val cleaned = SyncMetrics.normalizeDiagnostic(
+            TransferDiagnosticEntry(timestampEpochMs = 1L, relativePath = controlPath),
+        )
+        assertFalse(cleaned.relativePath.contains('\u0000'))
+        assertFalse(cleaned.relativePath.contains('\n'))
+        assertFalse(cleaned.relativePath.contains('\t'))
+
+        val metric = SyncMetrics.normalizeMetric(
+            SyncRunMetric(
+                timestampEpochMs = 1L,
+                ruleId = "id".repeat(5_000),
+                outcome = "SECRET_OUTCOME",
+                deferredReason = "SECRET_REASON",
+            ),
+        )
+        assertTrue(metric.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertEquals(SyncMetrics.Outcome.UNKNOWN, metric.outcome)
+        assertEquals(SyncMetrics.DeferredReason.UNKNOWN, metric.deferredReason)
+        assertEquals("Other", SyncMetrics.outcomeLabel(metric.outcome))
+        assertEquals("Unknown deferral reason", SyncMetrics.deferredReasonLabel(metric.deferredReason))
+
+        // Legacy valid values are preserved.
+        val valid = SyncMetrics.normalizeDiagnostic(
+            TransferDiagnosticEntry(
+                timestampEpochMs = 1L,
+                relativePath = "docs/a.txt",
+                direction = TransferDirection.DOWNLOAD,
+                outcome = TransferOutcome.FAILURE,
+                errorClass = TransferErrorClass.NETWORK,
+            ),
+        )
+        assertEquals(TransferDirection.DOWNLOAD, valid.direction)
+        assertEquals(TransferOutcome.FAILURE, valid.outcome)
+        assertEquals(TransferErrorClass.NETWORK, valid.errorClass)
+
+        // Summary/history helpers never display arbitrary corrupt deferral prose.
+        val corruptDeferred = metric(ruleId = "r1", outcome = SyncMetrics.Outcome.DEFERRED, deferredReason = "SECRET_REASON")
+        val row = SyncMetrics.formatHistoryRow(corruptDeferred, "Folder")
+        assertFalse(row.contains("SECRET"))
+        assertTrue(row.contains("Unknown deferral reason"))
+        val summary = SyncMetrics.Summary(totalRuns = 1, lastDeferredReason = "SECRET password=hunter2")
+        val lines = SyncPresentation.metricsSummaryLines(summary)
+        assertTrue(lines.any { it.contains("Unknown deferral reason") })
+        assertFalse(lines.joinToString(" ").contains("hunter2"))
+    }
+
+    @Test
+    fun mergeHistoryCoalescesRepeatedDeferralsPerRuleAndReason() {
+        val first = SyncMetrics.deferredMetric("r1", 10L, "NETWORK")
+        val mergedOne = SyncMetrics.mergeHistory(emptyList(), listOf(first))
+        assertEquals(1, mergedOne.size)
+        val second = SyncMetrics.deferredMetric("r1", 20L, "NETWORK")
+        val mergedTwo = SyncMetrics.mergeHistory(mergedOne, listOf(second))
+        assertEquals(1, mergedTwo.size)
+        assertEquals(20L, mergedTwo.single().timestampEpochMs)
+        assertEquals("NETWORK", mergedTwo.single().deferredReason)
+
+        val changedReason = SyncMetrics.deferredMetric("r1", 30L, "BATTERY")
+        val mergedThree = SyncMetrics.mergeHistory(mergedTwo, listOf(changedReason))
+        assertEquals(2, mergedThree.size)
+        val otherRule = SyncMetrics.deferredMetric("r2", 40L, "NETWORK")
+        val mergedFour = SyncMetrics.mergeHistory(mergedThree, listOf(otherRule))
+        assertEquals(3, mergedFour.size)
+        // A real run after a deferral breaks the coalescing chain.
+        val success = metric(timestamp = 50L, ruleId = "r1", outcome = SyncMetrics.Outcome.SUCCESS)
+        val afterSuccess = SyncMetrics.mergeHistory(mergedFour, listOf(success))
+        val deferredAgain = SyncMetrics.deferredMetric("r1", 60L, "NETWORK")
+        assertEquals(5, SyncMetrics.mergeHistory(afterSuccess, listOf(deferredAgain)).size)
+    }
+
+    @Test
+    fun globalDiagnosticEvictionsAreCountedWithoutDoubleCountingPerRunOmitted() {
+        val existing = (1..80).map { i ->
+            TransferDiagnosticEntry(timestampEpochMs = i.toLong(), relativePath = "old$i")
+        }
+        val incoming = (1..40).map { i ->
+            TransferDiagnosticEntry(timestampEpochMs = 100L + i, relativePath = "new$i")
+        }
+        val evicted = SyncMetrics.evictedDiagnosticsCount(existing, incoming)
+        assertEquals(20, evicted)
+        val merged = SyncMetrics.mergeDiagnostics(existing, incoming)
+        assertEquals(SyncMetrics.MAX_DIAGNOSTIC_ENTRIES, merged.size)
+        assertEquals("old21", merged.first().relativePath)
+        assertEquals("new40", merged.last().relativePath)
+        assertTrue(merged.any { it.relativePath == "new1" })
+        // Incoming already carries per-run omitted=3; global evictions add 20 once.
+        val metric = metric(diagnosticsOmitted = 3)
+        val adjusted = SyncMetrics.addDiagnosticsOmitted(listOf(metric), evicted)
+        assertEquals(23, adjusted.single().diagnosticsOmitted)
+        assertEquals(0, SyncMetrics.evictedDiagnosticsCount(emptyList(), listOf(diagnostic())))
+        assertEquals(0, SyncMetrics.addDiagnosticsOmitted(emptyList(), 5).size)
+        // Through the store boundary the newest run metric carries the count.
+        val store = InMemorySyncStore()
+        runBlocking {
+            store.recordSyncObservability(
+                diagnostics = existing,
+                history = listOf(metric(timestamp = 1L, diagnosticsOmitted = 0)),
+            )
+            store.recordSyncObservability(
+                diagnostics = incoming,
+                history = listOf(metric(timestamp = 2L, diagnosticsOmitted = 3)),
+            )
+        }
+        assertEquals(SyncMetrics.MAX_DIAGNOSTIC_ENTRIES, store.state.transferDiagnostics.size)
+        val latest = store.state.runMetrics.last()
+        assertEquals(23, latest.diagnosticsOmitted)
+        assertEquals(0, store.state.runMetrics.first().diagnosticsOmitted)
+    }
+
+    @Test
+    fun midRunCancellationPreservesPartialUploadDiagnosticsAndMetrics() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "aa".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "b.txt", "bbb".toByteArray(), modified = 501L)
+        f.fs.addFile(root, "c.txt", "cccc".toByteArray(), modified = 502L)
+        var putCalls = 0
+        f.remote.beforePut = {
+            putCalls++
+            if (putCalls == 3) throw CancellationException("cancelled mid-run")
+        }
+        var thrown = false
+        try {
+            sync(f.engine)
+        } catch (_: CancellationException) {
+            thrown = true
+        }
+        assertTrue("cancellation must propagate", thrown)
+        assertEquals(2, f.remote.files.size)
+        val diagnostics = f.store.state.transferDiagnostics
+        assertEquals(2, diagnostics.size)
+        assertTrue(diagnostics.all { it.outcome == TransferOutcome.SUCCESS })
+        val metric = f.store.state.runMetrics.single()
+        assertEquals(SyncMetrics.Outcome.CANCELLED, metric.outcome)
+        assertTrue(metric.cancelled)
+        assertEquals(2, metric.uploaded)
+        assertEquals(0, metric.downloaded)
+        assertEquals(0, metric.errors)
+        assertEquals(5L, metric.bytesUploaded)
+        assertEquals(5L, metric.wireBytesUploaded)
+        assertEquals(2, f.store.state.syncedFiles.size)
+    }
+
+    @Test
+    fun midRunExceptionAndPersistenceFailurePreservePartialCountsAndErrorLog() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "a.txt", "aa".toByteArray(), modified = 500L)
+        f.fs.addFile(root, "c.txt", "cccc".toByteArray(), modified = 501L)
+        f.remote.addFile("sync/b.txt", "bbb".toByteArray())
+        f.remote.failPut = { path ->
+            if (path.endsWith("c.txt")) HttpStatusException(503, "service unavailable") else null
+        }
+        f.store.updateSyncedIfRuleError = java.io.IOException("disk full during record merge")
+
+        val summary = sync(f.engine)
+        assertEquals(1, summary.uploaded)
+        assertEquals(1, summary.downloaded)
+        assertEquals(2, summary.errors)
+
+        val diagnostics = f.store.state.transferDiagnostics
+        assertEquals(3, diagnostics.size)
+        assertEquals(1, diagnostics.count { it.direction == TransferDirection.UPLOAD && it.outcome == TransferOutcome.SUCCESS })
+        assertEquals(1, diagnostics.count { it.direction == TransferDirection.DOWNLOAD && it.outcome == TransferOutcome.SUCCESS })
+        val failed = diagnostics.single { it.outcome == TransferOutcome.FAILURE }
+        assertEquals(TransferDirection.UPLOAD, failed.direction)
+        assertEquals(TransferErrorClass.SERVER_ERROR, failed.errorClass)
+
+        val metric = f.store.state.runMetrics.single()
+        assertEquals(SyncMetrics.Outcome.ERROR, metric.outcome)
+        assertEquals(1, metric.uploaded)
+        assertEquals(1, metric.downloaded)
+        assertEquals(2, metric.errors)
+        assertEquals(2L, metric.bytesUploaded)
+        assertEquals(3L, metric.bytesDownloaded)
+        assertEquals(2L, metric.wireBytesUploaded)
+        assertEquals(3L, metric.wireBytesDownloaded)
+
+        // Existing error log behavior is preserved; failed merge kept records untouched.
+        assertEquals(1, f.store.state.logs.size)
+        val log = f.store.state.logs.single()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("disk full"))
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+    }
+
+    @Test
+    fun duplicateQuotaBlockedConflictCopyIsRecordedOnceWithAccurateCounts() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            keepBothConflictCopies = true,
+        )
+        f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+        f.setState(listOf(rule))
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 1L, usedBytes = 100L)
+
+        val s = sync(f.engine)
+        assertEquals(1, s.conflicts)
+        assertEquals(1, s.errors)
+        assertEquals(1, s.quotaBlockedUploads)
+        val diagnostics = f.store.state.transferDiagnostics
+        assertEquals(1, diagnostics.size)
+        val diag = diagnostics.single()
+        assertEquals("c.txt", diag.relativePath)
+        assertEquals(TransferDirection.CONFLICT, diag.direction)
+        assertEquals(TransferOutcome.FAILURE, diag.outcome)
+        assertEquals(TransferErrorClass.QUOTA_BLOCKED, diag.errorClass)
+        assertTrue(diag.quotaBlocked)
+        val run = f.store.state.runMetrics.single()
+        assertEquals(SyncMetrics.Outcome.ERROR, run.outcome)
+        assertEquals(1, run.conflicts)
+        assertEquals(1, run.errors)
+        assertEquals(1, run.quotaBlocked)
+        assertTrue(f.remote.files.keys.none { it.contains("conflict-phone") })
+    }
+
+    @Test
+    fun encryptedUnknownRemoteSizeReportsUnknownWireBytesWhilePlainUsesPlaintext() {
+        // Encrypted: unknown listing size must not report plaintext as wire bytes.
+        val f = EngineFixture()
+        val root = f.tree()
+        val uploadRule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "vault",
+            encryption = true,
+            passphrase = "correct horse battery",
+        )
+        f.setState(listOf(uploadRule))
+        val local = f.fs.addFile(root, "secret.txt", "hello".toByteArray(), modified = 500L)
+        assertEquals(1, sync(f.engine).uploaded)
+        val remoteKey = f.remote.files.keys.single()
+        f.remote.listedSizes[remoteKey] = -1L
+        f.fs.delete(local)
+        val downloadRule = uploadRule.copy(mode = SyncMode.DOWNLOAD_ONLY)
+        f.setState(listOf(downloadRule))
+
+        val downloaded = sync(f.engine)
+        assertEquals(1, downloaded.downloaded)
+        val diag = f.store.state.transferDiagnostics.last()
+        assertEquals(TransferDirection.DOWNLOAD, diag.direction)
+        assertEquals(5L, diag.localBytes)
+        assertEquals(-1L, diag.wireBytes)
+        assertTrue(diag.encrypted)
+        val run = f.store.state.runMetrics.last()
+        assertEquals(5L, run.bytesDownloaded)
+        assertEquals(0L, run.wireBytesDownloaded)
+        assertEquals(-1L, f.store.state.syncedFiles.last().remoteSize)
+
+        // Plain unencrypted unknown listing size may use known plaintext bytes.
+        val g = EngineFixture()
+        g.tree()
+        val plainRule = g.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        g.setState(listOf(plainRule))
+        g.remote.addFile("sync/plain.txt", "abc".toByteArray())
+        g.remote.listedSizes["sync/plain.txt"] = -1L
+        assertEquals(1, sync(g.engine).downloaded)
+        val plainDiag = g.store.state.transferDiagnostics.single()
+        assertEquals(3L, plainDiag.localBytes)
+        assertEquals(3L, plainDiag.wireBytes)
+        assertFalse(plainDiag.encrypted)
+        val plainRun = g.store.state.runMetrics.single()
+        assertEquals(3L, plainRun.bytesDownloaded)
+        assertEquals(3L, plainRun.wireBytesDownloaded)
+        assertEquals(3L, g.store.state.syncedFiles.single().remoteSize)
+    }
+
+    @Test
+    fun workerDeferredObservabilityRecordsAndCoalescesRepeatedGateRetries() = runBlocking {
+        val f = EngineFixture()
+        val ruleA = f.rule(id = "r1", name = "Rule 1")
+        val ruleB = f.rule(id = "r2", name = "Rule 2")
+        val blocked = listOf(
+            ruleA to RuleConditions.Status.NETWORK,
+            ruleB to RuleConditions.Status.BATTERY,
+        )
+        SyncWorker.recordDeferredObservability(f.store, blocked, nowMs = 100L)
+        SyncWorker.recordDeferredObservability(f.store, blocked, nowMs = 200L)
+        val metrics = f.store.state.runMetrics
+        assertEquals(2, metrics.size)
+        assertEquals(setOf("r1", "r2"), metrics.map { it.ruleId }.toSet())
+        assertTrue(metrics.all { it.outcome == SyncMetrics.Outcome.DEFERRED })
+        assertTrue(metrics.all { it.timestampEpochMs == 200L })
+        assertEquals("NETWORK", metrics.single { it.ruleId == "r1" }.deferredReason)
+        assertEquals("BATTERY", metrics.single { it.ruleId == "r2" }.deferredReason)
+        assertTrue(f.store.state.transferDiagnostics.isEmpty())
+
+        SyncWorker.recordDeferredObservability(
+            f.store,
+            listOf(ruleA to RuleConditions.Status.THERMAL),
+            nowMs = 300L,
+        )
+        assertEquals(3, f.store.state.runMetrics.size)
+        assertEquals(
+            1,
+            f.store.state.runMetrics.count {
+                it.ruleId == "r1" && it.deferredReason == "THERMAL"
+            },
+        )
     }
 }

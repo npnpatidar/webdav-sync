@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.InvalidResponseException
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.TransferDiagnostics
 import com.webdavsync.sync.TransferDiagnosticsCollector
 import com.webdavsync.sync.TransferDirection
@@ -128,9 +129,10 @@ class TransferDiagnosticsTest {
         assertEquals("Checksum mismatch", TransferDiagnostics.errorLabel(TransferErrorClass.CHECKSUM_MISMATCH, null))
         assertEquals("HTTP 418", TransferDiagnostics.errorLabel(null, 418))
         assertNull(TransferDiagnostics.errorLabel(null, null))
-        // Arbitrary exception prose is never used in labels.
+        // Arbitrary/corrupt persisted prose never leaks into labels.
         val secretLabel = TransferDiagnostics.errorLabel("CUSTOM_SECRET_CLASS_name=secret", null)
-        assertEquals("CUSTOM_SECRET_CLASS_name=secret", secretLabel)
+        assertEquals("Unknown error", secretLabel)
+        assertEquals("Unknown error (500)", TransferDiagnostics.errorLabel("secret-prose", 500))
     }
 
     @Test
@@ -304,5 +306,37 @@ class TransferDiagnosticsTest {
         )
         assertEquals(0L, unknown.totals().downloadBytesLocal)
         assertEquals(0L, unknown.totals().downloadBytesWire)
+    }
+
+    @Test
+    fun corruptEnumLikeDiagnosticFieldsNormalizeAndDisplaySafely() {
+        val huge = "dir/" + "x".repeat(10_000) + " password=hunter2"
+        val corrupt = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "r".repeat(10_000),
+            relativePath = huge,
+            direction = "SECRET_DIRECTION_PROSE",
+            outcome = "SECRET_OUTCOME_PROSE",
+            errorClass = "SECRET_ERROR_PROSE",
+            localBytes = -5L,
+            wireBytes = -7L,
+        )
+        val safe = SyncMetrics.normalizeDiagnostic(corrupt)
+        assertEquals(TransferDirection.UNKNOWN, safe.direction)
+        assertEquals(TransferOutcome.UNKNOWN, safe.outcome)
+        assertEquals(TransferErrorClass.UNKNOWN, safe.errorClass)
+        assertTrue(safe.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(safe.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertFalse(safe.relativePath.contains('\n'))
+        val line = TransferDiagnostics.formatEntry(corrupt)
+        assertFalse(line.contains("SECRET_DIRECTION_PROSE"))
+        assertFalse(line.contains("SECRET_OUTCOME_PROSE"))
+        assertFalse(line.contains("SECRET_ERROR_PROSE"))
+        assertTrue(line.contains("Unknown error"))
+        assertTrue(line.contains("outcome unknown"))
+        assertTrue(line.length < 2_000)
+        val summary = TransferDiagnostics.formatSummary(listOf(corrupt))
+        assertTrue(summary.contains("0 uploaded, 0 downloaded"))
+        assertFalse(summary.contains("SECRET"))
     }
 }

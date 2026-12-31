@@ -552,12 +552,18 @@ data class SyncLogEntry(
  *
  * Only logical/relative paths and stable enum-like names are stored; raw
  * server response bodies, URLs, credentials and exception prose are never
- * persisted. Display/export redaction is applied at read time with the user's
+ * persisted. Normalization at the persistence/state boundary caps
+ * [relativePath] to 512 chars, [ruleId] to 128 chars, strips ASCII control
+ * characters, truncates safely with an `…[truncated]` marker and maps unknown
+ * [direction]/[outcome]/[errorClass] values onto `UNKNOWN` constants.
+ * Display/export redaction is applied at read time with the user's
  * [AppSettings.logRedactionLevel] (paths hidden at PATHS/STRICT, rule ids
- * hidden at STRICT). [localBytes]/[wireBytes] are -1 when honestly unknown.
- * [direction] is one of UPLOAD/DOWNLOAD/DELETE/CONFLICT; [outcome] is
- * SUCCESS/FAILURE/CONFLICT; [errorClass] is a stable [com.webdavsync.sync.TransferErrorClass]
- * name (null on success/conflict without error).
+ * hidden at STRICT). [localBytes]/[wireBytes] are -1 when honestly unknown
+ * (encrypted downloads never report plaintext size as wire bytes).
+ * [direction] is UPLOAD/DOWNLOAD/DELETE/CONFLICT/UNKNOWN; [outcome] is
+ * SUCCESS/FAILURE/CONFLICT/UNKNOWN; [errorClass] is a stable
+ * [com.webdavsync.sync.TransferErrorClass] name or UNKNOWN (null on
+ * success/conflict without error).
  */
 @Serializable
 data class TransferDiagnosticEntry(
@@ -588,7 +594,12 @@ data class TransferDiagnosticEntry(
  * ARCH-08 local-only bounded sync run/history metric entry (one per rule run
  * or app-level paused/cancelled/deferred stop). Stored locally; excluded from
  * configuration archives like logs; included (sanitized/redacted) in the debug
- * bundle. Counts/bytes are non-negative and saturating when aggregated.
+ * bundle. Counts/bytes are non-negative and saturating when aggregated;
+ * unknown/corrupt [outcome]/[deferredReason] values normalize to `UNKNOWN`.
+ * [diagnosticsOmitted] counts both per-run evictions and global-cap evictions
+ * attributed to the newest run metric in the recording batch. Repeated
+ * identical per-rule `DEFERRED` entries (same ruleId/reason) are coalesced
+ * into the newest row so worker gate retries do not crowd the 50-run history.
  */
 @Serializable
 data class SyncRunMetric(

@@ -15,6 +15,9 @@ object TransferDirection {
     const val DOWNLOAD = "DOWNLOAD"
     const val DELETE = "DELETE"
     const val CONFLICT = "CONFLICT"
+    const val UNKNOWN = "UNKNOWN"
+
+    val ALLOWED: Set<String> = setOf(UPLOAD, DOWNLOAD, DELETE, CONFLICT, UNKNOWN)
 }
 
 /** Transfer outcomes used by [TransferDiagnosticEntry]. */
@@ -22,6 +25,9 @@ object TransferOutcome {
     const val SUCCESS = "SUCCESS"
     const val FAILURE = "FAILURE"
     const val CONFLICT = "CONFLICT"
+    const val UNKNOWN = "UNKNOWN"
+
+    val ALLOWED: Set<String> = setOf(SUCCESS, FAILURE, CONFLICT, UNKNOWN)
 }
 
 /**
@@ -51,6 +57,12 @@ object TransferErrorClass {
     const val CLIENT_ERROR = "CLIENT_ERROR"
     const val IO = "IO"
     const val UNKNOWN = "UNKNOWN"
+
+    val ALLOWED: Set<String> = setOf(
+        AUTH, FORBIDDEN, NOT_FOUND, CONFLICT, PRECONDITION_FAILED, TOO_LARGE, LOCKED,
+        FAILED_DEPENDENCY, RATE_LIMITED, QUOTA_BLOCKED, SERVER_ERROR, TIMEOUT, NETWORK, TLS,
+        CHECKSUM_MISMATCH, SAFETY_BLOCKED, CANCELLED, PROTOCOL, CLIENT_ERROR, IO, UNKNOWN,
+    )
 }
 
 /** Aggregated per-run diagnostic totals (including entries dropped by the per-run cap). */
@@ -245,49 +257,53 @@ object TransferDiagnostics {
             TransferErrorClass.CLIENT_ERROR -> "Request rejected"
             TransferErrorClass.IO -> "I/O error"
             TransferErrorClass.UNKNOWN -> "Unknown error"
-            else -> errorClass
+            else -> "Unknown error"
         }
         return if (statusCode != null) "$base ($statusCode)" else base
     }
 
     /** Deterministic single-line summary for a diagnostic entry (pure, no redaction). */
-    fun formatEntry(entry: TransferDiagnosticEntry): String = buildString {
-        append(entry.direction.ifBlank { "TRANSFER" })
-        if (entry.relativePath.isNotBlank()) {
-            append(' ')
-            append(entry.relativePath)
+    fun formatEntry(rawEntry: TransferDiagnosticEntry): String {
+        val entry = SyncMetrics.normalizeDiagnostic(rawEntry)
+        return buildString {
+            append(entry.direction.ifBlank { "TRANSFER" })
+            if (entry.relativePath.isNotBlank()) {
+                append(' ')
+                append(entry.relativePath)
+            }
+            append(" — ")
+            append(
+                when (entry.outcome) {
+                    TransferOutcome.SUCCESS -> "success"
+                    TransferOutcome.FAILURE -> "failed"
+                    TransferOutcome.CONFLICT -> "conflict"
+                    else -> "outcome unknown"
+                },
+            )
+            errorLabel(entry.errorClass, entry.statusCode)?.let { append(" (").append(it).append(')') }
+            if (entry.localBytes >= 0L) {
+                append(" · ").append(SyncMetrics.formatBytes(entry.localBytes))
+            }
+            if (entry.wireBytes >= 0L && entry.wireBytes != entry.localBytes) {
+                append(" wire ").append(SyncMetrics.formatBytes(entry.wireBytes))
+            }
+            append(" · ").append(SyncMetrics.formatDuration(entry.durationMs))
+            val attempts = entry.attempts.coerceAtLeast(1)
+            append(" · ").append(if (attempts == 1) "1 attempt" else "$attempts attempts")
+            if (entry.retries > 0) append(" (").append(entry.retries).append(" retries)")
+            if (entry.checksumVerified) append(" · checksum verified")
+            if (entry.quotaBlocked) append(" · quota blocked")
+            if (entry.resumeUsed) append(" · resumed")
+            if (entry.ambiguousUpload) append(" · ambiguous PUT")
+            if (entry.ambiguousRecovery) append(" · recovered")
+            if (entry.encrypted) append(" · encrypted")
         }
-        append(" — ")
-        append(
-            when (entry.outcome) {
-                TransferOutcome.SUCCESS -> "success"
-                TransferOutcome.FAILURE -> "failed"
-                TransferOutcome.CONFLICT -> "conflict"
-                else -> entry.outcome.ifBlank { "outcome unknown" }
-            },
-        )
-        errorLabel(entry.errorClass, entry.statusCode)?.let { append(" (").append(it).append(')') }
-        if (entry.localBytes >= 0L) {
-            append(" · ").append(SyncMetrics.formatBytes(entry.localBytes))
-        }
-        if (entry.wireBytes >= 0L && entry.wireBytes != entry.localBytes) {
-            append(" wire ").append(SyncMetrics.formatBytes(entry.wireBytes))
-        }
-        append(" · ").append(SyncMetrics.formatDuration(entry.durationMs))
-        val attempts = entry.attempts.coerceAtLeast(1)
-        append(" · ").append(if (attempts == 1) "1 attempt" else "$attempts attempts")
-        if (entry.retries > 0) append(" (").append(entry.retries).append(" retries)")
-        if (entry.checksumVerified) append(" · checksum verified")
-        if (entry.quotaBlocked) append(" · quota blocked")
-        if (entry.resumeUsed) append(" · resumed")
-        if (entry.ambiguousUpload) append(" · ambiguous PUT")
-        if (entry.ambiguousRecovery) append(" · recovered")
-        if (entry.encrypted) append(" · encrypted")
     }
 
     /** Deterministic compact summary line for a list of diagnostics (bounded input expected). */
-    fun formatSummary(entries: List<TransferDiagnosticEntry>): String {
-        if (entries.isEmpty()) return "No transfer diagnostics recorded."
+    fun formatSummary(rawEntries: List<TransferDiagnosticEntry>): String {
+        if (rawEntries.isEmpty()) return "No transfer diagnostics recorded."
+        val entries = rawEntries.map(SyncMetrics::normalizeDiagnostic)
         val uploads = entries.count { it.direction == TransferDirection.UPLOAD && it.outcome == TransferOutcome.SUCCESS }
         val downloads = entries.count { it.direction == TransferDirection.DOWNLOAD && it.outcome == TransferOutcome.SUCCESS }
         val failures = entries.count { it.outcome == TransferOutcome.FAILURE }

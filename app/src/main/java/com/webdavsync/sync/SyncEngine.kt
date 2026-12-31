@@ -75,6 +75,39 @@ data class RunSummary(
     val quotaBlockedUploads: Int = 0,
 )
 
+/** Mutable per-rule-run counters so partial work survives cancellation/exceptions. */
+private class RuleRunStats {
+    var uploaded: Int = 0
+    var downloaded: Int = 0
+    var errors: Int = 0
+    var deletedExpired: Int = 0
+    var quotaBlockedUploadCount: Int = 0
+    var quotaBlockedConflictCopyCount: Int = 0
+    val unresolvedConflicts: MutableList<String> = mutableListOf()
+
+    fun toSummary(
+        paused: Boolean = false,
+        cancelled: Boolean = false,
+        extraErrors: Int = 0,
+        messages: List<String> = emptyList(),
+    ): RunSummary = RunSummary(
+        uploaded = uploaded,
+        downloaded = downloaded,
+        conflicts = unresolvedConflicts.size,
+        deletedExpired = deletedExpired,
+        errors = errors + extraErrors,
+        quotaBlockedUploads = quotaBlockedUploadCount + quotaBlockedConflictCopyCount,
+        paused = paused,
+        cancelled = cancelled,
+        messages = messages,
+    )
+}
+
+private class RuleRunFailure(
+    val partial: RunSummary,
+    cause: Exception,
+) : Exception(cause.message, cause)
+
 /** Decrypts stored secrets; tests inject a plaintext fake. */
 fun interface SecretCrypto {
     fun decrypt(encoded: String, context: String): String
@@ -411,9 +444,11 @@ class SyncEngine(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val msg = e.message ?: e.toString()
+                    val failure = (e as? RuleRunFailure)?.cause as? Exception ?: e
+                    val msg = failure.message ?: failure.toString()
                     logError("Sync failed: ${rule.name}", msg, rule.id)
-                    RunSummary(errors = 1, messages = listOf("${rule.name}: $msg"))
+                    val partial = (e as? RuleRunFailure)?.partial ?: RunSummary(errors = 1)
+                    partial.copy(messages = listOf("${rule.name}: $msg"))
                 }
                 total = total.plus(result)
                 if (result.paused || result.cancelled) break
@@ -913,31 +948,31 @@ class SyncEngine(
     ): RunSummary {
         val collector = TransferDiagnosticsCollector()
         val startedMs = deps.monotonicClockMs()
+        val stats = RuleRunStats()
         val summary = try {
-            runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector)
+            runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
         } catch (e: CancellationException) {
+            val partial = stats.toSummary(cancelled = true)
             withContext(kotlinx.coroutines.NonCancellable) {
                 recordRuleObservability(
                     rule = rule,
-                    summary = RunSummary(cancelled = true, messages = emptyList()),
+                    summary = partial,
                     collector = collector,
                     startedMs = startedMs,
                 )
             }
             throw e
         } catch (e: Exception) {
+            val partial = stats.toSummary(extraErrors = 1)
             withContext(kotlinx.coroutines.NonCancellable) {
                 recordRuleObservability(
                     rule = rule,
-                    summary = RunSummary(
-                        errors = 1,
-                        messages = listOf("${rule.name}: ${e.message ?: e.toString()}"),
-                    ),
+                    summary = partial,
                     collector = collector,
                     startedMs = startedMs,
                 )
             }
-            throw e
+            throw RuleRunFailure(partial, e)
         }
         withContext(kotlinx.coroutines.NonCancellable) {
             recordRuleObservability(rule, summary, collector, startedMs)
@@ -1063,6 +1098,7 @@ class SyncEngine(
         safetyApproval: SafetyApproval? = null,
         meteredNetwork: Boolean = false,
         collector: TransferDiagnosticsCollector = TransferDiagnosticsCollector(),
+        stats: RuleRunStats = RuleRunStats(),
     ): RunSummary {
         val sourceError = MediaStoreRuleConfig.validate(rule)
         if (sourceError != null) {
@@ -1589,16 +1625,11 @@ class SyncEngine(
         val removedRelativePaths = mutableSetOf<String>()
         val newRecords = mutableListOf<SyncedFileRecord>()
         val dirCache = mutableMapOf<String, FsNode>()
-        var uploaded = 0
-        var downloaded = 0
-        var errors = 0
-        var quotaBlockedUploadCount = 0
-        var quotaBlockedConflictCopyCount = 0
         val quotaBlockedMsg = quotaBlockedMessage
         if (quotaBlockedMsg != null) {
             for (path in quotaBlockedPaths) {
-                errors++
-                quotaBlockedUploadCount++
+                stats.errors++
+                stats.quotaBlockedUploadCount++
                 protectedPaths += path
                 messages += "${rule.name}: upload $path failed: $quotaBlockedMsg"
                 val queuedLocal = localByPath[path]
@@ -1671,7 +1702,8 @@ class SyncEngine(
                 localHash = localHash,
             )
         }
-        val unresolvedConflicts = mutableListOf<String>()
+        val unresolvedConflicts = stats.unresolvedConflicts
+        val quotaBlockedConflictPaths = mutableSetOf<String>()
         // Progress plan totals (XFER-03): uploads/replace uploads use known local
         // sizes, downloads/replace downloads use known remote listing sizes,
         // deletes count as zero-byte actions; conflict paths count too. If any
@@ -1761,13 +1793,13 @@ class SyncEngine(
                         "(unknown or too large size); uploaded unpadded"
                 }
                 spendQuota(outcome.remoteSize)
-                uploaded++
+                stats.uploaded++
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 progress?.failFile()
-                errors++
+                stats.errors++
                 protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
@@ -1824,7 +1856,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = expectedSize ?: result.remoteSize,
+                        wireBytes = result.remoteSize,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
                         checksumVerified = result.checksumVerified,
@@ -1839,19 +1871,19 @@ class SyncEngine(
                     direction = "DOWNLOAD",
                     localSize = result.localSize,
                     localModified = result.localModified,
-                    remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    remoteSize = result.remoteSize,
                     tombstone = false,
                     remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
                     localHash = result.localHash,
                 )
-                downloaded++
+                stats.downloaded++
                 progress?.completeFile(expectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 progress?.failFile()
-                errors++
+                stats.errors++
                 protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
@@ -1859,7 +1891,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = -1L,
-                        wireBytes = expectedSize ?: -1L,
+                        wireBytes = expectedSize?.takeIf { it >= 0L } ?: -1L,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
                         error = e,
@@ -1942,12 +1974,12 @@ class SyncEngine(
                         "(unknown or too large size); uploaded unpadded"
                 }
                 spendQuota(outcome.remoteSize)
-                uploaded++
+                stats.uploaded++
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
                 messages += "${rule.name}: edit propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                errors++; protectedPaths += relativePath
+                stats.errors++; protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2020,7 +2052,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = remoteByPath[relativePath] ?: result.remoteSize,
+                        wireBytes = result.remoteSize,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + replaceDownloadRetries,
                         checksumVerified = result.checksumVerified,
@@ -2031,24 +2063,24 @@ class SyncEngine(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
                     localSize = result.localSize, localModified = result.localModified,
-                    remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    remoteSize = result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
                     localHash = result.localHash,
                 )
-                downloaded++
+                stats.downloaded++
                 progress?.completeFile(replaceExpectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
                 messages += "${rule.name}: remote edit propagated to phone $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                errors++; protectedPaths += relativePath
+                stats.errors++; protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = localByPath[relativePath]?.size ?: -1L,
-                        wireBytes = replaceExpectedSize ?: -1L,
+                        wireBytes = replaceExpectedSize?.takeIf { it >= 0L } ?: -1L,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + replaceDownloadRetries,
                         error = e,
@@ -2111,7 +2143,7 @@ class SyncEngine(
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                errors++; protectedPaths += relativePath
+                stats.errors++; protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2175,7 +2207,7 @@ class SyncEngine(
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                errors++; protectedPaths += relativePath
+                stats.errors++; protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2287,10 +2319,11 @@ class SyncEngine(
                         progress?.startFile(SyncPhase.UPLOADING, relativePath, local.size.takeIf { it >= 0L })
                         progress?.failFile()
                     }
-                    errors++
-                    quotaBlockedConflictCopyCount++
+                    stats.errors++
+                    stats.quotaBlockedConflictCopyCount++
                     protectedPaths += relativePath
                     unresolvedConflicts += relativePath
+                    quotaBlockedConflictPaths += relativePath
                     collector.record(
                         TransferDiagnosticEntry(
                             timestampEpochMs = deps.clock.now(),
@@ -2372,7 +2405,7 @@ class SyncEngine(
                             "(unknown or too large size); uploaded unpadded"
                     }
                     spendQuota(outcome.remoteSize)
-                    uploaded++
+                    stats.uploaded++
                     if (plannedConflict) {
                         progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
                     }
@@ -2455,7 +2488,7 @@ class SyncEngine(
                             relativePath = relativePath,
                             direction = TransferDirection.DOWNLOAD,
                             localBytes = local.size,
-                            wireBytes = remoteByPath[relativePath] ?: -1L,
+                            wireBytes = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: -1L,
                             startedMs = restoreStartedMs,
                             retries = transferRetriesSince(client, restoreRetriesBefore) +
                                 restoreDownloadRetries,
@@ -2470,7 +2503,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = remoteByPath[relativePath] ?: result.remoteSize,
+                        wireBytes = result.remoteSize,
                         startedMs = restoreStartedMs,
                         retries = transferRetriesSince(client, restoreRetriesBefore) +
                             restoreDownloadRetries,
@@ -2482,12 +2515,12 @@ class SyncEngine(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
                     localSize = result.localSize, localModified = result.localModified,
-                    remoteSize = remoteByPath[relativePath] ?: result.remoteSize,
+                    remoteSize = result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
                     localHash = result.localHash,
                 )
-                downloaded++
+                stats.downloaded++
                 if (plannedConflict) {
                     progress?.completeFile(
                         remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
@@ -2498,7 +2531,7 @@ class SyncEngine(
                 throw e
             } catch (e: Exception) {
                 if (plannedConflict) progress?.failFile()
-                errors++
+                stats.errors++
                 messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
                 unresolvedConflicts += relativePath
             }
@@ -2532,6 +2565,7 @@ class SyncEngine(
             messages += "${rule.name}: conflict (kept both sides) $relativePath"
         }
         for (relativePath in unresolvedConflicts.distinct()) {
+            if (relativePath in quotaBlockedConflictPaths) continue
             val integrity = recordByPath[relativePath]?.integrityMismatch == true
             collector.record(
                 TransferDiagnosticEntry(
@@ -2583,7 +2617,8 @@ class SyncEngine(
                 plannedExpiryPaths = plannedExpiryTargets.mapTo(mutableSetOf()) { it.relativePath },
             )
         }
-        errors += expiry.failed
+        stats.errors += expiry.failed
+        stats.deletedExpired = expiry.deleted
         if (stopReason != null) {
             stopped = true
             protectedPaths += plannedPaths
@@ -2618,18 +2653,18 @@ class SyncEngine(
         currentCoroutineContext().ensureActive()
 
         val summary = RunSummary(
-            uploaded = uploaded,
-            downloaded = downloaded,
+            uploaded = stats.uploaded,
+            downloaded = stats.downloaded,
             conflicts = unresolvedConflicts.size,
-            deletedExpired = expiry.deleted,
-            errors = errors,
-            quotaBlockedUploads = quotaBlockedUploadCount + quotaBlockedConflictCopyCount,
+            deletedExpired = stats.deletedExpired,
+            errors = stats.errors,
+            quotaBlockedUploads = stats.quotaBlockedUploadCount + stats.quotaBlockedConflictCopyCount,
             paused = stopReason == StopReason.PAUSED,
             cancelled = stopReason == StopReason.CANCELLED,
             messages = messages,
         )
         val outcome = when {
-            errors > 0 -> LogOutcome.ERROR
+            stats.errors > 0 -> LogOutcome.ERROR
             unresolvedConflicts.isNotEmpty() -> LogOutcome.CONFLICTS
             else -> LogOutcome.SUCCESS
         }
@@ -2646,8 +2681,8 @@ class SyncEngine(
                 StopReason.CANCELLED -> append("Cancelled at a safe file boundary; completed files were saved. ")
                 null -> Unit
             }
-            append("Uploaded $uploaded, downloaded $downloaded, ")
-            append("conflicts ${unresolvedConflicts.size}, expired-deleted ${expiry.deleted}, errors $errors")
+            append("Uploaded ${stats.uploaded}, downloaded ${stats.downloaded}, ")
+            append("conflicts ${unresolvedConflicts.size}, expired-deleted ${stats.deletedExpired}, errors ${stats.errors}")
             val shown = messages.take(LOG_MESSAGE_LIMIT)
             shown.forEach { append("\n• $it") }
             if (messages.size > shown.size) append("\n• …and ${messages.size - shown.size} more")
@@ -3549,11 +3584,27 @@ class SyncEngine(
         val uri: String,
         val localSize: Long,
         val localModified: Long,
+        /** Known remote/wire bytes, or -1 when genuinely unknown (encrypted). */
         val remoteSize: Long,
         val localHash: String? = null,
         val checksumVerified: Boolean = false,
         val resumeUsed: Boolean = false,
     )
+
+    /**
+     * Known remote wire size for a completed download. Plain unencrypted files
+     * may use the known local plaintext size; encrypted downloads never report
+     * plaintext bytes as wire bytes (unknown stays -1).
+     */
+    private fun effectiveDownloadWireBytes(
+        rule: FolderRule,
+        expectedRemoteSize: Long?,
+        localSize: Long,
+    ): Long {
+        val expected = expectedRemoteSize?.takeIf { it >= 0L }
+        if (expected != null) return expected
+        return if (rule.encryptionEnabled) -1L else localSize
+    }
 
     private data class WriteAttempt(val written: Long, val sourceError: IOException? = null)
 
@@ -4797,7 +4848,7 @@ class SyncEngine(
                         uri = replaced.uri,
                         localSize = localSize,
                         localModified = replaced.lastModified,
-                        remoteSize = expectedRemoteSize ?: localSize,
+                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4841,7 +4892,7 @@ class SyncEngine(
                     uri = copied.uri,
                     localSize = localSize,
                     localModified = copied.lastModified,
-                    remoteSize = expectedRemoteSize ?: localSize,
+                    remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                     localHash = localHash,
                     checksumVerified = checksumVerified,
                     resumeUsed = resumeUsed,
@@ -4857,7 +4908,7 @@ class SyncEngine(
                         uri = moved.uri,
                         localSize = localSize,
                         localModified = moved.lastModified,
-                        remoteSize = expectedRemoteSize ?: localSize,
+                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4877,7 +4928,7 @@ class SyncEngine(
                         uri = node.uri,
                         localSize = localSize,
                         localModified = node.lastModified,
-                        remoteSize = expectedRemoteSize ?: localSize,
+                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4923,7 +4974,7 @@ class SyncEngine(
                 uri = target.uri,
                 localSize = localSize,
                 localModified = target.lastModified,
-                remoteSize = expectedRemoteSize ?: localSize,
+                remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                 localHash = localHash,
                 checksumVerified = checksumVerified,
                 resumeUsed = resumeUsed,
