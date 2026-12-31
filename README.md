@@ -5,7 +5,7 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current development:** **v0.8 Phase 8c (DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 diagnostics + ARCH-08 local metrics/history) merged locally at `122dec4`** (branch
+**Current development:** **v0.8 Phase 8d/8e (SYNC-03 authenticated/digest-protected resume sidecars + QA-03 DAV protocol conformance tests) merged locally at `6028808`** (branch `feature/v1-webdav-sync`, 7 commits ahead of `origin/main` `983898e`; docs pending commit/push/CI; **unreleased**, version remains `0.7.0`/10; `v0.8.0` release pending owner). **Live-rclone verification on `6028808` passed** (`/tmp/opencode/v08-phase2b-live.log`, `EXIT:0`): **1584 total = 1583 passed + 1 rclone skip, 0 failures/errors, 79 suites**; lint debug+release clean (6 hints), debug+androidTest APKs built; +59 tests/+4 suites vs Phase 8c base `983898e` 1525/75 (SYNC-03 +32/+1: new `ResumeSidecarTest` 11, `CrossRunResumeTest` 30→51; QA-03 +27/+3: new `SyncCollectionConformanceTest` 9, `DavLockConformanceTest` 5, `WebDavClientConformanceTest` 13; support `EngineTestSupport.kt`). Worktrees: SYNC-03 final `3f6843a` 1557/76 (1552+5), QA-03 `bd23f94` 1552/78 (1547+5). Reviews: SYNC-03 3 specialist reviews no P0/P1, P2s fixed `e4fae1c`, delta P1 fixed `3f6843a`, second delta no P0/P1; QA-03 1 read-only review no P0/P1, P2 comments fixed `bd23f94` (`REVIEW.md` §§36–37). SYNC-03 is Done-with-limits/Partial; QA-03 is Partial/Done-with-limits (tests-only). **Historical Phase 8c:** **v0.8 Phase 8c (DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 diagnostics + ARCH-08 local metrics/history) merged locally at `122dec4`** (branch
 `feature/v1-webdav-sync`, 12 commits / 3 merges ahead of `origin/main` `f100017`; docs pending
 commit/push/CI; **unreleased**, version remains `0.7.0`/10; `v0.8.0` release
 pending owner). **Live-rclone verification on `122dec4` passed**
@@ -50,7 +50,12 @@ Prior `v0.6.0` was **released**
 setup-gradle SHA bump merged as `f3502ad` with CI green; PR #3 Gradle wrapper
 + 10 deps deferred).
 
-**v0.8 Phase 8c "Protocol depth & performance" — DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 transfer diagnostics + ARCH-08 local metrics/history merged locally at `122dec4` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
+**v0.8 Phase 8d/8e — SYNC-03 authenticated/digest-protected resume sidecars + QA-03 DAV protocol conformance tests merged locally at `6028808` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
+on branch `feature/v1-webdav-sync` (7 commits ahead of `origin/main` `983898e`; no local `main`).
+Commits since `983898e`: QA-03 `f7701c3` feat + `bd23f94` test comment/citation cleanup (merge `b31ef1f`); SYNC-03 `33b83ae` feat + `e4fae1c` fix + `3f6843a` final digest fix (merge `6028808`). **Main combined live-rclone verification on `6028808` passed** (`/tmp/opencode/v08-phase2b-live.log`, `EXIT:0`): **1584 total = 1583 passed + 1 rclone skip, 0 failures/errors, 79 suites**; lint debug+release clean (6 hints), debug+androidTest APKs built; worktrees SYNC-03 final `3f6843a` 1557/76 (1552+5), QA-03 `bd23f94` 1552/78 (1547+5). +59 tests/+4 suites vs Phase 8c base `983898e` 1525/75: new `ResumeSidecarTest` 11, `SyncCollectionConformanceTest` 9, `DavLockConformanceTest` 5, `WebDavClientConformanceTest` 13; changed `CrossRunResumeTest` 30→51 (+21), support `EngineTestSupport.kt`. Reviews: SYNC-03 3 specialist reviews no P0/P1, P2s fixed `e4fae1c`, delta P1 final digest guard fixed `3f6843a`, second delta no P0/P1 (P2 notes sidecar no-base-URL hostname-only assertion, streaming SHA-256 on every fresh download bounded overhead, indirect zero-byte mtime test); QA-03 1 read-only review no P0/P1, P2 comments/citations fixed `bd23f94` (`REVIEW.md` §§36–37).
+Phase 8d/8e delivers: SYNC-03 authenticated v2 resume sidecars with full SHA-256 received wire prefix digest, 128-bit profile-bound resume binding, HMAC-SHA256 tag, bounded strict codec ≤2048 bytes rejecting legacy v1/tamper/truncation/reorder/duplicates/unknown, default fail-closed key provider + production `AndroidResumeKeyProvider` wrapped 32-byte per-install key via existing Keystore AES-GCM dedicated AAD, validation before Range append/splice, final temp re-verification whenever resumed, progress-gated refresh/7-day expiry, cancellation-during-verification cleanup, legacy/unauthenticated pairs discarded for full redownload, encrypted ciphertext digest, checksum/decrypt order unchanged; and QA-03 tests-only DAV conformance suites for RFC 6578 sync-collection/parser (§3.8–§3.13/§5.1 If), RFC 4918 L1 locks/examples/error/multistatus/hostile + rclone token rejection, conditional If/ETag/COPY/MOVE/207/status sanitization/encoding, quota Depth-0, checksum Want-Digest/Digest GET/PUT/HEAD/Range/PROPFIND malformed, capability probe fallback with no production bugs. Limits: SYNC-03 best-effort tamper-evidence (not device-backed HMAC), non-atomic sidecar rewrite torn-detected, resume fail-safe disable on key failure, no ConfigArchive/backup support, no Android provider instrumentation, process-local lock not cross-process, cache invalidation on process restart only, zero-byte `wa` mtime edge, weak ETag codec accepted/engine strong; QA-03 partial PUT/chunk container not implemented/covered, REPORT transport/token store/paging/engine fallback not implemented, L1 lock unwired, moderate overlap, strict fail-closed RFC literal example decisions.
+
+**Historical v0.8 Phase 8c "Protocol depth & performance" — DAV-02 S1 sync-collection primitives, DAV-07 L1 lock primitives, XFER-09 transfer diagnostics + ARCH-08 local metrics/history merged locally at `122dec4` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
 on branch `feature/v1-webdav-sync` (12 commits / 3 merges ahead of `origin/main` `f100017`; no local `main`).
 Commits since `f100017`: DAV-02 `d48e2ca` feat + `0d83a02` fix (merge `9095908`); DAV-07 `25f54bc` feat + `c6302be` fix + `9a3d701` fix (merge `910d62c`); metrics/diagnostics `25cde1e` feat + `42c7118` fix + `4294241` fix + `43b59f2` tests (merge `122dec4`). **Main combined live-rclone verification on `122dec4` passed** (`/tmp/opencode/v08-phase2-live.log`, `EXIT:0`): **1525 total = 1524 passed + 1 rclone skip, 0 failures/errors, 75 suites**; lint debug+release clean (6 hints), debug+androidTest APKs built; worktrees DAV-02 S1 fix `0d83a02` 1450/71 (1445+5), DAV-07 L1 fix `9a3d701` 1422/71 (1417+5), metrics fix final `43b59f2` 1457/73 (1452+5). +123 tests/+5 suites vs Phase 8b base `f100017` 1402/70: new `SyncCollectionTest` 48, `DavLockTest` 19, `TransferDiagnosticsTest` 8, `SyncMetricsTest` 30, `StoreObservabilityTest` 3; changed `ConfigArchiveTest` 44→46, `DavConditionalTest` 5→6, `DebugBundleExportTest` 10→11, `DiagnosticsBundleTest` 22→25, `LogRedactionTest` 58→60, `SecurityUiTest` 13→14, `WebDavTransportAndStatusTest` 22→25, `WebDavUrlAndCodecTest` 32→34. Reviews: 3 specialist reviews each group no P0; DAV-02 P1s fixed `0d83a02` delta no P0/P1 (P2 test gaps); DAV-07 P1 quadratic XML accumulation + P2s fixed `c6302be`, delta P1 href percent escapes/status line fixed `9a3d701`, quick delta no P0/P1 (P2 `%Z` test gap); XFER-09/ARCH-08 P1s fixed `42c7118`, delta two P1s remoteSize invariant fixed `4294241`, second delta no P0/P1 production, P2 test weaknesses fixed `43b59f2` (`REVIEW.md` §§33–35).
 Phase 8c delivers DAV-02 S1 pure RFC 6578 request builder/strict bounded parser/changed+removed/403 traversal/507 truncation/hierarchy+initialSync validation/token+error helpers (Partial S1, default unused, `ctag` removed); DAV-07 L1 pure RFC 4918 lock create/refresh/UNLOCK builders, strict Depth/Timeout/Coded-URL/percent-escape token validation parity, bounded lockdiscovery/supportedlock/DAV:error + multistatus parsers, strict error/status mapping, redacted toString (Research/L1 primitives, not wired); XFER-09 structured local-only bounded transfer diagnostics + safe error mapping + retry/bytes/ambiguous tracking + redacted optional debug-bundle sections; ARCH-08 bounded local run history/metrics (50 runs), Home/Logs summaries via redacted paths, atomic persistence with corrupt backup, partial run counters, non-negative record remoteSize invariant, ConfigArchive exclusion, no telemetry. Limits: DAV-02 no REPORT transport/token store/engine wiring, parser cannot prove initial completeness, owner decisions pending; DAV-07 no L2/engine locking, rclone non-compliant, owner decisions pending; XFER-09/ARCH-08 failed bytes excluded, expiry sweeps/user conflict resolution not individual diagnostics, cancellation pre-rule may lack history, OkHttp internal retries uncounted, batch without history drops global eviction count, no archive retention/import, no Compose/device tests.
@@ -321,6 +326,8 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
 
 ## Features
 
+- **Authenticated resume sidecars (v0.8 Phase 8d, SYNC-03, done-with-limits/partial)**: cross-run download resume sidecars are now a deterministic bounded ASCII v2 format (`WDS-RESUME-SIDECAR`, ≤2048 bytes) containing expected wire size (≤8 GiB), exact received wire-byte count, base64url strong ETag (≤512 bytes), encryption flag, full SHA-256 of the received partial wire prefix, a 128-bit profile-bound resume binding (rule/profile/canonical base URL/username/auth scheme/local tree URI/relative+remote path; no plaintext names/credentials/paths), and an HMAC-SHA256 tag. Decode is strict (rejects legacy v1/unknown versions/truncation/control/non-ASCII/duplicate/reordered/unknown/malformed/bounds/key/tag issues, never throws) with constant-time comparison and a bounded streaming `DigestAccumulator` (64 KiB default, capped 256 KiB). The key provider is injectable and defaults to fail-closed; production `AndroidResumeKeyProvider` generates a 32-byte per-install SecureRandom secret wrapped with existing `KeystoreCrypto` AES-GCM under dedicated AAD `resume-sidecar-key:v1` in app-private prefs (process-wide locked/cached, commit-result/read-back checked, corrupt/unreadable regeneration, null on failure disables resume fail-safe); backups remain excluded. Before any Range append/splice the engine validates key presence, naming/stat, bounded read, codec/HMAC, metadata match, 128-bit binding, received/temp bounds, positive mtimes ≤7 days, and streaming prefix digest; invalid/tampered/forged/legacy/unauthenticated pairs discard temp+sidecar and full-redownload from byte 0 without touching existing target/record. Sidecars checkpoint after each response append and refresh on cancellation/retryable exhaustion only when new bytes arrived (no zero-progress retention drift); every download temp maintains a streaming wire digest, final temp digest re-verification runs whenever resumed, encrypted rules digest ciphertext wire bytes, checksum/decrypt ordering is unchanged, lazy `wa` open avoids zero-byte mtime drift, `resumeUsed` resets on full-200. Limits: local attacker with app-private access + app Keystore/process access can forge (best-effort tamper-evidence, no device-backed HMAC); non-atomic in-place sidecar rewrite (torn writes detected, not prevented); resume disabled fail-safe if key provider absent/Keystore failure; no sidecar/key support in ConfigArchive/backups; no Android/device instrumentation for the provider (pure JVM helpers + engine fail-closed tested); process-wide lock is process-local; cache not invalidated after runtime wipe/corruption until process restart; zero-byte `wa` mtime edge; sidecar codec accepts weak ETag while engine enforces strong.
+- **DAV protocol conformance tests (v0.8 Phase 8e, QA-03, partial/done-with-limits, tests-only)**: new `SyncCollectionConformanceTest` (9), `DavLockConformanceTest` (5), `WebDavClientConformanceTest` (13) exercise MockWebServer/real-client RFC 6578 sync-collection bodies/parser (§3.8–§3.13 examples adapted for requested `resourcetype`; literal §3.8/§3.9 examples omit requested `resourcetype` → fail-closed `MISSING_RESOURCETYPE`; §5.1 `If`), RFC 4918 L1 lock builders/parsers/examples/error/multistatus/hostile inputs + rclone numeric token rejection, conditional `If`/ETag/COPY/MOVE/207/status sanitization/encoding, quota root Depth-0 non-mutating PROPFIND, Want-Digest/Digest checksum GET/PUT/HEAD/Range/PROPFIND + malformed inputs, and capability probe OPTIONS/PROPFIND fallback. No production bugs found. Limits: partial PUT/chunk container not implemented/not covered; REPORT transport/token store/paging/engine fallback not implemented (raw OkHttp + direct parser tests only); L1 lock unwired; existing suites remain primary for exhaustive caps/fuzz/engine flows; moderate overlap with existing coverage; strict fail-closed literal RFC decisions (weak ETag with spaces rejected per RFC 9110 `etagc`; empty `lock-token-submitted` rejected per §16 `(href+)`; sync-token `#` rejected; rclone numeric tokens rejected; `Second-0` rejected stricter than ABNF).
 - **Local sync metrics/history & transfer diagnostics (v0.8 Phase 8c, ARCH-08/XFER-09, done-with-limits/partial)**: local-only bounded `SyncRunMetric` history (50 runs; outcomes, durations, files/bytes plaintext vs wire bytes, retries, conflicts, errors, quota/safety, deferred reason) and `TransferDiagnosticEntry` per-transfer diagnostics (50/run, 100 global, stable error classes/status mapping, safe labels, retries/ambiguous recovery/checksum/resume, logical relative paths only, no raw exception prose/URLs/credentials/server bodies). Home shows a metrics summary and recent 3 runs; Logs shows a summary, recent 5 runs and recent 5 diagnostics in the scrollable list using redacted display text (`UNKNOWN` labels for corrupt persisted values; repeated identical DEFERRED rows coalesced). Stored via StateCodec/Store with corrupt backup and normalization caps (path 512/ruleId 128/enum 64, control stripping, surrogate-safe truncation); partial run counters survive cancellation/mid-run exceptions; `DownloadedFile.wireBytes` stays separate from non-negative record `remoteSize`; ConfigArchive excludes observability like logs; debug bundle optionally includes redacted diagnostics/history/summary under the staged 128 KiB cap while empty/legacy bundles keep their exact shape; no telemetry/network/permissions. Limits: failed-attempt bytes excluded, expiry sweeps/user conflict resolution not individual diagnostics, cancellation before/outside rule may lack a history entry, OkHttp internal transparent retries uncounted, batch without history drops global eviction count, repeated deferrals with changed reason/real run append, no archive retention/import, logs remain capped 200, no Compose/device tests.
 - **RFC 6578 sync-collection protocol primitives (v0.8 Phase 8c, DAV-02 Partial S1)**: new `sync/SyncCollection.kt` pure `REPORT sync-collection` request builder (element order, DAV namespace, escaped opaque token, empty initial token, `1|infinite`, optional `nresults` 1..100000, existing listing property set) and strict bounded namespace-aware parser for changed entries, top-level 404 removed members (report-only, no remote delete synthesis), 403 child traversal fallback errors, request-URI 507 truncation, duplicate/contradictory hierarchy rejection, `initialSync` removal rejection, same-origin absolute href/descendant validation, token validation/equality and status-gated HTTP error helpers; `ctag` removed (non-standard). **Default unused with zero behavior change**; limits: no `WebDavClient`/`RemoteApi` REPORT transport/retry/MockWebServer matrix (S4), no token/snapshot store/merge/reconciliation (S2/S3), no engine opt-in/fallback/safety wiring (S5), removed collections reported only, no sync-token logging/redaction, fail-closed strict response shapes, parser cannot prove initial-report completeness; owner decisions pending.
 - **RFC 4918 WebDAV lock protocol primitives (v0.8 Phase 8c, DAV-07 Research L1)**: new `sync/DavLock.kt` pure LOCK create/refresh + UNLOCK request builders, strict XML escaping, explicit required Depth validation (infinity explicit-only; future engine must never lock unmapped/root and only use file Depth 0 exclusive), validated Timeout bounds, body-less refresh, strict `Lock-Token` Coded-URL and token percent-escape validation parity with `DavConditional`, bounded `lockdiscovery`/`supportedlock`/`DAV:error` + PROPFIND multistatus parsers, strict error/status mapping and redacted `toString`. **Not wired; no behavior/capability/UI/storage change**; limits: L2 capability/state persistence and L3+ client/engine lock coordination deferred/research, live rclone LOCK non-compliant strict rejection, locks advisory only (RFC 4918 §7.2), engine recommendations keep `If-Match`, abort on 423/412/409/auth/noncompliance/lost lock, UNLOCK finally, no auto-retry LOCK; owner decisions pending.
@@ -911,30 +918,47 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
   and local trash backup stay active) while strong listing ETags keep
   `If-Match`/`If-Range` and strict validation. Cross-run resume remains
   strong-ETag only even with compat on.
-- **Resumable downloads (cross-run)**: within-run retries use
-  `Range`/`If-Range`/`If-Match` with a strong ETag only (weak or missing ETags
-  restart from zero), validate `206` `Content-Range`, require the response
-  ETag to match sent validators, restart safely on `200`/`416` or provider
-  append failure, and bound attempts (4) and size per attempt. A conditional
-  `200` must prove `If-Match` with a matching ETag. Cross-run resume is
-  eligible only with a strong quoted ETag plus known listing size ≥ 0; weak or
-  missing ETags and unknown sizes keep within-run resume only (no sidecar).
-  Stable hidden files `.wds-part-<key>` and `.wds-resume-<key>` live in the
-  target folder, where `<key>` is the first 32 hex chars (128-bit) of
-  SHA-256(`ruleId\nrelativePath\nremotePath`). The strict v1 sidecar (≤1024
-  bytes, all four fields required) stores `v=1`, `size=`, `etag=` (base64url
-  strong ETag), and `enc=0|1`; it contains no plaintext names or content
-  (local metadata is locally visible). The pair survives retryable
-  network/read exhaustion and cancellation when >0 wire bytes were written,
-  and is deleted on success, 412, final 416, malformed/4xx, size/cap mismatch,
+- **Resumable downloads (cross-run, authenticated v2 sidecar)**: within-run
+  retries use `Range`/`If-Range`/`If-Match` with a strong ETag only (weak or
+  missing ETags restart from zero), validate `206` `Content-Range`, require
+  the response ETag to match sent validators, restart safely on `200`/`416` or
+  provider append failure, and bound attempts (4) and size per attempt. A
+  conditional `200` must prove `If-Match` with a matching ETag. Cross-run
+  resume is eligible only with a strong quoted ETag plus known listing size
+  ≥ 0; weak or missing ETags and unknown sizes keep within-run resume only (no
+  sidecar). Stable hidden files `.wds-part-<key>` and `.wds-resume-<key>` live
+  in the target folder, where `<key>` is the first 32 hex chars (128-bit) of
+  SHA-256(`ruleId\nrelativePath\nremotePath`). Since v0.8 Phase 8d (SYNC-03)
+  the sidecar is a deterministic bounded ASCII **v2** format
+  (`WDS-RESUME-SIDECAR`, ≤2048 bytes) with ordered expected wire size (≤8 GiB),
+  exact received wire-byte count, base64url strong ETag (≤512 bytes),
+  encrypted flag, full SHA-256 of the received partial wire prefix, a 128-bit
+  profile-bound resume binding (rule/profile/canonical base URL/username/auth
+  scheme/local tree URI/relative+remote path length-prefixed SHA-256, no
+  plaintext), and an HMAC-SHA256 tag. Decode is strict and never throws;
+  legacy v1 sidecars, unknown versions, truncation, control/non-ASCII,
+  duplicates/reordering/unknown fields, malformed encodings, invalid bounds,
+  missing/wrong-length keys, and bad tags are rejected. The pair survives
+  retryable network/read exhaustion and cancellation when >0 wire bytes were
+  written (progress-gated refresh; no zero-progress retention drift), and is
+  deleted on success, 412, final 416, malformed/4xx, size/cap mismatch,
   decrypt/hash failure, target race/promote/snapshot failure, invalid sidecar,
-  or non-resumable paths. A complete adopted temp (`size == expected`) is
+  or non-resumable paths; invalid/tampered/forged/legacy/unauthenticated pairs
+  discard temp+sidecar and full-redownload from byte 0 with existing
+  target/record untouched. A complete adopted temp (`size == expected`) is
   promoted directly on the next run without GET (no 416 re-download);
   encrypted downloads resume ciphertext then decrypt; replace-existing
-  downloads participate with the snapshot/hash guard. Corrupt/invalid/version
-  or enc mismatch/size or ETag mismatch/missing temp/size out of bounds/zero
-  mtime/stale >7 days discards the pair and starts fresh; 1-hour orphan sweeps
-  remove leftover temps/sidecars. Stable temp/sidecar creation uses
+  downloads participate with the snapshot/hash guard. Before any Range
+  append/splice the engine validates key presence, naming/stat, bounded read,
+  codec/HMAC, metadata match, 128-bit binding, received/temp bounds, positive
+  mtimes ≤7 days, and streaming prefix digest; every download temp maintains a
+  streaming wire digest and final temp re-verification runs whenever resumed
+  (fails closed if absent/mismatch, discards temp+sidecar/no promote).
+  1-hour orphan sweeps remove leftover temps/sidecars; 7-day pair expiry. Key
+  provider defaults fail-closed; production `AndroidResumeKeyProvider` wraps a
+  32-byte per-install SecureRandom secret via existing `KeystoreCrypto` AES-GCM
+  (dedicated AAD `resume-sidecar-key:v1`, app-private prefs, process-wide
+  locked/cached, commit/read-back checked). Stable temp/sidecar creation uses
   octet-stream extensionless-safe names and falls back to a random
   non-resumable temp if the provider renames/rejects. Privacy note:
   unencrypted partial plaintext may persist locally up to 7 days after
@@ -1001,6 +1025,8 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
+- **Resume sidecars (v0.8 Phase 8d SYNC-03)**: best-effort tamper-evidence only (a local attacker with app-private access plus app Keystore/process access can forge sidecars; no device-backed HMAC); sidecar rewrite is in-place/non-atomic so torn writes are detected via HMAC/structure but not prevented; resume is disabled fail-safe (full redownload) if the key provider is absent or Keystore/prefs fail; no sidecar/key support in ConfigArchive/backups; pure JVM helpers + engine fail-closed tests only (no Android/device instrumentation for `AndroidResumeKeyProvider`); its process-wide lock is process-local not cross-process; cached key is not invalidated after runtime wipe/corruption until process restart (next start fails safe); lazy `wa` open zero-byte mtime edge; sidecar codec accepts weak ETags while the engine enforces strong-ETag resume eligibility; unencrypted partial plaintext may persist locally up to 7 days after cancellation/network failure.
+- **DAV protocol conformance tests (v0.8 Phase 8e QA-03)**: partial PUT/chunk container not implemented/not covered; REPORT transport/token store/paging/engine fallback not implemented (raw OkHttp + direct parser tests only); L1 lock unwired (no WebDavClient LOCK/UNLOCK workflow); existing suites remain primary for exhaustive caps/fuzz/engine flows; moderate overlap with existing coverage; intentional strict fail-closed RFC literal decisions (RFC 6578 §3.8/§3.9 literal examples omit requested `resourcetype` → `MISSING_RESOURCETYPE`; RFC 4918 §10.4.9 weak ETag with spaces rejected by RFC 9110 `etagc`; §9.8.8/§9.9.6 empty `lock-token-submitted` rejected per §16 `(href+)`; sync-token `#` rejected; rclone numeric tokens rejected; `Second-0` rejected stricter than ABNF).
 - **Local observability (v0.8 Phase 8c)**: transfer diagnostics are local-only and bounded (50/run, 100 global; logs stay capped 200); failed-attempt bytes are excluded; expiry sweeps and user conflict resolution are not individual diagnostics; cancellation before/outside a rule may lack a history entry; repeated deferrals with changed reason or a real run append rows (identical same-rule/reason deferrals coalesce); a batch with diagnostics but no history metric drops global-cap eviction counts; OkHttp-internal transparent retries are not counted; encrypted unknown-size wire bytes are `-1` (plain unknown uses plaintext); no archive retention/import of metrics/diagnostics; debug bundle includes redacted observability only when present and stays within the staged 128 KiB cap; corrupt persisted enum-like values render as `UNKNOWN`; no Compose/device tests. Debug-bundle legacy/empty output shape is unchanged.
 - **DAV-02 sync-collection (v0.8 Phase 8c Partial S1)**: pure protocol builder/parser only — default unused, zero behavior change, no `WebDavClient`/`RemoteApi` REPORT transport/retry/MockWebServer matrix (S4), no token/snapshot store/merge/reconciliation (S2/S3), no engine opt-in/fallback/safety wiring (S5), removed collections are reported only (no remote delete synthesis/descendant expansion), callers must pass origin + apply SafetyPaths/rule-root, no sync-token logging/redaction integration, parser cannot prove server completeness on initial reports, `ctag` removed (non-standard), intentionally strict fail-closed shapes (multi-href responses, query/fragment hrefs, token `#`, padded token/href, non-declaration PIs). Owner decisions pending on opt-in exposure/fallback/removal confirmation/staleness/token persistence.
 - **DAV-07 locking (v0.8 Phase 8c Research L1)**: pure RFC 4918 primitives only, not wired, no capability/state/UI/storage change; L2 and L3+ deferred/research; live rclone v1.76.1 LOCK is non-compliant (bare numeric tokens, 404 lockdiscovery, 201 on existing LOCK) and strictly rejected; locks are advisory only (RFC 4918 §7.2); if engine locking is ever approved, file Depth-0 exclusive only, never lock unmapped/root/collection, keep ETag `If-Match`, abort on 423/412/409/auth/noncompliance/lost lock, UNLOCK in finally, no auto-retry LOCK; multistatus matching is exact validated href equality. Owner decisions pending on go-no-go/noncompliant policy/UI visibility/templates.
@@ -1129,15 +1155,19 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
   sizes; ranged 206 totals also enforce the cap). Range resume uses strong
   ETags only (up to 4 attempts within a run), validates 206/conditional-200
   response ETags strictly, and restarts from zero when the server returns
-  200/ignores Range or the provider cannot append. Cross-run resume (Batch A
-  `454036b`) is limited to strong quoted ETags plus known listing size ≥ 0 and
-  stores a strict visible v1 sidecar (expected wire size, base64url strong
-  ETag, encryption flag; no plaintext names/content) beside a stable
-  `.wds-part-<key>` temp; weak/missing ETags or unknown size get within-run
-  resume only. Unencrypted partial plaintext may persist locally up to 7 days
-  after cancellation/network failure (privacy note); pairs are discarded on
-  invalid/mismatched metadata, 412/final 416/4xx, size/cap/decrypt/hash/target
-  failures, or after 7 days, and 1-hour orphan sweeps clean residue. Replacing
+  200/ignores Range or the provider cannot append. Cross-run resume is
+  limited to strong quoted ETags plus known listing size ≥ 0 and since v0.8
+  Phase 8d (SYNC-03) stores a strict authenticated visible v2 sidecar
+  (expected wire size, exact received bytes, base64url strong ETag, encryption
+  flag, full SHA-256 received wire prefix digest, 128-bit profile-bound
+  binding, HMAC-SHA256 tag, ≤2048 bytes; no plaintext names/content) beside a
+  stable `.wds-part-<key>` temp; weak/missing ETags or unknown size get
+  within-run resume only. Legacy v1/unauthenticated pairs are rejected and
+  full-redownloaded. Unencrypted partial plaintext may persist locally up to
+  7 days after cancellation/network failure (privacy note); pairs are
+  discarded on invalid/mismatched metadata, tamper/forged/legacy sidecar,
+  412/final 416/4xx, size/cap/decrypt/hash/target failures, or after 7 days,
+  and 1-hour orphan sweeps clean residue. Replacing
   an existing local file (edit propagation/conflict restore) moves the old
   file to local trash (verified copy fallback requires known source size and
   hash-verifies source/copy) and promotes the verified temp by rename or
@@ -1433,7 +1463,35 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1525 tests on v0.8 Phase 8c current development (merged locally at `122dec4`; unreleased, version still `0.7.0`/10; 75 suites)** —
+**1584 tests on v0.8 Phase 8d/8e current development (merged locally at `6028808`; unreleased, version still `0.7.0`/10; 79 suites)** —
+**Main combined live-rclone verification on `6028808` passed
+(`/tmp/opencode/v08-phase2b-live.log`, `EXIT:0`): 1584 total = 1583 passed + 1
+rclone skip, 0 failures/errors, 79 suites**; lint debug+release clean (6
+pre-existing hints); debug + androidTest APKs built. Worktrees: SYNC-03 final
+`3f6843a` **1557 total = 1552 passed + 5 skipped, 76 suites**; QA-03 `bd23f94`
+**1552 total = 1547 passed + 5 skipped, 78 suites**. +59 tests/+4 suites vs
+Phase 8c base `983898e` 1525/75: SYNC-03 +32/+1 (new `ResumeSidecarTest` 11
+at 0.137 s, `CrossRunResumeTest` 30→51 at 46.441 s, support
+`EngineTestSupport.kt`); QA-03 +27/+3 (new `SyncCollectionConformanceTest` 9
+at 0.329 s, `DavLockConformanceTest` 5 at 0.159 s,
+`WebDavClientConformanceTest` 13 at 0.760 s). Main XML total 200.36 s.
+Commits since `983898e`: QA-03 `f7701c3` feat + `bd23f94` test comment/citation
+cleanup (merge `b31ef1f`); SYNC-03 `33b83ae` feat + `e4fae1c` fix + `3f6843a`
+final digest fix (merge `6028808`); branch `feature/v1-webdav-sync` 7 commits
+ahead of `origin/main`; docs pending commit/push/CI. Reviews: SYNC-03 3
+specialist reviews no P0/P1, P2s fixed `e4fae1c`, delta P1 final digest guard
+fixed `3f6843a`, second delta no P0/P1 (P2 notes; `REVIEW.md` §36); QA-03 1
+read-only review no P0/P1, P2 comments/citations fixed `bd23f94`
+(`REVIEW.md` §37). Phase 8d/8e gaps: SYNC-03 best-effort tamper-evidence (no
+device-backed HMAC), non-atomic sidecar rewrite torn-detected, fail-safe
+resume disable on key failure, no ConfigArchive/backup support, no Android
+provider instrumentation, process-local lock, cache invalidation on process
+restart only, zero-byte `wa` mtime edge, weak ETag codec accepted/engine
+strong; QA-03 partial PUT/chunk container not implemented/covered, REPORT
+transport/token store/paging/engine fallback not implemented, L1 lock
+unwired, moderate overlap, strict fail-closed RFC literal decisions.
+
+**Historical Phase 8c: 1525 tests (merged locally at `122dec4`; unreleased, version still `0.7.0`/10; 75 suites)** —
 **Main combined live-rclone verification on `122dec4` passed
 (`/tmp/opencode/v08-phase2-live.log`, `EXIT:0`): 1525 total = 1524 passed + 1
 rclone skip, 0 failures/errors, 75 suites**; lint debug+release clean (6
