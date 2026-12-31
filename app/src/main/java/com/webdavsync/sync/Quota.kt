@@ -1,5 +1,6 @@
 package com.webdavsync.sync
 
+import com.webdavsync.crypto.FileCrypto
 import java.util.Locale
 
 /**
@@ -103,9 +104,34 @@ object Quota {
         "Upload blocked: server quota remaining $availableBytes bytes < planned $plannedBytes bytes"
 
     /**
+     * Exact on-wire upload size for a local file, matching engine upload rules:
+     * plaintext bytes for unencrypted rules; WDS4 padded ciphertext for
+     * encrypted rules with padding enabled and a known plaintext size within
+     * [FileCrypto.MAX_PLAIN_SIZE]; WDS3 otherwise. Returns null when the local
+     * size is unknown (negative) or the ciphertext size would overflow Long
+     * (callers treat that as unknown rather than guessing or wrapping).
+     */
+    fun uploadWireBytes(localSize: Long, encrypted: Boolean, padEncryptedSizes: Boolean): Long? {
+        if (localSize < 0L) return null
+        if (!encrypted) return localSize
+        if (padEncryptedSizes && localSize <= FileCrypto.MAX_PLAIN_SIZE) {
+            return FileCrypto.encryptedSizePadded(localSize)
+        }
+        // Same layout as FileCrypto.encryptedSize but overflow-safe:
+        // 32-byte WDS3 header + 20 bytes per data chunk + plaintext + 20-byte
+        // terminal chunk (empty plaintext has zero data chunks).
+        val chunks = if (localSize == 0L) 0L else (localSize - 1L) / FileCrypto.CHUNK_SIZE + 1L
+        if (chunks > (Long.MAX_VALUE - 52L) / 20L) return null
+        val overhead = 32L + chunks * 20L + 20L
+        if (localSize > Long.MAX_VALUE - overhead) return null
+        return localSize + overhead
+    }
+
+    /**
      * Evaluates planned upload bytes. [plannedBytes] is the sum of known
      * planned upload sizes; [allSizesKnown] is false when at least one planned
-     * file size is unknown. A known overflow still blocks; otherwise unknown
+     * file size is unknown. A known overflow (including a saturated plan sum
+     * when [plannedBytesOverflow] is true) still blocks; otherwise unknown
      * sizes fail open. A null/non-positive [plannedBytes] with known sizes
      * allows (zero-byte upload plan).
      */
@@ -113,6 +139,7 @@ object Quota {
         quota: QuotaResult?,
         plannedBytes: Long?,
         allSizesKnown: Boolean = true,
+        plannedBytesOverflow: Boolean = false,
     ): QuotaPreflight {
         if (quota == null) return QuotaPreflight.Unknown("quota not fetched")
         if (!quota.supported) {
@@ -123,7 +150,7 @@ object Quota {
         if (plannedBytes == null || plannedBytes < 0L) {
             return QuotaPreflight.Unknown("planned upload size unknown")
         }
-        if (plannedBytes > available) {
+        if (plannedBytesOverflow || plannedBytes > available) {
             return QuotaPreflight.Insufficient(available, plannedBytes)
         }
         if (!allSizesKnown) {

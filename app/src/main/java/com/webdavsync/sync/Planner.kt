@@ -79,6 +79,11 @@ data class SyncPlan(
  * server). Deletion propagation still treats an ETag mismatch as "remote
  * changed" and refuses to delete the remote copy.
  *
+ * Records with [SyncedFileRecord.integrityMismatch] (a prior upload checksum
+ * failure) are never treated as in sync or baselined: both-sides and
+ * remote-only markers become conflicts; a local-only marker (remote gone) is
+ * re-uploaded when the mode allows, and never triggers local deletion.
+ *
  * With [verifyContents], a local [LocalEntry.contentHash] differing from the
  * recorded [SyncedFileRecord.localHash] counts as a local-side change even when
  * size and mtime look unchanged (same-size/same-mtime edits). A missing hash on
@@ -194,6 +199,14 @@ object Planner {
         for ((path, local) in localMap) {
             val remote = remoteMap[path] ?: continue
             val record = syncedRecords[path]
+            // Persistent upload-integrity failure marker: never treat a
+            // possibly-corrupt remote object as synced/baseline. Keep both
+            // sides protected as a conflict until the user resolves it (or a
+            // later verified upload replaces it after the remote is gone).
+            if (record != null && !record.tombstone && record.integrityMismatch) {
+                conflicts += path
+                continue
+            }
             if (propagateEdits && record != null && !record.tombstone) {
                 val localChanged = !SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModifiedMs,
@@ -233,7 +246,11 @@ object Planner {
         for ((path, local) in localMap) {
             if (path in remoteMap || path in conflictSet) continue
             val record = syncedRecords[path]
-            val localUnchanged = propagateDeletions && record != null && !record.tombstone &&
+            val integrityMarker = record != null && !record.tombstone && record.integrityMismatch
+            // Corrupt-remote markers never authorize deleting the local copy;
+            // if the remote is gone, a fresh verified upload may resolve it.
+            val localUnchanged = !integrityMarker && propagateDeletions &&
+                record != null && !record.tombstone &&
                 record.localSize >= 0 && record.localModified > 0 && local.lastModifiedMs > 0 &&
                 local.size == record.localSize && local.lastModifiedMs == record.localModified
             if (localUnchanged && mode != SyncMode.UPLOAD_ONLY) {
@@ -248,6 +265,12 @@ object Planner {
         for ((path, remote) in remoteMap) {
             if (path in localMap || path in conflictSet) continue
             val record = syncedRecords[path]
+            // A remote-only integrity-failure marker stays protected as a
+            // conflict (never auto-downloaded/auto-deleted/baselined).
+            if (record != null && !record.tombstone && record.integrityMismatch) {
+                conflicts += path
+                continue
+            }
             val remoteUnchanged = propagateDeletions && record != null && !record.tombstone &&
                 !etagChanged(record, remote) &&
                 remote.size == record.remoteSize &&

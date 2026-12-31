@@ -57,7 +57,12 @@ sealed class RangeGetResult {
         val start: Long,
         val endInclusive: Long,
         val total: Long?,
-        /** Parsed `Digest` response header when present and valid (DAV-09). */
+        /**
+         * Parsed `Digest` response header when present and valid (DAV-09).
+         * On a 206 this covers only this partial byte range, NOT the assembled
+         * full file; the engine intentionally does not treat it as a full-file
+         * checksum (listing checksum still applies to the assembled file).
+         */
         val checksum: ServerChecksum? = null,
     ) : RangeGetResult()
 
@@ -1304,12 +1309,23 @@ class WebDavClient(
      */
     override fun fetchQuota(): QuotaResult {
         if (Thread.currentThread().isInterrupted) throw CancellationException("Canceled")
+        var activeCall: okhttp3.Call? = null
         return try {
             val rootUrl = normalizedBase + "/"
             val selfPath = decodedServerPath("").trimEnd('/')
             val req = request(rootUrl, "PROPFIND", QUOTA_PROPFIND_BODY)
                 .newBuilder().header("Depth", "0").build()
-            client.newCall(req).execute().use { resp ->
+            val call = client.newCall(req)
+            activeCall = call
+            val resp = try {
+                call.execute()
+            } catch (e: IOException) {
+                if (call.isCanceled() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Canceled")
+                }
+                throw e
+            }
+            resp.use { resp ->
                 when {
                     resp.code == 207 -> {
                         val text = readBodyCapped(resp, "PROPFIND quota")
@@ -1339,6 +1355,9 @@ class WebDavClient(
                             )
                         }
                     }
+                    resp.code in REDIRECT_CODES -> QuotaResult(
+                        error = redirectDiagnosis("PROPFIND", resp.code, resp.header("Location")),
+                    )
                     else -> QuotaResult(
                         error = httpFailure("PROPFIND", "/", resp.code, retryAfter(resp)).message,
                     )
@@ -1346,6 +1365,11 @@ class WebDavClient(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: IOException) {
+            if (activeCall?.isCanceled() == true || Thread.currentThread().isInterrupted) {
+                throw CancellationException("Canceled")
+            }
+            QuotaResult(error = "PROPFIND quota /: ${e.message ?: e::class.java.simpleName}")
         } catch (e: Exception) {
             QuotaResult(error = "PROPFIND quota /: ${e.message ?: e::class.java.simpleName}")
         }

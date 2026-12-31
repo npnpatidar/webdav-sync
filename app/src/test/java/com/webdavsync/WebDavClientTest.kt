@@ -1,6 +1,7 @@
 package com.webdavsync
 
 import com.webdavsync.data.WebDavAuth
+import com.webdavsync.sync.ChecksumAlgorithm
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.InvalidResponseException
@@ -1489,6 +1490,128 @@ class WebDavClientTest {
         val unchecked = client.openGetRange("a.bin", 0, null, null) as RangeGetResult.Partial
         assertEquals("qrs", unchecked.body.use { it.string() })
         server.takeRequest()
+    }
+
+    @Test
+    fun rangeGet206ExposesPartialRangeDigestOnlyForThatResponse() {
+        expectRequests(1)
+        val partialBytes = "bcde".toByteArray()
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(partialBytes)
+        val digestHex = digest.joinToString("") { "%02x".format(it) }
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Range", "bytes 1-4/5")
+                .setHeader("ETag", "\"e1\"")
+                .setHeader("Digest", "sha-256=${Base64.getEncoder().encodeToString(digest)}")
+                .setBody(okio.Buffer().write(partialBytes)),
+        )
+        val result = client.openGetRange("a.bin", 1, null, null, null) as RangeGetResult.Partial
+        assertEquals("bcde", result.body.use { it.string() })
+        assertEquals(1L, result.start)
+        assertEquals(4L, result.endInclusive)
+        assertEquals(5L, result.total)
+        assertEquals(ChecksumAlgorithm.SHA256, result.checksum!!.algorithm)
+        assertEquals(digestHex, result.checksum!!.hexDigest)
+        val req = server.takeRequest()
+        assertEquals("bytes=1-", req.getHeader("Range"))
+    }
+
+    @Test
+    fun putWithChecksumReplaysBodyAfterExpect417AndVerifiesReplayedDigest() {
+        val payload = "replayed checksum body".toByteArray()
+        val expectedHex = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(payload).joinToString("") { "%02x".format(it) }
+        val serverSocket = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        val secondBody = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
+        val firstHadExpect = java.util.concurrent.atomic.AtomicBoolean(false)
+        val secondHadExpect = java.util.concurrent.atomic.AtomicBoolean(false)
+        val thread = Thread {
+            var requestIndex = 0
+            while (!serverSocket.isClosed) {
+                val socket = try {
+                    serverSocket.accept()
+                } catch (_: java.net.SocketException) {
+                    break
+                } catch (_: Exception) {
+                    continue
+                }
+                try {
+                    socket.soTimeout = 5_000
+                    val input = socket.getInputStream().buffered()
+                    fun readLine(): String? {
+                        val sb = StringBuilder()
+                        while (true) {
+                            val b = input.read()
+                            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+                            if (b == '\n'.code) return sb.toString().trimEnd('\r')
+                            sb.append(b.toChar())
+                        }
+                    }
+                    val requestLine = readLine() ?: continue
+                    val headers = LinkedHashMap<String, String>()
+                    while (true) {
+                        val line = readLine() ?: break
+                        if (line.isEmpty()) break
+                        val colon = line.indexOf(':')
+                        if (colon > 0) {
+                            headers[line.substring(0, colon).trim().lowercase()] =
+                                line.substring(colon + 1).trim()
+                        }
+                    }
+                    val isFirst = requestIndex++ == 0
+                    if (isFirst) {
+                        firstHadExpect.set(headers["expect"] != null)
+                        socket.getOutputStream().write(
+                            ("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n" +
+                                "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1),
+                        )
+                        socket.getOutputStream().flush()
+                    } else {
+                        secondHadExpect.set(headers["expect"] != null)
+                        val length = headers["content-length"]?.toIntOrNull() ?: 0
+                        val body = ByteArray(length)
+                        var read = 0
+                        while (read < length) {
+                            val n = input.read(body, read, length - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                        secondBody.set(body.copyOf(read))
+                        val digestB64 = Base64.getEncoder().encodeToString(
+                            java.security.MessageDigest.getInstance("SHA-256").digest(body),
+                        )
+                        socket.getOutputStream().write(
+                            ("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n" +
+                                "Digest: sha-256=$digestB64\r\nConnection: close\r\n\r\n")
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                        socket.getOutputStream().flush()
+                    }
+                    assertTrue(requestLine.startsWith("PUT "))
+                } catch (_: Exception) {
+                    // Keep accepting until the test closes the socket.
+                } finally {
+                    runCatching { socket.close() }
+                }
+            }
+        }
+        thread.start()
+        try {
+            val expectClient = WebDavClient(
+                "http://127.0.0.1:${serverSocket.localPort}/dav/", "u", "p",
+                expectContinue = true, readTimeoutSeconds = 5, writeTimeoutSeconds = 5,
+            )
+            val result = expectClient.putWithChecksum(
+                "e.bin", payload.toRequestBody("application/octet-stream".toMediaType()),
+            )
+            assertEquals(expectedHex, result!!.hexDigest)
+            assertTrue(firstHadExpect.get())
+            assertFalse(secondHadExpect.get())
+            assertTrue(payload.contentEquals(secondBody.get()!!))
+        } finally {
+            runCatching { serverSocket.close() }
+            thread.join(5_000)
+        }
     }
 
     // ---- expected listing ETag validation -----------------------------------

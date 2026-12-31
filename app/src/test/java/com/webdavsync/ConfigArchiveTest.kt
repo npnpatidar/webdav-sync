@@ -310,6 +310,18 @@ class ConfigArchiveTest {
     }
 
     @Test
+    fun roundTripPreservesIntegrityMismatchMarker() {
+        val state = fullState().copy(
+            syncedFiles = listOf(
+                record(relativePath = "corrupt.bin").copy(integrityMismatch = true),
+            ),
+        )
+        val result = ConfigArchive.importArchive(export(state), passphrase)
+        assertEquals(stripped(state), result.state)
+        assertTrue(result.state.syncedFiles.single().integrityMismatch)
+    }
+
+    @Test
     fun roundTripFromByteArrayAndAppStateConversion() {
         val state = fullState()
         val archive = export(state).toByteArray(Charsets.UTF_8)

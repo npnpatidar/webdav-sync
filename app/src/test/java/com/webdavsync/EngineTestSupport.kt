@@ -839,6 +839,7 @@ class EngineFixture(
         remoteModified: Long = 0L,
         remoteEtag: String? = null,
         localHash: String? = null,
+        integrityMismatch: Boolean = false,
     ) = SyncedFileRecord(
         localUri = node.uri, ruleId = rule.id,
         relativePath = relativePath ?: node.name!!,
@@ -846,6 +847,6 @@ class EngineFixture(
         localSize = localSize, localModified = localModified,
         remoteSize = remoteSize, tombstone = tombstone,
         remoteModified = remoteModified, remoteEtag = remoteEtag,
-        localHash = localHash,
+        localHash = localHash, integrityMismatch = integrityMismatch,
     )
 }

@@ -88,7 +88,9 @@ object ServerPresets {
         id = HTTP1_CONSERVATIVE_ID,
         title = "HTTP/1.1 only",
         description = "Disable HTTP/2 negotiation and force HTTP/1.1 for this server.",
-        riskNote = "No safety weakening; some networks/servers are slower without HTTP/2.",
+        riskNote = "No HTTP/2-specific safety weakening; any other active compatibility limits " +
+            "(for example weak ETag compatibility) remain in effect and are shown in the resulting " +
+            "active limits. Some networks/servers are slower without HTTP/2.",
         http2Enabled = false,
     )
 
@@ -106,9 +108,10 @@ object ServerPresets {
         id = NO_DEPTH0_STAT_ID,
         title = "No Depth-0 stat",
         description = "Skip Depth-0 per-file stat probes for servers that reject them.",
-        riskNote = "Post-upload baselines are captured from the next listing. Replace/delete " +
-            "verification fails closed unless weak ETag compatibility is also enabled; use only " +
-            "when the capability report shows Depth-0 failures.",
+        riskNote = "Post-upload records have no ETag/mtime baseline until the next listing, so a " +
+            "same-size remote edit made in that window may go undetected. Replace/delete " +
+            "pre-mutation verification fails closed unless weak ETag compatibility is also enabled; " +
+            "use only when the capability report shows Depth-0 failures.",
         disableDepth0Stat = true,
     )
 
@@ -151,7 +154,37 @@ object ServerPresets {
         }
     }
 
-    /** Confirmation text listing exact field changes and the residual risk. */
+    /**
+     * Resulting active compatibility limits after applying [preset] to
+     * [profile] (including retained fields the preset does not manage and
+     * combined weak-ETag + no-Depth-0 fallback notes).
+     */
+    fun resultingActiveLimits(profile: ServerProfile, preset: ServerPreset): List<String> {
+        val next = preset.apply(profile)
+        return buildList {
+            addAll(detect(next).activeLimits)
+            if (next.allowWeakServerEtags && next.disableDepth0Stat) {
+                add(
+                    "Combined fallback: weak/missing ETag compatibility is used for pre-mutation checks " +
+                        "while Depth-0 stat probes are skipped (post-upload baselines come from the next listing).",
+                )
+            } else if (next.disableDepth0Stat) {
+                add(
+                    "Depth-0 stat skipped: post-upload baselines come from the next listing; replace/delete " +
+                        "pre-mutation checks fail closed unless weak ETag compatibility is also enabled.",
+                )
+            }
+            if (next.allowWeakServerEtags) {
+                add("Weak-server compatibility remains active: remote edits during sync may be missed.")
+            }
+        }.distinct()
+    }
+
+    /** Resulting detected preset state after applying [preset] to [profile]. */
+    fun resultingState(profile: ServerProfile, preset: ServerPreset): ServerPresetState =
+        detect(preset.apply(profile))
+
+    /** Confirmation text listing exact field changes, residual risk and resulting active limits. */
     fun confirmationText(profile: ServerProfile, preset: ServerPreset): String {
         val changes = changeDescriptions(profile, preset)
         val changeText = if (changes.isEmpty()) {
@@ -159,7 +192,8 @@ object ServerPresets {
         } else {
             changes.joinToString("\n") { "• $it" }
         }
-        return "$changeText\n\nRisk / limits: ${preset.riskNote}"
+        val limits = resultingActiveLimits(profile, preset).joinToString("; ")
+        return "$changeText\n\nRisk / limits: ${preset.riskNote}\nResulting active limits: $limits"
     }
 
     /**
@@ -215,11 +249,17 @@ object ServerPresets {
 
     /**
      * Maps capability observations to suggested preset IDs. Never auto-applied;
-     * unknown/null values never produce a suggestion.
+     * unknown/null values never produce a suggestion. When [profile] is
+     * supplied, already-active presets/no-op suggestions (no field would
+     * change) are filtered out so callers can target the next applicable one.
      */
-    fun recommendations(caps: ServerCapabilities): List<PresetRecommendation> {
+    fun recommendations(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<PresetRecommendation> {
         val out = mutableListOf<PresetRecommendation>()
         fun add(preset: ServerPreset, reason: String) {
+            if (profile != null && changeDescriptions(profile, preset).isEmpty()) return
             if (out.none { it.presetId == preset.id }) {
                 out += PresetRecommendation(preset.id, preset.title, reason, preset.riskNote)
             }
@@ -267,8 +307,10 @@ object ServerPresets {
         return out
     }
 
-    fun recommendedPresetIds(caps: ServerCapabilities): List<String> =
-        recommendations(caps).map { it.presetId }.distinct()
+    fun recommendedPresetIds(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<String> = recommendations(caps, profile).map { it.presetId }.distinct()
 
     private fun onOff(value: Boolean): String = if (value) "On" else "Off"
 }

@@ -3898,7 +3898,7 @@ private fun ServerForm(
                 }
             }
             val recommendedPresets = lastCapsForDisplay
-                ?.let { ServerSettingsUi.recommendedPresets(it) }
+                ?.let { ServerSettingsUi.recommendedPresets(it, presetProfile) }
                 .orEmpty()
             if (recommendedPresets.isNotEmpty() && lastCapsForDisplay != null) {
                 Spacer(Modifier.height(8.dp))
@@ -3906,13 +3906,13 @@ private fun ServerForm(
                     "Suggested by the last capability report (requires confirmation):",
                     style = MaterialTheme.typography.labelMedium,
                 )
-                ServerSettingsUi.presetRecommendationLines(lastCapsForDisplay).forEach { hint ->
+                ServerSettingsUi.presetRecommendationLines(lastCapsForDisplay, presetProfile).forEach { hint ->
                     Text("• $hint", style = MaterialTheme.typography.bodySmall)
                 }
                 OutlinedButton(
                     enabled = !busy && secretsReady,
                     onClick = { pendingPreset = recommendedPresets.first() },
-                ) { Text("Apply recommended…") }
+                ) { Text("Apply recommended: ${recommendedPresets.first().title}…") }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -4160,7 +4160,12 @@ private fun ServerForm(
             },
             title = { Text("Apply preset: ${preset.title}?") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         "This changes only these server settings (all other profile, TLS, proxy and rule " +
                             "settings are preserved):",
@@ -4176,13 +4181,33 @@ private fun ServerForm(
                             Text("• $change", style = MaterialTheme.typography.bodyMedium)
                         }
                     }
+                    val resultingLimits = ServerSettingsUi.presetResultingLimits(current, preset)
+                    val resultingState = ServerSettingsUi.presetResultingState(current, preset)
                     Text(
-                        "Risk / limits: ${preset.riskNote}",
+                        "Resulting active preset: ${resultingState.title}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Resulting active limits: ${resultingLimits.joinToString("; ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Preset risk / limits: ${preset.riskNote}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
+                    if (resultingLimits.any { it.contains("Weak", ignoreCase = true) || it.contains("Depth-0", ignoreCase = true) }) {
+                        Text(
+                            "Other retained compatibility fields also remain active; review the resulting " +
+                                "active limits above before confirming.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     Text(
-                        "Nothing is applied until you confirm; sync safety defaults remain fail-closed.",
+                        "Nothing is applied until you confirm; unlisted sync safety defaults remain fail-closed.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

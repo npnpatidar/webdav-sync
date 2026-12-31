@@ -172,6 +172,7 @@ class ServerSettingsUiHelpersTest {
         assertTrue(share.contains("WebDAV methods"))
         assertTrue(share.contains("Recommended actions"))
         assertTrue(share.contains("Partial PUT: Unknown"))
+        assertTrue(share.contains("reported at last connection test"))
         // Raw server-controlled headers are reduced to a safe presence flag.
         assertTrue(share.contains("Server header: Advertised"))
         assertFalse(share.contains("SabreDAV"))

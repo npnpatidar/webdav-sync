@@ -118,6 +118,41 @@ class WebDavUrlAndCodecTest {
     }
 
     @Test
+    fun syncedRecordIntegrityMismatchRoundTripsAndLegacyDefaultsFalse() {
+        val record = SyncedFileRecord(
+            "content://doc/1", "r1", "a.jpg", 123L, "UPLOAD", 10, 20, 30,
+            integrityMismatch = true,
+        )
+        val roundTripped = StateCodec.decodeSynced(StateCodec.encodeSynced(listOf(record)))
+        assertTrue(roundTripped.ok)
+        assertTrue(roundTripped.value.single().integrityMismatch)
+        assertEquals(record, roundTripped.value.single())
+
+        val legacy = StateCodec.decodeSynced(
+            """[{"localUri":"content://doc/1","ruleId":"r1","relativePath":"a.jpg","syncedAtEpochMs":1,"direction":"UPLOAD"}]""",
+        )
+        assertTrue(legacy.ok)
+        assertFalse(legacy.value.single().integrityMismatch)
+    }
+
+    @Test
+    fun corruptNonBooleanProfilePresetFieldsFailProfileDecode() {
+        val fields = listOf(
+            "\"allowWeakServerEtags\":\"yes\"",
+            "\"allowWeakServerEtags\":1",
+            "\"disableDepth0Stat\":\"true\"",
+            "\"disableDepth0Stat\":0",
+        )
+        for (field in fields) {
+            val decoded = StateCodec.decodeProfiles(
+                """[{"id":"p1","name":"NAS","baseUrl":"https://h/dav","username":"me","encryptedPassword":"enc",$field}]""",
+            )
+            assertFalse("corrupt profile field should fail decode: $field", decoded.ok)
+            assertTrue(decoded.value.isEmpty())
+        }
+    }
+
+    @Test
     fun legacyLogEntriesWithoutOutcomeDecodeFromSuccessFlag() {
         val legacyJson = """[{"id":"a","timestampEpochMs":1,"title":"t","message":"m","success":true}]"""
         val decoded = StateCodec.decodeLogs(legacyJson)

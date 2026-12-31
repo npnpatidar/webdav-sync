@@ -413,13 +413,26 @@ object ServerSettingsUi {
     fun presetConfirmationText(profile: ServerProfile, preset: ServerPreset): String =
         ServerPresets.confirmationText(profile, preset)
 
-    fun presetRecommendationLines(caps: ServerCapabilities): List<String> =
-        ServerPresets.recommendations(caps).map { recommendation ->
-            "${recommendation.title}: ${recommendation.reason}"
-        }
+    /** Exact active limits that would remain after applying [preset] to [profile]. */
+    fun presetResultingLimits(profile: ServerProfile, preset: ServerPreset): List<String> =
+        ServerPresets.resultingActiveLimits(profile, preset)
 
-    fun recommendedPresets(caps: ServerCapabilities): List<ServerPreset> =
-        ServerPresets.recommendations(caps).mapNotNull { ServerPresets.byId(it.presetId) }
+    /** Resulting detected preset state after applying [preset] to [profile]. */
+    fun presetResultingState(profile: ServerProfile, preset: ServerPreset) =
+        ServerPresets.resultingState(profile, preset)
+
+    fun presetRecommendationLines(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<String> = ServerPresets.recommendations(caps, profile).map { recommendation ->
+        "${recommendation.title}: ${recommendation.reason}"
+    }
+
+    fun recommendedPresets(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<ServerPreset> =
+        ServerPresets.recommendations(caps, profile).mapNotNull { ServerPresets.byId(it.presetId) }
 
     fun recommendedActions(caps: ServerCapabilities): List<String> = buildList {
         // Only recommend weak-ETag compatibility when an ETag was actually

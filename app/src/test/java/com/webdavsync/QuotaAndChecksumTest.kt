@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.AppState
 import com.webdavsync.data.SyncMode
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.Checksum
 import com.webdavsync.sync.ChecksumAlgorithm
 import com.webdavsync.sync.ContentHash
@@ -14,16 +15,24 @@ import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.ServerChecksum
+import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.RunSummary
 import com.webdavsync.sync.WebDavClient
+import com.webdavsync.worker.NotificationContentBuilder
+import com.webdavsync.worker.WorkerDecision
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -32,6 +41,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 
 class QuotaAndChecksumTest {
@@ -123,6 +133,14 @@ class QuotaAndChecksumTest {
         // Unknown sizes still block when the known lower bound overflows quota.
         assertTrue(Quota.evaluateUploadPreflight(good, 101L, allSizesKnown = false) is QuotaPreflight.Insufficient)
         assertTrue(Quota.evaluateUploadPreflight(good, 5L, allSizesKnown = false) is QuotaPreflight.Unknown)
+        assertTrue(
+            Quota.evaluateUploadPreflight(
+                QuotaResult(supported = true, availableBytes = Long.MAX_VALUE, usedBytes = 0L),
+                Long.MAX_VALUE,
+                allSizesKnown = true,
+                plannedBytesOverflow = true,
+            ) is QuotaPreflight.Insufficient,
+        )
         // Unsupported/malformed/error/absent quota fail open (Unknown).
         assertTrue(Quota.evaluateUploadPreflight(null, 5L) is QuotaPreflight.Unknown)
         assertTrue(Quota.evaluateUploadPreflight(QuotaResult(supported = false), 5L) is QuotaPreflight.Unknown)
@@ -191,6 +209,36 @@ class QuotaAndChecksumTest {
         assertNull(badValues.usedBytes)
         takeRequest()
 
+        // Mixed valid/negative/overflow fields: invalid values drop to null.
+        server.enqueue(
+            quotaXml(
+                "<d:resourcetype><d:collection/></d:resourcetype>" +
+                    "<d:quota-available-bytes>100</d:quota-available-bytes>" +
+                    "<d:quota-used-bytes>-7</d:quota-used-bytes>",
+            ),
+        )
+        val mixedValues = client().fetchQuota()
+        assertTrue(mixedValues.supported)
+        assertEquals(100L, mixedValues.availableBytes)
+        assertNull(mixedValues.usedBytes)
+        assertNull(mixedValues.totalBytes)
+        assertNull(mixedValues.usedPercent)
+        takeRequest()
+
+        server.enqueue(
+            quotaXml(
+                "<d:resourcetype><d:collection/></d:resourcetype>" +
+                    "<d:quota-available-bytes>999999999999999999999999999</d:quota-available-bytes>" +
+                    "<d:quota-used-bytes>not-a-number</d:quota-used-bytes>",
+            ),
+        )
+        val overflowValues = client().fetchQuota()
+        assertTrue(overflowValues.supported)
+        assertNull(overflowValues.availableBytes)
+        assertNull(overflowValues.usedBytes)
+        assertNull(overflowValues.usedPercent)
+        takeRequest()
+
         // Missing quota props -> unsupported with a clear error; no throw.
         server.enqueue(
             quotaXml("<d:resourcetype><d:collection/></d:resourcetype>"),
@@ -206,6 +254,734 @@ class QuotaAndChecksumTest {
         assertFalse(forbidden.supported)
         assertTrue(forbidden.error!!.contains("forbidden (403)"))
         takeRequest()
+    }
+
+    @Test
+    fun fetchQuotaHandlesRedirectNetworkFailureAndCancellation() {
+        // Redirects are diagnosed (not followed) and returned as structured errors.
+        server.enqueue(
+            MockResponse().setResponseCode(302)
+                .setHeader("Location", "https://nas.example/dav/"),
+        )
+        val redirect = client().fetchQuota()
+        assertFalse(redirect.supported)
+        assertTrue(redirect.error!!.contains("redirects (HTTP 302)"))
+        assertTrue(redirect.error!!.contains("https://nas.example/dav/"))
+        takeRequest()
+
+        // Network failure maps to structured error without throwing.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
+        val network = client().fetchQuota()
+        assertFalse(network.supported)
+        assertNotNull(network.error)
+
+        // Interrupted/cancelled calls propagate CancellationException, not QuotaResult.error.
+        val cancelClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                chain.call().cancel()
+                chain.proceed(chain.request())
+            }
+            .build()
+        val cancelled = try {
+            WebDavClient(
+                server.url("/dav/").toString(), "alice", "s3cret", http = cancelClient,
+            ).fetchQuota()
+            null
+        } catch (e: Throwable) {
+            e
+        }
+        assertTrue(cancelled is CancellationException)
+
+        val interrupted = try {
+            Thread.currentThread().interrupt()
+            client().fetchQuota()
+            null
+        } catch (e: Throwable) {
+            e
+        } finally {
+            Thread.interrupted()
+        }
+        assertTrue(interrupted is CancellationException)
+    }
+
+    @Test
+    fun quotaUploadWireBytesMatchesEncryptionLayoutAndOverflowSafety() {
+        assertEquals(10L, Quota.uploadWireBytes(10L, encrypted = false, padEncryptedSizes = false))
+        assertNull(Quota.uploadWireBytes(-1L, encrypted = false, padEncryptedSizes = false))
+        assertEquals(
+            FileCrypto.encryptedSize(10L),
+            Quota.uploadWireBytes(10L, encrypted = true, padEncryptedSizes = false),
+        )
+        assertEquals(
+            FileCrypto.encryptedSizePadded(10L),
+            Quota.uploadWireBytes(10L, encrypted = true, padEncryptedSizes = true),
+        )
+        assertEquals(
+            FileCrypto.encryptedSizePadded(4096L),
+            Quota.uploadWireBytes(4096L, encrypted = true, padEncryptedSizes = true),
+        )
+        assertEquals(
+            FileCrypto.encryptedSizePadded(4097L),
+            Quota.uploadWireBytes(4097L, encrypted = true, padEncryptedSizes = true),
+        )
+        val overPaddedLimit = FileCrypto.MAX_PLAIN_SIZE + 1L
+        assertEquals(
+            FileCrypto.encryptedSize(overPaddedLimit),
+            Quota.uploadWireBytes(overPaddedLimit, encrypted = true, padEncryptedSizes = true),
+        )
+        assertNull(Quota.uploadWireBytes(Long.MAX_VALUE, encrypted = true, padEncryptedSizes = false))
+        assertNull(
+            Quota.uploadWireBytes(Long.MAX_VALUE - 20L, encrypted = true, padEncryptedSizes = true),
+        )
+    }
+
+    @Test
+    fun engineQuotaPreflightUsesExactPaddedAndUnpaddedCiphertextSizes() {
+        val passphrase = "quota-pass"
+        // Padded WDS4 upload: plaintext 1 byte fits a tiny quota, ciphertext
+        // (~4 KiB) does not -> blocked before any upload/remote dir creation.
+        val padded = EngineFixture()
+        val paddedRoot = padded.tree()
+        val paddedRule = padded.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true,
+            padEncryptedSizes = true, passphrase = passphrase,
+        )
+        padded.setState(listOf(paddedRule))
+        padded.fs.addFile(paddedRoot, "a.txt", "x".toByteArray(), modified = 500L)
+        val paddedWire = FileCrypto.encryptedSizePadded(1L)
+        assertTrue(paddedWire > 100L)
+        padded.remote.quotaResult = QuotaResult(supported = true, availableBytes = 100L, usedBytes = 0L)
+        val paddedSummary = sync(padded)
+        assertEquals(1, paddedSummary.errors)
+        assertEquals(0, paddedSummary.uploaded)
+        assertEquals(1, paddedSummary.quotaBlockedUploads)
+        assertEquals(1, padded.remote.quotaCalls)
+        assertTrue(padded.remote.files.isEmpty())
+        assertTrue(padded.remote.ensuredCalls.isEmpty())
+        assertTrue(paddedSummary.messages.any {
+            it.contains("Upload blocked: server quota remaining 100 bytes < planned $paddedWire bytes")
+        })
+
+        // Sufficient padded quota allows the upload with exact WDS4 wire size.
+        val allowed = EngineFixture()
+        val allowedRoot = allowed.tree()
+        val allowedRule = allowed.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true,
+            padEncryptedSizes = true, passphrase = passphrase,
+        )
+        allowed.setState(listOf(allowedRule))
+        allowed.fs.addFile(allowedRoot, "a.txt", "x".toByteArray(), modified = 500L)
+        allowed.remote.quotaResult = QuotaResult(
+            supported = true, availableBytes = paddedWire, usedBytes = 0L,
+        )
+        val allowedSummary = sync(allowed)
+        assertEquals(0, allowedSummary.errors)
+        assertEquals(1, allowedSummary.uploaded)
+        assertEquals(paddedWire, allowed.remote.files["vault/a.txt.enc"]!!.size.toLong())
+        assertEquals(paddedWire, allowed.store.state.syncedFiles.single().remoteSize)
+
+        // Unpadded encrypted upload: plaintext size fits quota but WDS3 ciphertext does not.
+        val unpadded = EngineFixture()
+        val unpaddedRoot = unpadded.tree()
+        val unpaddedRule = unpadded.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true,
+            padEncryptedSizes = false, passphrase = passphrase,
+        )
+        unpadded.setState(listOf(unpaddedRule))
+        unpadded.fs.addFile(unpaddedRoot, "a.txt", ByteArray(10) { 3 }, modified = 500L)
+        val unpaddedWire = FileCrypto.encryptedSize(10L)
+        unpadded.remote.quotaResult = QuotaResult(supported = true, availableBytes = 10L, usedBytes = 0L)
+        val unpaddedSummary = sync(unpadded)
+        assertEquals(1, unpaddedSummary.errors)
+        assertEquals(0, unpaddedSummary.uploaded)
+        assertEquals(1, unpaddedSummary.quotaBlockedUploads)
+        assertTrue(unpadded.remote.files.isEmpty())
+        assertTrue(unpaddedSummary.messages.any {
+            it.contains("Upload blocked: server quota remaining 10 bytes < planned $unpaddedWire bytes")
+        })
+    }
+
+    @Test
+    fun engineQuotaPreflightUsesCiphertextSizeForReplaceUploads() {
+        val passphrase = "quota-pass"
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", encryption = true,
+            padEncryptedSizes = true, passphrase = passphrase, propagateEdits = true,
+        )
+        val node = f.fs.addFile(root, "a.txt", "ABCDEF".toByteArray(), modified = 900L)
+        val oldWire = FileCrypto.encryptedSizePadded(6L)
+        f.remote.addFile("sync/a.txt.enc", ByteArray(oldWire.toInt()) { 7 }, modified = 500L)
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - 1000L,
+            remoteSize = oldWire, localSize = 6, localModified = 500L,
+            remoteModified = 500L, remoteEtag = null, localHash = null,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 100L, usedBytes = 0L)
+
+        val summary = sync(f)
+        val expectedWire = FileCrypto.encryptedSizePadded(6L)
+        assertEquals(1, summary.errors)
+        assertEquals(0, summary.uploaded)
+        assertEquals(1, summary.quotaBlockedUploads)
+        assertEquals(1, f.remote.quotaCalls)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.putReplaceCalls.isEmpty())
+        assertEquals(oldWire, f.remote.files["sync/a.txt.enc"]!!.size.toLong())
+        assertEquals(oldWire, f.store.state.syncedFiles.single().remoteSize)
+        assertTrue(summary.messages.any {
+            it.contains("Upload blocked: server quota remaining 100 bytes < planned $expectedWire bytes")
+        })
+    }
+
+    @Test
+    fun engineQuotaPreflightUsesCiphertextForConflictCopiesAndPreservesBothSides() {
+        val passphrase = "quota-pass"
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", encryption = true,
+            padEncryptedSizes = true, passphrase = passphrase, keepBothConflictCopies = true,
+        )
+        val local = f.fs.addFile(root, "a.txt", "ABCDEF".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt.enc", ByteArray(100) { 9 }, modified = 600L)
+        f.setState(listOf(rule))
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 100L, usedBytes = 0L)
+
+        val summary = sync(f)
+        val expectedWire = FileCrypto.encryptedSizePadded(6L)
+        assertEquals(1, summary.errors)
+        assertEquals(1, summary.conflicts)
+        assertEquals(1, summary.quotaBlockedUploads)
+        assertEquals(0, summary.uploaded)
+        assertEquals(1, f.remote.quotaCalls)
+        assertArrayEquals("ABCDEF".toByteArray(), local.content)
+        assertEquals(100, f.remote.files["sync/a.txt.enc"]!!.size)
+        assertTrue(f.fs.children(root).none { it.name?.contains(".conflict-") == true })
+        assertTrue(summary.messages.any {
+            it.contains("conflict copy a.txt failed") &&
+                it.contains("Upload blocked: server quota remaining 100 bytes < planned $expectedWire bytes")
+        })
+    }
+
+    @Test
+    fun engineQuotaUnknownSizeFailsOpenButKnownOverflowBlocks() {
+        // Unknown size alone fails open with a note.
+        val unknown = EngineFixture()
+        val unknownRoot = unknown.tree()
+        val unknownRule = unknown.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "up")
+        unknown.setState(listOf(unknownRule))
+        val node = unknown.fs.addFile(unknownRoot, "u.bin", "hello".toByteArray(), modified = 500L)
+        node.sizeUnknown = true
+        unknown.remote.quotaResult = QuotaResult(supported = true, availableBytes = 1L, usedBytes = 0L)
+        val unknownSummary = sync(unknown)
+        assertEquals(0, unknownSummary.errors)
+        assertEquals(1, unknownSummary.uploaded)
+        assertEquals(0, unknownSummary.quotaBlockedUploads)
+        assertArrayEquals("hello".toByteArray(), unknown.remote.files["up/u.bin"])
+        assertTrue(unknownSummary.messages.any {
+            it.contains("upload quota preflight skipped") && it.contains("unknown")
+        })
+
+        // A known lower bound over quota still blocks even with another unknown-size file.
+        val overflow = EngineFixture()
+        val overflowRoot = overflow.tree()
+        val overflowRule = overflow.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "up")
+        overflow.setState(listOf(overflowRule))
+        overflow.fs.addFile(overflowRoot, "big.bin", ByteArray(100) { 1 }, modified = 500L)
+        val unknownOther = overflow.fs.addFile(overflowRoot, "u.bin", "hi".toByteArray(), modified = 500L)
+        unknownOther.sizeUnknown = true
+        overflow.remote.quotaResult = QuotaResult(supported = true, availableBytes = 50L, usedBytes = 0L)
+        val overflowSummary = sync(overflow)
+        assertEquals(2, overflowSummary.errors)
+        assertEquals(0, overflowSummary.uploaded)
+        assertEquals(2, overflowSummary.quotaBlockedUploads)
+        assertTrue(overflow.remote.files.isEmpty())
+        assertTrue(overflowSummary.messages.any {
+            it.contains("Upload blocked: server quota remaining 50 bytes < planned 100 bytes")
+        })
+    }
+
+    @Test
+    fun engineQuotaConflictCopyCountUsesActualBlockedCopiesAndFiltersSkipIsNotCounted() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true,
+        ).copy(excludePatterns = listOf("**/*.conflict-*"))
+        f.fs.addFile(root, "a.txt", "local".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "remote!".toByteArray(), modified = 600L)
+        f.setState(listOf(rule))
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 0L, usedBytes = 10L)
+
+        val summary = sync(f)
+        // Conflict copy is skipped by the filter before the quota branch, so it
+        // must not be counted as a quota-blocked upload/error.
+        assertEquals(0, summary.errors)
+        assertEquals(1, summary.conflicts)
+        assertEquals(0, summary.quotaBlockedUploads)
+        assertEquals(1, f.remote.quotaCalls)
+        assertTrue(f.fs.children(root).none { it.name?.contains(".conflict-") == true })
+        assertTrue(f.remote.files.containsKey("sync/a.txt"))
+    }
+
+    @Test
+    fun engineQuotaBlockedUploadsDoNotStopDownloadsOrDeletes() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+        )
+        f.fs.addFile(root, "new-upload.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/remote-new.txt", "FROM SERVER".toByteArray(), modified = 600L)
+        val localForDelete = f.fs.addFile(root, "gone-local.txt", "GONE".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone-remote.txt", "REMOTE".toByteArray(), modified = 600L)
+        val dummy = f.fs.addFile(root, "gone-remote.txt", "REMOTE".toByteArray(), modified = 600L)
+        val recLocal = f.record(
+            rule, localForDelete, relativePath = "gone-local.txt", syncedAt = f.now - 1000L,
+            remoteSize = 4, localSize = 4, localModified = 500L, remoteModified = 0L,
+            localHash = sha("GONE"),
+        )
+        val recRemote = f.record(
+            rule, dummy, relativePath = "gone-remote.txt", syncedAt = f.now - 1000L,
+            remoteSize = 6, localSize = 6, localModified = 600L, remoteModified = 0L,
+            localHash = sha("REMOTE"),
+        )
+        assertTrue(f.fs.delete(dummy))
+        f.setState(listOf(rule), listOf(recLocal, recRemote))
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 0L, usedBytes = 1L)
+
+        val summary = sync(f)
+        assertEquals(1, summary.quotaBlockedUploads)
+        assertEquals(1, summary.errors)
+        assertEquals(0, summary.uploaded)
+        assertEquals(1, summary.downloaded)
+        assertFalse(f.remote.files.containsKey("sync/new-upload.txt"))
+        val downloaded = f.fs.children(root).single { it.name == "remote-new.txt" }
+        assertArrayEquals("FROM SERVER".toByteArray(), (downloaded as FakeLocalFs.Node).content)
+        assertFalse(f.remote.files.containsKey("sync/gone-remote.txt"))
+        assertTrue(f.remote.files.keys.any { it.startsWith("sync/.wds-trash/") })
+        assertTrue(f.fs.children(root).none { it.name == "gone-local.txt" })
+        assertTrue(f.fs.children(root).any { it.name?.startsWith(".wds-trash-") == true })
+    }
+
+    @Test
+    fun engineLateConflictCopyFetchQuotaAndBlocksWhenRemainingInsufficient() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+            keepBothConflictCopies = true,
+        )
+        val local = f.fs.addFile(root, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        val rec = f.record(
+            rule, local, relativePath = "a.txt", syncedAt = f.now - 1000L,
+            remoteSize = 5, localSize = 5, localModified = 500L,
+            remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+        )
+        f.setState(listOf(rule), listOf(rec))
+        // No upload preflight happens for a replace-download-only plan; the
+        // late conflict copy fetches quota lazily and blocks because 5 > 2.
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 2L, usedBytes = 50L)
+
+        val summary = sync(f)
+        assertEquals(1, summary.errors)
+        assertEquals(1, summary.conflicts)
+        assertEquals(1, summary.quotaBlockedUploads)
+        assertEquals(1, f.remote.quotaCalls)
+        assertEquals(0, summary.uploaded)
+        assertEquals(0, summary.downloaded)
+        assertArrayEquals("BBBBB".toByteArray(), local.content)
+        assertEquals("RRRRRR", String(f.remote.files["sync/a.txt"]!!))
+        assertTrue(f.fs.children(root).none { it.name?.contains(".conflict-") == true })
+        assertTrue(summary.messages.any {
+            it.contains("conflict copy a.txt failed") &&
+                it.contains("server quota remaining 2 bytes < planned 5 bytes")
+        })
+    }
+
+    @Test
+    fun engineLateConflictCopyUnknownQuotaFailsOpenWithNote() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+            keepBothConflictCopies = true,
+        )
+        val local = f.fs.addFile(root, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        val rec = f.record(
+            rule, local, relativePath = "a.txt", syncedAt = f.now - 1000L,
+            remoteSize = 5, localSize = 5, localModified = 500L,
+            remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+        )
+        f.setState(listOf(rule), listOf(rec))
+        // No quota metadata at all: lazy fetch returns null and the late copy
+        // proceeds fail-open with a clear note.
+        f.remote.quotaResult = null
+
+        val summary = sync(f)
+        assertEquals(0, summary.errors)
+        assertEquals(0, summary.conflicts)
+        assertEquals(0, summary.quotaBlockedUploads)
+        assertEquals(1, summary.uploaded)
+        assertEquals(1, summary.downloaded)
+        assertEquals(1, f.remote.quotaCalls)
+        assertTrue(summary.messages.any {
+            it.contains("conflict copy a.txt quota preflight skipped") &&
+                it.contains("quota remaining unknown")
+        })
+        val copyKey = f.remote.files.keys.single { it.startsWith("sync/a.conflict-phone-") }
+        assertArrayEquals("BBBBB".toByteArray(), f.remote.files[copyKey])
+        assertEquals("RRRRRR", String(f.remote.files["sync/a.txt"]!!))
+    }
+
+    @Test
+    fun engineLateConflictCopyBudgetDecrementsForEarlierTransfersAndAllowsWhenQuotaFits() {
+        // Earlier upload spends 4 of 8 bytes, leaving 4 < late copy 5 -> blocked.
+        val blocked = EngineFixture()
+        val blockedRoot = blocked.tree()
+        val blockedRule = blocked.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+            keepBothConflictCopies = true,
+        )
+        blocked.fs.addFile(blockedRoot, "u.txt", "UUUU".toByteArray(), modified = 500L)
+        val localA = blocked.fs.addFile(blockedRoot, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        blocked.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        blocked.setState(
+            listOf(blockedRule),
+            listOf(
+                blocked.record(
+                    blockedRule, localA, relativePath = "a.txt", syncedAt = blocked.now - 1000L,
+                    remoteSize = 5, localSize = 5, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+                ),
+            ),
+        )
+        blocked.remote.quotaResult = QuotaResult(supported = true, availableBytes = 8L, usedBytes = 0L)
+        val blockedSummary = sync(blocked)
+        assertEquals(1, blockedSummary.uploaded)
+        assertEquals(1, blockedSummary.errors)
+        assertEquals(1, blockedSummary.conflicts)
+        assertEquals(1, blockedSummary.quotaBlockedUploads)
+        assertEquals(1, blocked.remote.quotaCalls)
+        assertTrue(blocked.remote.files.containsKey("sync/u.txt"))
+        assertEquals("RRRRRR", String(blocked.remote.files["sync/a.txt"]!!))
+        assertArrayEquals("BBBBB".toByteArray(), localA.content)
+        assertTrue(blockedSummary.messages.any {
+            it.contains("server quota remaining 4 bytes < planned 5 bytes")
+        })
+
+        // Exactly enough remaining quota allows the late copy and restore.
+        val allowed = EngineFixture()
+        val allowedRoot = allowed.tree()
+        val allowedRule = allowed.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+            keepBothConflictCopies = true,
+        )
+        val allowedLocal = allowed.fs.addFile(allowedRoot, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        allowed.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        allowed.setState(
+            listOf(allowedRule),
+            listOf(
+                allowed.record(
+                    allowedRule, allowedLocal, relativePath = "a.txt", syncedAt = allowed.now - 1000L,
+                    remoteSize = 5, localSize = 5, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+                ),
+            ),
+        )
+        allowed.remote.quotaResult = QuotaResult(supported = true, availableBytes = 5L, usedBytes = 0L)
+        val allowedSummary = sync(allowed)
+        assertEquals(0, allowedSummary.errors)
+        assertEquals(0, allowedSummary.conflicts)
+        assertEquals(0, allowedSummary.quotaBlockedUploads)
+        assertEquals(1, allowedSummary.uploaded)
+        assertEquals(1, allowedSummary.downloaded)
+        assertEquals(1, allowed.remote.quotaCalls)
+        val copyKey = allowed.remote.files.keys.single { it.startsWith("sync/a.conflict-phone-") }
+        assertArrayEquals("BBBBB".toByteArray(), allowed.remote.files[copyKey])
+        assertEquals("RRRRRR", String(allowed.remote.files["sync/a.txt"]!!))
+        val restoredLocal = allowed.fs.children(allowedRoot).single { it.name == "a.txt" }
+        assertEquals("RRRRRR", String((restoredLocal as FakeLocalFs.Node).content))
+    }
+
+    @Test
+    fun enginePartial206DigestIsIgnoredButListingChecksumStillApplies() {
+        val payload = "partial-data".toByteArray()
+        val badDigest = ServerChecksum(ChecksumAlgorithm.SHA256, "0".repeat(64))
+        // A 206 Digest is not a full-file checksum; with no listing checksum
+        // the assembled file is accepted.
+        val ignored = EngineFixture()
+        val ignoredRoot = ignored.tree()
+        val ignoredRule = ignored.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "docs")
+        ignored.setState(listOf(ignoredRule))
+        ignored.remote.addFile("docs/a.txt", payload)
+        ignored.remote.openGetRangeHandler = { call, bytes ->
+            if (call.offset == 0L && bytes != null) {
+                RangeGetResult.Partial(
+                    body = bytes.toResponseBody("application/octet-stream".toMediaType()),
+                    start = 0L,
+                    endInclusive = bytes.size - 1L,
+                    total = bytes.size.toLong(),
+                    checksum = badDigest,
+                )
+            } else null
+        }
+        val ignoredSummary = sync(ignored)
+        assertEquals(0, ignoredSummary.errors)
+        assertEquals(1, ignoredSummary.downloaded)
+        val downloaded = ignored.fs.children(ignoredRoot).single { it.name == "a.txt" }
+        assertArrayEquals(payload, (downloaded as FakeLocalFs.Node).content)
+
+        // Listing checksum still applies over the assembled raw wire bytes
+        // even when the 206 response advertises a different Digest.
+        val enforced = EngineFixture()
+        val enforcedRoot = enforced.tree()
+        val enforcedRule = enforced.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "docs")
+        enforced.setState(listOf(enforcedRule))
+        enforced.remote.addFile("docs/a.txt", payload)
+        enforced.remote.checksums["docs/a.txt"] = ServerChecksum(
+            ChecksumAlgorithm.MD5, "f".repeat(32),
+        )
+        val goodFull = ServerChecksum(
+            ChecksumAlgorithm.SHA256,
+            ContentHash.sha256(ByteArrayInputStream(payload)),
+        )
+        enforced.remote.openGetRangeHandler = { call, bytes ->
+            if (call.offset == 0L && bytes != null) {
+                RangeGetResult.Partial(
+                    body = bytes.toResponseBody("application/octet-stream".toMediaType()),
+                    start = 0L,
+                    endInclusive = bytes.size - 1L,
+                    total = bytes.size.toLong(),
+                    checksum = goodFull,
+                )
+            } else null
+        }
+        val enforcedSummary = sync(enforced)
+        assertEquals(1, enforcedSummary.errors)
+        assertTrue(enforcedSummary.messages.any { it.contains("download checksum mismatch") })
+        assertTrue(enforced.fs.children(enforcedRoot).none { it.name == "a.txt" })
+    }
+
+    @Test
+    fun engineUploadMismatchPersistsMarkerBlocksBaselineAndClearsAfterVerifiedResolution() {
+        val payload = "upload bytes".toByteArray()
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "up")
+        f.setState(listOf(rule))
+        f.fs.addFile(root, "ok.bin", payload, modified = 500L)
+        f.remote.putResponseChecksum = { _, _ ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, "0".repeat(64))
+        }
+
+        val first = sync(f)
+        assertEquals(1, first.errors)
+        assertEquals(0, first.uploaded)
+        val marker = f.store.state.syncedFiles.single()
+        assertTrue(marker.integrityMismatch)
+        assertEquals("UPLOAD", marker.direction)
+        assertEquals("ok.bin", marker.relativePath)
+        assertEquals(payload.size.toLong(), marker.remoteSize)
+        assertTrue(f.remote.files.containsKey("up/ok.bin"))
+
+        // Next run must not silently baseline the same-size corrupt remote object.
+        f.remote.putResponseChecksum = null
+        val putsBefore = f.remote.putWithChecksumCalls
+        val second = sync(f)
+        assertEquals(0, second.uploaded)
+        assertEquals(1, second.conflicts)
+        assertEquals(putsBefore, f.remote.putWithChecksumCalls)
+        val secondMarker = f.store.state.syncedFiles.single()
+        assertTrue(secondMarker.integrityMismatch)
+        assertEquals("UPLOAD", secondMarker.direction)
+        assertTrue(second.messages.any { it.contains("upload integrity mismatch") })
+        assertArrayEquals(payload, f.remote.files["up/ok.bin"])
+
+        // Explicit KEEP_LOCAL resolution trashes the corrupt remote and removes
+        // the marker; the next verified upload clears it with a fresh record.
+        val resolved = runBlocking {
+            f.engine.resolveConflicts(rule.id, setOf("ok.bin"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+        }
+        assertTrue(resolved.isSuccess)
+        assertEquals(1, resolved.getOrNull())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.remote.files.keys.any { it.startsWith("up/.wds-trash/") })
+
+        f.remote.putResponseChecksum = { _, bytes ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, ContentHash.sha256(ByteArrayInputStream(bytes)))
+        }
+        val third = sync(f)
+        assertEquals(0, third.errors)
+        assertEquals(1, third.uploaded)
+        val fresh = f.store.state.syncedFiles.single()
+        assertFalse(fresh.integrityMismatch)
+        assertEquals("UPLOAD", fresh.direction)
+        assertArrayEquals(payload, f.remote.files["up/ok.bin"])
+    }
+
+    @Test
+    fun engineReplaceUploadMismatchPersistsMarkerAndDoesNotSilentlyReplaceNextRun() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+        )
+        val node = f.fs.addFile(root, "a.txt", "ABCDEF".toByteArray(), modified = 900L)
+        f.remote.addFile("sync/a.txt", "abcdef".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e-old\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - 1000L,
+            remoteSize = 6, localSize = 6, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e-old\"", localHash = null,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.remote.putReplaceResponseChecksum = { _, _ ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, "0".repeat(64))
+        }
+
+        val first = sync(f)
+        assertEquals(1, first.errors)
+        assertEquals(0, first.uploaded)
+        val marker = f.store.state.syncedFiles.single()
+        assertTrue(marker.integrityMismatch)
+        assertEquals(6L, marker.remoteSize)
+        assertEquals("ABCDEF", String(f.remote.files["sync/a.txt"]!!))
+
+        f.remote.putReplaceResponseChecksum = null
+        val replacesBefore = f.remote.putReplaceWithChecksumCalls
+        val second = sync(f)
+        assertEquals(1, second.conflicts)
+        assertEquals(0, second.uploaded)
+        assertEquals(replacesBefore, f.remote.putReplaceWithChecksumCalls)
+        assertTrue(f.store.state.syncedFiles.single().integrityMismatch)
+        assertEquals("ABCDEF", String(f.remote.files["sync/a.txt"]!!))
+    }
+
+    @Test
+    fun engineEncryptedPaddedHeadChecksumRecoveryAndSpooledPlainUploadChecksum() {
+        val passphrase = "enc-pass"
+        val payload = "plain secret".toByteArray()
+        val enc = EngineFixture()
+        val encRoot = enc.tree()
+        val encRule = enc.rule(
+            mode = SyncMode.UPLOAD_ONLY, remotePath = "vault", encryption = true,
+            padEncryptedSizes = true, passphrase = passphrase,
+        )
+        enc.setState(listOf(encRule))
+        enc.fs.addFile(encRoot, "secret.txt", payload, modified = 500L)
+        enc.remote.failPutAfterStore = { _, _ -> IOException("connection reset") }
+        enc.remote.headResponseChecksum = { _, bytes ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, ContentHash.sha256(ByteArrayInputStream(bytes)))
+        }
+        val encSummary = sync(enc)
+        assertEquals(0, encSummary.errors)
+        assertEquals(1, encSummary.uploaded)
+        val stored = enc.remote.files["vault/secret.txt.enc"]!!
+        val expectedWire = FileCrypto.encryptedSizePadded(payload.size.toLong())
+        assertEquals(expectedWire, stored.size.toLong())
+        val decrypted = ByteArrayOutputStream()
+        FileCrypto.decrypt(ByteArrayInputStream(stored), decrypted, passphrase)
+        assertArrayEquals(payload, decrypted.toByteArray())
+        assertFalse(enc.store.state.syncedFiles.single().integrityMismatch)
+
+        // Unknown-size plaintext uploads spool and verify the checksum over the
+        // bytes actually offered/written.
+        val spool = EngineFixture()
+        val spoolRoot = spool.tree()
+        val spoolRule = spool.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "up")
+        spool.setState(listOf(spoolRule))
+        val unknownNode = spool.fs.addFile(spoolRoot, "spool.bin", payload, modified = 500L)
+        unknownNode.sizeUnknown = true
+        spool.remote.putResponseChecksum = { _, bytes ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, ContentHash.sha256(ByteArrayInputStream(bytes)))
+        }
+        val spoolSummary = sync(spool)
+        assertEquals(0, spoolSummary.errors)
+        assertEquals(1, spoolSummary.uploaded)
+        assertEquals(1, spool.remote.putWithChecksumCalls)
+        assertArrayEquals(payload, spool.remote.files["up/spool.bin"])
+        assertFalse(spool.store.state.syncedFiles.single().integrityMismatch)
+    }
+
+    @Test
+    fun clientDigestAuthReplayAndChecksumResponse() {
+        val payload = "digest replay body".toByteArray()
+        val digestClient = WebDavClient(
+            server.url("/dav/").toString(), "alice", "s3cret", auth = WebDavAuth.DIGEST,
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(401)
+                .setHeader(
+                    "WWW-Authenticate",
+                    "Digest realm=\"dav\", nonce=\"abc123\", qop=\"auth\", algorithm=MD5, opaque=\"op\"",
+                ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(201)
+                .setHeader("Digest", "sha-256=${Base64.getEncoder().encodeToString(MessageDigestHolder.sha256(payload))}"),
+        )
+        val result = digestClient.putWithChecksum(
+            "auth.bin", payload.toRequestBody("application/octet-stream".toMediaType()),
+        )
+        assertEquals(sha("digest replay body"), result!!.hexDigest)
+        assertEquals(2, server.requestCount)
+        val first = takeRequest()
+        val second = takeRequest()
+        assertNull(first.getHeader("Authorization"))
+        assertTrue(second.getHeader("Authorization")!!.startsWith("Digest "))
+        assertArrayEquals(payload, second.body.readByteArray())
+    }
+
+    @Test
+    fun workerQuotaBlockedSummaryUsesDedicatedWordingHintAndNoRetry() {
+        val quota = RunSummary(errors = 2, quotaBlockedUploads = 2)
+        assertEquals(
+            "Server quota blocked 2 uploads. Free space on the server or exclude some files, then retry.",
+            NotificationContentBuilder.quotaRemediationHint(quota),
+        )
+        assertNull(NotificationContentBuilder.quotaRemediationHint(RunSummary()))
+        assertTrue(
+            NotificationContentBuilder.quotaRemediationHint(RunSummary(quotaBlockedUploads = 1))!!
+                .contains("blocked 1 upload."),
+        )
+
+        val content = NotificationContentBuilder.buildResult(
+            quota, hideContent = false, ruleId = "rule-a", ruleName = "Private Rule",
+        )
+        assertTrue(content.title.contains("needs attention"))
+        assertTrue(content.text.contains("quota-blocked uploads 2"))
+        assertTrue(content.errorRemediationHint!!.contains("Server quota blocked 2 uploads"))
+        assertTrue(content.errorRemediationHint!!.contains("Free space on the server"))
+        assertTrue(content.bigText!!.contains(content.errorRemediationHint!!))
+        val hidden = NotificationContentBuilder.buildResult(
+            quota, hideContent = true, ruleId = "rule-a", ruleName = "Private Rule",
+        )
+        val hiddenText = listOfNotNull(hidden.title, hidden.text, hidden.bigText).joinToString("\n")
+        assertFalse(hiddenText.contains("Private Rule"))
+        assertTrue(hidden.errorRemediationHint!!.contains("Server quota blocked"))
+        assertTrue(hidden.text.contains("quota-blocked uploads 2"))
+
+        // Pure quota failures fail immediately (no retry churn), even for
+        // automation requests; mixed errors and partial transfers keep normal logic.
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(quota, 0))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(quota, 1))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(quota, 0, automation = true))
+        val mixed = RunSummary(errors = 3, quotaBlockedUploads = 2)
+        assertEquals(WorkerDecision.Outcome.RETRY, WorkerDecision.decide(mixed, 0))
+        assertEquals(WorkerDecision.Outcome.FAILURE, WorkerDecision.decide(mixed, 2))
+        assertEquals(
+            WorkerDecision.Outcome.SUCCESS,
+            WorkerDecision.decide(quota.copy(uploaded = 1), 0),
+        )
+        val mixedHint = NotificationContentBuilder.buildResult(mixed, hideContent = true)
+        assertTrue(mixedHint.errorRemediationHint!!.contains("Server quota blocked 2 uploads"))
+        assertTrue(mixedHint.errorRemediationHint!!.contains("Check Logs for other errors"))
     }
 
     // ---- DAV-09 pure checksum parsers/verifiers ----------------------------
@@ -271,7 +1047,7 @@ class QuotaAndChecksumTest {
         assertTrue(Checksum.parseDigestHeader("md5=${"\u0000" + md5Hex(md5)}").isEmpty())
         // Over item cap silently bounds work.
         val many = (0 until 30).joinToString(",") { "md5=${md5Hex(md5)}" }
-        assertTrue(Checksum.parseDigestHeader(many).size <= 1)
+        assertEquals(1, Checksum.parseDigestHeader(many).size)
     }
 
     private fun md5Hex(bytes: ByteArray) = hex(bytes)
@@ -723,7 +1499,10 @@ class QuotaAndChecksumTest {
         assertEquals(1, badSummary.errors)
         assertEquals(0, badSummary.uploaded)
         assertTrue(badSummary.messages.any { it.contains("upload checksum mismatch for bad.bin") })
-        assertTrue(bad.store.state.syncedFiles.isEmpty())
+        val badMarker = bad.store.state.syncedFiles.single()
+        assertTrue(badMarker.integrityMismatch)
+        assertEquals("UPLOAD", badMarker.direction)
+        assertEquals("bad.bin", badMarker.relativePath)
 
         // Encrypted/spooled upload response checksum is verified over ciphertext.
         val enc = EngineFixture()
@@ -771,7 +1550,9 @@ class QuotaAndChecksumTest {
         assertEquals(1, recoverBadSummary.errors)
         assertEquals(0, recoverBadSummary.uploaded)
         assertTrue(recoverBadSummary.messages.any { it.contains("upload checksum mismatch") })
-        assertTrue(recoverBad.store.state.syncedFiles.isEmpty())
+        val recoverBadMarker = recoverBad.store.state.syncedFiles.single()
+        assertTrue(recoverBadMarker.integrityMismatch)
+        assertEquals("a.bin", recoverBadMarker.relativePath)
     }
 
     private object MessageDigestHolder {

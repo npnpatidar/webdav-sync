@@ -1130,7 +1130,9 @@ class SyncEngine(
             plan.replaceUploads.forEach { add(SafetyTarget(it, SafetyDirection.REPLACE_REMOTE)) }
             plan.replaceDownloads.forEach { add(SafetyTarget(it, SafetyDirection.REPLACE_LOCAL)) }
             if (rule.keepBothConflictCopies && rule.mode == SyncMode.TWO_WAY) {
-                plan.conflicts.forEach { add(SafetyTarget(it, SafetyDirection.REPLACE_LOCAL)) }
+                plan.conflicts
+                    .filter { recordByPath[it]?.integrityMismatch != true }
+                    .forEach { add(SafetyTarget(it, SafetyDirection.REPLACE_LOCAL)) }
             }
             addAll(plannedExpiryTargets)
         }
@@ -1172,16 +1174,38 @@ class SyncEngine(
         // DAV-08 upload quota preflight: fetch fresh quota once per rule run
         // before any remote folder creation or upload. Only when uploads are
         // planned and the last report did not explicitly say quota is
-        // unsupported. Insufficient quota blocks all planned uploads/replace
+        // unsupported. Planned sizes use the exact upload wire size (WDS3 or
+        // opt-in padded WDS4 ciphertext for encrypted rules, plaintext
+        // otherwise). Insufficient quota blocks all planned uploads/replace
         // uploads and conflict-copy uploads without partial transfer; downloads
-        // and non-upload actions continue. Unsupported/malformed/failed quota
-        // probes fail open with a note.
+        // and non-upload actions continue. Remaining quota is budgeted down by
+        // actual transferred wire bytes and checked again before late conflict
+        // copies discovered during replace downloads. Unsupported/malformed/
+        // failed quota probes fail open with a note.
         val quotaUploadPaths = plan.uploads + plan.replaceUploads
         val quotaConflictCopiesPlanned = rule.keepBothConflictCopies &&
             rule.mode == SyncMode.TWO_WAY && plan.conflicts.isNotEmpty()
         val quotaBlockedPaths = mutableSetOf<String>()
         var quotaBlockedConflictCopies = false
         var quotaBlockedMessage: String? = null
+        var quotaFetchAttempted = false
+        var quotaRemainingBytes: Long? = null
+        val quotaFetchAllowed = profile.lastCapabilities?.quotaSupported != false
+
+        fun fetchQuotaForRun(): QuotaResult? {
+            quotaFetchAttempted = true
+            val result = try {
+                client.fetchQuota()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                QuotaResult(error = e.message ?: e::class.java.simpleName)
+            }
+            if (result != null && result.supported) {
+                quotaRemainingBytes = Quota.normalizeBytes(result.availableBytes)
+            }
+            return result
+        }
         if (Quota.shouldFetchForPreflight(
                 profile.lastCapabilities,
                 quotaUploadPaths.isNotEmpty() || quotaConflictCopiesPlanned,
@@ -1200,22 +1224,25 @@ class SyncEngine(
                     plannedUploadBytes += size
                 }
             }
-            for (path in quotaUploadPaths) addPlannedUploadSize(localByPath[path]?.size)
+            fun addPlannedUploadPath(path: String) {
+                val local = localByPath[path]
+                addPlannedUploadSize(
+                    local?.let {
+                        Quota.uploadWireBytes(it.size, rule.encryptionEnabled, rule.padEncryptedSizes)
+                    },
+                )
+            }
+            for (path in quotaUploadPaths) addPlannedUploadPath(path)
             if (quotaConflictCopiesPlanned) {
-                for (path in plan.conflicts) addPlannedUploadSize(localByPath[path]?.size)
+                for (path in plan.conflicts) addPlannedUploadPath(path)
             }
-            val quota: QuotaResult? = try {
-                client.fetchQuota()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                QuotaResult(error = e.message ?: e::class.java.simpleName)
-            }
+            val quota: QuotaResult? = fetchQuotaForRun()
             if (quota != null) {
                 when (val preflight = Quota.evaluateUploadPreflight(
                     quota,
                     plannedUploadBytes,
                     allSizesKnown = allUploadSizesKnown && !sizeOverflow,
+                    plannedBytesOverflow = sizeOverflow,
                 )) {
                     is QuotaPreflight.Insufficient -> {
                         quotaBlockedPaths += quotaUploadPaths
@@ -1298,13 +1325,22 @@ class SyncEngine(
         var uploaded = 0
         var downloaded = 0
         var errors = 0
+        var quotaBlockedUploadCount = 0
+        var quotaBlockedConflictCopyCount = 0
         val quotaBlockedMsg = quotaBlockedMessage
         if (quotaBlockedMsg != null) {
             for (path in quotaBlockedPaths) {
                 errors++
+                quotaBlockedUploadCount++
                 protectedPaths += path
                 messages += "${rule.name}: upload $path failed: $quotaBlockedMsg"
             }
+        }
+        // Budget remaining quota down by actual transferred wire bytes.
+        fun spendQuota(wireBytes: Long?) {
+            if (wireBytes == null || wireBytes < 0L) return
+            val remaining = quotaRemainingBytes ?: return
+            quotaRemainingBytes = if (wireBytes >= remaining) 0L else remaining - wireBytes
         }
         val now = deps.clock.now()
         // Establish a baseline for already-matching, previously unrecorded
@@ -1420,6 +1456,7 @@ class SyncEngine(
                     messages += "${rule.name}: size padding skipped for $relativePath " +
                         "(unknown or too large size); uploaded unpadded"
                 }
+                spendQuota(outcome.remoteSize)
                 uploaded++
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
             } catch (e: CancellationException) {
@@ -1428,6 +1465,14 @@ class SyncEngine(
                 progress?.failFile()
                 errors++
                 protectedPaths += relativePath
+                if (e is UploadIntegrityException) {
+                    spendQuota(e.remoteSize)
+                    integrityMarkerRecord(
+                        rule, relativePath, local, recordByPath[relativePath], e.remoteSize, now,
+                    )?.let { newRecords += it }
+                    messages += "${rule.name}: upload integrity marker saved for $relativePath; " +
+                        "resolve the conflict before it can be treated as synced"
+                }
                 messages += "${rule.name}: upload $relativePath failed: ${e.message}"
             }
         }
@@ -1536,12 +1581,21 @@ class SyncEngine(
                     messages += "${rule.name}: size padding skipped for $relativePath " +
                         "(unknown or too large size); uploaded unpadded"
                 }
+                spendQuota(outcome.remoteSize)
                 uploaded++
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
                 messages += "${rule.name}: edit propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
                 errors++; protectedPaths += relativePath
+                if (e is UploadIntegrityException) {
+                    spendQuota(e.remoteSize)
+                    integrityMarkerRecord(
+                        rule, relativePath, replaceLocal, recordByPath[relativePath], e.remoteSize, now,
+                    )?.let { newRecords += it }
+                    messages += "${rule.name}: upload integrity marker saved for $relativePath; " +
+                        "resolve the conflict before it can be treated as synced"
+                }
                 messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
             }
         }
@@ -1694,7 +1748,22 @@ class SyncEngine(
         for (relativePath in conflictPaths) {
             if (shouldStopAtBoundary()) break
             val plannedConflict = relativePath in plan.conflicts
+            val integrityMarker = recordByPath[relativePath]?.integrityMismatch == true
             handledConflictPaths += relativePath
+            if (integrityMarker) {
+                // Never copy/restore a remote object flagged as corrupt by a
+                // prior upload checksum mismatch; keep both sides untouched
+                // until the user resolves the conflict explicitly.
+                if (plannedConflict) {
+                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
+                    progress?.completeFile(0L)
+                }
+                unresolvedConflicts += relativePath
+                messages += "${rule.name}: upload integrity mismatch for $relativePath is unresolved — " +
+                    "kept both sides; resolve the conflict (keep phone copy trashes the remote and " +
+                    "re-uploads; keep server copy trashes the local file and re-downloads)"
+                continue
+            }
             if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
                 if (plannedConflict) {
                     progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
@@ -1734,16 +1803,46 @@ class SyncEngine(
                     unresolvedConflicts += relativePath
                     continue
                 }
-                if (quotaBlockedConflictCopies) {
+                // Conflict-copy quota check: planned conflicts were covered by
+                // the upfront preflight, but late conflicts discovered during a
+                // replace download were not. Re-check the budgeted remaining
+                // quota (lazily fetching once when no upload preflight ran) and
+                // fail open with a note when quota/size is unknown.
+                var conflictCopyQuotaBlocked = quotaBlockedConflictCopies
+                var conflictCopyQuotaMessage = quotaBlockedMsg
+                if (!conflictCopyQuotaBlocked) {
+                    if (!quotaFetchAttempted && quotaFetchAllowed) {
+                        val lateQuota = fetchQuotaForRun()
+                        if (lateQuota != null && !lateQuota.supported && relativePath !in plan.conflicts) {
+                            messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
+                                (lateQuota.error ?: "server does not report quota")
+                        }
+                    }
+                    val copyWireSize = Quota.uploadWireBytes(
+                        local.size, rule.encryptionEnabled, rule.padEncryptedSizes,
+                    )
+                    val remaining = quotaRemainingBytes
+                    if (remaining != null && copyWireSize != null && copyWireSize > remaining) {
+                        conflictCopyQuotaBlocked = true
+                        conflictCopyQuotaMessage = Quota.blockedMessage(remaining, copyWireSize)
+                    } else if (relativePath !in plan.conflicts &&
+                        (remaining == null || copyWireSize == null)
+                    ) {
+                        messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
+                            (if (copyWireSize == null) "local upload size unknown" else "quota remaining unknown")
+                    }
+                }
+                if (conflictCopyQuotaBlocked) {
                     if (plannedConflict) {
                         progress?.startFile(SyncPhase.UPLOADING, relativePath, local.size.takeIf { it >= 0L })
                         progress?.failFile()
                     }
                     errors++
+                    quotaBlockedConflictCopyCount++
                     protectedPaths += relativePath
                     unresolvedConflicts += relativePath
                     messages += "${rule.name}: conflict copy $relativePath failed: " +
-                        (quotaBlockedMsg ?: "Upload blocked: server quota insufficient")
+                        (conflictCopyQuotaMessage ?: "Upload blocked: server quota insufficient")
                     continue
                 }
                 val copyName = copyRel.substringAfterLast('/')
@@ -1786,6 +1885,7 @@ class SyncEngine(
                         messages += "${rule.name}: size padding skipped for $copyRel " +
                             "(unknown or too large size); uploaded unpadded"
                     }
+                    spendQuota(outcome.remoteSize)
                     uploaded++
                     if (plannedConflict) {
                         progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
@@ -1794,6 +1894,16 @@ class SyncEngine(
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
                 } catch (e: Exception) {
+                    if (e is UploadIntegrityException) {
+                        spendQuota(e.remoteSize)
+                        val copyLocal = LocalFile(
+                            copyRel, copyNode, copyNode.size, copyNode.lastModified, parent,
+                        )
+                        integrityMarkerRecord(
+                            rule, copyRel, copyLocal, recordByPath[copyRel], e.remoteSize, now,
+                        )?.let { newRecords += it }
+                        messages += "${rule.name}: conflict copy integrity marker saved for $copyRel"
+                    }
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
                 }
@@ -1959,8 +2069,7 @@ class SyncEngine(
             conflicts = unresolvedConflicts.size,
             deletedExpired = expiry.deleted,
             errors = errors,
-            quotaBlockedUploads = quotaBlockedPaths.size +
-                (if (quotaBlockedConflictCopies) plan.conflicts.size else 0),
+            quotaBlockedUploads = quotaBlockedUploadCount + quotaBlockedConflictCopyCount,
             paused = stopReason == StopReason.PAUSED,
             cancelled = stopReason == StopReason.CANCELLED,
             messages = messages,
@@ -2456,6 +2565,65 @@ class SyncEngine(
         val localHash: String? = null,
     )
 
+    /**
+     * A post-PUT server checksum mismatch occurred after the server may have
+     * stored a corrupt/mismatched object. Carries the expected wire size so
+     * the engine can persist a protection marker for the next run instead of
+     * silently baselining it.
+     */
+    private class UploadIntegrityException(
+        message: String,
+        val remoteSize: Long? = null,
+    ) : IOException(message)
+
+    /**
+     * Builds the persistent integrity-failure record for [relativePath]. The
+     * marker keeps the old baseline fields when present (local hash etc.) but
+     * is flagged [SyncedFileRecord.integrityMismatch] so Planner never treats
+     * the path as synced or baselines it; the corrupt remote is NOT deleted
+     * here (it may be another device's object or need user resolution).
+     */
+    private fun integrityMarkerRecord(
+        rule: FolderRule,
+        relativePath: String,
+        local: LocalFile?,
+        existing: SyncedFileRecord?,
+        remoteSize: Long?,
+        now: Long,
+    ): SyncedFileRecord? {
+        val safeRemoteSize = remoteSize?.takeIf { it >= 0L }
+        if (existing != null) {
+            return existing.copy(
+                ruleId = rule.id,
+                relativePath = relativePath,
+                syncedAtEpochMs = now,
+                direction = existing.direction,
+                localUri = local?.node?.uri ?: existing.localUri,
+                localSize = local?.size ?: existing.localSize,
+                localModified = local?.lastModified ?: existing.localModified,
+                remoteSize = safeRemoteSize ?: existing.remoteSize,
+                tombstone = false,
+                integrityMismatch = true,
+            )
+        }
+        if (local == null) return null
+        return SyncedFileRecord(
+            localUri = local.node.uri,
+            ruleId = rule.id,
+            relativePath = relativePath,
+            syncedAtEpochMs = now,
+            direction = "UPLOAD",
+            localSize = local.size,
+            localModified = local.lastModified,
+            remoteSize = safeRemoteSize ?: local.size,
+            tombstone = false,
+            remoteModified = 0L,
+            remoteEtag = null,
+            localHash = null,
+            integrityMismatch = true,
+        )
+    }
+
     private fun ensureRemoteDir(client: RemoteApi, remoteDir: String, ensured: MutableSet<String>) {
         // Preserve segment whitespace: this path is derived from real folder
         // names (only the user-entered rule root is trimmed by callers).
@@ -2508,7 +2676,9 @@ class SyncEngine(
                 // (fail closed instead of trusting a post-upload re-read).
                 val headChecksum = head.checksum
                 if (headChecksum != null) {
-                    verifyUploadWireChecksum(headChecksum, baseName, wireChecksumLookup)
+                    verifyUploadWireChecksum(
+                        headChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
+                    )
                     return null
                 }
                 if (uploadedHash() == null) {
@@ -2525,6 +2695,7 @@ class SyncEngine(
         checksum: ServerChecksum?,
         baseName: String,
         lookup: (ChecksumAlgorithm) -> String?,
+        remoteSize: Long? = null,
     ) {
         if (checksum == null) return
         val normalized = Checksum.normalize(checksum)
@@ -2534,7 +2705,10 @@ class SyncEngine(
         val expectedBytes = normalized.hexDigest.toByteArray(Charsets.US_ASCII)
         val actualBytes = actual.lowercase(Locale.US).toByteArray(Charsets.US_ASCII)
         if (!MessageDigest.isEqual(expectedBytes, actualBytes)) {
-            throw IOException("upload checksum mismatch for $baseName (${normalized.algorithm.id})")
+            throw UploadIntegrityException(
+                "upload checksum mismatch for $baseName (${normalized.algorithm.id})",
+                remoteSize,
+            )
         }
     }
 
@@ -2661,7 +2835,7 @@ class SyncEngine(
                         wireChecksumLookup = wireChecksumLookup,
                     )
                 }
-                verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup)
+                verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize)
             } finally {
                 tmp.delete()
             }
@@ -2719,7 +2893,7 @@ class SyncEngine(
                     wireChecksumLookup = wireChecksumLookup,
                 )
             }
-            verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup)
+            verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize)
             uploadedHash = bodyHash
         }
 
@@ -2728,6 +2902,10 @@ class SyncEngine(
         // device's complete copy).
         when (val head = client.head(remotePath)) {
             is HeadResult.Size -> if (head.bytes != expectedRemoteSize) {
+                // Size mismatch already makes the next planner run detect a
+                // conflict (different known sizes); unlike a checksum
+                // mismatch it cannot look like a same-size in-sync baseline,
+                // so keep the legacy no-record failure behavior.
                 throw IOException(
                     "upload verification failed (remote ${head.bytes}, expected $expectedRemoteSize)",
                 )
@@ -3743,6 +3921,12 @@ class SyncEngine(
                         }
                     }
                     is RangeGetResult.Partial -> {
+                        // DAV-09 limitation: a Digest header on a 206 response
+                        // covers only that returned byte range, not the whole
+                        // assembled file, so it is intentionally ignored as a
+                        // full-file checksum. The listing checksum (when
+                        // present) is still verified over the assembled raw
+                        // wire temp before decryption/promotion below.
                         val body = result.body
                         try {
                             val start = result.start
