@@ -4326,7 +4326,13 @@ class SyncEngine(
             if (resumeTempName != null && resumeSidecarName != null &&
                 strongResumeEtag != null && expectedRemoteSize != null
             ) {
-                val binding = resumeBinding ?: return newTemp() to 0L
+                val binding = resumeBinding ?: run {
+                    // Every download temp (cross-run or not) gets a streaming
+                    // wire digest so resumed ranged retries are always
+                    // re-verified before promotion.
+                    resumeDigest = ResumeSidecar.DigestAccumulator.empty()
+                    return newTemp() to 0L
+                }
                 val children = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
                 val existingTemp = children.firstOrNull {
                     it.isFile && it.name == resumeTempName && it.exists()
@@ -4394,6 +4400,9 @@ class SyncEngine(
                     }
                 }
             }
+            // Non-cross-run / key-unavailable fallback temp also tracks its
+            // wire digest for resumed-ranged-retry final re-verification.
+            resumeDigest = ResumeSidecar.DigestAccumulator.empty()
             return newTemp() to 0L
         }
 
@@ -4558,7 +4567,7 @@ class SyncEngine(
                             runCatching { if (stable.exists()) deps.fs.delete(stable) }
                             temps.removeAll { it.node === stable }
                             tempNames.remove(resumeTempName)
-                            resumeDigest = null
+                            resumeDigest = ResumeSidecar.DigestAccumulator.empty()
                             crossRunActive = false
                             resumableWireTemp = null
                             lastCheckpointReceived = -1L
@@ -4566,7 +4575,7 @@ class SyncEngine(
                             temp = newTemp()
                         }
                     } else {
-                        resumeDigest = null
+                        resumeDigest = ResumeSidecar.DigestAccumulator.empty()
                         crossRunActive = false
                         resumableWireTemp = null
                         lastCheckpointReceived = -1L
@@ -4575,7 +4584,9 @@ class SyncEngine(
                     }
                 } else {
                     if (crossRunActive) disableResumeDurability()
-                    resumeDigest = null
+                    // Every new temp starts with a fresh wire digest (including
+                    // non-cross-run/key-unavailable ranged retries).
+                    resumeDigest = ResumeSidecar.DigestAccumulator.empty()
                     lastCheckpointReceived = -1L
                     temp = newTemp()
                 }
@@ -4634,17 +4645,33 @@ class SyncEngine(
                 maxResponseBytes: Long,
             ): WriteAttempt {
                 val mode = if (startOffset > 0) "wa" else "wt"
-                val output = try {
-                    deps.fs.openOutput(temp, mode)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
-                } ?: throw LocalWriteException("Cannot write temp file for $baseName")
+                val activeDigest = resumeDigest
+                    ?: throw LocalWriteException("Cannot verify download temp digest for $baseName")
+                var output: OutputStream? = null
+                fun openOutputOrThrow(): OutputStream {
+                    output?.let { return it }
+                    val opened = try {
+                        deps.fs.openOutput(temp, mode)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw LocalWriteException(
+                            "Cannot write temp file for $baseName: ${e.message}",
+                            e,
+                        )
+                    } ?: throw LocalWriteException("Cannot write temp file for $baseName")
+                    output = opened
+                    return opened
+                }
                 var written = 0L
                 val buffer = ByteArray(COPY_BUFFER_SIZE)
                 return try {
-                    output.use { out ->
+                    try {
+                        // Fresh overwrite opens eagerly so an empty response
+                        // still truncates the temp. Resumed appends open
+                        // lazily only on the first new byte, avoiding zero-byte
+                        // `wa` opens that can bump temp mtime/retention.
+                        if (startOffset == 0L) openOutputOrThrow()
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val n = try {
@@ -4663,14 +4690,39 @@ class SyncEngine(
                                         "download range length mismatch for $baseName (more than $maxResponseBytes bytes)",
                                     )
                                 }
+                                val out = openOutputOrThrow()
                                 try {
                                     out.write(buffer, 0, n)
                                 } catch (e: IOException) {
-                                    throw LocalWriteException("Cannot write temp file for $baseName: ${e.message}", e)
+                                    throw LocalWriteException(
+                                        "Cannot write temp file for $baseName: ${e.message}",
+                                        e,
+                                    )
                                 }
-                                resumeDigest?.update(buffer, 0, n)
+                                activeDigest.update(buffer, 0, n)
                                 written += n
                             }
+                        }
+                    } catch (e: Throwable) {
+                        val out = output
+                        output = null
+                        try {
+                            out?.close()
+                        } catch (_: Throwable) {
+                            // Preserve the primary failure while closing.
+                        }
+                        throw e
+                    }
+                    val out = output
+                    output = null
+                    if (out != null) {
+                        try {
+                            out.close()
+                        } catch (e: IOException) {
+                            throw LocalWriteException(
+                                "Cannot write temp file for $baseName: ${e.message}",
+                                e,
+                            )
                         }
                     }
                     WriteAttempt(written)
@@ -4926,14 +4978,19 @@ class SyncEngine(
             // Close the concurrent local-tamper window: re-verify the final
             // raw wire temp (ciphertext for encrypted rules, wire bytes for
             // plain) against the streaming accumulator/sidecar digest before
-            // checksum/decrypt/promote. Runs whenever resumed bytes were
-            // actually used (adopted cross-run pair or within-run resumed
-            // append; a full 200 reset clears resumeUsed and allocates a fresh
-            // accumulator). One bounded-memory streaming pass with cooperative
-            // cancellation; mismatch fails safe (temp+sidecar discarded by
-            // outer cleanup, old local file/record untouched).
+            // checksum/decrypt/promote. Every temp maintains a wire digest
+            // (cross-run stable pair, non-cross-run, or key-unavailable), so
+            // any ranged retry/resume (resumeUsed) is always re-verified; a
+            // missing digest fails closed instead of skipping. A full 200
+            // reset clears resumeUsed and allocates a fresh accumulator. One
+            // bounded-memory streaming pass with cooperative cancellation;
+            // mismatch fails safe (temp+sidecar discarded by outer cleanup,
+            // old local file/record untouched).
             val expectedDigest = resumeDigest
-            if (resumeUsed && expectedDigest != null) {
+            if (resumeUsed) {
+                if (expectedDigest == null) {
+                    throw IOException("download temp digest mismatch for $baseName (digest unavailable)")
+                }
                 val expectedBytes = expectedDigest.bytesRead
                 if (expectedBytes != wireSize) {
                     throw IOException(

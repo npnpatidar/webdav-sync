@@ -156,6 +156,8 @@ class CrossRunResumeTest {
         assertTrue(sidecarText.contains("enc=0"))
         assertFalse("sidecar must not leak plaintext name", sidecarText.contains("a.bin"))
         assertFalse("sidecar must not leak content", sidecarText.contains("0123456789"))
+        assertFalse("sidecar must not leak profile password", sidecarText.contains("pw-password"))
+        assertFalse("sidecar must not leak profile account", sidecarText.contains("dav.example.com"))
         val meta = decodeSidecar(f, root, rule.id, "a.bin", "sync/a.bin")
         assertEquals(6L, meta.receivedBytes)
         assertEquals(16L, meta.expectedSize)
@@ -1577,6 +1579,7 @@ class CrossRunResumeTest {
         assertFalse(text.contains("dav.example.com"))
         assertFalse(text.contains("me"))
         assertFalse(text.contains("p1"))
+        assertFalse(text.contains("pw-password"))
         assertFalse(text.contains("a.bin"))
         assertFalse(text.contains("sync/a.bin"))
     }
@@ -1589,6 +1592,9 @@ class CrossRunResumeTest {
             },
             "username" to { f, rule ->
                 f.profile.copy(username = "other") to rule
+            },
+            "auth-scheme" to { f, rule ->
+                f.profile.copy(auth = WebDavAuth.DIGEST) to rule
             },
             "profile-id" to { _, rule ->
                 ServerProfile("p2", "Other", "https://dav.example.com/dav", "me", "pw-password") to
@@ -1631,6 +1637,54 @@ class CrossRunResumeTest {
             assertTrue("$label old sidecar discarded/replaced", !oldSidecar.exists())
             assertFalse("$label no resume residue", hasResumeResidue(f))
         }
+    }
+
+    @Test
+    fun localTreeChangeInvalidatesResumeBindingAndFullRedownloadsIntoNewTree() {
+        val f = EngineFixture()
+        val oldRoot = f.tree("primary:Test")
+        val newRoot = f.tree("primary:Other")
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+        val oldTempName = tempName(rule.id, "a.bin", "sync/a.bin")
+        val oldSidecarName = sidecarName(rule.id, "a.bin", "sync/a.bin")
+        val oldTemp = f.fs.children(oldRoot).single { it.name == oldTempName } as FakeLocalFs.Node
+        assertEquals(6, oldTemp.content.size)
+
+        val newTreeUri = f.fs.treeUriFor("primary:Other")
+        val newRule = rule.copy(localTreeUri = newTreeUri)
+        f.store.state = f.store.state.copy(rules = listOf(newRule))
+        assertNotEquals(
+            "local tree mutation changes binding",
+            keyFor(rule.id, "a.bin", "sync/a.bin"),
+            keyFor(rule.id, "a.bin", "sync/a.bin", localTreeUri = newTreeUri),
+        )
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.downloaded)
+        assertEquals("local tree change must full redownload", listOf(0L), f.remote.rangeGetCalls.map { it.offset })
+        val local = f.fs.children(newRoot).single { it.isFile && it.name == "a.bin" } as FakeLocalFs.Node
+        assertArrayEquals(content, local.content)
+        assertTrue(
+            "new tree has no resume residue",
+            f.fs.children(newRoot).none {
+                val n = it.name ?: ""
+                n.startsWith(".wds-part-") || n.startsWith(".wds-resume-")
+            },
+        )
+        val oldTempAfter = f.fs.children(oldRoot).single { it.name == oldTempName } as FakeLocalFs.Node
+        assertEquals("old tree partial not adopted/untouched", 6, oldTempAfter.content.size)
+        assertNotNull(
+            "old tree sidecar untouched/not adopted",
+            f.fs.children(oldRoot).firstOrNull { it.name == oldSidecarName },
+        )
     }
 
     @Test
@@ -1950,6 +2004,152 @@ class CrossRunResumeTest {
         assertTrue("refresh update attempted after progress", sidecarOpens >= 2)
         assertFalse("refresh failure must not keep orphan temp/sidecar", hasResumeResidue(f))
         assertTrue(f.fs.children(root).isEmpty())
+    }
+
+    @Test
+    fun rangedRetryWithoutCrossRunStablePairStillVerifiesNormalAndDetectsTamper() {
+        val fixtures: List<Pair<String, () -> EngineFixture>> = listOf(
+            "unknown-size" to {
+                EngineFixture().also { it.remote.listedSizes["sync/a.bin"] = -1L }
+            },
+            "key-unavailable" to { EngineFixture(resumeKey = null) },
+        )
+        val content = "0123456789ABCDEF".toByteArray()
+        for ((label, create) in fixtures) {
+            // Normal ranged retry (cross-run ineligible or key unavailable) succeeds.
+            val f = create()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/a.bin", content)
+            f.remote.etags["sync/a.bin"] = "\"e1\""
+            var first = true
+            f.remote.openGetRangeHandler = { call, _ ->
+                if (first && call.offset == 0L) {
+                    first = false
+                    RangeGetResult.Full(
+                        scriptedResponseBody(content, deliverBytes = 6, error = IOException("reset")),
+                    )
+                } else {
+                    null
+                }
+            }
+            val s = sync(f.engine)
+            assertEquals("$label normal errors", 0, s.errors)
+            assertEquals("$label normal downloaded", 1, s.downloaded)
+            assertEquals("$label normal ranged offsets", listOf(0L, 6L), f.remote.rangeGetCalls.map { it.offset })
+            val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" } as FakeLocalFs.Node
+            assertArrayEquals("$label normal content", content, local.content)
+            assertFalse("$label normal no residue", hasResumeResidue(f))
+            assertTrue(
+                "$label normal never creates sidecar",
+                f.fs.allNodes.none { (it.name ?: "").startsWith(".wds-resume-") },
+            )
+            assertTrue("$label normal resumed diagnostic", f.store.state.transferDiagnostics.last().resumeUsed)
+
+            // Same ranged retry with a same-length final temp tamper fails safe.
+            val g = create()
+            val gRoot = g.tree()
+            val gRule = g.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            g.setState(listOf(gRule))
+            g.remote.addFile("sync/a.bin", content)
+            g.remote.etags["sync/a.bin"] = "\"e1\""
+            var gFirst = true
+            g.remote.openGetRangeHandler = { call, _ ->
+                if (gFirst && call.offset == 0L) {
+                    gFirst = false
+                    RangeGetResult.Full(
+                        scriptedResponseBody(content, deliverBytes = 6, error = IOException("reset")),
+                    )
+                } else {
+                    null
+                }
+            }
+            g.fs.afterOutputClosed = { node ->
+                if ((node.name ?: "").startsWith(".wds-part-") && node.content.size == content.size) {
+                    node.content = node.content.copyOf().also {
+                        it[0] = (it[0].toInt() xor 0x40).toByte()
+                    }
+                }
+            }
+            val st = sync(g.engine)
+            assertEquals("$label tamper errors", 1, st.errors)
+            assertEquals("$label tamper downloaded", 0, st.downloaded)
+            assertEquals("$label tamper ranged offsets", listOf(0L, 6L), g.remote.rangeGetCalls.map { it.offset })
+            assertTrue(
+                "$label tamper digest mismatch",
+                g.store.state.logs.last().message.contains("digest mismatch"),
+            )
+            assertTrue(
+                "$label tamper no target",
+                g.fs.children(gRoot).none { it.isFile && it.name == "a.bin" },
+            )
+            assertFalse("$label tamper no residue", hasResumeResidue(g))
+            assertTrue(
+                "$label tamper never creates sidecar",
+                g.fs.allNodes.none { (it.name ?: "").startsWith(".wds-resume-") },
+            )
+            assertTrue("$label tamper no records", g.store.state.syncedFiles.isEmpty())
+        }
+    }
+
+    @Test
+    fun zeroByteRangedRetriesDoNotTouchTempMtimeOrExtendRetention() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val start = f.now
+        f.fs.afterOutputClosed = { node ->
+            val n = node.name ?: ""
+            if (n.startsWith(".wds-part-") || n.startsWith(".wds-resume-")) node.modified = f.now
+        }
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+        val temp = f.fs.children(root).single {
+            it.name == tempName(rule.id, "a.bin", "sync/a.bin")
+        } as FakeLocalFs.Node
+        val side = f.fs.children(root).single {
+            it.name == sidecarName(rule.id, "a.bin", "sync/a.bin")
+        } as FakeLocalFs.Node
+        assertEquals(start, temp.modified)
+        assertEquals(start, side.modified)
+
+        f.now = start + 2 * day
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (call.offset == 6L) {
+                RangeGetResult.Partial(
+                    body = scriptedResponseBody(ByteArray(0)),
+                    start = 6L,
+                    endInclusive = content.size - 1L,
+                    total = content.size.toLong(),
+                )
+            } else {
+                null
+            }
+        }
+        f.remote.rangeGetCalls.clear()
+        val exhausted = sync(f.engine)
+        assertEquals(1, exhausted.errors)
+        assertTrue(f.remote.rangeGetCalls.isNotEmpty())
+        assertTrue(f.remote.rangeGetCalls.all { it.offset == 6L })
+        assertEquals("zero-byte wa must not bump temp mtime", start, temp.modified)
+        assertEquals("zero-byte retries must not extend sidecar mtime", start, side.modified)
+        assertTrue("valid pair kept for next run", temp.exists() && side.exists())
+
+        f.fs.afterOutputClosed = null
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val resumed = sync(f.engine)
+        assertEquals(0, resumed.errors)
+        assertEquals(1, resumed.downloaded)
+        assertEquals(listOf(6L), f.remote.rangeGetCalls.map { it.offset })
+        val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertFalse(hasResumeResidue(f))
     }
 
 }
