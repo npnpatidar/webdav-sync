@@ -760,7 +760,7 @@ class AutomationRuntimeTest {
         assertTrue(fire!!.contains("android:exported=\"true\""))
         assertTrue(fire.contains(AutomationPlugin.ACTION_FIRE_SETTING))
 
-        // No dangerous permissions were added beyond the existing baseline.
+        // No broad storage permissions beyond the AUTO-09 read-only media baseline.
         val uses = Regex("""<uses-permission\s+android:name="([^"]+)""")
             .findAll(text).map { it.groupValues[1] }.toSet()
         assertTrue(uses.containsAll(setOf(
@@ -770,8 +770,16 @@ class AutomationRuntimeTest {
             "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
             "android.permission.POST_NOTIFICATIONS",
             "android.permission.RECEIVE_BOOT_COMPLETED",
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VIDEO",
+            "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
         )))
-        assertFalse(uses.any { it.contains("WRITE_EXTERNAL_STORAGE") || it.contains("READ_EXTERNAL_STORAGE") || it.contains("MANAGE_EXTERNAL_STORAGE") })
+        assertFalse(uses.any { it.contains("WRITE_EXTERNAL_STORAGE") || it.contains("MANAGE_EXTERNAL_STORAGE") })
+        // Legacy read permission is bounded to API <= 32; API 33+ uses granular media permissions.
+        assertTrue(
+            Regex("""<uses-permission\s+android:name="android\.permission\.READ_EXTERNAL_STORAGE"\s+android:maxSdkVersion="32"\s*/>""")
+                .containsMatchIn(text),
+        )
     }
 
     // ---- v0.7 consolidated review fixes --------------------------------

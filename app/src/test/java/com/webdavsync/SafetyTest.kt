@@ -631,4 +631,52 @@ class SafetyTest {
         assertTrue(tomb.deleteRemotes.isEmpty())
         assertTrue(tomb.deleteLocals.isEmpty())
     }
+    // ---- AUTO-09 MediaStore URI/safety handling ----------------------------
+
+    @Test
+    fun mediaStoreRootsAndVirtualFoldersAreNeverDeletable() {
+        assertTrue(SafetyPaths.isRootOrTreeUri("mediastore://images"))
+        assertTrue(SafetyPaths.isRootOrTreeUri("mediastore://videos"))
+        assertTrue(SafetyPaths.isRootOrTreeUri("mediastore://images-videos"))
+        assertTrue(SafetyPaths.isRootOrTreeUri("mediastore://images/dir/DCIM%2FCamera"))
+        assertTrue(SafetyPaths.isRootOrTreeUri("content://media/external/images/media"))
+        assertTrue(SafetyPaths.isRootOrTreeUri("content://media/external/images/media/not-a-number"))
+        assertFalse(SafetyPaths.isRootOrTreeUri("content://media/external/images/media/42"))
+
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("mediastore://images", "Camera roll"))
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("mediastore://images/dir/DCIM", "DCIM"))
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("content://media/external/images/media", "media"))
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("content://media/external/images/media/abc", "abc"))
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("content://media/external/images/media/1", null))
+        assertFalse(SafetyPaths.isSafeLocalDeleteUri("content://media/external/images/media/1", ".."))
+        assertTrue(SafetyPaths.isSafeLocalDeleteUri("content://media/external/images/media/42", "photo.jpg"))
+        assertTrue(SafetyPaths.isSafeLocalDeleteUri("content://media/external/videos/media/7", "clip.mp4"))
+    }
+
+    @Test
+    fun mediaStoreDescendantChecksRespectCollectionAndRootBoundaries() {
+        val image = "content://media/external/images/media/11"
+        val video = "content://media/external/videos/media/22"
+        assertTrue(SafetyPaths.isDescendantDocument("mediastore://images", image))
+        assertTrue(SafetyPaths.isDescendantDocument("mediastore://images-videos", image))
+        assertTrue(SafetyPaths.isDescendantDocument("mediastore://images-videos", video))
+        assertTrue(SafetyPaths.isDescendantDocument("mediastore://videos", video))
+        assertFalse(SafetyPaths.isDescendantDocument("mediastore://images", video))
+        assertFalse(SafetyPaths.isDescendantDocument("mediastore://videos", image))
+        // Virtual folders, media roots and cross-provider roots are not descendants.
+        assertFalse(SafetyPaths.isDescendantDocument("mediastore://images/dir/DCIM", image))
+        assertFalse(SafetyPaths.isDescendantDocument("content://media/external/images/media", image))
+        assertFalse(SafetyPaths.isDescendantDocument(
+            "content://com.android.externalstorage.documents/tree/primary%3ADCIM", image,
+        ))
+        assertFalse(SafetyPaths.isDescendantDocument(
+            "mediastore://images",
+            "content://com.android.externalstorage.documents/document/primary%3ADCIM%2Fa.jpg",
+        ))
+        // Existing SAF descendant behavior remains intact.
+        assertTrue(SafetyPaths.isDescendantDocument(
+            "content://com.android.externalstorage.documents/tree/primary%3ADCIM/document/primary%3ADCIM",
+            "content://com.android.externalstorage.documents/tree/primary%3ADCIM/document/primary%3ADCIM%2Fa.jpg",
+        ))
+    }
 }

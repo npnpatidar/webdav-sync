@@ -973,6 +973,9 @@ object ConfigArchive {
         requireBounded(rule.localTreeUri, MAX_PATH_CHARS, "Folder rule local folder")
         requireBounded(rule.localLabel, MAX_NAME_CHARS, "Folder rule local label")
         requireBounded(rule.remotePath, MAX_PATH_CHARS, "Folder rule remote path")
+        if (MediaStoreRuleConfig.validate(rule) != null) {
+            invalid("Folder rule local source is invalid.")
+        }
         if (rule.deleteAfterDays < 0) invalid("Folder rule retention setting is invalid.")
         if (rule.trashRetentionDays < 0) invalid("Folder rule trash retention setting is invalid.")
         validateStringList(rule.includeExtensions, "Folder rule include extensions")

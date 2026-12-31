@@ -11,6 +11,49 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK }
 enum class WebDavAuth { BASIC, DIGEST }
 
 /**
+ * Device media collection used as a rule's local source through MediaStore
+ * (AUTO-09). Rules normally use a SAF tree URI; a MediaStore rule stores the
+ * matching sentinel [treeUri] in [FolderRule.localTreeUri] and the source here.
+ */
+@Serializable
+enum class MediaStoreSource {
+    IMAGES,
+    VIDEOS,
+    IMAGES_AND_VIDEOS;
+
+    /** Stable sentinel tree URI stored in FolderRule.localTreeUri. */
+    val treeUri: String
+        get() = when (this) {
+            IMAGES -> "mediastore://images"
+            VIDEOS -> "mediastore://videos"
+            IMAGES_AND_VIDEOS -> "mediastore://images-videos"
+        }
+
+    /** User-facing source summary used instead of a SAF folder name. */
+    val displayLabel: String
+        get() = when (this) {
+            IMAGES -> "Camera roll (photos)"
+            VIDEOS -> "Camera roll (videos)"
+            IMAGES_AND_VIDEOS -> "Camera roll (photos & videos)"
+        }
+
+    /** True when this source includes image items. */
+    val includesImages: Boolean get() = this != VIDEOS
+
+    /** True when this source includes video items. */
+    val includesVideos: Boolean get() = this != IMAGES
+
+    companion object {
+        /** Parses a MediaStore sentinel tree URI in either canonical or legacy case/spacing. */
+        fun fromTreeUri(uri: String): MediaStoreSource? {
+            val normalized = uri.trim().trimEnd('/').lowercase(java.util.Locale.ROOT)
+            if (!normalized.startsWith("mediastore://")) return null
+            return entries.firstOrNull { it.treeUri == normalized }
+        }
+    }
+}
+
+/**
  * One same-day local-time-of-day window. Minutes are counted from local
  * midnight in the runtime timezone; the range is half-open [start, end):
  * start is inclusive and end is exclusive (1440 = midnight at the end of
@@ -285,6 +328,20 @@ data class FolderRule(
     val massDeleteMaxPercent: Int? = null,
     /** Per-rule override for [AppSettings.massDeleteMaxCount] (1..10000); null = global. */
     val massDeleteMaxCount: Int? = null,
+    /**
+     * AUTO-09 optional MediaStore local source. Null means a normal SAF folder
+     * rule (the default and legacy behavior). When set, [localTreeUri] must be
+     * the matching [MediaStoreSource.treeUri] sentinel. Changing this source
+     * changes the local tree identity and clears synced records on save.
+     */
+    val mediaStoreSource: MediaStoreSource? = null,
+    /**
+     * AUTO-09 content-hash dedupe for MediaStore rules. When true (default)
+     * each selected local media item is hashed before planning and identical
+     * content is uploaded once, keeping the lexicographically smallest path.
+     * Has no effect for SAF rules; not part of [com.webdavsync.sync.RuleIdentity].
+     */
+    val mediaStoreDedupeByHash: Boolean = true,
 )
 
 @Serializable

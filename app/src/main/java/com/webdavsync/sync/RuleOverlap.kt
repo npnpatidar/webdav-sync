@@ -1,6 +1,7 @@
 package com.webdavsync.sync
 
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.ServerProfile
 import java.net.URLDecoder
 
@@ -85,6 +86,15 @@ object RuleOverlap {
      * server URL + username are the same account (two rules through them can
      * write the same remote file), so compare the account, not just profileId.
      */
+
+    /** MediaStore source for a rule (model field, or legacy sentinel tree URI). */
+    private fun mediaStoreSourceOf(rule: FolderRule): MediaStoreSource? =
+        rule.mediaStoreSource ?: MediaStoreSource.fromTreeUri(rule.localTreeUri)
+
+    /** True when two MediaStore sources share at least one photo/video collection. */
+    private fun mediaSourcesOverlap(a: MediaStoreSource, b: MediaStoreSource): Boolean =
+        (a.includesImages && b.includesImages) || (a.includesVideos && b.includesVideos)
+
     private fun accountKey(profileId: String, profiles: List<ServerProfile>): String {
         val profile = profiles.firstOrNull { it.id == profileId } ?: return "id:$profileId"
         return "acct:${profile.baseUrl.trim().trimEnd('/').lowercase()}|${profile.username.trim()}"
@@ -114,13 +124,21 @@ object RuleOverlap {
         }
 
         // --- local trees ---
-        val aTree = treeId(a.localTreeUri)
-        val bTree = treeId(b.localTreeUri)
-        if (aTree != null && bTree != null) {
-            if (aTree == bTree) return true
-            if (looksLikeHierarchyPath(aTree) && looksLikeHierarchyPath(bTree)) {
-                if (isSameOrAncestor(aTree, bTree) && a.recursive) return true
-                if (isSameOrAncestor(bTree, aTree) && b.recursive) return true
+        val aMedia = mediaStoreSourceOf(a)
+        val bMedia = mediaStoreSourceOf(b)
+        if (aMedia != null || bMedia != null) {
+            // MediaStore sources cover virtual photo/video collections; a SAF
+            // tree and a MediaStore collection are distinct local sources.
+            if (aMedia != null && bMedia != null && mediaSourcesOverlap(aMedia, bMedia)) return true
+        } else {
+            val aTree = treeId(a.localTreeUri)
+            val bTree = treeId(b.localTreeUri)
+            if (aTree != null && bTree != null) {
+                if (aTree == bTree) return true
+                if (looksLikeHierarchyPath(aTree) && looksLikeHierarchyPath(bTree)) {
+                    if (isSameOrAncestor(aTree, bTree) && a.recursive) return true
+                    if (isSameOrAncestor(bTree, aTree) && b.recursive) return true
+                }
             }
         }
 
@@ -167,6 +185,7 @@ object RuleIdentity {
     fun sameIdentity(a: FolderRule, b: FolderRule): Boolean =
         a.profileId == b.profileId &&
             a.localTreeUri == b.localTreeUri &&
+            a.mediaStoreSource == b.mediaStoreSource &&
             WebDavPaths.normalizeRemotePath(a.remotePath) == WebDavPaths.normalizeRemotePath(b.remotePath) &&
             a.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() ==
             b.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }.toSet() &&

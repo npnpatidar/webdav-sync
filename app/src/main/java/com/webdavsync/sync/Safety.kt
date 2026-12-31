@@ -2,6 +2,7 @@ package com.webdavsync.sync
 
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.SyncedFileRecord
 import java.security.MessageDigest
 import java.util.Locale
@@ -273,6 +274,10 @@ object SafetyPaths {
     /** True for a SAF tree root URI (no /document/ or document id equals tree id). */
     fun isRootOrTreeUri(uri: String): Boolean {
         if (uri.isBlank()) return true
+        // AUTO-09: MediaStore virtual roots/folders and non-file media URIs can
+        // never be deleted as documents; only a concrete media file URI
+        // content://media/external/{images|videos}/media/<id> is deletable.
+        if (MediaStoreUris.isMediaUri(uri)) return !MediaStoreUris.isMediaFileUri(uri)
         val marker = "/tree/"
         val idx = uri.indexOf(marker)
         if (idx < 0) return false
@@ -313,6 +318,11 @@ object SafetyPaths {
      */
     fun isSafeLocalDeleteUri(uri: String, name: String?): Boolean {
         if (isRootOrTreeUri(uri)) return false
+        if (MediaStoreUris.isMediaFileUri(uri)) {
+            // Media file display names must be explicitly present and safe;
+            // the numeric MediaStore id is not a filename.
+            return name != null && name.isNotBlank() && isSafeSegment(name)
+        }
         val effectiveName = name ?: documentBaseName(uri) ?: return false
         if (effectiveName.isBlank() || !isSafeSegment(effectiveName)) return false
         return true
@@ -325,6 +335,15 @@ object SafetyPaths {
      */
     fun isDescendantDocument(rootUri: String, childUri: String): Boolean {
         if (rootUri.isBlank() || childUri.isBlank() || rootUri == childUri) return false
+        // AUTO-09: MediaStore file URIs are descendants of a matching
+        // MediaStore source root sentinel (photos/videos/both) and are never
+        // descendants of a virtual folder or a different collection.
+        if (MediaStoreUris.isMediaFileUri(childUri)) {
+            val source = MediaStoreSource.fromTreeUri(rootUri) ?: return false
+            val isVideo = MediaStoreUris.isVideoFileUri(childUri) ?: return false
+            return if (isVideo) source.includesVideos else source.includesImages
+        }
+        if (MediaStoreUris.isMediaUri(rootUri) || MediaStoreUris.isMediaUri(childUri)) return false
         val rootDoc = EngineRules.docIdOf(rootUri)
         val childDoc = EngineRules.docIdOf(childUri)
         if (childDoc.isEmpty() || childDoc == rootDoc) return false

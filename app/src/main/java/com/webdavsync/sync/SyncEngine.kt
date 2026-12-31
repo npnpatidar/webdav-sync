@@ -8,6 +8,7 @@ import com.webdavsync.data.AppState
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
@@ -140,7 +141,7 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
     }
     return EngineDeps(
         store = store,
-        fs = SafLocalFs(context.applicationContext),
+        fs = AndroidLocalFs(context.applicationContext),
         remotes = { profile, password ->
             val extra = ServerSecretResolver.resolve(profile) { encoded, context ->
                 secretCrypto.decrypt(encoded, context)
@@ -798,6 +799,12 @@ class SyncEngine(
         state: AppState,
         safetyApproval: SafetyApproval? = null,
     ): RunSummary {
+        val sourceError = MediaStoreRuleConfig.validate(rule)
+        if (sourceError != null) {
+            val msg = "${rule.name}: $sourceError — edit the rule"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
         val profile = state.profiles.firstOrNull { it.id == rule.profileId }
         if (profile == null) {
             val msg = "${rule.name}: server profile is missing — recreate the server or fix the rule"
@@ -852,12 +859,20 @@ class SyncEngine(
         // the run (a blocked run leaves every record/baseline untouched).
         val root = deps.fs.tree(rule.localTreeUri)
         if (root == null || !root.exists()) {
-            val msg = "${rule.name}: local folder is unavailable — re-pick it in the rule"
+            val msg = if (rule.mediaStoreSource != null) {
+                "${rule.name}: MediaStore media library is unavailable — edit the rule"
+            } else {
+                "${rule.name}: local folder is unavailable — re-pick it in the rule"
+            }
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
         if (!deps.fs.canRead(root)) {
-            val msg = "${rule.name}: local folder is not readable (permission revoked?) — re-pick it"
+            val msg = if (rule.mediaStoreSource != null) {
+                "${rule.name}: MediaStore permission required for photos/videos — grant photo/video access in the rule"
+            } else {
+                "${rule.name}: local folder is not readable (permission revoked?) — re-pick it"
+            }
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
@@ -875,7 +890,7 @@ class SyncEngine(
         // planning or destructive work starts.
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val deferredLocalCleanup = mutableListOf<FsNode>()
-        val locals = try {
+        val collectedLocals = try {
             collectLocalFiles(
                 root, rule.recursive, rule.includeHidden, messages,
                 deferredCleanup = deferredLocalCleanup,
@@ -909,7 +924,7 @@ class SyncEngine(
         // migration, hashing/reads, or expiry deletion): filtering a path out
         // never deletes local/remote files, it only makes the path invisible.
         val filteredOutPaths: Set<String> = buildSet {
-            val localByPath = locals.associateBy { it.relativePath }
+            val localByPath = collectedLocals.associateBy { it.relativePath }
             val remoteByPath = remotes.associateBy { it.relativePath }
             for (path in localByPath.keys + remoteByPath.keys) {
                 val local = localByPath[path]
@@ -948,21 +963,59 @@ class SyncEngine(
         // this pass entirely unless both options are on (no dead-flag hashing).
         // Unreadable files get null and fall back to metadata comparison
         // without a false overwrite.
-        val localContentHashes: Map<String, String?> =
-            if (rule.verifyContents && rule.propagateEdits) {
-                val hashes = mutableMapOf<String, String?>()
-                for (local in locals) {
-                    if (local.relativePath in filteredOutPaths) continue
-                    currentCoroutineContext().ensureActive()
-                    if (shouldStopAtBoundary()) {
-                        return earlyStoppedRuleSummary(rule, stopReason!!, messages)
-                    }
-                    hashes[local.relativePath] = hashNode(local.node)
+        val verifyHashes = mutableMapOf<String, String?>()
+        if (rule.verifyContents && rule.propagateEdits) {
+            for (local in collectedLocals) {
+                if (local.relativePath in filteredOutPaths) continue
+                currentCoroutineContext().ensureActive()
+                if (shouldStopAtBoundary()) {
+                    return earlyStoppedRuleSummary(rule, stopReason!!, messages)
                 }
-                hashes
-            } else {
-                emptyMap()
+                verifyHashes[local.relativePath] = hashNode(local.node)
             }
+        }
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+
+        // AUTO-09 MediaStore content-hash dedupe: stream each visible selected
+        // local media item once and skip duplicate content deterministically
+        // (keep lexicographically smallest relative path). Only MediaStore
+        // rules with mediaStoreDedupeByHash enabled pay this read cost; listing
+        // is bounded by MediaStoreLocalFs.MAX_LISTED_ROWS and hashing streams
+        // (no whole-file buffering). Cross-run remote dedupe is not attempted.
+        val mediaDedupeHashes = mutableMapOf<String, String?>()
+        var mediaDuplicateToKept: Map<String, String> = emptyMap()
+        if (rule.mediaStoreSource != null && rule.mediaStoreDedupeByHash) {
+            val hashed = mutableListOf<MediaDedupe.HashedFile>()
+            for (local in collectedLocals) {
+                if (local.relativePath in filteredOutPaths) continue
+                currentCoroutineContext().ensureActive()
+                if (shouldStopAtBoundary()) {
+                    return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+                }
+                val hash = if (verifyHashes.containsKey(local.relativePath)) {
+                    verifyHashes[local.relativePath]
+                } else {
+                    hashNode(local.node)
+                } ?: continue
+                mediaDedupeHashes[local.relativePath] = hash
+                hashed += MediaDedupe.HashedFile(local.relativePath, hash)
+            }
+            val selection = MediaDedupe.selectUnique(hashed)
+            mediaDuplicateToKept = selection.duplicateToKept
+            if (mediaDuplicateToKept.isNotEmpty()) {
+                val example = mediaDuplicateToKept.entries.sortedBy { it.key }.first()
+                messages += "${rule.name}: skipped ${mediaDuplicateToKept.size} duplicate media " +
+                    "file${if (mediaDuplicateToKept.size == 1) "" else "s"} by content hash " +
+                    "(kept ${example.value}; skipped ${example.key})"
+            }
+        }
+        val localContentHashes: Map<String, String?> =
+            if (mediaDedupeHashes.isEmpty()) verifyHashes else verifyHashes + mediaDedupeHashes
+        val locals = if (mediaDuplicateToKept.isEmpty()) {
+            collectedLocals
+        } else {
+            collectedLocals.filter { it.relativePath !in mediaDuplicateToKept }
+        }
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val plan = Planner.plan(
             mode = rule.mode,

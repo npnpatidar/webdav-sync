@@ -1,5 +1,6 @@
 package com.webdavsync
 
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.SyncMode
 import com.webdavsync.ui.FilterFormUi
 import com.webdavsync.ui.FilterFormUi.SizeUnit
@@ -46,6 +47,7 @@ class RuleTemplatesUiTest {
         val titles = RuleTemplatesUi.templates.map { it.title }
         assertTrue(titles.containsAll(listOf(
             "All files (two-way)", "Photos backup", "Documents two-way", "Offline mirror", "Large media backup",
+            "Camera backup (photos & videos)",
         )))
         RuleTemplatesUi.templates.forEach { template ->
             assertTrue(template.title.isNotBlank())
@@ -257,6 +259,100 @@ class RuleTemplatesUiTest {
             RuleTemplatesUi.activeTemplate(
                 template.id,
                 uiValues.copy(includeExtensionsText = "png"),
+            ),
+        )
+    }
+    @Test
+    fun cameraBackupTemplateSelectsMediaStoreAndIsUploadOnlyWithDedupe() {
+        val template = RuleTemplatesUi.templateById("camera_backup")!!
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, template.mediaStoreSource)
+        val applied = RuleTemplatesUi.apply(template, customValues)
+        assertEquals(SyncMode.UPLOAD_ONLY, applied.mode)
+        assertEquals(RuleTemplatesUi.PHOTO_PRESET_CSV, applied.includeExtensionsText)
+        assertEquals("", applied.excludeExtensionsText)
+        assertTrue(applied.recursive)
+        assertFalse(applied.includeHidden)
+        assertEquals("*.tmp\n*.part", applied.filterDraft.excludePatternsText)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, applied.mediaStoreSource)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.treeUri, applied.localTreeUri)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.displayLabel, applied.localLabel)
+        assertTrue(applied.mediaStoreDedupeByHash)
+        // Non-template fields are untouched.
+        assertEquals(customValues.name, applied.name)
+        assertEquals(customValues.remotePath, applied.remotePath)
+        assertEquals(customValues.encryptionEnabled, applied.encryptionEnabled)
+        assertEquals(customValues.scheduleHours, applied.scheduleHours)
+        val filter = applied.filterDraft.buildFilter(emptyList(), emptyList())
+        assertTrue(filter.errors.toString(), filter.errors.isEmpty())
+
+        // Legacy/SAF templates never select a MediaStore source and clear a
+        // previously selected MediaStore source (forcing a SAF folder pick).
+        val media = applied.copy(mediaStoreDedupeByHash = false)
+        for (safTemplateId in listOf("all_files", "photos_backup", "documents_two_way", "offline_mirror", "large_media_backup")) {
+            val safApplied = RuleTemplatesUi.apply(RuleTemplatesUi.templateById(safTemplateId)!!, media)
+            assertNull(safTemplateId, safApplied.mediaStoreSource)
+            assertEquals(safTemplateId, "", safApplied.localTreeUri)
+            assertEquals(safTemplateId, "", safApplied.localLabel)
+            assertFalse(safTemplateId, safApplied.mediaStoreDedupeByHash)
+        }
+    }
+
+    @Test
+    fun applyingSafTemplatePreservesExistingSafFolderButClearsMediaSource() {
+        val safValues = RuleTemplatesUi.FormValues(
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3APictures",
+            localLabel = "Pictures",
+        )
+        assertFalse(RuleTemplatesUi.hasTemplateManagedChanges(safValues))
+        val preserved = RuleTemplatesUi.apply(
+            RuleTemplatesUi.templateById("photos_backup")!!,
+            safValues,
+        )
+        assertNull(preserved.mediaStoreSource)
+        assertEquals(safValues.localTreeUri, preserved.localTreeUri)
+        assertEquals("Pictures", preserved.localLabel)
+
+        val camera = RuleTemplatesUi.templateById("camera_backup")!!
+        val fromSaf = RuleTemplatesUi.apply(camera, safValues)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, fromSaf.mediaStoreSource)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.treeUri, fromSaf.localTreeUri)
+        assertEquals(camera.id, RuleTemplatesUi.activeTemplate(camera.id, fromSaf)?.id)
+
+        // Editing a template-managed media field clears the active template.
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                camera.id,
+                fromSaf.copy(mediaStoreDedupeByHash = false),
+            ),
+        )
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                camera.id,
+                fromSaf.copy(mediaStoreSource = MediaStoreSource.IMAGES),
+            ),
+        )
+        assertNull(
+            RuleTemplatesUi.activeTemplate(
+                camera.id,
+                fromSaf.copy(mode = SyncMode.TWO_WAY),
+            ),
+        )
+    }
+
+    @Test
+    fun mediaSourceSelectionCountsAsTemplateManagedDraftChange() {
+        val fresh = RuleTemplatesUi.FormValues()
+        val selected = fresh.copy(
+            mediaStoreSource = MediaStoreSource.IMAGES,
+            localTreeUri = MediaStoreSource.IMAGES.treeUri,
+            localLabel = MediaStoreSource.IMAGES.displayLabel,
+        )
+        assertTrue(RuleTemplatesUi.hasTemplateManagedChanges(selected))
+        assertTrue(RuleTemplatesUi.shouldConfirmApply(existingRule = false, values = selected))
+        // A manually picked SAF folder alone is not a template-managed edit.
+        assertFalse(
+            RuleTemplatesUi.hasTemplateManagedChanges(
+                fresh.copy(localTreeUri = "content://tree/primary%3ADCIM", localLabel = "DCIM"),
             ),
         )
     }
