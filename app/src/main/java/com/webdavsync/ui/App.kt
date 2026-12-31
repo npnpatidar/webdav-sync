@@ -199,6 +199,16 @@ import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavPaths
 import com.webdavsync.sync.WebDavUrl
+import com.webdavsync.automation.AuditOutcome
+import com.webdavsync.automation.AutomationAction
+import com.webdavsync.automation.AutomationCaller
+import com.webdavsync.automation.AutomationDeepLinkEvent
+import com.webdavsync.automation.AutomationDispatcher
+import com.webdavsync.automation.AutomationPluginApprovalStore
+import com.webdavsync.automation.AutomationPluginApprovals
+import com.webdavsync.automation.AutomationRequest
+import com.webdavsync.automation.DeepLink
+import com.webdavsync.automation.DeepLinkIntentResult
 import com.webdavsync.ui.theme.WebDavSyncTheme
 import com.webdavsync.worker.NotificationActionRouter
 import com.webdavsync.worker.NotificationHelper
@@ -208,6 +218,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -291,10 +303,41 @@ private fun currentDeviceInfo(): SecurityUi.DeviceInfo = SecurityUi.DeviceInfo(
 )
 
 @Composable
-fun WebDavSyncApp() {
+fun WebDavSyncApp(
+    deepLinkEvents: StateFlow<AutomationDeepLinkEvent?>? = null,
+) {
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by store.stateFlow.collectAsStateWithLifecycle(initialValue = null)
+    val deepLinkFlow = remember(deepLinkEvents) {
+        deepLinkEvents ?: MutableStateFlow<AutomationDeepLinkEvent?>(null)
+    }
+    // Pending deep-link events are stored as saveable primitives (id +
+    // canonical route/error code) so rotation/process recreation preserves
+    // them without re-emitting already-consumed intents. This is saved
+    // instance state only: if Android clears the task or kills the process
+    // without restoring state, a pending link/confirmation is lost and the
+    // link must be opened again (never auto-replayed from a stale Intent).
+    var pendingDeepLinkId by rememberSaveable { mutableLongStateOf(0L) }
+    var pendingDeepLinkPayload by rememberSaveable { mutableStateOf("") }
+    val pendingDeepLink = remember(pendingDeepLinkId, pendingDeepLinkPayload) {
+        if (pendingDeepLinkId == 0L) {
+            null
+        } else {
+            AutomationUi.decodeDeepLinkEvent(pendingDeepLinkId, pendingDeepLinkPayload)
+        }
+    }
+    LaunchedEffect(deepLinkFlow) {
+        deepLinkFlow.collect { event ->
+            if (event != null) {
+                val encoded = AutomationUi.encodeDeepLinkEvent(event)
+                if (encoded != null) {
+                    pendingDeepLinkId = event.id
+                    pendingDeepLinkPayload = encoded
+                }
+            }
+        }
+    }
     val darkTheme = when (state?.settings?.themeMode ?: ThemeMode.SYSTEM) {
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
@@ -476,6 +519,13 @@ fun WebDavSyncApp() {
                     configArchiveVm = configArchiveVm,
                     launchConfigExportPicker = launchConfigExportPicker,
                     launchConfigImportPicker = launchConfigImportPicker,
+                    pendingDeepLink = pendingDeepLink,
+                    onDeepLinkConsumed = { id ->
+                        if (pendingDeepLinkId == id) {
+                            pendingDeepLinkId = 0L
+                            pendingDeepLinkPayload = ""
+                        }
+                    },
                 )
             }
         }
@@ -616,6 +666,8 @@ private fun WebDavSyncAppContent(
     configArchiveVm: ConfigArchiveViewModel,
     launchConfigExportPicker: (String) -> Boolean,
     launchConfigImportPicker: () -> Boolean,
+    pendingDeepLink: AutomationDeepLinkEvent?,
+    onDeepLinkConsumed: (Long) -> Unit,
 ) {
     val context = LocalContext.current
     val store = remember { Store(context) }
@@ -639,6 +691,24 @@ private fun WebDavSyncAppContent(
     val saveableStateHolder = rememberSaveableStateHolder()
     var formOpen by remember { mutableStateOf(false) }
     var pendingNav by remember { mutableStateOf<Screen?>(null) }
+    var ruleToInspect by rememberSaveable { mutableStateOf<String?>(null) }
+    // Deep-link sync confirmation survives rotation/process recreation via
+    // saveable route fields; the model/messages are rebuilt deterministically.
+    var confirmRuleId by rememberSaveable { mutableStateOf("") }
+    var confirmBypass by rememberSaveable { mutableStateOf(false) }
+    var confirmRuleName by rememberSaveable { mutableStateOf("") }
+    val pendingSyncConfirmation = remember(confirmRuleId, confirmBypass, confirmRuleName) {
+        if (confirmRuleId.isEmpty()) {
+            null
+        } else {
+            AutomationUi.PendingSyncConfirmation(
+                ruleId = confirmRuleId,
+                bypassConditions = confirmBypass,
+                ruleName = confirmRuleName.takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+    val deepLinkSyncConfirm = pendingSyncConfirmation?.toModel()
 
     // Self-heal the periodic schedule on app start (UPDATE is idempotent).
     LaunchedEffect(Unit) {
@@ -732,6 +802,75 @@ private fun WebDavSyncAppContent(
         if (formOpen) pendingNav = dest else screen = dest
     }
 
+    // AUTO-04 deep links are processed only inside this unlocked content
+    // composable (the root App lock gate hides it while locked). Sync routes
+    // never auto-run: they open an explicit confirmation dialog; navigation
+    // routes only select a screen/rule. Invalid links are a safe message.
+    LaunchedEffect(pendingDeepLink, state) {
+        val event = pendingDeepLink ?: return@LaunchedEffect
+        val loaded = state ?: return@LaunchedEffect
+        when (val result = event.result) {
+            is DeepLinkIntentResult.None -> onDeepLinkConsumed(event.id)
+            is DeepLinkIntentResult.Invalid -> {
+                setStatus(AutomationUi.DEEP_LINK_INVALID_MESSAGE)
+                onDeepLinkConsumed(event.id)
+            }
+            is DeepLinkIntentResult.Valid -> {
+                val nav = AutomationUi.navigationFor(result.link)
+                when (nav.destination) {
+                    AutomationUi.DeepLinkDestination.SETTINGS -> {
+                        navigateTo(Screen.SETTINGS)
+                        onDeepLinkConsumed(event.id)
+                    }
+                    AutomationUi.DeepLinkDestination.LOGS -> {
+                        navigateTo(Screen.LOGS)
+                        onDeepLinkConsumed(event.id)
+                    }
+                    AutomationUi.DeepLinkDestination.TRANSFER -> {
+                        navigateTo(Screen.HOME)
+                        onDeepLinkConsumed(event.id)
+                    }
+                    AutomationUi.DeepLinkDestination.RULE -> {
+                        val ruleId = nav.ruleId
+                        if (ruleId != null && loaded.rules.any { it.id == ruleId }) {
+                            navigateTo(Screen.FOLDERS)
+                            ruleToInspect = ruleId
+                        } else {
+                            setStatus(AutomationUi.DEEP_LINK_RULE_NOT_FOUND_MESSAGE)
+                        }
+                        onDeepLinkConsumed(event.id)
+                    }
+                    AutomationUi.DeepLinkDestination.SYNC_CONFIRMATION -> {
+                        val link = result.link as? DeepLink.SyncRule
+                        val rule = link?.let { l -> loaded.rules.firstOrNull { it.id == l.ruleId } }
+                        when {
+                            link == null -> setStatus(AutomationUi.DEEP_LINK_INVALID_MESSAGE)
+                            rule == null -> {
+                                scope.launch {
+                                    AutomationDispatcher.recordAudit(
+                                        store = store,
+                                        caller = AutomationCaller.deepLink(),
+                                        action = AutomationAction.SYNC_RULE,
+                                        outcome = AuditOutcome.NOT_FOUND,
+                                        targetRuleId = link.ruleId,
+                                        detail = "Deep link sync target rule was not found.",
+                                    )
+                                }
+                                setStatus(AutomationUi.DEEP_LINK_RULE_NOT_FOUND_MESSAGE)
+                            }
+                            else -> {
+                                confirmRuleId = link.ruleId
+                                confirmBypass = link.bypassConditions
+                                confirmRuleName = rule.name
+                            }
+                        }
+                        onDeepLinkConsumed(event.id)
+                    }
+                }
+            }
+        }
+    }
+
     val latestLog = SyncPresentation.latestLog(state?.logs.orEmpty())
     val latestIssue = latestLog != null && latestLog.outcome != LogOutcome.SUCCESS &&
         latestLog.id != state?.lastSeenLogId
@@ -790,6 +929,8 @@ private fun WebDavSyncAppContent(
                                 onFormOpenChange = { formOpen = it },
                                 onSyncNow = onSyncNow,
                                 onOpenLogs = { navigateTo(Screen.LOGS) },
+                                openRuleId = ruleToInspect,
+                                onOpenRuleConsumed = { ruleToInspect = null },
                             )
                             Screen.SETTINGS -> SettingsScreen(
                                 store = store, state = loaded, scope = scope, busy = busy,
@@ -906,6 +1047,89 @@ private fun WebDavSyncAppContent(
                 },
             ) { p -> screenContent(p) }
         }
+    }
+
+    deepLinkSyncConfirm?.let { model ->
+        val cancelLinkSync: () -> Unit = {
+            confirmRuleId = ""
+            confirmBypass = false
+            confirmRuleName = ""
+            scope.launch {
+                AutomationDispatcher.recordAudit(
+                    store = store,
+                    caller = AutomationCaller.deepLink(),
+                    action = AutomationAction.SYNC_RULE,
+                    outcome = AuditOutcome.NO_OP,
+                    targetRuleId = model.ruleId,
+                    detail = "Deep link sync cancelled by user.",
+                )
+            }
+            setStatus("Sync link cancelled.")
+        }
+        AlertDialog(
+            onDismissRequest = cancelLinkSync,
+            icon = {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = if (model.bypassConditions) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            },
+            title = { Text(model.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(model.message, style = MaterialTheme.typography.bodyMedium)
+                    model.details.forEach { line ->
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (model.bypassConditions) {
+                        WarningCard(
+                            "Bypass conditions only skips schedule/device condition gates. " +
+                                "Disabled rules and sync safety brakes still apply.",
+                            isError = true,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmRuleId = ""
+                        confirmBypass = false
+                        confirmRuleName = ""
+                        val request = AutomationRequest.SyncRule(
+                            ruleId = model.ruleId,
+                            bypassConditions = model.bypassConditions,
+                        )
+                        scope.launch {
+                            val result = AutomationDispatcher.executeAndAudit(
+                                context = context,
+                                store = store,
+                                caller = AutomationCaller.deepLink(),
+                                request = request,
+                                allowOpenRule = false,
+                            )
+                            setStatus(AutomationUi.resultMessage(request, result.outcome.name))
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(model.confirmLabel) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = cancelLinkSync,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(model.cancelLabel) }
+            },
+        )
     }
 
     pendingSafetyBlock?.let { model ->
@@ -3971,6 +4195,8 @@ private fun FoldersScreen(
     onFormOpenChange: (Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onOpenLogs: () -> Unit,
+    openRuleId: String? = null,
+    onOpenRuleConsumed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val workerTickMinutes = ScheduleFormUi.workerTickMinutes(state.settings, state.rules)
@@ -3989,9 +4215,15 @@ private fun FoldersScreen(
     var adding by rememberSaveable { mutableStateOf(false) }
     var inspectingId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<FolderRule?>(null) }
-    var confirmDiscard by remember { mutableStateOf(false) }
+    var confirmDiscard by rememberSaveable { mutableStateOf(false) }
+    var pendingOpenRuleId by rememberSaveable { mutableStateOf<String?>(null) }
     var formSaving by remember { mutableStateOf(false) }
     var formDirty by remember { mutableStateOf(false) }
+    // Tracks that the open FolderForm has emitted its restored dirty state.
+    // Deliberately not saveable: after rotation/process recreation it resets
+    // until the recreated form re-emits, so a deep-link rule-open decision
+    // never treats an unknown dirty state as clean and drops editingId.
+    var formDirtyInitialized by remember { mutableStateOf(false) }
     val hasServer = state.profiles.isNotEmpty()
 
     fun toggleEnabled(rule: FolderRule, enabled: Boolean) {
@@ -4036,6 +4268,30 @@ private fun FoldersScreen(
 
     val editing = state.rules.firstOrNull { it.id == editingId }
     val formOpen = (adding && hasServer) || editing != null
+    LaunchedEffect(openRuleId, state.rules, formDirty, formOpen, formDirtyInitialized) {
+        val id = openRuleId ?: return@LaunchedEffect
+        val decision = AutomationUi.ruleOpenDecision(
+            ruleExists = state.rules.any { it.id == id },
+            dirtyFormOpen = formDirty && formOpen,
+            formOpen = formOpen,
+            formDirtyKnown = formDirtyInitialized,
+        )
+        when {
+            decision.promptDiscard -> {
+                // Never silently discard a dirty rule edit: ask first, then
+                // open the requested inspector only after explicit discard.
+                pendingOpenRuleId = id
+                confirmDiscard = true
+            }
+            decision.openInspector -> {
+                adding = false
+                editingId = null
+                inspectingId = id
+            }
+        }
+        if (decision.consume) onOpenRuleConsumed()
+    }
+
     LaunchedEffect(formOpen, formDirty) { onFormOpenChange(formOpen && formDirty) }
     DisposableEffect(Unit) { onDispose { onFormOpenChange(false) } }
     BackHandler(enabled = formOpen) {
@@ -4045,6 +4301,8 @@ private fun FoldersScreen(
         } else {
             adding = false
             editingId = null
+            formDirty = false
+            formDirtyInitialized = false
         }
     }
 
@@ -4053,9 +4311,10 @@ private fun FoldersScreen(
             FolderForm(
                 store = store, state = state, existing = null, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDirtyChange = { formDirty = it },
+                onDirtyChange = { formDirty = it; formDirtyInitialized = true },
                 onDone = {
                     adding = false; formSaving = false; formDirty = false
+                    formDirtyInitialized = false
                     onFormOpenChange(false); onChanged()
                 },
                 setStatus = setStatus,
@@ -4066,9 +4325,10 @@ private fun FoldersScreen(
             FolderForm(
                 store = store, state = state, existing = editing, scope = scope, busy = busy,
                 onSavingChange = { formSaving = it },
-                onDirtyChange = { formDirty = it },
+                onDirtyChange = { formDirty = it; formDirtyInitialized = true },
                 onDone = {
                     editingId = null; formSaving = false; formDirty = false
+                    formDirtyInitialized = false
                     onFormOpenChange(false); onChanged()
                 },
                 setStatus = setStatus,
@@ -4215,15 +4475,31 @@ private fun FoldersScreen(
                     enabled = !formSaving,
                     onClick = {
                         confirmDiscard = false
+                        val openAfterDiscard = pendingOpenRuleId
+                        pendingOpenRuleId = null
                         adding = false
                         editingId = null
                         formDirty = false
+                        formDirtyInitialized = false
                         onFormOpenChange(false)
+                        if (openAfterDiscard != null &&
+                            state.rules.any { it.id == openAfterDiscard }
+                        ) {
+                            inspectingId = openAfterDiscard
+                        }
                     },
                 ) { Text("Discard", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Keep editing") } },
-            onDismissRequest = { confirmDiscard = false },
+            dismissButton = {
+                TextButton(onClick = {
+                    confirmDiscard = false
+                    pendingOpenRuleId = null
+                }) { Text("Keep editing") }
+            },
+            onDismissRequest = {
+                confirmDiscard = false
+                pendingOpenRuleId = null
+            },
         )
     }
 
@@ -4760,6 +5036,7 @@ internal object FormPreservation {
         val appLockOnScreenOff: Boolean = false,
         val logRedactionLevel: String = "NONE",
         val hideNotificationContent: Boolean = false,
+        val automationPluginsEnabled: Boolean = false,
         val massDeleteMaxPercentText: String = "25",
         val massDeleteMaxCountText: String = "50",
         val massDeleteMinCountText: String = "5",
@@ -4779,6 +5056,7 @@ internal object FormPreservation {
         appLockOnScreenOff = settings.appLockOnScreenOff,
         logRedactionLevel = SecurityUi.redactionLevelName(settings),
         hideNotificationContent = settings.hideNotificationContent,
+        automationPluginsEnabled = settings.automationPluginsEnabled,
         massDeleteMaxPercentText = settings.massDeleteMaxPercent.toString(),
         massDeleteMaxCountText = settings.massDeleteMaxCount.toString(),
         massDeleteMinCountText = settings.massDeleteMinCountForPercent.toString(),
@@ -4823,6 +5101,7 @@ internal object FormPreservation {
             SecurityUi.parseRedactionLevel(state.logRedactionLevel) !=
             SecurityUi.parseRedactionLevel(baseline.logRedactionLevel) ||
             state.hideNotificationContent != baseline.hideNotificationContent ||
+            state.automationPluginsEnabled != baseline.automationPluginsEnabled ||
             state.massDeleteMaxPercentText.trim() != baseline.massDeleteMaxPercent.toString() ||
             state.massDeleteMaxCountText.trim() != baseline.massDeleteMaxCount.toString() ||
             state.massDeleteMinCountText.trim() != baseline.massDeleteMinCountForPercent.toString()
@@ -4966,6 +5245,7 @@ internal object FormPreservation {
         appLockOnScreenOff: Boolean = existing.appLockOnScreenOff,
         logRedactionLevel: String = existing.logRedactionLevel,
         hideNotificationContent: Boolean = existing.hideNotificationContent,
+        automationPluginsEnabled: Boolean = existing.automationPluginsEnabled,
         massDeleteMaxPercent: Int = existing.massDeleteMaxPercent,
         massDeleteMaxCount: Int = existing.massDeleteMaxCount,
         massDeleteMinCountForPercent: Int = existing.massDeleteMinCountForPercent,
@@ -4987,6 +5267,7 @@ internal object FormPreservation {
         appLockOnScreenOff = appLockOnScreenOff,
         logRedactionLevel = logRedactionLevel,
         hideNotificationContent = hideNotificationContent,
+        automationPluginsEnabled = automationPluginsEnabled,
         massDeleteMaxPercent = massDeleteMaxPercent,
         massDeleteMaxCount = massDeleteMaxCount,
         massDeleteMinCountForPercent = massDeleteMinCountForPercent,
@@ -8000,6 +8281,9 @@ private fun SettingsScreen(
     var hideNotificationContent by rememberSaveable {
         mutableStateOf(settings.hideNotificationContent)
     }
+    var automationPluginsEnabled by rememberSaveable {
+        mutableStateOf(settings.automationPluginsEnabled)
+    }
     var massDeleteMaxPercentText by rememberSaveable {
         mutableStateOf(settings.massDeleteMaxPercent.toString())
     }
@@ -8074,6 +8358,7 @@ private fun SettingsScreen(
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = logRedactionLevelName,
             hideNotificationContent = hideNotificationContent,
+            automationPluginsEnabled = automationPluginsEnabled,
             massDeleteMaxPercentText = massDeleteMaxPercentText,
             massDeleteMaxCountText = massDeleteMaxCountText,
             massDeleteMinCountText = massDeleteMinCountText,
@@ -8100,6 +8385,7 @@ private fun SettingsScreen(
             appLockOnScreenOff = appLockOnScreenOff,
             logRedactionLevel = redactionLevel.name,
             hideNotificationContent = hideNotificationContent,
+            automationPluginsEnabled = automationPluginsEnabled,
             massDeleteMaxPercent = safetyValidation.maxPercent ?: settings.massDeleteMaxPercent,
             massDeleteMaxCount = safetyValidation.maxCount ?: settings.massDeleteMaxCount,
             massDeleteMinCountForPercent = safetyValidation.minCountForPercent
@@ -8209,6 +8495,7 @@ private fun SettingsScreen(
         appLockOnScreenOff = canonical.appLockOnScreenOff
         logRedactionLevelName = canonical.logRedactionLevel
         hideNotificationContent = canonical.hideNotificationContent
+        automationPluginsEnabled = canonical.automationPluginsEnabled
         massDeleteMaxPercentText = canonical.massDeleteMaxPercentText
         massDeleteMaxCountText = canonical.massDeleteMaxCountText
         massDeleteMinCountText = canonical.massDeleteMinCountText
@@ -8229,6 +8516,7 @@ private fun SettingsScreen(
         appLockOnScreenOff = base.appLockOnScreenOff
         logRedactionLevelName = SecurityUi.redactionLevelName(base)
         hideNotificationContent = base.hideNotificationContent
+        automationPluginsEnabled = base.automationPluginsEnabled
         massDeleteMaxPercentText = base.massDeleteMaxPercent.toString()
         massDeleteMaxCountText = base.massDeleteMaxCount.toString()
         massDeleteMinCountText = base.massDeleteMinCountForPercent.toString()
@@ -8279,6 +8567,15 @@ private fun SettingsScreen(
         scope.launch {
             try {
                 store.saveSettings(newSettings)
+                if (AutomationPluginApprovals.shouldClearOnDisable(
+                        previousEnabled = settings.automationPluginsEnabled,
+                        newEnabled = newSettings.automationPluginsEnabled,
+                    )
+                ) {
+                    runCatching {
+                        AutomationPluginApprovalStore(context.applicationContext).clear()
+                    }
+                }
                 applyCanonicalFormState(newSettings)
                 SyncScheduler.schedule(context, newSettings, state.rules)
                 setStatus("Settings saved and schedule applied.")
@@ -8507,6 +8804,44 @@ private fun SettingsScreen(
                     if (appLockErrors.isNotEmpty()) {
                         WarningCard(appLockErrors.first())
                     }
+                }
+            }
+
+            // Automation (AUTO-04 / SEC-08) card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Automation",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SwitchRow(
+                        title = "Allow automation plugins (Tasker/MacroDroid/Locale)",
+                        subtitle = AutomationUi.PLUGIN_SETTING_SUBTITLE,
+                        checked = automationPluginsEnabled,
+                        enabled = !saving,
+                        onCheckedChange = { automationPluginsEnabled = it },
+                    )
+                    Text(
+                        AutomationUi.pluginEnabledStatus(automationPluginsEnabled),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (automationPluginsEnabled) {
+                        WarningCard(AutomationUi.PLUGIN_ENABLE_WARNING, isError = false)
+                    }
+                    Text(
+                        AutomationUi.SETTINGS_SECURITY_HELP,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
 
@@ -9252,6 +9587,10 @@ private fun SettingsScreen(
                             } else {
                                 "Show notification details"
                             },
+                        )
+                        SettingsSummaryRow(
+                            "Automation plugins",
+                            AutomationUi.settingsAutomationSummary(c.automationPluginsEnabled),
                         )
                     }
                     Text(

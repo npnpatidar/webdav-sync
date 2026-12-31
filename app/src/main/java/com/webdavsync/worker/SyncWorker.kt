@@ -15,6 +15,15 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.webdavsync.automation.AutomationAction
+import com.webdavsync.automation.AutomationAudit
+import com.webdavsync.automation.AutomationCaller
+import com.webdavsync.automation.AutomationWorkerInput
+import com.webdavsync.automation.AutomationWorkerInputParser
+import com.webdavsync.automation.AutomationWorkerInputResult
+import com.webdavsync.automation.AutomationWorkerKeys
+import com.webdavsync.automation.AutomationWorkerPlan
+import com.webdavsync.automation.AutomationWorkerPlanner
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
@@ -45,7 +54,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 object WorkerDecision {
     enum class Outcome { SUCCESS, RETRY, FAILURE }
 
-    fun decide(summary: RunSummary, runAttemptCount: Int): Outcome = when {
+    fun decide(
+        summary: RunSummary,
+        runAttemptCount: Int,
+        automation: Boolean = false,
+    ): Outcome = when {
         // Safety-blocked runs with no other errors already logged an
         // actionable error and made no destructive changes; return success so
         // WorkManager does not retry and flood logs/notifications. Mixed
@@ -56,7 +69,17 @@ object WorkerDecision {
         // so the periodic schedule stays intact; Resume/Retry enqueues a fresh
         // immediate one-time worker separately.
         summary.paused || summary.cancelled -> Outcome.SUCCESS
-        summary.skippedBusy -> if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.SUCCESS
+        // Automation requests are independent accepted requests, not periodic
+        // ticks: busy must never turn into SUCCESS and silently drop the
+        // request. Retry with the worker's short backoff until the mutex is
+        // free (user/task cancellation still cancels the WorkManager job).
+        summary.skippedBusy -> when {
+            automation -> Outcome.RETRY
+            runAttemptCount < MAX_DEFERRALS -> Outcome.RETRY
+            else -> Outcome.SUCCESS
+        }
+        // Automation requests have independent work items, so a real sync
+        // error still retries only boundedly and cannot cancel other requests.
         summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 ->
             if (runAttemptCount < MAX_DEFERRALS) Outcome.RETRY else Outcome.FAILURE
         else -> Outcome.SUCCESS
@@ -200,14 +223,84 @@ class SyncWorker(
         }
         val settings = state.settings
         // Manual "Sync now" (user-initiated) bypasses battery/network gates;
-        // scheduled runs enforce them.
+        // scheduled runs enforce them. Automation runs enforce RuleConditions
+        // by default and skip condition gates only when bypassConditions is
+        // explicitly true (disabled rules and safety always apply).
         val manual = inputData.getBoolean(KEY_MANUAL, false)
         val retry = inputData.getBoolean(KEY_RETRY, false)
-        val source = TransferSource.fromWorkerFlags(manual = manual, retry = retry)
+        val automationResult = AutomationWorkerInputParser.parse(
+            automation = inputData.getBoolean(KEY_AUTOMATION, false),
+            ruleId = inputData.getString(KEY_RULE_ID),
+            bypassConditions = inputData.getBoolean(KEY_BYPASS_CONDITIONS, false),
+        )
+        if (automationResult is AutomationWorkerInputResult.Invalid) {
+            runCatching {
+                withContext(NonCancellable) {
+                    store.appendAutomationAudit(
+                        AutomationAudit.record(
+                            caller = AutomationCaller.worker(),
+                            action = null,
+                            outcome = com.webdavsync.automation.AuditOutcome.FAILED,
+                            targetRuleId = null,
+                            detail = "Invalid automation worker input.",
+                        ),
+                    )
+                }
+            }
+            return Result.success()
+        }
+        val automationInput: AutomationWorkerInput =
+            (automationResult as AutomationWorkerInputResult.Valid).input
+        val automation = automationInput.automation
+        val source = TransferSource.fromWorkerFlags(
+            manual = manual,
+            retry = retry,
+            automation = automation,
+        )
 
         var eligibleIds: Set<String>? = null
         var eligibleOrder: List<String>? = null
-        if (WorkerGate.requiresScheduleGate(manual)) {
+        if (automation) {
+            val battery = readBattery()
+            val network = readNetworkSnapshot()
+            val nowMs = System.currentTimeMillis()
+            when (val plan = AutomationWorkerPlanner.plan(
+                input = automationInput,
+                rules = state.rules,
+                logs = state.logs,
+                settings = settings,
+                batteryPercent = battery.percent,
+                charging = battery.isCharging,
+                network = network,
+                nowMs = nowMs,
+            )) {
+                is AutomationWorkerPlan.Skip -> {
+                    val action = if (automationInput.normalizedRuleId == null) {
+                        AutomationAction.SYNC_ALL
+                    } else {
+                        AutomationAction.SYNC_RULE
+                    }
+                    runCatching {
+                        withContext(NonCancellable) {
+                            store.appendAutomationAudit(
+                                AutomationAudit.record(
+                                    caller = AutomationCaller.worker(),
+                                    action = action,
+                                    outcome = plan.outcome,
+                                    targetRuleId = plan.targetRuleId,
+                                    detail = plan.detail,
+                                ),
+                            )
+                        }
+                    }
+                    return Result.success()
+                }
+                is AutomationWorkerPlan.Run -> {
+                    eligibleIds = plan.ruleIds
+                    eligibleOrder = plan.orderedRuleIds
+                }
+            }
+        } else if (WorkerGate.requiresScheduleGate(manual)) {
             val battery = readBattery()
             val network = readNetworkSnapshot()
             val nowMs = System.currentTimeMillis()
@@ -459,7 +552,7 @@ class SyncWorker(
                 }
                 !manual -> notifyResult(store, summary)
             }
-            when (WorkerDecision.decide(summary, runAttemptCount)) {
+            when (WorkerDecision.decide(summary, runAttemptCount, automation = automation)) {
                 WorkerDecision.Outcome.SUCCESS -> Result.success(safetyOutputData(summary))
                 WorkerDecision.Outcome.RETRY -> Result.retry()
                 WorkerDecision.Outcome.FAILURE -> Result.failure()
@@ -653,6 +746,9 @@ class SyncWorker(
     companion object {
         const val KEY_MANUAL = "manual"
         const val KEY_RETRY = "retry"
+        const val KEY_RULE_ID = AutomationWorkerKeys.KEY_RULE_ID
+        const val KEY_BYPASS_CONDITIONS = AutomationWorkerKeys.KEY_BYPASS_CONDITIONS
+        const val KEY_AUTOMATION = AutomationWorkerKeys.KEY_AUTOMATION
         const val KEY_SAFETY_RULE_ID = "safety_approval_rule_id"
         const val KEY_SAFETY_FINGERPRINT = "safety_approval_fingerprint"
         const val KEY_SAFETY_EXPIRES_AT = "safety_approval_expires_at"

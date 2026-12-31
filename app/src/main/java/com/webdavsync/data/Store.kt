@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
+import com.webdavsync.automation.AuditRecord
+import com.webdavsync.automation.AutomationSecurity
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.WebDavUrl
@@ -393,6 +395,29 @@ class Store(context: Context) : SyncStore {
     }
 
     suspend fun addLog(entry: SyncLogEntry) = appendLog(entry)
+
+    /**
+     * Appends a sanitized automation audit entry (AUTO-04/SEC-08) to the
+     * ordinary bounded log list. Audit entries always have ruleId=null (so
+     * RuleConditions/SyncPresentation ignore them) and share MAX_LOGS with
+     * existing logs, preserving prior entries. Returns false instead of
+     * throwing when storage is unavailable or corrupt; a corrupt raw logs
+     * blob is backed up before replacement like every other log write.
+     */
+    suspend fun appendAutomationAudit(record: AuditRecord): Boolean = try {
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeLogs(prefs[Keys.logs])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.logs)] = prefs[Keys.logs] ?: ""
+            val entry = AutomationSecurity.auditLogEntry(record)
+            val next = (current.value + entry).takeLast(MAX_LOGS)
+            prefs[Keys.logs] = StateCodec.encodeLogs(next)
+        }
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     suspend fun clearLogs() {
         saveLogs(emptyList())

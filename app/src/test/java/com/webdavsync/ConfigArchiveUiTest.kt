@@ -1100,4 +1100,79 @@ class ConfigArchiveUiTest {
         assertTrue(encryptChecks >= 2)
         assertTrue(encryptCalls <= 1)
     }
+
+    @Test
+    fun applyImportedConfigForcesAutomationPluginsDisabled() {
+        val current = AppState(settings = AppSettings(automationPluginsEnabled = false))
+        val imported = ConfigState(settings = AppSettings(automationPluginsEnabled = true))
+        val applied = ConfigArchiveUi.applyImportedConfig(current, imported)
+        assertFalse(applied.settings.automationPluginsEnabled)
+        assertEquals(imported.settings.copy(automationPluginsEnabled = false), applied.settings)
+
+        val archive = ConfigArchive.export(
+            state = ConfigState(
+                profiles = listOf(profile(id = "p1", name = "Home NAS")),
+                rules = listOf(rule(id = "r1", name = "Photos")),
+                settings = AppSettings(automationPluginsEnabled = true, hideNotificationContent = true),
+            ),
+            passphrase = "correct horse battery staple",
+            includeSecrets = false,
+            createdAtEpochMs = 1_700_000_000_000L,
+            appVersion = "0.7.0",
+        )
+        val opened = ConfigArchive.openArchive(archive, "correct horse battery staple")
+        val preEncrypted = ConfigArchiveUi.preEncryptImportedSecrets(opened.secrets) { _, _ -> "enc" }
+        // Direct helper surfaces the reset warning when either side had plugins
+        // enabled (production uses the merge path below).
+        val directEnabled = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = true)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        )
+        assertFalse(directEnabled.state.settings.automationPluginsEnabled)
+        assertEquals(listOf(ConfigArchiveUi.AUTOMATION_PLUGINS_IMPORT_RESET_WARNING), directEnabled.warnings)
+        assertTrue(directEnabled.warnings.single().contains("approvals were cleared"))
+        val directImportedEnabled = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = false)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = true)),
+        )
+        assertEquals(listOf(ConfigArchiveUi.AUTOMATION_PLUGINS_IMPORT_RESET_WARNING), directImportedEnabled.warnings)
+        val directNeither = ConfigArchiveUi.applyImportedConfigWithWarnings(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = false)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        )
+        assertTrue(directNeither.warnings.isEmpty())
+        assertEquals(directEnabled.state, ConfigArchiveUi.applyImportedConfig(
+            current = AppState(settings = AppSettings(automationPluginsEnabled = true)),
+            imported = ConfigState(settings = AppSettings(automationPluginsEnabled = false)),
+        ))
+
+        val appliedMerge = ConfigArchiveUi.mergeAndApplyImportedConfig(
+            freshExisting = ConfigState(),
+            opened = opened,
+            options = ImportOptions(ImportMode.REPLACE, MergeConflictPolicy.FAIL),
+            preEncrypted = preEncrypted,
+        )
+        assertFalse(appliedMerge.reencrypted.state.settings.automationPluginsEnabled)
+        assertTrue(appliedMerge.reencrypted.state.settings.hideNotificationContent)
+        assertTrue(
+            appliedMerge.result.warnings.any {
+                it.contains("Automation plugins were disabled") && it.contains("Settings")
+            },
+        )
+        assertTrue(ConfigArchiveUi.AUTOMATION_PLUGINS_IMPORT_RESET_WARNING.isNotBlank())
+        val summary = ConfigArchiveUi.summarizeImport(appliedMerge.result, appliedMerge.reencrypted)
+        assertTrue(summary.lines().any { it.contains("Automation plugins were disabled") })
+
+        // Merge keeps existing settings but still forces the opt-in off and
+        // warns if it had been enabled.
+        val mergedExisting = ConfigArchiveUi.mergeAndApplyImportedConfig(
+            freshExisting = ConfigState(settings = AppSettings(automationPluginsEnabled = true)),
+            opened = opened,
+            options = ImportOptions(ImportMode.MERGE, MergeConflictPolicy.FAIL),
+            preEncrypted = preEncrypted,
+        )
+        assertFalse(mergedExisting.reencrypted.state.settings.automationPluginsEnabled)
+        assertTrue(mergedExisting.result.warnings.any { it.contains("Automation plugins were disabled") })
+    }
+
 }

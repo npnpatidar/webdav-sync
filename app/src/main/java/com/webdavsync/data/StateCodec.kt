@@ -181,6 +181,21 @@ object StateCodec {
             }
         }
 
+        // AUTO-04 plugin opt-in: corrupt/non-boolean persisted values fail
+        // closed to false (disabled) so damaged settings never enable the
+        // unauthenticated plugin fire surface.
+        val pluginKey = "automationPluginsEnabled"
+        val pluginRaw = copy[pluginKey]
+        if (pluginRaw != null) {
+            val primitive = pluginRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[pluginKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
         // SYNC-11 safety thresholds: corrupt/missing/out-of-range persisted
         // values normalize to safe defaults instead of failing the whole blob.
         fun normalizeSafetyInt(key: String, default: Int, valid: (Int?) -> Boolean) {

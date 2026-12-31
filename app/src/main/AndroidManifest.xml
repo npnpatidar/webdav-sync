@@ -9,6 +9,14 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- SEC-08/AUTO-04: custom signature permission protecting the exported
+         automation broadcast receiver. Only same-signer callers (or apps
+         granted this signature permission) can send automation broadcasts;
+         the receiver also re-validates caller identity via Binder/PM. -->
+    <permission
+        android:name="com.webdavsync.permission.TRIGGER_AUTOMATION"
+        android:protectionLevel="signature" />
+
     <!-- Cleartext is allowed because the server URL is user-entered (often a
          LAN http:// WebDAV). The UI warns loudly for http profiles; HTTPS is
          recommended. Backups/device transfer are disabled because Keystore
@@ -33,10 +41,20 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- AUTO-04 deep links: webdavsync://settings|logs|transfer|rule/<id>
+                 |rule/<id>/sync. Parsed strictly; sync links never auto-run
+                 (in-app confirmation after the lock gate). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="webdavsync" />
             </intent-filter>
         </activity>
 
@@ -46,6 +64,56 @@
             android:name=".worker.SyncNotificationActionReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- Permission-protected automation trigger receiver (SEC-08/AUTO-04).
+             Exported with custom signature permission; only sync/pause/cancel
+             trigger actions are exposed (OPEN_* are not broadcast actions).
+             Every attempt is validated and audited; untrusted callers get a
+             generic denial with no side effects. -->
+        <receiver
+            android:name=".automation.AutomationReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="com.webdavsync.permission.TRIGGER_AUTOMATION">
+            <intent-filter>
+                <action android:name="com.webdavsync.automation.action.SYNC_RULE" />
+                <action android:name="com.webdavsync.automation.action.SYNC_ALL" />
+                <action android:name="com.webdavsync.automation.action.PAUSE_SYNC" />
+                <action android:name="com.webdavsync.automation.action.CANCEL_SYNC" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Locale/Tasker/MacroDroid plugin editor/query activity (AUTO-04).
+             Exported so plugin hosts can configure actions; validates via
+             PluginBundleCodec and returns EXTRA_BUNDLE/blurb/description. -->
+        <activity
+            android:name=".automation.AutomationPluginActivity"
+            android:exported="true"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="com.twofortyfouram.locale.intent.action.EDIT_SETTING" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.twofortyfouram.locale.intent.action.REQUEST_QUERY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Locale/Tasker/MacroDroid FIRE_SETTING receiver (AUTO-04). Plugin
+             hosts have no caller-authentication protocol, so it fails closed
+             while settings automationPluginsEnabled=false (default), audits
+             every trigger and strictly validates the bundle before dispatch. -->
+        <receiver
+            android:name=".automation.AutomationPluginFireReceiver"
+            android:enabled="true"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="com.twofortyfouram.locale.intent.action.FIRE_SETTING" />
+            </intent-filter>
+        </receiver>
 
         <!-- Re-apply the periodic schedule after reboot, package update and
              clock/timezone changes (AUTO-08). Protected system broadcasts;

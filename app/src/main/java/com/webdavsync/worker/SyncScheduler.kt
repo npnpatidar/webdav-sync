@@ -9,13 +9,19 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.await
 import androidx.work.workDataOf
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.sync.ScheduleEvaluator
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 object SyncScheduler {
 
@@ -24,6 +30,29 @@ object SyncScheduler {
     const val CATCH_UP_WORK_NAME = "webdav-sync-catch-up"
     /** Unique immediate retry/resume worker enqueued by notification actions. */
     const val RETRY_WORK_NAME = "webdav-sync-retry"
+    /** Prefix for per-request immediate automation workers (broadcasts / confirmed deep links). */
+    const val AUTOMATION_WORK_NAME = "webdav-sync-automation"
+    const val AUTOMATION_WORK_TAG = "automation-sync"
+    /** Short linear backoff for automation helpers that hit the SyncEngine mutex. */
+    const val AUTOMATION_BACKOFF_SECONDS = 15L
+    /** Upper bound for awaiting WorkManager enqueue completion before auditing failure. */
+    const val AUTOMATION_ENQUEUE_TIMEOUT_MS = 5_000L
+    /**
+     * Every accepted automation request gets its own unique work name (prefix +
+     * random token) and KEEP policy. There is no dependency chain, so an
+     * earlier run's failure/cancellation/busy result can never cancel or drop
+     * a later queued automation request. Pending requests that overlap are
+     * serialized by SyncEngine's process-wide run mutex and the automation
+     * worker retries while busy (no max-deferral skip). Completed unique-work
+     * history is pruned opportunistically on later enqueues.
+     */
+    val AUTOMATION_WORK_POLICY: ExistingWorkPolicy = ExistingWorkPolicy.KEEP
+
+    /** Pure per-request unique work name helper (JVM-testable). */
+    fun automationWorkName(token: String): String = "$AUTOMATION_WORK_NAME-$token"
+
+    /** Fresh opaque token so distinct requests never share a unique work name. */
+    fun newAutomationToken(): String = UUID.randomUUID().toString()
     const val MIN_PERIODIC_INTERVAL_MINUTES = 15
     /** Defensive upper bound for corrupt legacy scheduleHours values (1 year). */
     const val MAX_PERIODIC_INTERVAL_MINUTES = 365 * 24 * 60
@@ -260,5 +289,78 @@ object SyncScheduler {
     /** Cancels a pending notification-triggered retry/resume job (Cancel action). */
     fun cancelRetry(context: Context) {
         WorkManager.getInstance(context.applicationContext).cancelUniqueWork(RETRY_WORK_NAME)
+    }
+
+    /** Pure input map for automation workers (ruleId blank/null = all enabled rules). */
+    fun automationInputValues(
+        ruleId: String?,
+        bypassConditions: Boolean,
+    ): Map<String, Any> = mapOf(
+        SyncWorker.KEY_AUTOMATION to true,
+        SyncWorker.KEY_RULE_ID to (ruleId ?: ""),
+        SyncWorker.KEY_BYPASS_CONDITIONS to bypassConditions,
+    )
+
+    /**
+     * Enqueues a one-time automation SyncWorker (AUTO-04). It is NOT marked
+     * manual: the worker enforces RuleConditions unless bypassConditions is
+     * explicitly true, while disabled rules and sync safety always apply.
+     * Uses relaxed immediate constraints (any connected network, storage not
+     * low) like retry work. Each accepted request is its own independent
+     * unique work item (random token name, KEEP) with its own input data and a
+     * 15 s linear retry backoff for busy/transient retries; there is no
+     * dependency chain between requests and no application-level queue cap
+     * (bounded only by WorkManager/system storage). SyncEngine's mutex plus the
+     * worker's unbounded automation busy retry serialize overlapping runs.
+     * Suspends off the main thread until WorkManager accepts the enqueue
+     * (bounded timeout) and returns false on timeout/work-manager rejection or
+     * exception, so callers only audit TRIGGERED after acceptance.
+     */
+    suspend fun enqueueAutomation(
+        context: Context,
+        ruleId: String?,
+        bypassConditions: Boolean,
+        token: String = newAutomationToken(),
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val workManager = WorkManager.getInstance(context.applicationContext)
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresCharging(false)
+                .setRequiresStorageNotLow(true)
+                .build()
+            val values = automationInputValues(ruleId, bypassConditions)
+            val request = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setInputData(workDataOf(*values.entries.map { it.key to it.value }.toTypedArray()))
+                .setConstraints(constraints)
+                .addTag(AUTOMATION_WORK_TAG)
+                .setBackoffCriteria(
+                    BackoffPolicy.LINEAR,
+                    AUTOMATION_BACKOFF_SECONDS,
+                    TimeUnit.SECONDS,
+                )
+                .build()
+            val operation = workManager.enqueueUniqueWork(
+                automationWorkName(token),
+                AUTOMATION_WORK_POLICY,
+                request,
+            )
+            val completed = withTimeoutOrNull(AUTOMATION_ENQUEUE_TIMEOUT_MS) {
+                operation.await()
+            }
+            if (completed == null) {
+                false
+            } else {
+                // Best-effort bounded cleanup of old finished unique work
+                // entries; this request is still pending so it cannot be
+                // pruned by this call.
+                runCatching { workManager.pruneWork() }
+                true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 }

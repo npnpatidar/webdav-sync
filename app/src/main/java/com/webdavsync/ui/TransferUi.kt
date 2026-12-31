@@ -88,6 +88,7 @@ object TransferUi {
         TransferSource.PERIODIC -> "Scheduled sync"
         TransferSource.MANUAL -> "Manual sync"
         TransferSource.RETRY -> "Retry"
+        TransferSource.AUTOMATION -> "Automation"
     }
 
     /**

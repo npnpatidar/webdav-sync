@@ -19,6 +19,17 @@ data class CallerIdentity(
     val isSameApp: Boolean = false,
     val hasPermissionGranted: Boolean = false,
     val isPrivilegedSystem: Boolean = false,
+    /**
+     * True only when the receiver was reached through the manifest signature
+     * permission on Android < 14, where the sender UID cannot be resolved.
+     * This is permission evidence, never a spoofable package identity.
+     */
+    val permissionVerified: Boolean = false,
+    /**
+     * False when Android could not resolve the sender UID (pre-34 broadcasts).
+     * Such identities must never claim same-app or privileged status.
+     */
+    val callerResolved: Boolean = true,
 ) {
     /** Defensive summary: malformed/raw caller strings never appear in logs. */
     override fun toString(): String =
@@ -26,7 +37,9 @@ data class CallerIdentity(
             "packageName=${AutomationSecurity.sanitizeCallerPackage(packageName)}, " +
             "uid=$uid, isSameApp=$isSameApp, " +
             "hasPermissionGranted=$hasPermissionGranted, " +
-            "isPrivilegedSystem=$isPrivilegedSystem)"
+            "isPrivilegedSystem=$isPrivilegedSystem, " +
+            "permissionVerified=$permissionVerified, " +
+            "callerResolved=$callerResolved)"
 }
 
 sealed interface AutomationAuthorization {
@@ -107,6 +120,7 @@ object AutomationSecurity {
     const val GENERIC_DENIED_MESSAGE: String = "Automation request rejected."
     const val MAX_PACKAGE_CHARS: Int = 128
     const val UNKNOWN_PACKAGE: String = "unknown"
+    const val PERMISSION_VERIFIED_PACKAGE: String = "permission-verified"
     const val UNKNOWN_ACTION: String = "UNKNOWN"
     const val MAX_AUDIT_DETAIL_CHARS: Int = 256
     const val MAX_AUDIT_DETAIL_INPUT_CHARS: Int = 2048
@@ -117,6 +131,17 @@ object AutomationSecurity {
     fun authorize(caller: CallerIdentity?): AutomationAuthorization {
         if (caller == null) return AutomationAuthorization.Denied
         if (!isValidCallerPackage(caller.packageName)) return AutomationAuthorization.Denied
+        if (!caller.callerResolved) {
+            // Pre-34 broadcast receivers cannot resolve the sender UID. The
+            // manifest signature permission is the only trusted evidence; an
+            // unresolved identity may not claim same-app/privileged status.
+            if (caller.isSameApp) return AutomationAuthorization.Denied
+            return if (caller.permissionVerified) {
+                AutomationAuthorization.Allowed
+            } else {
+                AutomationAuthorization.Denied
+            }
+        }
         if (caller.uid < 0) return AutomationAuthorization.Denied
         val allowed = caller.isSameApp ||
             caller.hasPermissionGranted ||
