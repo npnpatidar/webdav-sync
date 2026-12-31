@@ -1050,23 +1050,32 @@ class SyncMetricsTest {
         assertEquals(40L, ordered.last().timestampEpochMs)
         assertTrue(ordered.zipWithNext().all { (a, b) -> a.timestampEpochMs <= b.timestampEpochMs })
 
-        // Under the 50-entry cap the refreshed deferral is kept and the
-        // oldest row is evicted instead of the refreshed deferral.
+        // Under the 50-entry cap, adding a second incoming entry forces real
+        // eviction: the refreshed deferral is kept at the end and the oldest
+        // remaining row (r2, present in fullHistory) is the one evicted.
         val fullHistory = buildList {
             add(SyncMetrics.deferredMetric("r1", 1L, "NETWORK"))
-            for (i in 1 until SyncMetrics.MAX_HISTORY_ENTRIES) {
-                add(metric(timestamp = (i + 1).toLong(), ruleId = "r${i + 2}"))
+            add(metric(timestamp = 2L, ruleId = "r2"))
+            for (i in 2 until SyncMetrics.MAX_HISTORY_ENTRIES) {
+                add(metric(timestamp = (i + 1).toLong(), ruleId = "r${i + 1}"))
             }
         }
+        assertEquals(SyncMetrics.MAX_HISTORY_ENTRIES, fullHistory.size)
+        assertTrue(fullHistory.any { it.ruleId == "r2" })
         val coalescedFull = SyncMetrics.mergeHistory(
             fullHistory,
-            listOf(SyncMetrics.deferredMetric("r1", 100L, "NETWORK")),
+            listOf(
+                metric(timestamp = 99L, ruleId = "rNew"),
+                SyncMetrics.deferredMetric("r1", 100L, "NETWORK"),
+            ),
         )
         assertEquals(SyncMetrics.MAX_HISTORY_ENTRIES, coalescedFull.size)
         assertEquals("r1", coalescedFull.last().ruleId)
         assertEquals(100L, coalescedFull.last().timestampEpochMs)
         assertEquals(1, coalescedFull.count { it.ruleId == "r1" })
+        assertEquals("r3", coalescedFull.first().ruleId)
         assertTrue(coalescedFull.none { it.ruleId == "r2" })
+        assertTrue(coalescedFull.any { it.ruleId == "rNew" })
     }
 
     @Test
@@ -1267,14 +1276,29 @@ class SyncMetricsTest {
         val imported = ConfigArchive.importArchive(archive, "correct horse battery staple")
         assertEquals(5L, imported.state.syncedFiles.single().remoteSize)
 
-        // Once the listing reports the known ciphertext size the next planner
-        // pass treats the path as already synced (no churn/download).
+        // Once the listing reports the known ciphertext size, propagate-edits
+        // honestly observes the pre-existing fallback baseline difference
+        // (localSize fallback vs known ciphertext) and performs one replacement,
+        // which updates the record to the known ciphertext size; the following
+        // run has no churn. (With propagateEdits=false both sides present is a
+        // no-op regardless of the baseline, so that would not isolate this.)
         val remoteKey2 = f.remote.files.keys.single()
-        f.remote.listedSizes[remoteKey2] = f.remote.files[remoteKey2]!!.size.toLong()
+        val cipherSize = f.remote.files[remoteKey2]!!.size.toLong()
+        f.remote.listedSizes[remoteKey2] = cipherSize
+        val propagateRule = downloadRule.copy(propagateEdits = true)
+        f.setState(listOf(propagateRule), f.store.state.syncedFiles)
         val second = sync(f.engine)
-        assertEquals(0, second.downloaded)
+        assertEquals(1, second.downloaded)
         assertEquals(0, second.errors)
         assertEquals(0, second.conflicts)
+        val updatedRecord = f.store.state.syncedFiles.single()
+        assertTrue(updatedRecord.remoteSize >= 0L)
+        assertEquals(cipherSize, updatedRecord.remoteSize)
+        val third = sync(f.engine)
+        assertEquals(0, third.downloaded)
+        assertEquals(0, third.errors)
+        assertEquals(0, third.conflicts)
+        assertEquals(cipherSize, f.store.state.syncedFiles.single().remoteSize)
 
         // Plain unencrypted unknown listing size may use known plaintext bytes.
         val g = EngineFixture()
