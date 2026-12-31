@@ -29,8 +29,16 @@ import java.nio.charset.CodingErrorAction
  *   §14.5 `error`, §14.10 `lockentry`, §14.11 `lockinfo`, §14.12 `lockroot`,
  *   §14.13 `lockscope`, §14.14 `locktoken`, §14.15 `locktype`, §14.17
  *   `owner`, §14.18 `prop`, §14.29 `timeout`.
- * - RFC 4918 §15.8 `lockdiscovery`, §15.10 `supportedlock`, §16
- *   precondition/postcondition error elements.
+ * - RFC 4918 §9.1 PROPFIND multistatus, §14.16 `multistatus`, §14.22
+ *   `propstat`, §14.24 `response`, §15.8 `lockdiscovery`, §15.10
+ *   `supportedlock`, §16 precondition/postcondition error elements.
+ * - RFC 3986 §2.1/§3.1: percent-encoding is `"%" HEXDIG HEXDIG`; all URI
+ *   tokens validated here reject malformed/truncated `%` escapes.
+ * - RFC 5234 §2.3: ABNF quoted literals are case-insensitive, so `Depth`
+ *   accepts `infinity` case-insensitively and `Timeout` accepts `Infinite`
+ *   and `Second-` case-insensitively. Bounds remain strict (`1..2^32-1`);
+ *   `Second-0` is rejected as a stricter-than-ABNF fail-safe (RFC 10.7 only
+ *   caps at 2^32-1 and does not explicitly forbid zero).
  *
  * Compatibility note: this module deliberately does NOT relax the strict
  * `Coded-URL` token validation of [DavConditional]. Non-compliant servers that
@@ -64,7 +72,13 @@ object DavLock {
     /** Maximum `TimeType` items in a `Timeout` header (`1#TimeType`). */
     const val MAX_TIMEOUT_TYPES = 8
 
-    /** RFC 4918 §10.7: `Second-0` is invalid; maximum is 2^32 - 1. */
+    /**
+     * Accepted finite timeout bounds. RFC 4918 §10.7 caps `Second-N` at
+     * 2^32-1 and its ABNF `DAVTimeOutVal = 1*DIGIT` does not explicitly
+     * forbid `Second-0`; this module intentionally rejects zero (and
+     * negative/overflow values) as a stricter fail-safe because a zero-second
+     * lease is unusable. The lower/upper range is documented and enforced.
+     */
     const val MIN_TIMEOUT_SECONDS = 1L
     const val MAX_TIMEOUT_SECONDS = 4_294_967_295L
 
@@ -82,9 +96,42 @@ object DavLock {
     const val MAX_LOCK_ENTRIES = 64
     const val MAX_ERROR_HREFS = 64
 
+    /** Bounds for PROPFIND multistatus property extraction helpers. */
+    const val MAX_MULTISTATUS_RESPONSES = 256
+    const val MAX_PROPSTATS_PER_RESPONSE = 32
+
     private const val MAX_TIMEOUT_VALUE_CHARS = 32
 
     private val CONTROL = Regex("[\\u0000-\\u001F\\u007F]")
+
+    private fun isHexDigit(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    /** RFC 3986 §2.1: every `%` must be followed by exactly two HEXDIG. */
+    private fun hasValidPercentEncoding(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            if (value[i] == '%') {
+                if (i + 2 >= value.length) return false
+                if (!isHexDigit(value[i + 1]) || !isHexDigit(value[i + 2])) return false
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return true
+    }
+
+    /** ASCII-only case-insensitive comparison (RFC 5234 §2.3 literals). */
+    private fun asciiEqualsIgnoreCase(value: String, expectedLowercaseAscii: String): Boolean {
+        if (value.length != expectedLowercaseAscii.length) return false
+        for (i in value.indices) {
+            val ch = value[i]
+            val lower = if (ch in 'A'..'Z') ch + ('a' - 'A') else ch
+            if (lower != expectedLowercaseAscii[i]) return false
+        }
+        return true
+    }
 
     /**
      * Matches [DavConditional]'s private `ABSOLUTE_URI` exactly: any scheme,
@@ -95,6 +142,11 @@ object DavLock {
     private val ABSOLUTE_URI = Regex(
         "^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]+$",
     )
+    private val PATH_ABSOLUTE = Regex(
+        "^/(?!/)[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]*$",
+    )
+    private val HTTP_STATUS_LINE = Regex("^HTTP/[0-9]+\\.[0-9]+ +([0-9]{3})(?: .*)?$")
+    private val XML_DECL_ENCODING = Regex("[A-Za-z][A-Za-z0-9._-]*")
 
     /** Lock scope per RFC 4918 §6.2 and §14.13 (`lockscope`). */
     enum class LockScope(val wireName: String) {
@@ -102,7 +154,18 @@ object DavLock {
         SHARED("shared"),
     }
 
-    /** Lock depth per RFC 4918 §9.10.3 / §14.4 (`0` or `infinity`). */
+    /**
+     * Lock depth per RFC 4918 §9.10.3 / §14.4 (`0` or `infinity`).
+     *
+     * [INFINITY] is exposed only for protocol completeness and must always be
+     * requested explicitly (no builder omits `Depth` or defaults to infinity;
+     * RFC 4918 §9.10.3 says an omitted `Depth` on LOCK acts as infinity).
+     * WARNING for future engine wiring: only `Depth: 0` on an existing file
+     * should be used. A depth-infinity lock can lock collections/root and
+     * future members (RFC 4918 §7.4), conflicts with member locks, and a LOCK
+     * on an unmapped URL creates an empty resource (RFC 4918 §7.3/§9.10.4).
+     * No engine/client wire path uses [INFINITY] in this slice.
+     */
     enum class LockDepth(val wireName: String) {
         ZERO("0"),
         INFINITY("infinity"),
@@ -156,7 +219,12 @@ object DavLock {
         val timeout: LockTimeout? = null,
         val token: String,
         val lockRootHref: String? = null,
-    )
+    ) {
+        /** Token values are bearer secrets: never include [token] in logs. */
+        override fun toString(): String =
+            "ActiveLock(scope=$scope, type=$type, depth=$depth, owner=$owner, " +
+                "timeout=$timeout, token=<redacted>, lockRootHref=$lockRootHref)"
+    }
 
     /** Parsed `DAV:lockdiscovery` property (zero or more active locks per §15.8). */
     data class LockDiscovery(
@@ -186,15 +254,18 @@ object DavLock {
     }
 
     /**
-     * Recognized RFC 4918 §16 lock-related precondition/postcondition codes.
-     * [NO_SUCH_LOCK] is not defined by RFC 4918 (the RFC uses
-     * `lock-token-matches-request-uri` for gone/out-of-scope tokens) but is
-     * recognized as a compatibility condition for callers that need it.
+     * Recognized RFC 4918 §16 lock-related precondition/postcondition codes:
+     * `no-conflicting-lock` (§16, `(href)*`, typically 423),
+     * `lock-token-submitted` (§16, `(href+)`, 423) and
+     * `lock-token-matches-request-uri` (§16, empty, 409/412).
+     *
+     * Non-standard names sometimes seen in the wild (for example
+     * `no-such-lock`) are not RFC 4918 §16 conditions and are deliberately
+     * treated as unrecognized and ignored per RFC 4918 §14.5/§17.
      */
     enum class LockErrorCondition(val wireName: String) {
         NO_CONFLICTING_LOCK("no-conflicting-lock"),
         LOCK_TOKEN_SUBMITTED("lock-token-submitted"),
-        NO_SUCH_LOCK("no-such-lock"),
         LOCK_TOKEN_MATCHES_REQUEST_URI("lock-token-matches-request-uri"),
         ;
 
@@ -206,20 +277,47 @@ object DavLock {
 
     /**
      * Fail-safe result of parsing a `DAV:error` body (RFC 4918 §14.5 / §16).
-     * [isDavError] is false for malformed, oversized, wrong-namespace or
-     * non-error bodies; unknown condition elements are ignored.
+     * [isDavError] is false for malformed, oversized, wrong-namespace,
+     * empty-text/no-element (`§14.5` requires at least one XML element),
+     * invalid-href/condition-content or non-error bodies. Unknown condition
+     * elements are ignored per §14.5. [hrefsByCondition] preserves the
+     * per-condition resource association (for example
+     * `lock-token-submitted` hrefs vs `no-conflicting-lock` hrefs); [hrefs]
+     * is the bounded flattened view in document order.
      */
     data class LockErrorResult(
         val isDavError: Boolean,
         val conditions: Set<LockErrorCondition>,
         val hrefs: List<String>,
+        val hrefsByCondition: Map<LockErrorCondition, List<String>> = emptyMap(),
     ) {
         fun has(condition: LockErrorCondition): Boolean = condition in conditions
 
+        fun hrefsFor(condition: LockErrorCondition): List<String> =
+            hrefsByCondition[condition].orEmpty()
+
         companion object {
-            val NONE = LockErrorResult(false, emptySet(), emptyList())
+            val NONE = LockErrorResult(false, emptySet(), emptyList(), emptyMap())
         }
     }
+
+    /**
+     * Lock error condition codes a server is expected to use with [statusCode]
+     * per RFC 4918 §16 and §9.10.6: 423 typically uses
+     * `no-conflicting-lock` or `lock-token-submitted`; 409 (UNLOCK/LOCK
+     * precondition) and 412 (LOCK refresh precondition) use
+     * `lock-token-matches-request-uri`. Other/extension conditions remain
+     * legal, so this is a hint rather than a strict allowlist.
+     */
+    fun expectedConditionsForHttpStatus(statusCode: Int): Set<LockErrorCondition> =
+        when (statusCode) {
+            423 -> setOf(
+                LockErrorCondition.NO_CONFLICTING_LOCK,
+                LockErrorCondition.LOCK_TOKEN_SUBMITTED,
+            )
+            409, 412 -> setOf(LockErrorCondition.LOCK_TOKEN_MATCHES_REQUEST_URI)
+            else -> emptySet()
+        }
 
     /**
      * Deterministic request description: HTTP method, ordered headers and an
@@ -236,6 +334,26 @@ object DavLock {
         val hasBody: Boolean get() = body != null
 
         fun bodyBytes(): ByteArray? = body?.toByteArray(Charsets.UTF_8)
+
+        /**
+         * Debug view that keeps method/header names and body size useful while
+         * redacting token-bearing `If` / `Lock-Token` header values and body
+         * content (never log bearer lock tokens).
+         */
+        override fun toString(): String {
+            val safeHeaders = headers.joinToString(prefix = "[", postfix = "]") { (name, value) ->
+                val safeValue = if (name.equals(IF_HEADER, ignoreCase = true) ||
+                    name.equals(LOCK_TOKEN_HEADER, ignoreCase = true)
+                ) {
+                    "<redacted>"
+                } else {
+                    value
+                }
+                "$name=$safeValue"
+            }
+            val bodyView = body?.let { "chars=${it.length}" } ?: "none"
+            return "DavLockRequest(method=$method, headers=$safeHeaders, body=$bodyView)"
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -258,6 +376,7 @@ object DavLock {
         if (inner.any { it.isWhitespace() }) return null
         if ('<' in inner || '>' in inner || '#' in inner) return null
         if (!ABSOLUTE_URI.matches(inner)) return null
+        if (!hasValidPercentEncoding(inner)) return null
         return inner
     }
 
@@ -312,14 +431,18 @@ object DavLock {
         return parseLockTokenHeader(values[0])
     }
 
-    /** Parses a `Depth` header value (`0` or `infinity`); null otherwise. */
+    /**
+     * Parses a `Depth` header value (`0` or `infinity`); null otherwise.
+     * `infinity` is accepted case-insensitively per RFC 4918 §10.2 /
+     * RFC 5234 §2.3 ABNF literal rules; tabs/controls remain rejected.
+     */
     fun parseDepthHeader(raw: String?): LockDepth? {
         if (raw == null) return null
         if (raw.length > 32 || CONTROL.containsMatchIn(raw)) return null
         val trimmed = raw.trim { it == ' ' || it == '\t' }
-        return when (trimmed) {
-            LockDepth.ZERO.wireName -> LockDepth.ZERO
-            LockDepth.INFINITY.wireName -> LockDepth.INFINITY
+        return when {
+            trimmed == LockDepth.ZERO.wireName -> LockDepth.ZERO
+            asciiEqualsIgnoreCase(trimmed, LockDepth.INFINITY.wireName) -> LockDepth.INFINITY
             else -> null
         }
     }
@@ -338,8 +461,9 @@ object DavLock {
         if (CONTROL.containsMatchIn(token)) return null
         if (token != token.trim()) return null
         if (token.any { it.isWhitespace() }) return null
-        if (token == "Infinite") return LockTimeout.Infinite
-        if (!token.startsWith("Second-")) return null
+        if (asciiEqualsIgnoreCase(token, "infinite")) return LockTimeout.Infinite
+        if (token.length <= "Second-".length) return null
+        if (!asciiEqualsIgnoreCase(token.substring(0, "Second-".length), "second-")) return null
         val digits = token.substring("Second-".length)
         if (digits.isEmpty() || digits.length > 10 || digits.any { it !in '0'..'9' }) return null
         val seconds = digits.toLongOrNull() ?: return null
@@ -349,13 +473,20 @@ object DavLock {
 
     /**
      * Parses one RFC 4918 §10.7 `TimeType` value (`Second-N` with
-     * 1 <= N <= 2^32-1, or `Infinite`). Returns `null` for malformed,
-     * zero/negative, overflow, control or overlong values. Leading/trailing
-     * whitespace is trimmed (as XML `#PCDATA` text may be indented).
+     * 1 <= N <= 2^32-1, or `Infinite`). Literals are case-insensitive per
+     * RFC 5234 §2.3 (`second-60`, `INFINITE`). Returns `null` for malformed,
+     * zero/negative, overflow, control or overlong values.
+     *
+     * Only XML whitespace (`SP`, `TAB`, `CR`, `LF`) at the edges is trimmed
+     * (XML `#PCDATA` may be indented); all other ISO control characters
+     * (`VT`, `FF`, `U+001C..U+001F`, `DEL`, NUL) are rejected before/without
+     * trimming rather than being hidden by a broad `String.trim()`.
      */
     fun parseTimeout(raw: String?): LockTimeout? {
         if (raw == null || raw.length > MAX_TIMEOUT_VALUE_CHARS + 16) return null
-        val trimmed = raw.trim()
+        if (raw.any { it.isISOControl() && it != '\t' && it != '\r' && it != '\n' }) return null
+        val trimmed = raw.trim { it == ' ' || it == '\t' || it == '\r' || it == '\n' }
+        if (trimmed.isEmpty()) return null
         return parseSingleTimeout(trimmed)
     }
 
@@ -448,6 +579,10 @@ object DavLock {
      * shared locks are coordination, not exclusion, and no shared option is
      * exposed by this builder. [depth] is mandatory (no implicit infinity
      * default per §9.10.3); `Depth: 0` is recommended for file locks.
+     * WARNING: [LockDepth.INFINITY] is exposed for protocol completeness only
+     * and must be explicitly chosen; future engine wiring must enforce
+     * `Depth: 0` on existing file URLs only and never lock unmapped, root or
+     * collection URLs (RFC 4918 §7.3/§7.4/§9.10.4).
      * [owner] is optional plain text only (strictly XML-escaped, bounded,
      * controls rejected; callers cannot inject raw XML). [timeoutSeconds]
      * is validated per §10.7 and emitted as `Timeout: Second-N`.
@@ -586,12 +721,22 @@ object DavLock {
             }
             else -> return null
         }
+        return parseSupportedLockProperty(property)
+    }
+
+    private fun parseSupportedLockProperty(property: XmlNode): SupportedLockInfo? {
         if (hasNonWhitespaceDirectText(property)) return null
         val entries = ArrayList<LockEntry>()
+        var lockEntriesSeen = 0
         for (child in property.children) {
+            // Count every lockentry encountered (including ignored non-write /
+            // unknown-type or malformed entries) so the cap cannot be bypassed.
+            if (child.localName == "lockentry") {
+                lockEntriesSeen++
+                if (lockEntriesSeen > MAX_LOCK_ENTRIES) return null
+            }
             if (child.namespace != DAV_NAMESPACE) continue
             if (child.localName != "lockentry") continue
-            if (entries.size >= MAX_LOCK_ENTRIES) return null
             val parsed = parseLockEntry(child)
             if (!parsed.valid) return null
             parsed.entry?.let { entries += it }
@@ -663,6 +808,10 @@ object DavLock {
             }
             else -> return null
         }
+        return parseLockDiscoveryProperty(property)
+    }
+
+    private fun parseLockDiscoveryProperty(property: XmlNode): LockDiscovery? {
         if (hasNonWhitespaceDirectText(property)) return null
         val locks = ArrayList<ActiveLock>()
         for (child in property.children) {
@@ -771,6 +920,10 @@ object DavLock {
     private fun collectContentText(node: XmlNode, out: StringBuilder, rawLimit: Int): Boolean {
         for (part in node.content) {
             when (part) {
+                is StringBuilder -> {
+                    out.append(part)
+                    if (out.length > rawLimit) return false
+                }
                 is String -> {
                     out.append(part)
                     if (out.length > rawLimit) return false
@@ -791,11 +944,175 @@ object DavLock {
     }
 
     /**
+     * Extracts `DAV:lockdiscovery` from a real PROPFIND `207 Multi-Status`
+     * response (`DAV:multistatus/DAV:response/DAV:propstat/DAV:prop`, RFC
+     * 4918 §9.1, §14.16, §14.22, §14.24, §15.8) instead of accepting only a
+     * bare property or `DAV:prop` wrapper.
+     *
+     * [requestHref] (when non-null) is a bounded path-absolute or absolute-URI
+     * reference that must match exactly one response `DAV:href`; other
+     * response entries are ignored. When [requestHref] is null exactly one
+     * response entry is required (multiple entries are ambiguous). Only 2xx
+     * `propstat` blocks are consulted (non-2xx such as 404 are ignored);
+     * duplicate/ambiguous properties, duplicate response hrefs, malformed
+     * status/propstat/href values, wrong roots, empty responses, more than
+     * [MAX_MULTISTATUS_RESPONSES] responses or more than
+     * [MAX_PROPSTATS_PER_RESPONSE] propstats fail closed to `null`. Response
+     * hrefs are validated for bounds/controls/safe URI shape and compared
+     * only; they are never dereferenced or treated as local paths.
+     */
+    fun parseLockDiscoveryFromMultistatus(
+        xml: String,
+        requestHref: String? = null,
+    ): LockDiscovery? =
+        try {
+            extractPropertyFromMultistatus(xml, requestHref, "lockdiscovery") {
+                parseLockDiscoveryProperty(it)
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+    /** InputStream overload of [parseLockDiscoveryFromMultistatus]. */
+    fun parseLockDiscoveryFromMultistatus(
+        input: InputStream,
+        requestHref: String? = null,
+    ): LockDiscovery? =
+        try {
+            val xml = readBoundedUtf8(input) ?: return null
+            parseLockDiscoveryFromMultistatus(xml, requestHref)
+        } catch (_: Exception) {
+            null
+        }
+
+    /**
+     * Extracts `DAV:supportedlock` from a PROPFIND `207 Multi-Status`
+     * response with the same strict matching/bounds/fail-closed rules as
+     * [parseLockDiscoveryFromMultistatus] (RFC 4918 §9.1, §15.10).
+     */
+    fun parseSupportedLockFromMultistatus(
+        xml: String,
+        requestHref: String? = null,
+    ): SupportedLockInfo? =
+        try {
+            extractPropertyFromMultistatus(xml, requestHref, "supportedlock") {
+                parseSupportedLockProperty(it)
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+    /** InputStream overload of [parseSupportedLockFromMultistatus]. */
+    fun parseSupportedLockFromMultistatus(
+        input: InputStream,
+        requestHref: String? = null,
+    ): SupportedLockInfo? =
+        try {
+            val xml = readBoundedUtf8(input) ?: return null
+            parseSupportedLockFromMultistatus(xml, requestHref)
+        } catch (_: Exception) {
+            null
+        }
+
+    private fun validateMultistatusHref(raw: String): String? {
+        val value = raw.trim { isXmlWhitespace(it) }
+        if (value.isEmpty() || value.length > MAX_HREF_CHARS) return null
+        if (CONTROL.containsMatchIn(value)) return null
+        if (value.any { it.isWhitespace() }) return null
+        if ('<' in value || '>' in value || '\\' in value || '#' in value) return null
+        if (!hasValidPercentEncoding(value)) return null
+        val pathPart = value.substringBefore('?')
+        val safeSegments = pathPart.split('/').none { segment ->
+            val decoded = segment.replace("%2e", ".", ignoreCase = true)
+            decoded == "." || decoded == ".."
+        }
+        if (!safeSegments) return null
+        val isPathAbsolute = value.startsWith("/") && PATH_ABSOLUTE.matches(value)
+        val colon = value.indexOf(':')
+        val isHttpAbsoluteUri = colon > 0 &&
+            (asciiEqualsIgnoreCase(value.substring(0, colon), "http") ||
+                asciiEqualsIgnoreCase(value.substring(0, colon), "https")) &&
+            ABSOLUTE_URI.matches(value)
+        if (!isPathAbsolute && !isHttpAbsoluteUri) return null
+        return value
+    }
+
+    private fun parsePropstatStatusCode(raw: String): Int? {
+        val value = raw.trim { isXmlWhitespace(it) }
+        if (value.isEmpty() || value.length > 128 || CONTROL.containsMatchIn(value)) return null
+        val match = HTTP_STATUS_LINE.matchEntire(value) ?: return null
+        return match.groupValues[1].toIntOrNull()
+    }
+
+    private fun <T> extractPropertyFromMultistatus(
+        xml: String,
+        requestHref: String?,
+        propertyLocalName: String,
+        parseProperty: (XmlNode) -> T?,
+    ): T? {
+        val root = parseXmlTree(xml) ?: return null
+        if (!root.isDav("multistatus")) return null
+        if (hasNonWhitespaceDirectText(root)) return null
+        val expectedHref = requestHref?.let { validateMultistatusHref(it) ?: return null }
+        val responses = root.children.filter { it.isDav("response") }
+        if (responses.size > MAX_MULTISTATUS_RESPONSES) return null
+        val seenHrefs = HashSet<String>(responses.size)
+        var targetResponse: XmlNode? = null
+        var matchedCount = 0
+        for (response in responses) {
+            if (hasNonWhitespaceDirectText(response)) return null
+            val hrefNodes = response.children.filter { it.isDav("href") }
+            if (hrefNodes.size != 1) return null
+            val hrefNode = hrefNodes[0]
+            if (hrefNode.children.isNotEmpty()) return null
+            val href = validateMultistatusHref(hrefNode.textValue()) ?: return null
+            if (!seenHrefs.add(href)) return null
+            if (expectedHref == null || href == expectedHref) {
+                targetResponse = response
+                matchedCount++
+            }
+        }
+        if (expectedHref == null && matchedCount != 1) return null
+        if (matchedCount != 1) return null
+        val target = targetResponse ?: return null
+        if (target.children.any { it.isDav("status") }) return null
+        val propstats = target.children.filter { it.isDav("propstat") }
+        if (propstats.isEmpty() || propstats.size > MAX_PROPSTATS_PER_RESPONSE) return null
+        var propertyNode: XmlNode? = null
+        for (propstat in propstats) {
+            if (hasNonWhitespaceDirectText(propstat)) return null
+            val statusNodes = propstat.children.filter { it.isDav("status") }
+            if (statusNodes.size != 1) return null
+            val statusNode = statusNodes[0]
+            if (statusNode.children.isNotEmpty()) return null
+            val statusCode = parsePropstatStatusCode(statusNode.textValue()) ?: return null
+            val propNodes = propstat.children.filter { it.isDav("prop") }
+            if (propNodes.size != 1) return null
+            val prop = propNodes[0]
+            if (hasNonWhitespaceDirectText(prop)) return null
+            if (statusCode in 200..299) {
+                val matches = prop.children.filter { it.isDav(propertyLocalName) }
+                if (matches.size > 1) return null
+                if (matches.size == 1) {
+                    if (propertyNode != null) return null
+                    propertyNode = matches[0]
+                }
+            }
+        }
+        val node = propertyNode ?: return null
+        return parseProperty(node)
+    }
+
+    /**
      * Parses an RFC 4918 §14.5 / §16 top-level `DAV:error` body and collects
      * recognized lock precondition/postcondition elements and their bounded
-     * `DAV:href` children. Unknown elements, wrong namespaces and malformed,
-     * truncated or oversized bodies are ignored/fail-safe (`isDavError=false`,
-     * empty sets); this method never throws.
+     * `DAV:href` children, preserving per-condition href association.
+     * Unknown elements/conditions and non-DAV namespaces are ignored per
+     * §14.5/§17; wrong roots, empty error (no child element), direct text,
+     * malformed condition content/hrefs, non-href condition children,
+     * over-bound hrefs, truncated/oversized bodies and wrong namespaces are
+     * rejected fail-closed (`isDavError=false`, empty results). This method
+     * never throws.
      */
     fun parseLockError(xml: String): LockErrorResult =
         try {
@@ -817,21 +1134,47 @@ object DavLock {
         val root = parseXmlTree(xml) ?: return LockErrorResult.NONE
         if (!root.isDav("error")) return LockErrorResult.NONE
         if (hasNonWhitespaceDirectText(root)) return LockErrorResult.NONE
+        // RFC 4918 §14.5: error contains at least one XML element and no text.
+        if (root.children.isEmpty()) return LockErrorResult.NONE
         val conditions = LinkedHashSet<LockErrorCondition>()
         val hrefs = ArrayList<String>()
+        val hrefsByCondition = LinkedHashMap<LockErrorCondition, MutableList<String>>()
         for (child in root.children) {
+            // Unrecognized child elements/conditions are ignored (§14.5/§17).
             if (child.namespace != DAV_NAMESPACE) continue
             val condition = LockErrorCondition.fromWireName(child.localName) ?: continue
-            conditions += condition
+            if (hasNonWhitespaceDirectText(child)) return LockErrorResult.NONE
+            val conditionHrefs = ArrayList<String>()
             for (grandchild in child.children) {
-                if (grandchild.namespace != DAV_NAMESPACE || grandchild.localName != "href") continue
-                if (hrefs.size >= MAX_ERROR_HREFS) break
-                if (grandchild.children.isNotEmpty()) continue
-                val href = validateHref(grandchild.textValue()) ?: continue
+                // RFC 4918 §16 content models: only DAV:href children allowed.
+                if (grandchild.namespace != DAV_NAMESPACE || grandchild.localName != "href") {
+                    return LockErrorResult.NONE
+                }
+                if (grandchild.children.isNotEmpty()) return LockErrorResult.NONE
+                val href = validateHref(grandchild.textValue()) ?: return LockErrorResult.NONE
+                if (hrefs.size >= MAX_ERROR_HREFS) return LockErrorResult.NONE
                 hrefs += href
+                conditionHrefs += href
             }
+            when (condition) {
+                LockErrorCondition.LOCK_TOKEN_SUBMITTED -> {
+                    // RFC 4918 §16: <!ELEMENT lock-token-submitted (href+)>
+                    if (conditionHrefs.isEmpty()) return LockErrorResult.NONE
+                }
+                LockErrorCondition.LOCK_TOKEN_MATCHES_REQUEST_URI -> {
+                    // RFC 4918 §16: condition content is defined to be empty.
+                    if (conditionHrefs.isNotEmpty() || child.children.isNotEmpty()) {
+                        return LockErrorResult.NONE
+                    }
+                }
+                LockErrorCondition.NO_CONFLICTING_LOCK -> {
+                    // RFC 4918 §16: <!ELEMENT no-conflicting-lock (href)*>
+                }
+            }
+            conditions += condition
+            hrefsByCondition.getOrPut(condition) { ArrayList() }.addAll(conditionHrefs)
         }
-        return LockErrorResult(true, conditions, hrefs)
+        return LockErrorResult(true, conditions, hrefs, hrefsByCondition)
     }
 
     /**
@@ -883,17 +1226,19 @@ object DavLock {
 
         fun textValue(): String {
             val sb = StringBuilder()
-            for (part in content) if (part is String) sb.append(part)
+            for (part in content) appendContentPart(sb, part)
             return sb.toString().trim { isXmlWhitespace(it) }
         }
 
         fun appendText(text: String) {
             if (text.isEmpty()) return
             val last = content.lastOrNull()
-            if (last is String) {
-                content[content.size - 1] = last + text
+            if (last is StringBuilder) {
+                last.append(text)
             } else {
-                content.add(text)
+                val sb = StringBuilder(text.length + 8)
+                sb.append(text)
+                content.add(sb)
             }
         }
 
@@ -903,9 +1248,23 @@ object DavLock {
         }
     }
 
+    private fun appendContentPart(out: StringBuilder, part: Any) {
+        when (part) {
+            is StringBuilder -> out.append(part)
+            is String -> out.append(part)
+        }
+    }
+
     private fun hasNonWhitespaceDirectText(node: XmlNode): Boolean {
         for (part in node.content) {
-            if (part is String && part.any { !isXmlWhitespace(it) }) return true
+            when (part) {
+                is StringBuilder -> {
+                    for (i in 0 until part.length) {
+                        if (!isXmlWhitespace(part[i])) return true
+                    }
+                }
+                is String -> if (part.any { !isXmlWhitespace(it) }) return true
+            }
         }
         return false
     }
@@ -1059,6 +1418,57 @@ object DavLock {
         return ParsedTag(qName, attributes, selfClosing)
     }
 
+    private fun isValidXmlDeclaration(rest: String): Boolean {
+        var idx = 0
+        fun skipWs(): Boolean {
+            val start = idx
+            while (idx < rest.length && isXmlWhitespace(rest[idx])) idx++
+            return idx > start
+        }
+        if (!skipWs()) return false
+        var seenVersion = false
+        var seenEncoding = false
+        var seenStandalone = false
+        while (idx < rest.length) {
+            val nameStart = idx
+            while (idx < rest.length && rest[idx] != '=' && !isXmlWhitespace(rest[idx])) idx++
+            val name = rest.substring(nameStart, idx)
+            if (name.isEmpty()) return false
+            if (!skipWs() && idx < rest.length && rest[idx] != '=') return false
+            if (idx >= rest.length || rest[idx] != '=') return false
+            idx++
+            skipWs()
+            if (idx >= rest.length || (rest[idx] != '"' && rest[idx] != '\'')) return false
+            val quote = rest[idx]
+            idx++
+            val valueStart = idx
+            while (idx < rest.length && rest[idx] != quote) idx++
+            if (idx >= rest.length) return false
+            val value = rest.substring(valueStart, idx)
+            idx++
+            when (name) {
+                "version" -> {
+                    if (seenVersion || seenEncoding || seenStandalone) return false
+                    if (value != "1.0" && value != "1.1") return false
+                    seenVersion = true
+                }
+                "encoding" -> {
+                    if (!seenVersion || seenEncoding || seenStandalone) return false
+                    if (!XML_DECL_ENCODING.matches(value)) return false
+                    seenEncoding = true
+                }
+                "standalone" -> {
+                    if (!seenVersion || seenStandalone) return false
+                    if (value != "yes" && value != "no") return false
+                    seenStandalone = true
+                }
+                else -> return false
+            }
+            if (idx < rest.length && !skipWs()) return false
+        }
+        return seenVersion
+    }
+
     private fun parseXmlTree(xml: String): XmlNode? {
         if (xml.length > MAX_XML_CHARS) return null
         val withoutBom = if (xml.startsWith("\uFEFF")) xml.substring(1) else xml
@@ -1069,6 +1479,7 @@ object DavLock {
         val stack = ArrayDeque<XmlNode>()
         var root: XmlNode? = null
         var nodeCount = 0
+        var xmlDeclSeen = false
         val baseScope = mapOf("xml" to "http://www.w3.org/XML/1998/namespace")
 
         fun appendTextToCurrent(text: String) {
@@ -1106,7 +1517,7 @@ object DavLock {
                     val end = withoutBom.indexOf("-->", i + 4)
                     if (end < 0) return null
                     val body = withoutBom.substring(i + 4, end)
-                    if ("--" in body || !isValidXmlChars(body)) return null
+                    if ("--" in body || body.endsWith("-") || !isValidXmlChars(body)) return null
                     i = end + 3
                 }
                 withoutBom.startsWith("<![CDATA[", i) -> {
@@ -1122,7 +1533,21 @@ object DavLock {
                     val end = withoutBom.indexOf("?>", i + 2)
                     if (end < 0) return null
                     val body = withoutBom.substring(i + 2, end)
-                    if (!isValidXmlChars(body)) return null
+                    if (body.isEmpty() || !isValidXmlChars(body)) return null
+                    if (isXmlWhitespace(body[0])) return null
+                    var targetEnd = 0
+                    while (targetEnd < body.length && !isXmlWhitespace(body[targetEnd])) targetEnd++
+                    val target = body.substring(0, targetEnd)
+                    if (splitQName(target) == null) return null
+                    if (asciiEqualsIgnoreCase(target, "xml")) {
+                        // XML declaration: lowercase `xml`, only at the very
+                        // start (after optional BOM), at most once.
+                        if (target != "xml") return null
+                        if (i != 0 || xmlDeclSeen) return null
+                        if (targetEnd >= body.length || !isXmlWhitespace(body[targetEnd])) return null
+                        if (!isValidXmlDeclaration(body.substring(targetEnd))) return null
+                        xmlDeclSeen = true
+                    }
                     i = end + 2
                 }
                 withoutBom.startsWith("<!", i) -> {
@@ -1134,9 +1559,12 @@ object DavLock {
                     val end = withoutBom.indexOf('>', i + 2)
                     if (end < 0) return null
                     val rawName = withoutBom.substring(i + 2, end)
-                    val name = rawName.trim { isXmlWhitespace(it) }
-                    if (name.isEmpty() || splitQName(name) == null) return null
+                    // XML ETag requires the Name immediately after '</';
+                    // optional S? whitespace before '>' is allowed by XML.
+                    if (rawName.isEmpty() || isXmlWhitespace(rawName[0])) return null
                     if ('<' in rawName) return null
+                    val name = rawName.trimEnd { isXmlWhitespace(it) }
+                    if (name.isEmpty() || splitQName(name) == null) return null
                     val top = stack.removeLastOrNull() ?: return null
                     if (top.qName != name) return null
                     i = end + 1
@@ -1240,7 +1668,10 @@ object DavLock {
         var total = 0
         try {
             while (true) {
-                val read = input.read(buffer)
+                val remaining = MAX_XML_BYTES - total
+                // Never request/consume more than one byte past the cap.
+                val toRead = minOf(buffer.size, remaining + 1)
+                val read = input.read(buffer, 0, toRead)
                 if (read < 0) break
                 if (read == 0) {
                     val b = input.read()

@@ -6,8 +6,10 @@ package com.webdavsync.sync
  * values (`<opaquelocktoken:...>`) and the `Lock-Token` header.
  *
  * Everything here rejects control characters (including CR/LF), whitespace
- * where the grammar does not allow it and over-long input BEFORE any request
- * is built, so a malformed/attacker-controlled token can never inject headers.
+ * where the grammar does not allow it, malformed percent-encoding (RFC 3986
+ * §2.1 `pct-encoded = "%" HEXDIG HEXDIG`) and over-long input BEFORE any
+ * request is built, so a malformed/attacker-controlled token can never inject
+ * headers.
  *
  * DAV-07 integration hook: future lock support should pass
  * [IfHeader.build] to the WebDavClient conditional mutation overloads as
@@ -43,6 +45,24 @@ object DavConditional {
         "^/(?!/)[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]*$",
     )
 
+    private fun isHexDigit(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    /** RFC 3986 §2.1: every `%` must be followed by exactly two HEXDIG. */
+    private fun hasValidPercentEncoding(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            if (value[i] == '%') {
+                if (i + 2 >= value.length) return false
+                if (!isHexDigit(value[i + 1]) || !isHexDigit(value[i + 2])) return false
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return true
+    }
+
     enum class ConditionKind { LOCK_TOKEN, ENTITY_TAG }
 
     /**
@@ -54,6 +74,14 @@ object DavConditional {
         val value: String,
         val negated: Boolean = false,
     ) {
+        /** Lock/state-token values are bearer secrets; redact them in logs. */
+        override fun toString(): String =
+            if (kind == ConditionKind.LOCK_TOKEN) {
+                "Condition(kind=$kind, value=<redacted>, negated=$negated)"
+            } else {
+                "Condition(kind=$kind, value=$value, negated=$negated)"
+            }
+
         companion object {
             fun lockToken(token: String, negated: Boolean = false): Condition =
                 Condition(ConditionKind.LOCK_TOKEN, token, negated)
@@ -182,6 +210,7 @@ object DavConditional {
         require(!inner.contains('<') && !inner.contains('>')) { "$label contains delimiters" }
         require(!inner.contains('#')) { "$label must not contain a fragment (#)" }
         require(ABSOLUTE_URI.matches(inner)) { "$label must be an absolute URI" }
+        require(hasValidPercentEncoding(inner)) { "$label contains malformed percent-encoding" }
     }
 
     private fun validateLockTokenInner(inner: String) {
@@ -197,6 +226,9 @@ object DavConditional {
         require(!inner.contains('#')) { "Resource tag must not contain a fragment (#)" }
         require(PATH_ABSOLUTE.matches(inner) || ABSOLUTE_URI.matches(inner)) {
             "Resource tag must be an absolute URI or path-absolute"
+        }
+        require(hasValidPercentEncoding(inner)) {
+            "Resource tag contains malformed percent-encoding"
         }
     }
 

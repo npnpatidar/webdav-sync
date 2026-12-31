@@ -10,6 +10,7 @@ import com.webdavsync.sync.DavLock.LockScope
 import com.webdavsync.sync.DavLock.LockTimeout
 import com.webdavsync.sync.DavLock.LockType
 import com.webdavsync.sync.DavLock.SupportedLockInfo
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -103,15 +104,13 @@ class DavLockTest {
         assertEquals("application/xml; charset=utf-8", request.header("Content-Type"))
         assertNull(request.header("Timeout"))
         assertTrue(request.hasBody)
-        assertEquals(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
-                "<D:lockinfo xmlns:D=\"DAV:\">" +
-                "<D:lockscope><D:exclusive/></D:lockscope>" +
-                "<D:locktype><D:write/></D:locktype>" +
-                "</D:lockinfo>",
-            request.body,
-        )
-        assertTrue(request.bodyBytes()!!.contentEquals(request.body!!.toByteArray(Charsets.UTF_8)))
+        val expectedBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<D:lockinfo xmlns:D=\"DAV:\">" +
+            "<D:lockscope><D:exclusive/></D:lockscope>" +
+            "<D:locktype><D:write/></D:locktype>" +
+            "</D:lockinfo>"
+        assertEquals(expectedBody, request.body)
+        assertArrayEquals(expectedBody.toByteArray(Charsets.UTF_8), request.bodyBytes()!!)
 
         val withTimeout = DavLock.buildLockCreateRequest(
             depth = LockDepth.ZERO,
@@ -175,6 +174,11 @@ class DavLockTest {
         assertEquals(LockDepth.ZERO, DavLock.parseDepthHeader(" 0 "))
         assertEquals(LockDepth.INFINITY, DavLock.parseDepthHeader("infinity"))
         assertEquals(LockDepth.INFINITY, DavLock.parseDepthHeader(" infinity "))
+        // ABNF literals are case-insensitive (RFC 4918 §10.2 / RFC 5234 §2.3).
+        for (caseVariant in listOf("Infinity", "INFINITY", "InFiNiTy", " INFINITY ")) {
+            assertEquals(LockDepth.INFINITY, DavLock.parseDepthHeader(caseVariant))
+            assertEquals(LockDepth.INFINITY, DavLock.validateDepthHeader(caseVariant))
+        }
         for (bad in listOf(
             null,
             "",
@@ -182,8 +186,6 @@ class DavLockTest {
             "\t0\t",
             "0\t",
             "1",
-            "Infinity",
-            "INFINITY",
             "0 0",
             "infinity, 0",
             "0\n",
@@ -209,24 +211,44 @@ class DavLockTest {
         assertEquals("Infinite", DavLock.formatTimeout(LockTimeout.Infinite))
         assertEquals("Second-60", DavLock.formatTimeout(LockTimeout.Seconds(60)))
 
+        // ABNF literals are case-insensitive (RFC 4918 §10.7 / RFC 5234 §2.3).
+        for (caseVariant in listOf(
+            "second-60",
+            "SECOND-60",
+            "SeCoNd-60",
+            "infinite",
+            "INFINITE",
+            "  second-30\n",
+        )) {
+            assertNotNull("case variant should be accepted: $caseVariant", DavLock.parseTimeout(caseVariant))
+        }
+        assertEquals(LockTimeout.Seconds(60), DavLock.parseTimeout("second-60"))
+        assertEquals(LockTimeout.Infinite, DavLock.parseTimeout("INFINITE"))
+
         for (bad in listOf(
             null,
             "",
             " ",
             "Second-",
             "Second-0",
+            "second-0",
             "Second-00",
             "Second--1",
             "Second-+1",
             "Second-4294967296",
             "Second-99999999999",
             "Second-1x",
-            "second-60",
-            "infinite",
-            "INFINITE",
             "Infinite, Second-60",
             "Second-60\r\nX: y",
             "Second-\u0000",
+            "Second-1\u000B",
+            "\u000BSecond-1",
+            "\u000CSecond-1",
+            "Second-1\u000C",
+            "Second-1\u001C",
+            "\u001FSecond-1",
+            "Second-1\u007F",
+            "Second-1\u0000",
             "x".repeat(64),
         )) {
             assertNull("timeout should be invalid: $bad", DavLock.parseTimeout(bad))
@@ -244,6 +266,10 @@ class DavLockTest {
         assertEquals(
             listOf(LockTimeout.Seconds(300)),
             DavLock.parseTimeoutHeader(" \tSecond-300\t "),
+        )
+        assertEquals(
+            listOf(LockTimeout.Seconds(60), LockTimeout.Infinite),
+            DavLock.parseTimeoutHeader("second-60, INFINITE"),
         )
         assertEquals(
             "Infinite, Second-60",
@@ -264,10 +290,15 @@ class DavLockTest {
             "Second-60,,Second-30",
             "Infinite, ",
             "Second-0",
+            "second-0",
             "Second-4294967296",
-            "second-60",
             "Second-60\r\nX-Evil: 1",
             "Second-60\u0000",
+            "Second-60\u000B",
+            "Second-60\u000C",
+            "Second-60\u001C",
+            "Second-60\u001F",
+            "Second-60\u007F",
             (1..DavLock.MAX_TIMEOUT_TYPES + 1).joinToString(",") { "Second-60" },
             "Second-" + "9".repeat(DavLock.MAX_TIMEOUT_HEADER_CHARS),
         )) {
@@ -321,6 +352,9 @@ class DavLockTest {
             "ftp://host/token?x=1",
             "custom+scheme:abc/def",
             "mailto:user@example.com",
+            "https://dav.example.com/locks/a%20b",
+            "urn:uuid:%41%42%2f",
+            "opaquelocktoken:a%2Fb",
         )) {
             val hdr = DavLock.formatLockTokenHeader(validUri)
             assertEquals("<$validUri>", hdr)
@@ -362,6 +396,17 @@ class DavLockTest {
             "https://dav.example.com/lock#frag",
             "1urn:uuid:abc",
             "urn:uuid:abc euros",
+            // RFC 3986 §2.1 pct-encoded requires two HEXDIG after '%'.
+            "urn:a%",
+            "urn:a%2",
+            "urn:a%ZZ",
+            "urn:a%2G",
+            "urn:a%g0",
+            "https://dav.example.com/lock%",
+            "https://dav.example.com/lock%2",
+            "opaquelocktoken:%",
+            "urn:a%%20",
+            "urn:a%2f%zz",
             "opaquelocktoken:" + "a".repeat(DavLock.MAX_LOCK_TOKEN_CHARS),
             "opaquelocktoken:" + "a".repeat(DavLock.MAX_LOCK_TOKEN_CHARS + 1),
         )
@@ -392,6 +437,8 @@ class DavLockTest {
             "<$token><$token>",
             "<<$token>>",
             "<urn:uuid:abc#frag>",
+            "<urn:a%>",
+            "<urn:a%ZZ>",
             "<urn:uuid:a b>",
             "<urn:uuid:a\r\nX: y>",
             "<urn:uuid:a\u0000b>",
@@ -550,12 +597,16 @@ class DavLockTest {
             discoveryXml(activeLockXml(scope = "exclusive", type = "read")),
             discoveryXml(activeLockXml(scope = "bogus")),
             discoveryXml(activeLockXml(depth = "1")),
-            discoveryXml(activeLockXml(depth = "Infinity")),
+            discoveryXml(activeLockXml(depth = "infinity, 0")),
             discoveryXml(activeLockXml(timeout = "Second-0")),
+            discoveryXml(activeLockXml(timeout = "second-0")),
             discoveryXml(activeLockXml(timeout = "Second-4294967296")),
             discoveryXml(activeLockXml(timeout = "Second-abc")),
             discoveryXml(activeLockXml(timeout = "Infinite, Second-60")),
-            discoveryXml(activeLockXml(timeout = "second-60")),
+            discoveryXml(activeLockXml(timeout = "Second-1\u000B")),
+            discoveryXml(activeLockXml(tokenHref = "urn:a%")),
+            discoveryXml(activeLockXml(tokenHref = "urn:a%ZZ")),
+            discoveryXml(activeLockXml(tokenHref = "urn:a%2")),
             discoveryXml(activeLockXml(extra = "<D:owner>dup</D:owner>", ownerXml = "<D:owner>first</D:owner>")),
             discoveryXml(activeLockXml(extra = "<D:depth>0</D:depth>")),
             discoveryXml(activeLockXml(extra = "<D:lockroot><D:href>/dup</D:href></D:lockroot>", lockRoot = "/first")),
@@ -770,6 +821,38 @@ class DavLockTest {
         val streamInfo = DavLock.parseSupportedLock(ByteArrayInputStream(both.toByteArray()))!!
         assertTrue(streamInfo.supportsExclusiveWrite)
 
+        // Exact MAX_LOCK_ENTRIES accepted; every lockentry (including ignored
+        // non-write / unknown-type entries) counts toward the cap.
+        val writeEntry = "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope>" +
+            "<D:locktype><D:write/></D:locktype></D:lockentry>"
+        val readEntryXml = "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope>" +
+            "<D:locktype><D:read/></D:locktype></D:lockentry>"
+        val exactMax = "<D:supportedlock xmlns:D=\"DAV:\">" +
+            writeEntry.repeat(DavLock.MAX_LOCK_ENTRIES) + "</D:supportedlock>"
+        assertEquals(
+            DavLock.MAX_LOCK_ENTRIES,
+            DavLock.parseSupportedLock(exactMax)!!.entries.size,
+        )
+        val ignoredExactMax = "<D:supportedlock xmlns:D=\"DAV:\">" +
+            readEntryXml.repeat(DavLock.MAX_LOCK_ENTRIES) + "</D:supportedlock>"
+        val ignoredParsed = DavLock.parseSupportedLock(ignoredExactMax)!!
+        assertTrue(ignoredParsed.isEmpty)
+        val mixedExactMax = "<D:supportedlock xmlns:D=\"DAV:\">" + writeEntry +
+            readEntryXml.repeat(DavLock.MAX_LOCK_ENTRIES - 1) + "</D:supportedlock>"
+        assertEquals(1, DavLock.parseSupportedLock(mixedExactMax)!!.entries.size)
+        assertNull(
+            DavLock.parseSupportedLock(
+                "<D:supportedlock xmlns:D=\"DAV:\">" +
+                    readEntryXml.repeat(DavLock.MAX_LOCK_ENTRIES + 1) + "</D:supportedlock>",
+            ),
+        )
+        assertNull(
+            DavLock.parseSupportedLock(
+                "<D:supportedlock xmlns:D=\"DAV:\">" + writeEntry +
+                    readEntryXml.repeat(DavLock.MAX_LOCK_ENTRIES) + "</D:supportedlock>",
+            ),
+        )
+
         for (bad in listOf(
             "",
             "not xml",
@@ -811,6 +894,11 @@ class DavLockTest {
         assertEquals(setOf(LockErrorCondition.LOCK_TOKEN_SUBMITTED), r1.conditions)
         assertTrue(r1.has(LockErrorCondition.LOCK_TOKEN_SUBMITTED))
         assertEquals(listOf("/workspace/webdav/", "https://example.com/dav/a"), r1.hrefs)
+        assertEquals(
+            listOf("/workspace/webdav/", "https://example.com/dav/a"),
+            r1.hrefsFor(LockErrorCondition.LOCK_TOKEN_SUBMITTED),
+        )
+        assertTrue(r1.hrefsFor(LockErrorCondition.NO_CONFLICTING_LOCK).isEmpty())
 
         val conflict = "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
             "<D:href>/dav/a.txt</D:href></D:no-conflicting-lock></D:error>"
@@ -818,29 +906,48 @@ class DavLockTest {
         assertTrue(r2.isDavError)
         assertEquals(setOf(LockErrorCondition.NO_CONFLICTING_LOCK), r2.conditions)
         assertEquals(listOf("/dav/a.txt"), r2.hrefs)
+        assertEquals(listOf("/dav/a.txt"), r2.hrefsFor(LockErrorCondition.NO_CONFLICTING_LOCK))
+
+        // no-conflicting-lock allows zero hrefs (§16 (href)*).
+        val conflictNoHref = "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/></D:error>"
+        assertEquals(
+            setOf(LockErrorCondition.NO_CONFLICTING_LOCK),
+            DavLock.parseLockError(conflictNoHref).conditions,
+        )
 
         val matches = "<D:error xmlns:D=\"DAV:\"><D:lock-token-matches-request-uri/></D:error>"
+        val matchesResult = DavLock.parseLockError(matches)
+        assertTrue(matchesResult.isDavError)
         assertEquals(
             setOf(LockErrorCondition.LOCK_TOKEN_MATCHES_REQUEST_URI),
-            DavLock.parseLockError(matches).conditions,
+            matchesResult.conditions,
         )
+        assertTrue(matchesResult.hrefs.isEmpty())
+
+        // Non-standard `no-such-lock` is not an RFC 4918 §16 condition; it is
+        // ignored as an unrecognized child (§14.5/§17), but the error body is
+        // still a structurally valid DAV:error with one child element.
         val noSuch = "<D:error xmlns:D=\"DAV:\"><D:no-such-lock/></D:error>"
-        assertEquals(
-            setOf(LockErrorCondition.NO_SUCH_LOCK),
-            DavLock.parseLockError(noSuch).conditions,
-        )
-        // Multiple recognized conditions and unknown namespace ignored.
+        val noSuchResult = DavLock.parseLockError(noSuch)
+        assertTrue(noSuchResult.isDavError)
+        assertTrue(noSuchResult.conditions.isEmpty())
+        assertTrue(noSuchResult.hrefs.isEmpty())
+
+        // Multiple recognized conditions and per-condition href association.
         val multi = "<error xmlns=\"DAV:\">" +
             "<lock-token-submitted><href>/a</href></lock-token-submitted>" +
             "<no-conflicting-lock><href>/b</href><href>/c</href></no-conflicting-lock>" +
             "<foo/>" +
             "</error>"
         val r3 = DavLock.parseLockError(multi)
+        assertTrue(r3.isDavError)
         assertEquals(
             setOf(LockErrorCondition.LOCK_TOKEN_SUBMITTED, LockErrorCondition.NO_CONFLICTING_LOCK),
             r3.conditions,
         )
         assertEquals(listOf("/a", "/b", "/c"), r3.hrefs)
+        assertEquals(listOf("/a"), r3.hrefsFor(LockErrorCondition.LOCK_TOKEN_SUBMITTED))
+        assertEquals(listOf("/b", "/c"), r3.hrefsFor(LockErrorCondition.NO_CONFLICTING_LOCK))
 
         // InputStream overload.
         assertEquals(r1, DavLock.parseLockError(ByteArrayInputStream(submitted.toByteArray())))
@@ -858,12 +965,42 @@ class DavLockTest {
             "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/></D:error><extra/>",
             "<!DOCTYPE error><D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock/></D:error>",
             "<D:error xmlns:D=\"DAV:\">${"x".repeat(DavLock.MAX_XML_CHARS)}</D:error>",
+            // §14.5 requires at least one child element.
+            "<D:error xmlns:D=\"DAV:\"/>",
+            "<D:error xmlns:D=\"DAV:\"></D:error>",
+            // §16 lock-token-submitted requires href+.
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted></D:lock-token-submitted></D:error>",
+            // Repeated condition missing required href is rejected.
+            "<D:error xmlns:D=\"DAV:\">" +
+                "<D:lock-token-submitted><D:href>/ok</D:href></D:lock-token-submitted>" +
+                "<D:lock-token-submitted/></D:error>",
+            // lock-token-matches-request-uri content must be empty.
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-matches-request-uri>" +
+                "<D:href>/a</D:href></D:lock-token-matches-request-uri></D:error>",
+            // Non-href / nested / invalid hrefs are rejected fail-closed.
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<X:href xmlns:X=\"urn:x\">/a</X:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
+                "<D:other/></D:no-conflicting-lock></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>bad\nhref</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>${"h".repeat(DavLock.MAX_HREF_CHARS + 1)}</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
+                "text<D:href>/a</D:href></D:no-conflicting-lock></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
+                "<D:href><D:x/></D:href></D:no-conflicting-lock></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                (1..DavLock.MAX_ERROR_HREFS + 1).joinToString("") { "<D:href>/r$it</D:href>" } +
+                "</D:lock-token-submitted></D:error>",
         )
         for (bad in invalid) {
             val result = DavLock.parseLockError(bad)
             assertFalse("should not be a valid DAV:error: $bad", result.isDavError)
             assertTrue(result.conditions.isEmpty())
             assertTrue(result.hrefs.isEmpty())
+            assertTrue(result.hrefsByCondition.isEmpty())
             assertEquals(LockErrorResult.NONE, result)
         }
         assertEquals(
@@ -873,25 +1010,457 @@ class DavLockTest {
             }),
         )
 
-        // Oversized/control/invalid hrefs inside conditions are ignored;
-        // href count is bounded.
-        val badHrefs = "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
-            "<D:href>bad\nhref</D:href>" +
-            "<D:href>${"h".repeat(DavLock.MAX_HREF_CHARS + 1)}</D:href>" +
-            "<D:href> /ok </D:href>" +
+        // Exact href count boundary is accepted and maps to the condition.
+        val exactHrefs = "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+            (1..DavLock.MAX_ERROR_HREFS).joinToString("") { "<D:href>/r$it</D:href>" } +
             "</D:lock-token-submitted></D:error>"
-        val r4 = DavLock.parseLockError(badHrefs)
-        assertTrue(r4.isDavError)
-        assertEquals(listOf("/ok"), r4.hrefs)
-
-        val manyHrefs = "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
-            (1..DavLock.MAX_ERROR_HREFS + 10).joinToString("") { "<D:href>/r$it</D:href>" } +
-            "</D:lock-token-submitted></D:error>"
-        val r5 = DavLock.parseLockError(manyHrefs)
+        val r5 = DavLock.parseLockError(exactHrefs)
         assertTrue(r5.isDavError)
         assertEquals(DavLock.MAX_ERROR_HREFS, r5.hrefs.size)
         assertEquals("/r1", r5.hrefs.first())
         assertEquals("/r${DavLock.MAX_ERROR_HREFS}", r5.hrefs.last())
+        assertEquals(r5.hrefs, r5.hrefsFor(LockErrorCondition.LOCK_TOKEN_SUBMITTED))
+    }
+
+    @Test
+    fun mapsHttpStatusesToExpectedLockErrorConditions() {
+        assertEquals(
+            setOf(
+                LockErrorCondition.NO_CONFLICTING_LOCK,
+                LockErrorCondition.LOCK_TOKEN_SUBMITTED,
+            ),
+            DavLock.expectedConditionsForHttpStatus(423),
+        )
+        assertEquals(
+            setOf(LockErrorCondition.LOCK_TOKEN_MATCHES_REQUEST_URI),
+            DavLock.expectedConditionsForHttpStatus(409),
+        )
+        assertEquals(
+            setOf(LockErrorCondition.LOCK_TOKEN_MATCHES_REQUEST_URI),
+            DavLock.expectedConditionsForHttpStatus(412),
+        )
+        for (status in listOf(200, 201, 204, 400, 403, 405, 501, 507)) {
+            assertTrue(DavLock.expectedConditionsForHttpStatus(status).isEmpty())
+        }
+    }
+
+    @Test
+    fun parsesCaseInsensitiveXmlDepthAndTimeoutLiterals() {
+        val xml = discoveryXml(
+            activeLockXml(scope = "exclusive", depth = "Infinity", timeout = "SECOND-30"),
+        )
+        val lock = DavLock.parseLockDiscovery(xml)!!.singleOrNull()!!
+        assertEquals(LockDepth.INFINITY, lock.depth)
+        assertEquals(LockTimeout.Seconds(30), lock.timeout)
+    }
+
+    @Test
+    fun enforcesXmlWellFormednessCommentsClosingTagsPisAndDeclarations() {
+        fun doc(inner: String) =
+            "<D:lockdiscovery xmlns:D=\"DAV:\">$inner</D:lockdiscovery>"
+
+        // Comments: no `--` and no trailing `-` in body.
+        assertNotNull(DavLock.parseLockDiscovery(doc("<!-- valid -->")))
+        assertNotNull(DavLock.parseLockDiscovery(doc("<!--a-b-->")))
+        assertNotNull(DavLock.parseLockDiscovery(doc("<!---->")))
+        assertNull(DavLock.parseLockDiscovery(doc("<!--a--->")))
+        assertNull(DavLock.parseLockDiscovery(doc("<!-- a --->")))
+        assertNull(DavLock.parseLockDiscovery(doc("<!--a--b-->")))
+
+        // End-tag Name must immediately follow '</'; whitespace before '>' is legal.
+        assertNotNull(
+            DavLock.parseLockDiscovery(
+                "<D:lockdiscovery xmlns:D=\"DAV:\"></D:lockdiscovery >",
+            ),
+        )
+        assertNull(
+            DavLock.parseLockDiscovery(
+                "<D:lockdiscovery xmlns:D=\"DAV:\"></ D:lockdiscovery>",
+            ),
+        )
+        assertNull(
+            DavLock.parseLockDiscovery(
+                "<D:lockdiscovery xmlns:D=\"DAV:\"></\tD:lockdiscovery>",
+            ),
+        )
+
+        // Valid PIs with XML Name targets are allowed; `xml` target is reserved
+        // except as a single leading XML declaration.
+        val root = doc("")
+        assertNotNull(DavLock.parseLockDiscovery("<?foo?>" + root))
+        assertNotNull(DavLock.parseLockDiscovery("<?foo data?>" + root))
+        assertNotNull(DavLock.parseLockDiscovery("<?xml-stylesheet href=\"x\"?>" + root))
+        assertNotNull(
+            DavLock.parseLockDiscovery(
+                "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>" + root,
+            ),
+        )
+        assertNotNull(DavLock.parseLockDiscovery("<?xml version='1.1'?>" + root))
+        val badPiDocs = listOf(
+            "<? ?>" + root,
+            "<?1bad?>" + root,
+            "<?a:b:c?>" + root,
+            "<?XML version=\"1.0\"?>" + root,
+            " <?xml version=\"1.0\"?>" + root,
+            "<!--before--><?xml version=\"1.0\"?>" + root,
+            "<?xml version=\"1.0\"?><?xml version=\"1.0\"?>" + root,
+            root + "<?xml version=\"1.0\"?>",
+            "<?xml?>" + root,
+            "<?xml version=\"2.0\"?>" + root,
+            "<?xml version=\"1.0\" standalone=\"maybe\"?>" + root,
+            "<?xml version=\"1.0\" encoding=\"1bad\"?>" + root,
+            "<?xml version=\"1.0\" encoding=\"utf-8\" version=\"1.0\"?>" + root,
+            "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"utf-8\"?>" + root,
+            "<?xml version=\"1.0\" junk=\"x\"?>" + root,
+        )
+        for (bad in badPiDocs) {
+            assertNull("PI/declaration should be rejected: $bad", DavLock.parseLockDiscovery(bad))
+        }
+
+        // Duplicate expanded attribute names via different prefixes rejected.
+        assertNull(
+            DavLock.parseLockDiscovery(
+                "<D:lockdiscovery xmlns:D=\"DAV:\" xmlns:E=\"DAV:\" D:a=\"1\" E:a=\"2\"/>",
+            ),
+        )
+        assertNotNull(
+            DavLock.parseLockDiscovery(
+                "<D:lockdiscovery xmlns:D=\"DAV:\" xmlns:X=\"urn:x\" D:a=\"1\" X:a=\"2\"/>",
+            ),
+        )
+    }
+
+    @Test
+    fun extractsLockPropertiesFromPropfindMultistatusStrictly() {
+        fun propstat(status: String, prop: String) =
+            "<D:propstat><D:prop>$prop</D:prop><D:status>HTTP/1.1 $status</D:status></D:propstat>"
+
+        fun response(href: String, vararg propstats: String) =
+            "<D:response><D:href>$href</D:href>${propstats.joinToString("")}</D:response>"
+
+        fun multistatus(vararg responses: String) =
+            "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">" +
+                responses.joinToString("") + "</D:multistatus>"
+
+        val exclusiveWrite = "<D:supportedlock><D:lockentry>" +
+            "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype>" +
+            "</D:lockentry></D:supportedlock>"
+        val sharedWrite = "<D:supportedlock><D:lockentry>" +
+            "<D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype>" +
+            "</D:lockentry></D:supportedlock>"
+        val lockDiscovery = "<D:lockdiscovery>" +
+            activeLockXml(scope = "exclusive", depth = "0", timeout = "Second-60", tokenHref = token) +
+            "</D:lockdiscovery>"
+        val otherDiscovery = "<D:lockdiscovery>" +
+            activeLockXml(scope = "shared", depth = "0", tokenHref = opaqueToken) +
+            "</D:lockdiscovery>"
+
+        // Multiple response entries: exact requestHref selects the self entry.
+        val msSupported = multistatus(
+            response("/dav/other", propstat("200 OK", sharedWrite)),
+            response("/dav/a.txt", propstat("200 OK", exclusiveWrite)),
+        )
+        val selfSupported = DavLock.parseSupportedLockFromMultistatus(msSupported, "/dav/a.txt")!!
+        assertTrue(selfSupported.supportsExclusiveWrite)
+        assertFalse(selfSupported.supportsSharedWrite)
+        val otherSupported = DavLock.parseSupportedLockFromMultistatus(msSupported, "/dav/other")!!
+        assertFalse(otherSupported.supportsExclusiveWrite)
+        assertTrue(otherSupported.supportsSharedWrite)
+        // Ambiguous without requestHref; mismatch/trailing-slash mismatch fails.
+        assertNull(DavLock.parseSupportedLockFromMultistatus(msSupported))
+        assertNull(DavLock.parseSupportedLockFromMultistatus(msSupported, "/dav/missing"))
+        assertNull(DavLock.parseSupportedLockFromMultistatus(msSupported, "/dav/a.txt/"))
+        // Single response works with or without requestHref.
+        val single = multistatus(response("/dav/a.txt", propstat("200 OK", exclusiveWrite)))
+        assertEquals(selfSupported, DavLock.parseSupportedLockFromMultistatus(single))
+        assertEquals(
+            selfSupported,
+            DavLock.parseSupportedLockFromMultistatus(
+                ByteArrayInputStream(single.toByteArray()),
+                "/dav/a.txt",
+            ),
+        )
+
+        // lockdiscovery matching and only 2xx propstat consulted.
+        val msDiscovery = multistatus(
+            response("/dav/other", propstat("200 OK", otherDiscovery)),
+            response("/dav/a.txt", propstat("200 OK", lockDiscovery)),
+        )
+        val selfDiscovery = DavLock.parseLockDiscoveryFromMultistatus(msDiscovery, "/dav/a.txt")!!
+        assertEquals(token, selfDiscovery.singleOrNull()!!.token)
+        val otherDiscoveryParsed =
+            DavLock.parseLockDiscoveryFromMultistatus(msDiscovery, "/dav/other")!!
+        assertEquals(opaqueToken, otherDiscoveryParsed.singleOrNull()!!.token)
+        assertNull(DavLock.parseLockDiscoveryFromMultistatus(msDiscovery))
+        assertEquals(
+            selfDiscovery,
+            DavLock.parseLockDiscoveryFromMultistatus(
+                ByteArrayInputStream(msDiscovery.toByteArray()),
+                "/dav/a.txt",
+            ),
+        )
+
+        // 404 propstat before or after 200 is ignored; only 404 yields null.
+        val with404 = multistatus(
+            response(
+                "/dav/a.txt",
+                propstat("404 Not Found", sharedWrite),
+                propstat("200 OK", exclusiveWrite),
+            ),
+        )
+        assertTrue(DavLock.parseSupportedLockFromMultistatus(with404, "/dav/a.txt")!!.supportsExclusiveWrite)
+        val only404 = multistatus(response("/dav/a.txt", propstat("404 Not Found", exclusiveWrite)))
+        assertNull(DavLock.parseSupportedLockFromMultistatus(only404, "/dav/a.txt"))
+
+        // Malformed/ambiguous/out-of-bounds responses fail closed.
+        val badDocs = listOf(
+            "",
+            "not xml",
+            "<D:prop xmlns:D=\"DAV:\">$exclusiveWrite</D:prop>",
+            multistatus(),
+            multistatus(response("/dav/a.txt")),
+            multistatus(response("/dav/a.txt", propstat("200 OK", exclusiveWrite), propstat("200 OK", exclusiveWrite))),
+            multistatus(
+                response(
+                    "/dav/a.txt",
+                    propstat("200 OK", exclusiveWrite + exclusiveWrite),
+                ),
+            ),
+            multistatus(
+                response(
+                    "/dav/a.txt",
+                    "<D:propstat><D:prop>$exclusiveWrite</D:prop></D:propstat>",
+                ),
+            ),
+            multistatus(
+                response(
+                    "/dav/a.txt",
+                    "<D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat>",
+                ),
+            ),
+            multistatus(
+                response(
+                    "/dav/a.txt",
+                    propstat("200 OK", exclusiveWrite),
+                    "<D:status>HTTP/1.1 200 OK</D:status>",
+                ),
+            ),
+            multistatus(
+                response(
+                    "/dav/a.txt",
+                    "<D:propstat><D:prop>$exclusiveWrite</D:prop>" +
+                        "<D:status>HTTP/1.1 20 OK</D:status></D:propstat>",
+                ),
+            ),
+            multistatus(
+                response("/dav/a.txt", propstat("200 OK", exclusiveWrite)),
+                response("/dav/a.txt", propstat("200 OK", exclusiveWrite)),
+            ),
+            multistatus(response("/dav/../secret", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("/dav/%2e%2e/secret", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("//evil/dav/a.txt", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("javascript:alert(1)", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("https://host/a#frag", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("relative/path", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("/dav/a b", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("/dav/%ZZ", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("/dav/a\\b", propstat("200 OK", exclusiveWrite))),
+            multistatus(response("/" + "a".repeat(DavLock.MAX_HREF_CHARS), propstat("200 OK", exclusiveWrite))),
+            multistatus(
+                response("/dav/a.txt", propstat("200 OK", exclusiveWrite)),
+            ).replace("</D:multistatus>", "</D:multistatus>trailing"),
+        )
+        for (bad in badDocs) {
+            assertNull("multistatus should reject: $bad", DavLock.parseSupportedLockFromMultistatus(bad))
+            assertNull(DavLock.parseLockDiscoveryFromMultistatus(bad))
+        }
+        // Invalid requestHref itself fails closed even if document has matching text.
+        assertNull(
+            DavLock.parseSupportedLockFromMultistatus(
+                multistatus(response("/dav/../secret", propstat("200 OK", exclusiveWrite))),
+                "/dav/../secret",
+            ),
+        )
+        assertNull(
+            DavLock.parseSupportedLockFromMultistatus(msSupported, "https://host/a#frag"),
+        )
+
+        // Response count and propstat count caps.
+        val overResponses = (1..DavLock.MAX_MULTISTATUS_RESPONSES + 1).joinToString("") {
+            response("/r$it", propstat("200 OK", ""))
+        }
+        assertNull(
+            DavLock.parseSupportedLockFromMultistatus(
+                "<D:multistatus xmlns:D=\"DAV:\">$overResponses</D:multistatus>",
+            ),
+        )
+        val overPropstats = (1..DavLock.MAX_PROPSTATS_PER_RESPONSE + 1).joinToString("") {
+            propstat(if (it == 1) "200 OK" else "404 Not Found", exclusiveWrite)
+        }
+        assertNull(
+            DavLock.parseSupportedLockFromMultistatus(
+                multistatus(response("/dav/a.txt", overPropstats)),
+                "/dav/a.txt",
+            ),
+        )
+    }
+
+    @Test
+    fun enforcesExactXmlBoundsAndNeverOverReadsStreams() {
+        val open = "<D:lockdiscovery xmlns:D=\"DAV:\">"
+        val close = "</D:lockdiscovery>"
+        val padChars = DavLock.MAX_XML_CHARS - open.length - close.length
+        val exactCharsXml = open + " ".repeat(padChars) + close
+        assertEquals(DavLock.MAX_XML_CHARS, exactCharsXml.length)
+        assertNotNull(DavLock.parseLockDiscovery(exactCharsXml))
+        // One char over MAX_XML_CHARS.
+        assertNull(DavLock.parseLockDiscovery(exactCharsXml + " "))
+
+        val exactBytes = open.toByteArray(Charsets.UTF_8) +
+            ByteArray(padChars) { ' '.code.toByte() } +
+            close.toByteArray(Charsets.UTF_8)
+        assertEquals(DavLock.MAX_XML_BYTES, exactBytes.size)
+
+        class TrackingStream(
+            private val data: ByteArray,
+            private val stallFirst: Boolean = false,
+        ) : InputStream() {
+            var consumed = 0
+            var maxRequested = 0
+            private var stallPending = stallFirst
+
+            override fun read(): Int {
+                if (consumed >= data.size) return -1
+                return data[consumed++].toInt() and 0xFF
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                if (stallPending) {
+                    stallPending = false
+                    return 0
+                }
+                // The reader must never request beyond remaining-cap + 1.
+                if (len > DavLock.MAX_XML_BYTES - consumed + 1) {
+                    throw AssertionError("requested $len bytes at offset $consumed")
+                }
+                maxRequested = maxOf(maxRequested, len)
+                if (consumed >= data.size) return -1
+                val count = minOf(len, data.size - consumed)
+                System.arraycopy(data, consumed, b, off, count)
+                consumed += count
+                return count
+            }
+        }
+
+        val exactStream = TrackingStream(exactBytes)
+        val parsed = DavLock.parseLockDiscovery(exactStream)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isEmpty)
+        assertEquals(DavLock.MAX_XML_BYTES, exactStream.consumed)
+        assertTrue(exactStream.maxRequested <= 8192)
+
+        // Zero-byte read is handled without stalling or dropping data.
+        val zeroReadStream = TrackingStream(exactBytes, stallFirst = true)
+        assertNotNull(DavLock.parseLockDiscovery(zeroReadStream))
+        assertEquals(DavLock.MAX_XML_BYTES, zeroReadStream.consumed)
+
+        // Over-cap stream has extra bytes; parser consumes at most cap + 1
+        // (it must not blindly read another 8192-byte buffer past the cap).
+        val overBytes = exactBytes + ByteArray(100) { ' '.code.toByte() }
+        val overStream = TrackingStream(overBytes)
+        assertNull(DavLock.parseLockDiscovery(overStream))
+        assertEquals(DavLock.MAX_XML_BYTES + 1, overStream.consumed)
+    }
+
+    @Test(timeout = 20_000)
+    fun parsesManyAlternatingTextCommentCdataChunksLinearly() {
+        // 30k text chunks separated by comments: the old `last + text`
+        // accumulation is quadratic here; StringBuilder accumulation is linear.
+        val sb = StringBuilder("<D:lockdiscovery xmlns:D=\"DAV:\">")
+        repeat(30_000) { sb.append("<!----> ") }
+        sb.append("<![CDATA[ ]]><![CDATA[ ]]></D:lockdiscovery>")
+        val xml = sb.toString()
+        assertTrue(xml.length <= DavLock.MAX_XML_CHARS)
+        val parsed = DavLock.parseLockDiscovery(xml)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isEmpty)
+
+        // Mixed text/comment/CDATA preserves whitespace-normalized semantics.
+        val mixed = "<D:lockdiscovery xmlns:D=\"DAV:\"><D:activelock>" +
+            "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype>" +
+            "<D:depth>0</D:depth>" +
+            "<D:owner>a<!--c--><![CDATA[b]]> <![CDATA[c]]>d</D:owner>" +
+            "<D:locktoken><D:href>$token</D:href></D:locktoken></D:activelock></D:lockdiscovery>"
+        assertEquals("ab cd", DavLock.parseLockDiscovery(mixed)!!.singleOrNull()!!.owner)
+    }
+
+    @Test
+    fun toStringRedactsLockTokensWhileKeepingDebugFields() {
+        val create = DavLock.buildLockCreateRequest(
+            depth = LockDepth.ZERO,
+            timeoutSeconds = 60,
+            owner = "private-owner",
+        )
+        val refresh = DavLock.buildLockRefreshRequest(token, timeoutSeconds = 60)
+        val unlock = DavLock.buildUnlockRequest(token)
+        val lock = DavLock.ActiveLock(
+            scope = LockScope.EXCLUSIVE,
+            depth = LockDepth.ZERO,
+            owner = "owner",
+            timeout = LockTimeout.Seconds(60),
+            token = token,
+            lockRootHref = "/dav/a.txt",
+        )
+        val discovery = DavLock.LockDiscovery(listOf(lock))
+        val error = DavLock.parseLockError(
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>/dav/a.txt</D:href></D:lock-token-submitted></D:error>",
+        )
+        val rendered = listOf(
+            create.toString(),
+            refresh.toString(),
+            unlock.toString(),
+            lock.toString(),
+            discovery.toString(),
+            error.toString(),
+        )
+        for (text in rendered) {
+            assertFalse(text.contains(token))
+            assertFalse(text.contains(opaqueToken))
+        }
+        assertTrue(refresh.toString().contains("method=LOCK"))
+        assertTrue(refresh.toString().contains("If=<redacted>"))
+        assertTrue(unlock.toString().contains("Lock-Token=<redacted>"))
+        assertTrue(lock.toString().contains("token=<redacted>"))
+        assertTrue(lock.toString().contains("scope=EXCLUSIVE"))
+        assertTrue(create.toString().contains("body=chars="))
+        assertFalse(create.toString().contains("private-owner"))
+
+        val condition = DavConditional.Condition.lockToken(token)
+        val tagged = DavConditional.TaggedConditions("/dav/a.txt", listOf(listOf(condition)))
+        assertFalse(condition.toString().contains(token))
+        assertTrue(condition.toString().contains("<redacted>"))
+        assertFalse(tagged.toString().contains(token))
+
+        val ex = assertThrows(IllegalArgumentException::class.java) {
+            DavConditional.formatLockToken("$token%ZZ")
+        }
+        assertFalse(ex.toString().contains(token))
+    }
+
+    @Test
+    fun depthInfinityRequiresExplicitCallerOptIn() {
+        val zero = DavLock.buildLockCreateRequest(depth = LockDepth.ZERO)
+        val infinity = DavLock.buildLockCreateRequest(depth = LockDepth.INFINITY)
+        assertEquals("0", zero.header("Depth"))
+        assertEquals("infinity", infinity.header("Depth"))
+        assertNull(DavLock.parseDepthHeader(null))
+        assertEquals(LockDepth.INFINITY, DavLock.parseDepthHeader("infinity"))
+        // There is no implicit infinity default in this pure module; future
+        // engine wiring must still enforce Depth 0 file-only and never lock
+        // unmapped/root/collection URLs (KDoc warning on LockDepth.INFINITY).
+        assertFalse(zero.header("Depth")!!.contains("infinity"))
     }
 
     @Test
@@ -944,6 +1513,9 @@ class DavLockTest {
             "Second-0", "Second-4294967296", "urn:uuid:abc", "opaquelocktoken:x",
             "1798727694", "xmlns", "xmlns:D", "<!--", "-->", "<![CDATA[", "]]>",
             "<?xml", "?>", "<!DOCTYPE", "&amp;", "&lt;", "&#65;", "&#x41;", "&#0;",
+            "<!--a--->", "</ D:x>", "<?xml?>", "urn:a%", "urn:a%ZZ", "Second-1\u000B",
+            "Infinity", "second-60", "SECOND-60", "INFINITE", "<D:error/>",
+            "<D:multistatus xmlns:D=\"DAV:\"/>", "HTTP/1.1 200 OK", "/dav/a%20b",
             "x".repeat(40), "a", "b", "c",
         )
         fun randomJunk(maxParts: Int): String {
@@ -1017,6 +1589,19 @@ class DavLockTest {
                 throw AssertionError("parseLockError threw on iteration $iteration", t)
             }
             assertTrue(error.hrefs.size <= DavLock.MAX_ERROR_HREFS)
+            if (error.isDavError) {
+                assertEquals(
+                    error.hrefs.size,
+                    error.hrefsByCondition.values.sumOf { it.size },
+                )
+                for ((condition, conditionHrefs) in error.hrefsByCondition) {
+                    assertTrue(error.has(condition))
+                    assertEquals(conditionHrefs, error.hrefsFor(condition))
+                    if (condition == LockErrorCondition.LOCK_TOKEN_SUBMITTED) {
+                        assertTrue(conditionHrefs.isNotEmpty())
+                    }
+                }
+            }
 
             val header = randomJunk(12)
             val parsedHeader = try {
