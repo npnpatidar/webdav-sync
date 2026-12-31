@@ -15,6 +15,7 @@ import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.data.TransferDiagnosticEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,6 +120,11 @@ data class EngineDeps(
     val remotes: RemoteFactory,
     val secrets: SecretCrypto,
     val clock: EngineClock,
+    /**
+     * XFER-09 injectable monotonic clock in milliseconds for per-transfer
+     * timing (default process monotonic time; tests advance it deterministically).
+     */
+    val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 )
 
 /**
@@ -376,6 +382,18 @@ class SyncEngine(
                         if (paused) RunSummary(paused = true, messages = listOf(msg))
                         else RunSummary(cancelled = true, messages = listOf(msg)),
                     )
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        try {
+                            deps.store.recordSyncObservability(
+                                emptyList(),
+                                listOf(SyncMetrics.stopMetric(deps.clock.now(), paused)),
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Observability persistence must never break stop handling.
+                        }
+                    }
                     break
                 }
                 val fresh = deps.store.load()
@@ -892,6 +910,159 @@ class SyncEngine(
         state: AppState,
         safetyApproval: SafetyApproval? = null,
         meteredNetwork: Boolean = false,
+    ): RunSummary {
+        val collector = TransferDiagnosticsCollector()
+        val startedMs = deps.monotonicClockMs()
+        val summary = try {
+            runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector)
+        } catch (e: CancellationException) {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                recordRuleObservability(
+                    rule = rule,
+                    summary = RunSummary(cancelled = true, messages = emptyList()),
+                    collector = collector,
+                    startedMs = startedMs,
+                )
+            }
+            throw e
+        } catch (e: Exception) {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                recordRuleObservability(
+                    rule = rule,
+                    summary = RunSummary(
+                        errors = 1,
+                        messages = listOf("${rule.name}: ${e.message ?: e.toString()}"),
+                    ),
+                    collector = collector,
+                    startedMs = startedMs,
+                )
+            }
+            throw e
+        }
+        withContext(kotlinx.coroutines.NonCancellable) {
+            recordRuleObservability(rule, summary, collector, startedMs)
+        }
+        return summary
+    }
+
+    /**
+     * Persists one rule run's bounded diagnostics + history metric atomically
+     * (best-effort: observability failures never turn a sync outcome into an
+     * error). Called inside NonCancellable so completed work is recorded even
+     * on cancellation.
+     */
+    private suspend fun recordRuleObservability(
+        rule: FolderRule,
+        summary: RunSummary,
+        collector: TransferDiagnosticsCollector,
+        startedMs: Long,
+    ) {
+        val durationMs = (deps.monotonicClockMs() - startedMs).coerceAtLeast(0L)
+        val metric = SyncMetrics.buildRunMetric(
+            ruleId = rule.id,
+            timestampEpochMs = deps.clock.now(),
+            durationMs = durationMs,
+            summary = summary,
+            totals = collector.totals(),
+            diagnosticsOmitted = collector.omittedCount(),
+        )
+        try {
+            deps.store.recordSyncObservability(collector.snapshot(), listOf(metric))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Observability is local/best-effort and must not fail the sync run.
+        }
+    }
+
+    private fun transferRetriesSince(client: RemoteApi, before: Long): Int {
+        val delta = client.requestRetryCount() - before
+        if (delta <= 0L) return 0
+        return delta.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    private fun elapsedSince(startedMs: Long): Long =
+        (deps.monotonicClockMs() - startedMs).coerceAtLeast(0L)
+
+    private fun failureDiagnostic(
+        rule: FolderRule,
+        relativePath: String,
+        direction: String,
+        localBytes: Long,
+        wireBytes: Long,
+        startedMs: Long,
+        retries: Int,
+        error: Exception,
+        quotaBlocked: Boolean = false,
+    ): TransferDiagnosticEntry {
+        val info = TransferDiagnostics.classify(error)
+        val checksumMismatch = error is UploadIntegrityException
+        val quota = quotaBlocked ||
+            (error is HttpStatusException && error.code == 507) ||
+            (!checksumMismatch && info.statusCode == 507)
+        val retryCount = retries.coerceAtLeast(0)
+        return TransferDiagnosticEntry(
+            timestampEpochMs = deps.clock.now(),
+            ruleId = rule.id,
+            relativePath = relativePath,
+            direction = direction,
+            localBytes = if (localBytes < 0L) -1L else localBytes,
+            wireBytes = if (wireBytes < 0L) -1L else wireBytes,
+            durationMs = elapsedSince(startedMs),
+            attempts = 1 + retryCount,
+            retries = retryCount,
+            outcome = TransferOutcome.FAILURE,
+            errorClass = if (checksumMismatch) {
+                TransferErrorClass.CHECKSUM_MISMATCH
+            } else {
+                info.errorClass
+            },
+            statusCode = if (checksumMismatch) null else info.statusCode,
+            quotaBlocked = quota,
+            ambiguousUpload = direction == TransferDirection.UPLOAD && !checksumMismatch &&
+                isAmbiguousUploadFailure(error),
+            ambiguousRecovery = false,
+            encrypted = rule.encryptionEnabled,
+        )
+    }
+
+    private fun successDiagnostic(
+        rule: FolderRule,
+        relativePath: String,
+        direction: String,
+        localBytes: Long,
+        wireBytes: Long,
+        startedMs: Long,
+        retries: Int,
+        checksumVerified: Boolean = false,
+        resumeUsed: Boolean = false,
+        ambiguousRecovery: Boolean = false,
+    ): TransferDiagnosticEntry {
+        val retryCount = retries.coerceAtLeast(0)
+        return TransferDiagnosticEntry(
+            timestampEpochMs = deps.clock.now(),
+            ruleId = rule.id,
+            relativePath = relativePath,
+            direction = direction,
+            localBytes = if (localBytes < 0L) -1L else localBytes,
+            wireBytes = if (wireBytes < 0L) -1L else wireBytes,
+            durationMs = elapsedSince(startedMs),
+            attempts = 1 + retryCount,
+            retries = retryCount,
+            outcome = TransferOutcome.SUCCESS,
+            checksumVerified = checksumVerified,
+            resumeUsed = resumeUsed,
+            ambiguousRecovery = ambiguousRecovery,
+            encrypted = rule.encryptionEnabled,
+        )
+    }
+
+    private suspend fun runRuleInternal(
+        rule: FolderRule,
+        state: AppState,
+        safetyApproval: SafetyApproval? = null,
+        meteredNetwork: Boolean = false,
+        collector: TransferDiagnosticsCollector = TransferDiagnosticsCollector(),
     ): RunSummary {
         val sourceError = MediaStoreRuleConfig.validate(rule)
         if (sourceError != null) {
@@ -1430,6 +1601,27 @@ class SyncEngine(
                 quotaBlockedUploadCount++
                 protectedPaths += path
                 messages += "${rule.name}: upload $path failed: $quotaBlockedMsg"
+                val queuedLocal = localByPath[path]
+                val queuedWire = queuedLocal?.let {
+                    Quota.uploadWireBytes(it.size, rule.encryptionEnabled, rule.padEncryptedSizes)
+                } ?: -1L
+                collector.record(
+                    TransferDiagnosticEntry(
+                        timestampEpochMs = deps.clock.now(),
+                        ruleId = rule.id,
+                        relativePath = path,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = queuedLocal?.size ?: -1L,
+                        wireBytes = queuedWire,
+                        durationMs = 0L,
+                        attempts = 1,
+                        retries = 0,
+                        outcome = TransferOutcome.FAILURE,
+                        errorClass = TransferErrorClass.QUOTA_BLOCKED,
+                        quotaBlocked = true,
+                        encrypted = rule.encryptionEnabled,
+                    ),
+                )
             }
         }
         // Budget remaining quota down by actual transferred wire bytes.
@@ -1527,12 +1719,28 @@ class SyncEngine(
             if (relativePath in quotaBlockedPaths) continue
             val local = localByPath[relativePath] ?: continue
             progress?.startFile(SyncPhase.UPLOADING, local.relativePath, local.size.takeIf { it >= 0L })
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
             try {
                 val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, remoteDirCache, ensuredDirs,
                     disableDepth0Stat = profile.disableDepth0Stat,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                )
+                val uploadRetries = transferRetriesSince(client, retriesBefore)
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = local.size,
+                        wireBytes = outcome.remoteSize,
+                        startedMs = transferStartedMs,
+                        retries = uploadRetries,
+                        checksumVerified = outcome.checksumVerified,
+                        ambiguousRecovery = outcome.ambiguousRecovery,
+                    ),
                 )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri,
@@ -1561,6 +1769,18 @@ class SyncEngine(
                 progress?.failFile()
                 errors++
                 protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = local.size,
+                        wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                        error = e,
+                    ),
+                )
                 if (e is UploadIntegrityException) {
                     spendQuota(e.remoteSize)
                     integrityMarkerRecord(
@@ -1581,6 +1801,9 @@ class SyncEngine(
             currentCoroutineContext().ensureActive()
             val expectedSize = remoteByPath[relativePath]
             progress?.startFile(SyncPhase.DOWNLOADING, relativePath, expectedSize?.takeIf { it >= 0L })
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
+            var downloadRetries = 0
             try {
                 val result = downloadFile(
                     client, rule, root, relativePath, passphrase,
@@ -1593,6 +1816,20 @@ class SyncEngine(
                     resumeEtag = strongEtagOrNull(remoteEtagByPath[relativePath]),
                     allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                    onRetry = { downloadRetries++ },
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = result.localSize,
+                        wireBytes = expectedSize ?: result.remoteSize,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
+                        checksumVerified = result.checksumVerified,
+                        resumeUsed = result.resumeUsed,
+                    ),
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri,
@@ -1616,6 +1853,18 @@ class SyncEngine(
                 progress?.failFile()
                 errors++
                 protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = -1L,
+                        wireBytes = expectedSize ?: -1L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
+                        error = e,
+                    ),
+                )
                 messages += "${rule.name}: download $relativePath failed: ${e.message}"
             }
         }
@@ -1629,6 +1878,8 @@ class SyncEngine(
             progress?.startFile(
                 SyncPhase.UPLOADING, relativePath, replaceLocal?.size?.takeIf { it >= 0L },
             )
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
             try {
                 val local = replaceLocal ?: throw IOException("local file disappeared")
                 val rel = remotePathFor(
@@ -1664,6 +1915,19 @@ class SyncEngine(
                     disableDepth0Stat = profile.disableDepth0Stat,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
                 )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = local.size,
+                        wireBytes = outcome.remoteSize,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                        checksumVerified = outcome.checksumVerified,
+                        ambiguousRecovery = outcome.ambiguousRecovery,
+                    ),
+                )
                 newRecords += SyncedFileRecord(
                     localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
@@ -1684,6 +1948,18 @@ class SyncEngine(
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
                 errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = replaceLocal?.size ?: -1L,
+                        wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                        error = e,
+                    ),
+                )
                 if (e is UploadIntegrityException) {
                     spendQuota(e.remoteSize)
                     integrityMarkerRecord(
@@ -1701,6 +1977,9 @@ class SyncEngine(
             currentCoroutineContext().ensureActive()
             val replaceExpectedSize = remoteByPath[relativePath]
             progress?.startFile(SyncPhase.DOWNLOADING, relativePath, replaceExpectedSize?.takeIf { it >= 0L })
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
+            var replaceDownloadRetries = 0
             try {
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
                 val existingRecord = recordByPath[relativePath]
@@ -1733,6 +2012,20 @@ class SyncEngine(
                     messages = messages,
                     allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                    onRetry = { replaceDownloadRetries++ },
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = result.localSize,
+                        wireBytes = remoteByPath[relativePath] ?: result.remoteSize,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + replaceDownloadRetries,
+                        checksumVerified = result.checksumVerified,
+                        resumeUsed = result.resumeUsed,
+                    ),
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -1749,6 +2042,18 @@ class SyncEngine(
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
                 errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = localByPath[relativePath]?.size ?: -1L,
+                        wireBytes = replaceExpectedSize ?: -1L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + replaceDownloadRetries,
+                        error = e,
+                    ),
+                )
                 messages += "${rule.name}: propagate download $relativePath failed: ${e.message}"
             }
         }
@@ -1757,6 +2062,8 @@ class SyncEngine(
             if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
             progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
             try {
                 if (recordByPath[relativePath] == null) {
                     throw IOException("refusing to delete remote path with no baseline record (untracked)")
@@ -1788,12 +2095,35 @@ class SyncEngine(
                     client, rule, full, relativePath.substringAfterLast('/'),
                     fileNameKey, strongEtag, ensuredDirs, now,
                 )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                    ),
+                )
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: local deletion propagated to server $relativePath"
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
                 errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                        error = e,
+                    ),
+                )
                 messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
             }
         }
@@ -1802,6 +2132,7 @@ class SyncEngine(
             if (shouldStopAtBoundary()) break
             currentCoroutineContext().ensureActive()
             progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
+            val transferStartedMs = deps.monotonicClockMs()
             try {
                 val local = localByPath[relativePath]
                 if (local == null) {
@@ -1828,12 +2159,35 @@ class SyncEngine(
                     parent, local.node, relativePath.substringAfterLast('/'), now,
                     root = root,
                 )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = 0,
+                    ),
+                )
                 removedRelativePaths += relativePath
                 messages += "${rule.name}: remote deletion propagated to phone $relativePath"
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
                 errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = 0,
+                        error = e,
+                    ),
+                )
                 messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
             }
         }
@@ -1937,6 +2291,27 @@ class SyncEngine(
                     quotaBlockedConflictCopyCount++
                     protectedPaths += relativePath
                     unresolvedConflicts += relativePath
+                    collector.record(
+                        TransferDiagnosticEntry(
+                            timestampEpochMs = deps.clock.now(),
+                            ruleId = rule.id,
+                            relativePath = relativePath,
+                            direction = TransferDirection.CONFLICT,
+                            localBytes = local.size,
+                            wireBytes = if (remoteByPath[relativePath] != null) {
+                                remoteByPath[relativePath]!!
+                            } else {
+                                -1L
+                            },
+                            durationMs = 0L,
+                            attempts = 1,
+                            retries = 0,
+                            outcome = TransferOutcome.FAILURE,
+                            errorClass = TransferErrorClass.QUOTA_BLOCKED,
+                            quotaBlocked = true,
+                            encrypted = rule.encryptionEnabled,
+                        ),
+                    )
                     messages += "${rule.name}: conflict copy $relativePath failed: " +
                         (conflictCopyQuotaMessage ?: "Upload blocked: server quota insufficient")
                     continue
@@ -1949,6 +2324,8 @@ class SyncEngine(
                     runCatching { deps.fs.delete(copyNode) }
                     throw IOException("Provider renamed conflict copy $copyRel")
                 }
+                val copyStartedMs = deps.monotonicClockMs()
+                val copyRetriesBefore = client.requestRetryCount()
                 try {
                     val input = deps.fs.openInput(local.node) ?: throw IOException("Cannot read $relativePath")
                     input.use { inp ->
@@ -1967,6 +2344,19 @@ class SyncEngine(
                         onProgress = if (plannedConflict) {
                             { progress?.updateCurrentFileBytes(it) }
                         } else null,
+                    )
+                    collector.record(
+                        successDiagnostic(
+                            rule = rule,
+                            relativePath = copyRel,
+                            direction = TransferDirection.UPLOAD,
+                            localBytes = copyLocal.size,
+                            wireBytes = outcome.remoteSize,
+                            startedMs = copyStartedMs,
+                            retries = transferRetriesSince(client, copyRetriesBefore),
+                            checksumVerified = outcome.checksumVerified,
+                            ambiguousRecovery = outcome.ambiguousRecovery,
+                        ),
                     )
                     newRecords += SyncedFileRecord(
                         localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
@@ -1990,6 +2380,18 @@ class SyncEngine(
                     runCatching { deps.fs.delete(copyNode) }
                     throw e
                 } catch (e: Exception) {
+                    collector.record(
+                        failureDiagnostic(
+                            rule = rule,
+                            relativePath = copyRel,
+                            direction = TransferDirection.UPLOAD,
+                            localBytes = copyNode.size,
+                            wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
+                            startedMs = copyStartedMs,
+                            retries = transferRetriesSince(client, copyRetriesBefore),
+                            error = e,
+                        ),
+                    )
                     if (e is UploadIntegrityException) {
                         spendQuota(e.remoteSize)
                         val copyLocal = LocalFile(
@@ -2019,25 +2421,62 @@ class SyncEngine(
                         SyncPhase.DOWNLOADING, relativePath, remoteByPath[relativePath]?.takeIf { it >= 0L },
                     )
                 }
-                val result = downloadFile(
-                    client, rule, root, relativePath, passphrase,
-                    fileNameKey = fileNameKey,
-                    folderNameKey = folderNameKey,
-                    listing = listing,
-                    expectedRemoteSize = remoteByPath[relativePath],
-                    dirCache = dirCache,
-                    remoteDirCache = remoteDirCache,
-                    replaceExisting = true,
-                    ifMatchEtag = strongEtag,
-                    resumeEtag = strongEtag,
-                    expectedLocalSize = local.size,
-                    expectedLocalModified = local.lastModified,
-                    expectedLocalHash = conflictLocalHash,
-                    messages = messages,
-                    allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
-                    onProgress = if (plannedConflict) {
-                        { progress?.updateCurrentFileBytes(it) }
-                    } else null,
+                val restoreStartedMs = deps.monotonicClockMs()
+                val restoreRetriesBefore = client.requestRetryCount()
+                var restoreDownloadRetries = 0
+                val result = try {
+                    downloadFile(
+                        client, rule, root, relativePath, passphrase,
+                        fileNameKey = fileNameKey,
+                        folderNameKey = folderNameKey,
+                        listing = listing,
+                        expectedRemoteSize = remoteByPath[relativePath],
+                        dirCache = dirCache,
+                        remoteDirCache = remoteDirCache,
+                        replaceExisting = true,
+                        ifMatchEtag = strongEtag,
+                        resumeEtag = strongEtag,
+                        expectedLocalSize = local.size,
+                        expectedLocalModified = local.lastModified,
+                        expectedLocalHash = conflictLocalHash,
+                        messages = messages,
+                        allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
+                        onProgress = if (plannedConflict) {
+                            { progress?.updateCurrentFileBytes(it) }
+                        } else null,
+                        onRetry = { restoreDownloadRetries++ },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    collector.record(
+                        failureDiagnostic(
+                            rule = rule,
+                            relativePath = relativePath,
+                            direction = TransferDirection.DOWNLOAD,
+                            localBytes = local.size,
+                            wireBytes = remoteByPath[relativePath] ?: -1L,
+                            startedMs = restoreStartedMs,
+                            retries = transferRetriesSince(client, restoreRetriesBefore) +
+                                restoreDownloadRetries,
+                            error = e,
+                        ),
+                    )
+                    throw e
+                }
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = result.localSize,
+                        wireBytes = remoteByPath[relativePath] ?: result.remoteSize,
+                        startedMs = restoreStartedMs,
+                        retries = transferRetriesSince(client, restoreRetriesBefore) +
+                            restoreDownloadRetries,
+                        checksumVerified = result.checksumVerified,
+                        resumeUsed = result.resumeUsed,
+                    ),
                 )
                 newRecords += SyncedFileRecord(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
@@ -2091,6 +2530,25 @@ class SyncEngine(
         }
         for (relativePath in unresolvedConflicts) {
             messages += "${rule.name}: conflict (kept both sides) $relativePath"
+        }
+        for (relativePath in unresolvedConflicts.distinct()) {
+            val integrity = recordByPath[relativePath]?.integrityMismatch == true
+            collector.record(
+                TransferDiagnosticEntry(
+                    timestampEpochMs = deps.clock.now(),
+                    ruleId = rule.id,
+                    relativePath = relativePath,
+                    direction = TransferDirection.CONFLICT,
+                    localBytes = localByPath[relativePath]?.size ?: -1L,
+                    wireBytes = remoteByPath[relativePath] ?: -1L,
+                    durationMs = 0L,
+                    attempts = 1,
+                    retries = 0,
+                    outcome = TransferOutcome.CONFLICT,
+                    errorClass = if (integrity) TransferErrorClass.CHECKSUM_MISMATCH else null,
+                    encrypted = rule.encryptionEnabled,
+                ),
+            )
         }
 
         // Tombstones whose remote file is gone in this full listing no longer
@@ -2659,6 +3117,8 @@ class SyncEngine(
         val remoteModified: Long? = null,
         val paddingSkipped: Boolean = false,
         val localHash: String? = null,
+        val checksumVerified: Boolean = false,
+        val ambiguousRecovery: Boolean = false,
     )
 
     /**
@@ -2746,6 +3206,12 @@ class SyncEngine(
      * arrived anyway and has exactly the expected size. Explicit HTTP
      * failures such as 412 (another device's file) are never recovered.
      */
+    private data class PutAttemptOutcome(
+        val checksum: ServerChecksum?,
+        val checksumVerified: Boolean = false,
+        val ambiguousRecovery: Boolean = false,
+    )
+
     private fun putWithRecovery(
         client: RemoteApi,
         remotePath: String,
@@ -2755,13 +3221,14 @@ class SyncEngine(
         uploadedHash: () -> String?,
         onProgress: ((Long) -> Unit)? = null,
         wireChecksumLookup: (ChecksumAlgorithm) -> String? = { null },
-    ): ServerChecksum? {
+    ): PutAttemptOutcome {
         try {
-            return if (onProgress != null) {
+            val checksum = if (onProgress != null) {
                 client.putWithProgressAndChecksum(remotePath, body, onProgress)
             } else {
                 client.putWithChecksum(remotePath, body)
             }
+            return PutAttemptOutcome(checksum)
         } catch (e: Exception) {
             if (!isAmbiguousUploadFailure(e)) throw e
             val head = runCatching { client.head(remotePath) }.getOrNull()
@@ -2775,25 +3242,29 @@ class SyncEngine(
                     verifyUploadWireChecksum(
                         headChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
                     )
-                    return null
+                    return PutAttemptOutcome(null, checksumVerified = true, ambiguousRecovery = true)
                 }
                 if (uploadedHash() == null) {
                     throw IOException("cannot confirm uploaded content hash after recovery: $baseName")
                 }
-                return null // response lost after a successful upload
+                return PutAttemptOutcome(null, checksumVerified = false, ambiguousRecovery = true)
             }
             throw e
         }
     }
 
-    /** Verifies a PUT/HEAD response checksum against the uploaded wire bytes. */
+    /**
+     * Verifies a PUT/HEAD response checksum against the uploaded wire bytes.
+     * Returns true only when a checksum was present and matched; null means no
+     * server checksum was offered (reported as checksumVerified=false).
+     */
     private fun verifyUploadWireChecksum(
         checksum: ServerChecksum?,
         baseName: String,
         lookup: (ChecksumAlgorithm) -> String?,
         remoteSize: Long? = null,
-    ) {
-        if (checksum == null) return
+    ): Boolean {
+        if (checksum == null) return false
         val normalized = Checksum.normalize(checksum)
             ?: throw IOException("upload checksum verification failed for $baseName (malformed server checksum)")
         val actual = lookup(normalized.algorithm)
@@ -2806,6 +3277,7 @@ class SyncEngine(
                 remoteSize,
             )
         }
+        return true
     }
 
     private fun isAmbiguousUploadFailure(e: Exception): Boolean {
@@ -2862,6 +3334,8 @@ class SyncEngine(
             local.size !in 0L..FileCrypto.MAX_PLAIN_SIZE
         val strongReplaceEtag = strongEtagOrNull(replaceEtag)
         var uploadedHash: String? = null
+        var checksumVerified = false
+        var ambiguousRecovery = false
         if (rule.encryptionEnabled || local.size < 0) {
             val tmp: File = deps.fs.spoolFile("wds-upload-", if (rule.encryptionEnabled) ".enc" else ".bin")
             try {
@@ -2923,15 +3397,23 @@ class SyncEngine(
                         throw IOException("remote file changed since listing (412) — upload not replaced")
                     }
                     responseChecksum = result.checksum
+                    checksumVerified = verifyUploadWireChecksum(
+                        responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
+                    )
                 } else {
-                    responseChecksum = putWithRecovery(
+                    val putOutcome = putWithRecovery(
                         client, remotePath, tmpBody, expectedRemoteSize, baseName,
                         uploadedHash = { uploadedHash },
                         onProgress = progressSink,
                         wireChecksumLookup = wireChecksumLookup,
                     )
+                    responseChecksum = putOutcome.checksum
+                    ambiguousRecovery = putOutcome.ambiguousRecovery
+                    checksumVerified = putOutcome.checksumVerified ||
+                        verifyUploadWireChecksum(
+                            responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
+                        )
                 }
-                verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize)
             } finally {
                 tmp.delete()
             }
@@ -2981,15 +3463,23 @@ class SyncEngine(
                     throw IOException("remote file changed since listing (412) — upload not replaced")
                 }
                 responseChecksum = result.checksum
+                checksumVerified = verifyUploadWireChecksum(
+                    responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
+                )
             } else {
-                responseChecksum = putWithRecovery(
+                val putOutcome = putWithRecovery(
                     client, remotePath, body, expectedRemoteSize, baseName,
                     uploadedHash = { bodyHash },
                     onProgress = onProgress,
                     wireChecksumLookup = wireChecksumLookup,
                 )
+                responseChecksum = putOutcome.checksum
+                ambiguousRecovery = putOutcome.ambiguousRecovery
+                checksumVerified = putOutcome.checksumVerified ||
+                    verifyUploadWireChecksum(
+                        responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize,
+                    )
             }
-            verifyUploadWireChecksum(responseChecksum, baseName, wireChecksumLookup, expectedRemoteSize)
             uploadedHash = bodyHash
         }
 
@@ -3050,6 +3540,8 @@ class SyncEngine(
             remoteModified = baseline?.lastModifiedEpochMs,
             paddingSkipped = paddingSkipped,
             localHash = uploadedHash,
+            checksumVerified = checksumVerified,
+            ambiguousRecovery = ambiguousRecovery,
         )
     }
 
@@ -3059,6 +3551,8 @@ class SyncEngine(
         val localModified: Long,
         val remoteSize: Long,
         val localHash: String? = null,
+        val checksumVerified: Boolean = false,
+        val resumeUsed: Boolean = false,
     )
 
     private data class WriteAttempt(val written: Long, val sourceError: IOException? = null)
@@ -3370,6 +3864,7 @@ class SyncEngine(
         messages: MutableList<String>? = null,
         allowWeakServerEtags: Boolean = rule.allowWeakServerEtags,
         onProgress: ((Long) -> Unit)? = null,
+        onRetry: (() -> Unit)? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
         val baseName = relativePath.substringAfterLast('/')
@@ -3474,6 +3969,8 @@ class SyncEngine(
         var resumableWireTemp: FsNode? = null
         var sidecarNode: FsNode? = null
         var retryableExhausted = false
+        var resumeUsed = false
+        var checksumVerified = false
 
         fun deleteNamed(name: String?) {
             if (name == null) return
@@ -3624,6 +4121,7 @@ class SyncEngine(
                     sidecarNode = existingSidecar
                     crossRunActive = true
                     resumableWireTemp = existingTemp
+                    resumeUsed = true
                     return existingTemp to existingTemp.size
                 }
                 // Invalid/orphan stable pair: clear both and start fresh.
@@ -3928,6 +4426,7 @@ class SyncEngine(
             suspend fun attemptOnce(): Boolean {
                 if (offset > 0 && !canRangeResume) resetToZero()
                 val requestOffset = offset
+                if (requestOffset > 0) resumeUsed = true
                 var responseBase = requestOffset
                 val progressCallback: ((Long) -> Unit)? = onProgress?.let { callback ->
                     { bytesRead -> callback(responseBase + bytesRead) }
@@ -4122,6 +4621,7 @@ class SyncEngine(
                             completed = true
                             break
                         }
+                        if (attempt < MAX_DOWNLOAD_ATTEMPTS) onRetry?.invoke()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: RetryableDownloadException) {
@@ -4130,6 +4630,7 @@ class SyncEngine(
                             retryableExhausted = true
                             throw lastError!!
                         }
+                        onRetry?.invoke()
                         val backoff = retryAfterDelayMs(e.retryAfterSeconds)
                             ?: (DOWNLOAD_RETRY_BACKOFF_MS * attempt)
                         delay(backoff)
@@ -4168,6 +4669,7 @@ class SyncEngine(
                     throw IOException("download checksum mismatch for $baseName (${checksum.algorithm.id})")
                 }
             }
+            checksumVerified = checksumsToVerify.isNotEmpty()
 
             var plaintextSize: Long? = null
             if (rule.encryptionEnabled) {
@@ -4297,6 +4799,8 @@ class SyncEngine(
                         localModified = replaced.lastModified,
                         remoteSize = expectedRemoteSize ?: localSize,
                         localHash = localHash,
+                        checksumVerified = checksumVerified,
+                        resumeUsed = resumeUsed,
                     )
                 }
                 // Provider cannot rename temp -> target (or reported false):
@@ -4339,6 +4843,8 @@ class SyncEngine(
                     localModified = copied.lastModified,
                     remoteSize = expectedRemoteSize ?: localSize,
                     localHash = localHash,
+                    checksumVerified = checksumVerified,
+                    resumeUsed = resumeUsed,
                 )
             }
             val renamed = deps.fs.rename(finalTemp, baseName)
@@ -4353,6 +4859,8 @@ class SyncEngine(
                         localModified = moved.lastModified,
                         remoteSize = expectedRemoteSize ?: localSize,
                         localHash = localHash,
+                        checksumVerified = checksumVerified,
+                        resumeUsed = resumeUsed,
                     )
                 }
                 // The provider reported success but the file is not listed
@@ -4371,6 +4879,8 @@ class SyncEngine(
                         localModified = node.lastModified,
                         remoteSize = expectedRemoteSize ?: localSize,
                         localHash = localHash,
+                        checksumVerified = checksumVerified,
+                        resumeUsed = resumeUsed,
                     )
                 }
                 throw IOException("download of $baseName could not be verified after rename — it will be retried")
@@ -4415,6 +4925,8 @@ class SyncEngine(
                 localModified = target.lastModified,
                 remoteSize = expectedRemoteSize ?: localSize,
                 localHash = localHash,
+                checksumVerified = checksumVerified,
+                resumeUsed = resumeUsed,
             )
         } catch (e: CancellationException) {
             val keep = canKeepResumablePartial()

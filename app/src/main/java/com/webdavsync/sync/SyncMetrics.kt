@@ -1,0 +1,435 @@
+package com.webdavsync.sync
+
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
+import java.util.Locale
+
+/**
+ * ARCH-08 local observability metrics/history helpers. Pure JVM-testable,
+ * deterministic and bounded; no telemetry or network access.
+ *
+ * History holds at most [MAX_HISTORY_ENTRIES] newest run entries; individual
+ * transfer diagnostics hold at most [MAX_DIAGNOSTIC_ENTRIES] newest entries
+ * globally (and [TransferDiagnostics.MAX_ENTRIES_PER_RUN] per rule run;
+ * omitted entries are still counted in the run metrics summary).
+ */
+object SyncMetrics {
+
+    const val MAX_DIAGNOSTIC_ENTRIES: Int = 100
+    const val MAX_HISTORY_ENTRIES: Int = 50
+
+    /** Outcome strings stored in [SyncRunMetric.outcome]. */
+    object Outcome {
+        const val SUCCESS = "SUCCESS"
+        const val CONFLICTS = "CONFLICTS"
+        const val ERROR = "ERROR"
+        const val PAUSED = "PAUSED"
+        const val CANCELLED = "CANCELLED"
+        const val DEFERRED = "DEFERRED"
+        const val SAFETY_BLOCKED = "SAFETY_BLOCKED"
+    }
+
+    data class Summary(
+        val totalRuns: Int = 0,
+        /** Rule runs attempted (excludes app-level stops and deferred skips). */
+        val rulesRun: Int = 0,
+        val successRuns: Int = 0,
+        val conflictRuns: Int = 0,
+        val errorRuns: Int = 0,
+        val pausedRuns: Int = 0,
+        val cancelledRuns: Int = 0,
+        val deferredRuns: Int = 0,
+        val safetyBlockedRuns: Int = 0,
+        val uploadedFiles: Int = 0,
+        val downloadedFiles: Int = 0,
+        val deletedExpiredFiles: Int = 0,
+        val conflicts: Int = 0,
+        val errors: Int = 0,
+        val retries: Int = 0,
+        val quotaBlocked: Int = 0,
+        val bytesUploaded: Long = 0L,
+        val bytesDownloaded: Long = 0L,
+        val wireBytesUploaded: Long = 0L,
+        val wireBytesDownloaded: Long = 0L,
+        val totalDurationMs: Long = 0L,
+        val averageDurationMs: Long = 0L,
+        val lastRunAtEpochMs: Long? = null,
+        val lastDeferredReason: String? = null,
+    ) {
+        val filesTransferred: Int get() = saturatingAddInt(uploadedFiles, downloadedFiles)
+    }
+
+    /** Builds one run metric from an engine summary plus collected diagnostics totals. */
+    fun buildRunMetric(
+        ruleId: String?,
+        timestampEpochMs: Long,
+        durationMs: Long,
+        summary: RunSummary,
+        totals: TransferDiagnosticsTotals,
+        diagnosticsOmitted: Int = 0,
+        deferredReason: String? = null,
+    ): SyncRunMetric = normalizeMetric(
+        SyncRunMetric(
+            timestampEpochMs = timestampEpochMs,
+            ruleId = ruleId,
+            outcome = when {
+                summary.safetyBlocked -> Outcome.SAFETY_BLOCKED
+                summary.paused -> Outcome.PAUSED
+                summary.cancelled -> Outcome.CANCELLED
+                summary.errors > 0 -> Outcome.ERROR
+                summary.conflicts > 0 -> Outcome.CONFLICTS
+                else -> Outcome.SUCCESS
+            },
+            durationMs = durationMs,
+            uploaded = summary.uploaded,
+            downloaded = summary.downloaded,
+            deletedExpired = summary.deletedExpired,
+            conflicts = summary.conflicts,
+            errors = summary.errors,
+            retries = totals.retries,
+            quotaBlocked = summary.quotaBlockedUploads,
+            safetyBlocked = summary.safetyBlocked,
+            paused = summary.paused,
+            cancelled = summary.cancelled,
+            deferredReason = deferredReason,
+            bytesUploaded = totals.uploadBytesLocal,
+            bytesDownloaded = totals.downloadBytesLocal,
+            wireBytesUploaded = totals.uploadBytesWire,
+            wireBytesDownloaded = totals.downloadBytesWire,
+            diagnosticsOmitted = diagnosticsOmitted,
+        ),
+    )
+
+    /** Builds a deferred entry for a rule skipped by worker conditions. */
+    fun deferredMetric(
+        ruleId: String?,
+        timestampEpochMs: Long,
+        reason: String?,
+    ): SyncRunMetric = normalizeMetric(
+        SyncRunMetric(
+            timestampEpochMs = timestampEpochMs,
+            ruleId = ruleId,
+            outcome = Outcome.DEFERRED,
+            deferredReason = reason?.trim()?.takeIf { it.isNotEmpty() },
+        ),
+    )
+
+    /** Builds an app-level paused/cancelled stop entry (no file transfer occurred). */
+    fun stopMetric(
+        timestampEpochMs: Long,
+        paused: Boolean,
+    ): SyncRunMetric = normalizeMetric(
+        SyncRunMetric(
+            timestampEpochMs = timestampEpochMs,
+            ruleId = null,
+            outcome = if (paused) Outcome.PAUSED else Outcome.CANCELLED,
+            paused = paused,
+            cancelled = !paused,
+        ),
+    )
+
+    /** Normalizes and bounds diagnostics to the newest [maxEntries]. */
+    fun normalizeDiagnostics(
+        entries: List<TransferDiagnosticEntry>,
+        maxEntries: Int = MAX_DIAGNOSTIC_ENTRIES,
+    ): List<TransferDiagnosticEntry> =
+        entries.takeLast(maxEntries.coerceAtLeast(0)).map(::normalizeDiagnostic)
+
+    /** Normalizes and bounds history to the newest [maxEntries]. */
+    fun normalizeHistory(
+        entries: List<SyncRunMetric>,
+        maxEntries: Int = MAX_HISTORY_ENTRIES,
+    ): List<SyncRunMetric> =
+        entries.takeLast(maxEntries.coerceAtLeast(0)).map(::normalizeMetric)
+
+    fun mergeDiagnostics(
+        existing: List<TransferDiagnosticEntry>,
+        incoming: List<TransferDiagnosticEntry>,
+        maxEntries: Int = MAX_DIAGNOSTIC_ENTRIES,
+    ): List<TransferDiagnosticEntry> =
+        normalizeDiagnostics(existing + incoming, maxEntries)
+
+    fun mergeHistory(
+        existing: List<SyncRunMetric>,
+        incoming: List<SyncRunMetric>,
+        maxEntries: Int = MAX_HISTORY_ENTRIES,
+    ): List<SyncRunMetric> =
+        normalizeHistory(existing + incoming, maxEntries)
+
+    fun normalizeDiagnostic(entry: TransferDiagnosticEntry): TransferDiagnosticEntry {
+        val local = if (entry.localBytes < 0L) -1L else entry.localBytes
+        val wire = if (entry.wireBytes < 0L) -1L else entry.wireBytes
+        val retries = entry.retries.coerceAtLeast(0).coerceAtMost(Int.MAX_VALUE - 1)
+        val attempts = maxOf(entry.attempts.coerceAtLeast(1), retries + 1)
+        val ruleId = entry.ruleId?.trim()?.takeIf { it.isNotEmpty() }
+        val errorClass = entry.errorClass?.trim()?.takeIf { it.isNotEmpty() }
+        val status = entry.statusCode?.takeIf { it in 100..999 }
+        return entry.copy(
+            timestampEpochMs = entry.timestampEpochMs.coerceAtLeast(0L),
+            ruleId = ruleId,
+            direction = entry.direction.trim().ifEmpty { TransferDirection.UPLOAD },
+            localBytes = local,
+            wireBytes = wire,
+            durationMs = entry.durationMs.coerceAtLeast(0L),
+            attempts = attempts,
+            retries = retries,
+            outcome = entry.outcome.trim().ifEmpty { TransferOutcome.SUCCESS },
+            errorClass = errorClass,
+            statusCode = status,
+        )
+    }
+
+    fun normalizeMetric(entry: SyncRunMetric): SyncRunMetric = entry.copy(
+        timestampEpochMs = entry.timestampEpochMs.coerceAtLeast(0L),
+        ruleId = entry.ruleId?.trim()?.takeIf { it.isNotEmpty() },
+        outcome = entry.outcome.trim().ifEmpty { Outcome.SUCCESS },
+        durationMs = entry.durationMs.coerceAtLeast(0L),
+        uploaded = entry.uploaded.coerceAtLeast(0),
+        downloaded = entry.downloaded.coerceAtLeast(0),
+        deletedExpired = entry.deletedExpired.coerceAtLeast(0),
+        conflicts = entry.conflicts.coerceAtLeast(0),
+        errors = entry.errors.coerceAtLeast(0),
+        retries = entry.retries.coerceAtLeast(0),
+        quotaBlocked = entry.quotaBlocked.coerceAtLeast(0),
+        deferredReason = entry.deferredReason?.trim()?.takeIf { it.isNotEmpty() },
+        bytesUploaded = entry.bytesUploaded.coerceAtLeast(0L),
+        bytesDownloaded = entry.bytesDownloaded.coerceAtLeast(0L),
+        wireBytesUploaded = entry.wireBytesUploaded.coerceAtLeast(0L),
+        wireBytesDownloaded = entry.wireBytesDownloaded.coerceAtLeast(0L),
+        diagnosticsOmitted = entry.diagnosticsOmitted.coerceAtLeast(0),
+    )
+
+    /** Aggregates a bounded history list into an overflow-safe summary. */
+    fun summarize(history: List<SyncRunMetric>): Summary {
+        if (history.isEmpty()) return Summary()
+        var rulesRun = 0
+        var success = 0
+        var conflictsRuns = 0
+        var errorRuns = 0
+        var pausedRuns = 0
+        var cancelledRuns = 0
+        var deferredRuns = 0
+        var safetyRuns = 0
+        var uploaded = 0
+        var downloaded = 0
+        var deletedExpired = 0
+        var conflicts = 0
+        var errors = 0
+        var retries = 0
+        var quotaBlocked = 0
+        var bytesUploaded = 0L
+        var bytesDownloaded = 0L
+        var wireBytesUploaded = 0L
+        var wireBytesDownloaded = 0L
+        var totalDuration = 0L
+        var lastRunAt: Long? = null
+        var lastDeferredReason: String? = null
+        var lastDeferredAt: Long? = null
+        var lastDeferredIndex = -1
+        for ((index, raw) in history.withIndex()) {
+            val entry = normalizeMetric(raw)
+            when (entry.outcome) {
+                Outcome.SUCCESS -> success = saturatingAddInt(success, 1)
+                Outcome.CONFLICTS -> conflictsRuns = saturatingAddInt(conflictsRuns, 1)
+                Outcome.ERROR -> errorRuns = saturatingAddInt(errorRuns, 1)
+                Outcome.PAUSED -> pausedRuns = saturatingAddInt(pausedRuns, 1)
+                Outcome.CANCELLED -> cancelledRuns = saturatingAddInt(cancelledRuns, 1)
+                Outcome.DEFERRED -> deferredRuns = saturatingAddInt(deferredRuns, 1)
+                Outcome.SAFETY_BLOCKED -> Unit
+            }
+            if (entry.outcome != Outcome.DEFERRED && entry.ruleId != null) {
+                rulesRun = saturatingAddInt(rulesRun, 1)
+            }
+            if (entry.safetyBlocked || entry.outcome == Outcome.SAFETY_BLOCKED) {
+                safetyRuns = saturatingAddInt(safetyRuns, 1)
+            }
+            uploaded = saturatingAddInt(uploaded, entry.uploaded)
+            downloaded = saturatingAddInt(downloaded, entry.downloaded)
+            deletedExpired = saturatingAddInt(deletedExpired, entry.deletedExpired)
+            conflicts = saturatingAddInt(conflicts, entry.conflicts)
+            errors = saturatingAddInt(errors, entry.errors)
+            retries = saturatingAddInt(retries, entry.retries)
+            quotaBlocked = saturatingAddInt(quotaBlocked, entry.quotaBlocked)
+            bytesUploaded = saturatingAddLong(bytesUploaded, entry.bytesUploaded)
+            bytesDownloaded = saturatingAddLong(bytesDownloaded, entry.bytesDownloaded)
+            wireBytesUploaded = saturatingAddLong(wireBytesUploaded, entry.wireBytesUploaded)
+            wireBytesDownloaded = saturatingAddLong(wireBytesDownloaded, entry.wireBytesDownloaded)
+            totalDuration = saturatingAddLong(totalDuration, entry.durationMs)
+            val previousLast = lastRunAt
+            if (previousLast == null || entry.timestampEpochMs >= previousLast) {
+                lastRunAt = entry.timestampEpochMs
+            }
+            if (entry.outcome == Outcome.DEFERRED && entry.deferredReason != null) {
+                val previousAt = lastDeferredAt
+                if (previousAt == null || entry.timestampEpochMs > previousAt ||
+                    (entry.timestampEpochMs == previousAt && index >= lastDeferredIndex)
+                ) {
+                    lastDeferredAt = entry.timestampEpochMs
+                    lastDeferredIndex = index
+                    lastDeferredReason = entry.deferredReason
+                }
+            }
+        }
+        val totalRuns = history.size
+        return Summary(
+            totalRuns = totalRuns,
+            rulesRun = rulesRun,
+            successRuns = success,
+            conflictRuns = conflictsRuns,
+            errorRuns = errorRuns,
+            pausedRuns = pausedRuns,
+            cancelledRuns = cancelledRuns,
+            deferredRuns = deferredRuns,
+            safetyBlockedRuns = safetyRuns,
+            uploadedFiles = uploaded,
+            downloadedFiles = downloaded,
+            deletedExpiredFiles = deletedExpired,
+            conflicts = conflicts,
+            errors = errors,
+            retries = retries,
+            quotaBlocked = quotaBlocked,
+            bytesUploaded = bytesUploaded,
+            bytesDownloaded = bytesDownloaded,
+            wireBytesUploaded = wireBytesUploaded,
+            wireBytesDownloaded = wireBytesDownloaded,
+            totalDurationMs = totalDuration,
+            averageDurationMs = if (totalRuns > 0) totalDuration / totalRuns.toLong() else 0L,
+            lastRunAtEpochMs = lastRunAt,
+            lastDeferredReason = lastDeferredReason,
+        )
+    }
+
+    /** Aggregates only history entries belonging to [ruleId]. */
+    fun summarizeRule(history: List<SyncRunMetric>, ruleId: String): Summary =
+        summarize(history.filter { it.ruleId == ruleId })
+
+    /** Newest history entries first (max timestamp, later-index tie-break). */
+    fun recent(history: List<SyncRunMetric>, max: Int = 10): List<SyncRunMetric> {
+        if (max <= 0) return emptyList()
+        return history.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<SyncRunMetric>> { it.value.timestampEpochMs }
+                    .thenByDescending { it.index },
+            )
+            .take(max)
+            .map { it.value }
+    }
+
+    /** Newest diagnostics first (max timestamp, later-index tie-break). */
+    fun recentDiagnostics(
+        entries: List<TransferDiagnosticEntry>,
+        max: Int = 20,
+    ): List<TransferDiagnosticEntry> {
+        if (max <= 0) return emptyList()
+        return entries.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<TransferDiagnosticEntry>> { it.value.timestampEpochMs }
+                    .thenByDescending { it.index },
+            )
+            .take(max)
+            .map { it.value }
+    }
+
+    /** Deterministic duration formatting: ms, seconds, minutes, hours. */
+    fun formatDuration(durationMs: Long): String {
+        if (durationMs < 0L) return "unknown"
+        if (durationMs < 1_000L) return "$durationMs ms"
+        val totalSeconds = durationMs / 1_000L
+        if (totalSeconds < 60L) {
+            val tenths = ((durationMs % 1_000L) / 100L)
+            return if (tenths == 0L) "$totalSeconds s" else "$totalSeconds.${tenths} s"
+        }
+        val totalMinutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        if (totalMinutes < 60L) {
+            return if (seconds == 0L) "$totalMinutes min" else "$totalMinutes min $seconds s"
+        }
+        val hours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        return if (minutes == 0L) "$hours h" else "$hours h $minutes min"
+    }
+
+    /** IEC byte formatting reused from [Quota] (1024-based, deterministic). */
+    fun formatBytes(bytes: Long): String = Quota.formatBytes(bytes)
+
+    fun outcomeLabel(outcome: String?): String = when (outcome) {
+        null -> "No runs"
+        Outcome.SUCCESS -> "Clean"
+        Outcome.CONFLICTS -> "Conflicts"
+        Outcome.ERROR -> "Error"
+        Outcome.PAUSED -> "Paused"
+        Outcome.CANCELLED -> "Cancelled"
+        Outcome.DEFERRED -> "Deferred"
+        Outcome.SAFETY_BLOCKED -> "Safety blocked"
+        else -> "Other"
+    }
+
+    /** Human-readable label for a persisted RuleConditions.Status deferral reason. */
+    fun deferredReasonLabel(reason: String?): String? {
+        val raw = reason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when (raw) {
+            "NETWORK" -> "waiting for network"
+            "VPN" -> "waiting for VPN off"
+            "BATTERY" -> "waiting for battery/charging"
+            "POWER_SAVE" -> "waiting for battery saver off"
+            "THERMAL" -> "waiting for device to cool down"
+            "SPEED" -> "waiting for network speed"
+            "SCHEDULE_WINDOW" -> "outside schedule window"
+            "SCHEDULE_WEEKDAY" -> "waiting for allowed weekday"
+            "SKIP_RECENT" -> "skipped as recent"
+            "INVALID_SCHEDULE" -> "invalid schedule"
+            else -> raw.lowercase(Locale.ROOT).replace('_', ' ')
+        }
+    }
+
+    /** Deterministic one-line history row (rule name resolved by caller, redacted separately). */
+    fun formatHistoryRow(metric: SyncRunMetric, ruleLabel: String? = null): String {
+        val entry = normalizeMetric(metric)
+        val label = ruleLabel?.takeIf { it.isNotBlank() } ?: if (entry.ruleId == null) "All rules" else "Folder"
+        return buildString {
+            append(label)
+            append(" — ")
+            append(outcomeLabel(entry.outcome))
+            if (entry.outcome == Outcome.DEFERRED) {
+                deferredReasonLabel(entry.deferredReason)?.let { append(" (").append(it).append(')') }
+            }
+            append(" · ").append(formatDuration(entry.durationMs))
+            val files = saturatingAddInt(entry.uploaded, entry.downloaded)
+            if (files > 0) append(" · ").append(files).append(if (files == 1) " file" else " files")
+            if (entry.bytesUploaded > 0L || entry.bytesDownloaded > 0L) {
+                append(" · ")
+                if (entry.bytesUploaded > 0L) append("↑ ").append(formatBytes(entry.bytesUploaded))
+                if (entry.bytesUploaded > 0L && entry.bytesDownloaded > 0L) append(" ")
+                if (entry.bytesDownloaded > 0L) append("↓ ").append(formatBytes(entry.bytesDownloaded))
+            }
+            if (entry.conflicts > 0) {
+                append(" · ").append(entry.conflicts)
+                    .append(if (entry.conflicts == 1) " conflict" else " conflicts")
+            }
+            if (entry.errors > 0) {
+                append(" · ").append(entry.errors)
+                    .append(if (entry.errors == 1) " error" else " errors")
+            }
+            if (entry.retries > 0) {
+                append(" · ").append(entry.retries)
+                    .append(if (entry.retries == 1) " retry" else " retries")
+            }
+            if (entry.quotaBlocked > 0) append(" · ").append(entry.quotaBlocked).append(" quota blocked")
+            if (entry.safetyBlocked) append(" · safety blocked")
+            if (entry.diagnosticsOmitted > 0) {
+                append(" · ").append(entry.diagnosticsOmitted)
+                    .append(if (entry.diagnosticsOmitted == 1) " diagnostic omitted" else " diagnostics omitted")
+            }
+        }
+    }
+}
+
+private fun saturatingAddInt(a: Int, b: Int): Int {
+    if (b <= 0) return a
+    return if (a > Int.MAX_VALUE - b) Int.MAX_VALUE else a + b
+}
+
+private fun saturatingAddLong(a: Long, b: Long): Long {
+    if (b <= 0L) return a
+    return if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
+}

@@ -7,9 +7,13 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.ScheduleEvaluator
+import com.webdavsync.sync.SyncMetrics
+import com.webdavsync.sync.TransferDiagnostics
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -507,6 +511,64 @@ object SyncPresentation {
 
     fun redactLogForDisplay(log: SyncLogEntry, state: AppState): SyncLogEntry =
         SecurityUi.redactLogForDisplay(log, state)
+
+    // ---- ARCH-08 local metrics/history + XFER-09 diagnostics helpers --------
+
+    /** Recent run history newest-first for dashboard/Logs display (bounded). */
+    fun recentRunMetrics(history: List<SyncRunMetric>, max: Int = 5): List<SyncRunMetric> =
+        SyncMetrics.recent(history, max)
+
+    /** Recent transfer diagnostics newest-first for Logs display (bounded). */
+    fun recentTransferDiagnostics(
+        entries: List<TransferDiagnosticEntry>,
+        max: Int = 5,
+    ): List<TransferDiagnosticEntry> = SyncMetrics.recentDiagnostics(entries, max)
+
+    /** Pure summary lines for the local metrics card (empty when no history). */
+    fun metricsSummaryLines(summary: SyncMetrics.Summary): List<String> {
+        if (summary.totalRuns == 0) return emptyList()
+        val lines = mutableListOf<String>()
+        lines += buildString {
+            append("${summary.totalRuns} run${if (summary.totalRuns == 1) "" else "s"}")
+            append(" · ${summary.rulesRun} rule run${if (summary.rulesRun == 1) "" else "s"}")
+            append(" · ${summary.filesTransferred} file${if (summary.filesTransferred == 1) "" else "s"}")
+            if (summary.totalDurationMs > 0L) {
+                append(" · ").append(SyncMetrics.formatDuration(summary.totalDurationMs)).append(" total")
+            }
+        }
+        val transferBits = buildList {
+            if (summary.bytesUploaded > 0L) add("↑ ${SyncMetrics.formatBytes(summary.bytesUploaded)}")
+            if (summary.bytesDownloaded > 0L) add("↓ ${SyncMetrics.formatBytes(summary.bytesDownloaded)}")
+            if (summary.retries > 0) add("${summary.retries} retr${if (summary.retries == 1) "y" else "ies"}")
+            if (summary.conflicts > 0) add("${summary.conflicts} conflict${if (summary.conflicts == 1) "" else "s"}")
+            if (summary.errors > 0) add("${summary.errors} error${if (summary.errors == 1) "" else "s"}")
+        }
+        if (transferBits.isNotEmpty()) lines += transferBits.joinToString(" · ")
+        val healthBits = buildList {
+            if (summary.pausedRuns > 0) add("${summary.pausedRuns} paused")
+            if (summary.cancelledRuns > 0) add("${summary.cancelledRuns} cancelled")
+            if (summary.deferredRuns > 0) add("${summary.deferredRuns} deferred")
+            if (summary.safetyBlockedRuns > 0) add("${summary.safetyBlockedRuns} safety blocked")
+            if (summary.quotaBlocked > 0) add("${summary.quotaBlocked} quota blocked")
+        }
+        if (healthBits.isNotEmpty()) lines += healthBits.joinToString(" · ")
+        summary.lastDeferredReason?.let { reason ->
+            SyncMetrics.deferredReasonLabel(reason)?.let { lines += "Last deferral: $it" }
+        }
+        return lines
+    }
+
+    /** Deterministic redacted-ready one-line history row. */
+    fun historyRow(metric: SyncRunMetric, ruleLabel: String? = null): String =
+        SyncMetrics.formatHistoryRow(metric, ruleLabel)
+
+    /** Deterministic redacted-ready one-line transfer diagnostic. */
+    fun transferDiagnosticLine(entry: TransferDiagnosticEntry): String =
+        TransferDiagnostics.formatEntry(entry)
+
+    /** Compact diagnostics summary line for a bounded list. */
+    fun transferDiagnosticSummary(entries: List<TransferDiagnosticEntry>): String =
+        TransferDiagnostics.formatSummary(entries)
 
     /**
      * Log search/filter helper matching against the **redacted display text**

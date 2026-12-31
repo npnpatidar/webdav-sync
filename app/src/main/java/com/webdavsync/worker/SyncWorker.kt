@@ -39,6 +39,7 @@ import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferControl
@@ -345,6 +346,17 @@ class SyncWorker(
                                 ),
                             )
                         }
+                        val deferredAt = System.currentTimeMillis()
+                        store.recordSyncObservability(
+                            diagnostics = emptyList(),
+                            history = blocked.map { (rule, status) ->
+                                SyncMetrics.deferredMetric(
+                                    ruleId = rule.id,
+                                    timestampEpochMs = deferredAt,
+                                    reason = status.name,
+                                )
+                            },
+                        )
                     }
                 }
                 return when (decision) {

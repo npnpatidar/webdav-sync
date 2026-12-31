@@ -2345,6 +2345,58 @@ class ConfigArchiveTest {
         }
     }
     @Test
+    fun observabilityCollectionsAreExcludedFromConfigArchive() {
+        val base = fullState()
+        val appState = AppState(
+            profiles = base.profiles,
+            rules = base.rules,
+            settings = base.settings,
+            syncedFiles = base.syncedFiles,
+            logs = listOf(
+                com.webdavsync.data.SyncLogEntry(
+                    "l1", 1L, "Sync: Rule", "Uploaded 1", true,
+                ),
+            ),
+            transferDiagnostics = listOf(
+                com.webdavsync.data.TransferDiagnosticEntry(
+                    timestampEpochMs = 1L,
+                    ruleId = "r-1",
+                    relativePath = "secret-dir/private.txt",
+                    direction = "UPLOAD",
+                    localBytes = 10L,
+                    wireBytes = 10L,
+                ),
+            ),
+            runMetrics = listOf(
+                com.webdavsync.data.SyncRunMetric(
+                    timestampEpochMs = 1L,
+                    ruleId = "r-1",
+                    outcome = "SUCCESS",
+                    uploaded = 1,
+                    bytesUploaded = 10L,
+                ),
+            ),
+        )
+        assertEquals(base, appState.toConfigState())
+        val archive = export(appState.toConfigState())
+        assertFalse(archive.contains("secret-dir"))
+        assertFalse(archive.contains("private.txt"))
+        assertFalse(archive.contains("transferDiagnostics"))
+        assertFalse(archive.contains("runMetrics"))
+        val imported = ConfigArchive.importArchive(archive, passphrase)
+        assertEquals(stripped(base), imported.state)
+        // Imported state has no observability fields to carry; conversion
+        // preserves only config collections and round-trips identically.
+        val appImported = AppState(
+            profiles = imported.state.profiles,
+            rules = imported.state.rules,
+            settings = imported.state.settings,
+            syncedFiles = imported.state.syncedFiles,
+        )
+        assertEquals(imported.state, appImported.toConfigState())
+    }
+
+    @Test
     fun mediaStoreRuleRoundTripsAndInvalidSourceCombinationsAreRejected() {
         val profile = cleanProfile(id = "p-1")
         val mediaRule = cleanRule(id = "r-media", profileId = "p-1").copy(

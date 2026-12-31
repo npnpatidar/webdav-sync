@@ -1,6 +1,7 @@
 package com.webdavsync.sync
 
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.TransferDiagnosticEntry
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -436,6 +437,67 @@ object LogRedaction {
     }
 
     /**
+     * Redacts XFER-09 transfer diagnostics: relative paths (and any diagnostic
+     * path occurrences in text) are hidden at PATHS/STRICT, rule ids become
+     * `<id:hash>` at STRICT, and all stored string fields pass through the
+     * normal secret/structural redaction at every level. Batch collects all
+     * non-blank diagnostic relative paths into the path dictionary.
+     */
+    fun redactDiagnostics(
+        entries: List<TransferDiagnosticEntry>,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): List<TransferDiagnosticEntry> {
+        if (entries.isEmpty()) return entries
+        val allPaths = LinkedHashSet<String>()
+        allPaths.addAll(filePaths)
+        for (entry in entries) {
+            if (entry.relativePath.isNotBlank()) allPaths.add(entry.relativePath)
+        }
+        val context = buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            allPaths,
+            sensitiveValues,
+        )
+        return entries.map { entry -> redactDiagnosticWithContext(entry, level, context) }
+    }
+
+    /** Single-entry convenience variant of [redactDiagnostics]. */
+    fun redactDiagnostic(
+        entry: TransferDiagnosticEntry,
+        level: LogRedactionLevel,
+        knownSecrets: Collection<String> = emptyList(),
+        ruleNames: Collection<String> = emptyList(),
+        profileNames: Collection<String> = emptyList(),
+        filePaths: Collection<String> = emptyList(),
+        sensitiveValues: Collection<String> = emptyList(),
+    ): TransferDiagnosticEntry {
+        val allPaths = LinkedHashSet<String>()
+        allPaths.addAll(filePaths)
+        if (entry.relativePath.isNotBlank()) allPaths.add(entry.relativePath)
+        val context = buildContext(
+            level,
+            knownSecrets,
+            ruleNames,
+            profileNames,
+            allPaths,
+            sensitiveValues,
+        )
+        return redactDiagnosticWithContext(entry, level, context)
+    }
+
+    /** Redacts a persisted rule id at STRICT as `<id:hash>`; other levels keep it. */
+    fun redactRuleId(ruleId: String?, level: LogRedactionLevel): String? =
+        redactedRuleId(ruleId, level)
+
+    /**
      * A state-derived redaction session with secret and literal matchers built
      * once and reused for many texts/entries. UI code should remember one of
      * these per relevant persisted state (or construct it off the main thread)
@@ -455,6 +517,29 @@ object LogRedaction {
          */
         fun redactEntry(entry: SyncLogEntry): SyncLogEntry =
             redactPreparedEntry(entry)
+
+        /** Redacts one transfer diagnostic using the prepared matchers and its own path. */
+        fun redactDiagnostic(entry: TransferDiagnosticEntry): TransferDiagnosticEntry {
+            val paths = if (entry.relativePath.isNotBlank()) listOf(entry.relativePath) else emptyList()
+            val effective = contextWithAdditionalFilePaths(context, paths)
+            return redactDiagnosticWithContext(entry, effective.level, effective)
+        }
+
+        /** Batch-redacts transfer diagnostics, adding all relative paths to the path dictionary. */
+        fun redactDiagnostics(entries: List<TransferDiagnosticEntry>): List<TransferDiagnosticEntry> {
+            if (entries.isEmpty()) return entries
+            val paths = LinkedHashSet<String>()
+            for (entry in entries) {
+                if (entry.relativePath.isNotBlank()) paths.add(entry.relativePath)
+            }
+            val effective = contextWithAdditionalFilePaths(context, paths)
+            return entries.map { entry ->
+                redactDiagnosticWithContext(entry, effective.level, effective)
+            }
+        }
+
+        /** Redacts a rule id at STRICT as `<id:hash>` using the prepared level. */
+        fun redactRuleId(ruleId: String?): String? = redactedRuleId(ruleId, context.level)
 
         /**
          * Batch-redacts entries with the already-built matchers. Conflict
@@ -606,9 +691,24 @@ object LogRedaction {
         },
     )
 
+    private fun redactDiagnosticWithContext(
+        entry: TransferDiagnosticEntry,
+        level: LogRedactionLevel,
+        context: RedactionContext,
+    ): TransferDiagnosticEntry = entry.copy(
+        ruleId = redactedRuleId(entry.ruleId, level),
+        relativePath = redactTextWithContext(entry.relativePath, context),
+        direction = redactTextWithContext(entry.direction, context),
+        outcome = redactTextWithContext(entry.outcome, context),
+        errorClass = entry.errorClass?.let { redactTextWithContext(it, context) },
+    )
+
+    private val RULE_ID_PLACEHOLDER = Regex("""^<id:[0-9a-f]{12}>$""")
+
     private fun redactedRuleId(ruleId: String?, level: LogRedactionLevel): String? = when {
         ruleId == null -> null
-        level == LogRedactionLevel.STRICT && ruleId.isNotBlank() ->
+        level == LogRedactionLevel.STRICT && ruleId.isNotBlank() &&
+            !RULE_ID_PLACEHOLDER.matches(ruleId) ->
             "<id:${shortHash(ruleId)}>"
         else -> ruleId
     }

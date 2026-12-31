@@ -200,6 +200,7 @@ import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.ServerSecretContexts
 import com.webdavsync.sync.ServerSecretResolver
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.sync.TransferSource
 import com.webdavsync.sync.WebDavClient
@@ -1692,6 +1693,23 @@ private fun HomeScreen(
     val lastSuccess = SyncPresentation.latestLogWhere(state.logs) { it.outcome == LogOutcome.SUCCESS }
     val nowMs = System.currentTimeMillis()
     val tracked = SyncPresentation.trackedTotals(state.syncedFiles, rules = state.rules)
+    val homeHistory = remember(state.runMetrics, privacyContext) {
+        if (privacyContext == null) emptyList()
+        else SecurityUi.redactRunMetricsForDisplay(
+            SyncPresentation.recentRunMetrics(state.runMetrics, 3),
+            privacyContext,
+        )
+    }
+    val homeRuleLabel: (String?) -> String? = remember(state.rules, privacyContext) {
+        { id ->
+            id?.let { ruleId ->
+                state.rules.firstOrNull { it.id == ruleId }?.name?.let { name ->
+                    privacyContext?.let { SecurityUi.redactTextForDisplay(name, it) } ?: name
+                }
+            }
+        }
+    }
+    val homeMetricsSummary = remember(state.runMetrics) { SyncMetrics.summarize(state.runMetrics) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1848,6 +1866,19 @@ private fun HomeScreen(
                         onClick = { onOpenTab(Screen.SETTINGS) },
                     )
                 }
+            }
+        }
+
+        // Local observability metrics / recent run history (ARCH-08, local-only)
+        if (homeHistory.isNotEmpty()) {
+            item(key = "home-metrics") {
+                LocalObservabilityCard(
+                    summary = homeMetricsSummary,
+                    history = homeHistory,
+                    diagnostics = emptyList(),
+                    ruleLabel = homeRuleLabel,
+                    maxDiagnostics = 0,
+                )
             }
         }
 
@@ -10976,6 +11007,87 @@ private fun SettingsSummaryRow(label: String, value: String) {
     }
 }
 
+/**
+ * Local-only ARCH-08 metrics/history + XFER-09 transfer diagnostics card.
+ * Callers pass already-redacted entries (display redaction is applied with the
+ * configured log redaction level before this composable sees them).
+ */
+@Composable
+private fun LocalObservabilityCard(
+    summary: SyncMetrics.Summary,
+    history: List<com.webdavsync.data.SyncRunMetric>,
+    diagnostics: List<com.webdavsync.data.TransferDiagnosticEntry>,
+    ruleLabel: (String?) -> String?,
+    maxDiagnostics: Int,
+) {
+    val summaryLines = remember(summary) { SyncPresentation.metricsSummaryLines(summary) }
+    if (summaryLines.isEmpty() && history.isEmpty() && diagnostics.isEmpty()) return
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                "Local sync history & metrics",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.semantics { heading() },
+            )
+            Spacer(Modifier.height(4.dp))
+            if (summaryLines.isNotEmpty()) {
+                summaryLines.forEach { line ->
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (history.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Recent runs",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                history.forEach { metric ->
+                    Text(
+                        SyncPresentation.historyRow(metric, ruleLabel(metric.ruleId)),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            if (maxDiagnostics > 0 && diagnostics.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Recent transfers",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    SyncPresentation.transferDiagnosticSummary(diagnostics),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                diagnostics.take(maxDiagnostics).forEach { entry ->
+                    Text(
+                        SyncPresentation.transferDiagnosticLine(entry),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Stored only on this device; included in the sanitized debug bundle.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Logs
 
 private const val LOG_PAGE_SIZE = 30
@@ -11015,6 +11127,28 @@ private fun LogsScreen(
     val displayLogs = remember(state.logs, privacyContext) {
         SecurityUi.redactLogsForDisplay(state.logs, privacyContext)
     }
+    val displayDiagnostics = remember(state.transferDiagnostics, privacyContext) {
+        SecurityUi.redactTransferDiagnosticsForDisplay(
+            SyncPresentation.recentTransferDiagnostics(state.transferDiagnostics, 5),
+            privacyContext,
+        )
+    }
+    val displayRunMetrics = remember(state.runMetrics, privacyContext) {
+        SecurityUi.redactRunMetricsForDisplay(
+            SyncPresentation.recentRunMetrics(state.runMetrics, 5),
+            privacyContext,
+        )
+    }
+    val logsRuleLabel: (String?) -> String? = remember(state.rules, privacyContext) {
+        { id ->
+            id?.let { ruleId ->
+                state.rules.firstOrNull { it.id == ruleId }?.name?.let { name ->
+                    SecurityUi.redactTextForDisplay(name, privacyContext)
+                }
+            }
+        }
+    }
+    val logsMetricsSummary = remember(state.runMetrics) { SyncMetrics.summarize(state.runMetrics) }
     val rawLogsById = remember(state.logs) { state.logs.associateBy { it.id } }
     val latestId = SyncPresentation.latestLog(displayLogs)?.id
     LaunchedEffect(latestId) {
@@ -11093,6 +11227,16 @@ private fun LogsScreen(
                     Text("Clear")
                 }
             }
+        }
+        if (displayRunMetrics.isNotEmpty() || displayDiagnostics.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            LocalObservabilityCard(
+                summary = logsMetricsSummary,
+                history = displayRunMetrics,
+                diagnostics = displayDiagnostics,
+                ruleLabel = logsRuleLabel,
+                maxDiagnostics = 5,
+            )
         }
         Spacer(Modifier.height(8.dp))
 

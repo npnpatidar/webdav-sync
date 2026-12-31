@@ -6,6 +6,8 @@ import com.webdavsync.data.FolderRule
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.AppLockPolicy
 import com.webdavsync.sync.AppLockSettings
 import com.webdavsync.sync.AppLockState
@@ -14,6 +16,7 @@ import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.LockMethod
 import com.webdavsync.sync.LogRedaction
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.SyncMetrics
 import java.net.URI
 import java.util.Locale
 
@@ -482,6 +485,33 @@ object SecurityUi {
     fun redactTextForDisplay(text: String, context: RedactionUiContext): String =
         context.redactor().redactText(text)
 
+    /** Redacts XFER-09 transfer diagnostics for display (paths/names/secrets/rule ids). */
+    fun redactTransferDiagnosticsForDisplay(
+        diagnostics: List<TransferDiagnosticEntry>,
+        context: RedactionUiContext,
+    ): List<TransferDiagnosticEntry> = context.redactor().redactDiagnostics(diagnostics)
+
+    fun redactTransferDiagnosticsForDisplay(
+        state: AppState,
+        diagnostics: List<TransferDiagnosticEntry> = state.transferDiagnostics,
+    ): List<TransferDiagnosticEntry> =
+        redactTransferDiagnosticsForDisplay(diagnostics, redactionContext(state))
+
+    /** Redacts ARCH-08 run history entries for display (rule ids hidden at STRICT). */
+    fun redactRunMetricsForDisplay(
+        history: List<SyncRunMetric>,
+        context: RedactionUiContext,
+    ): List<SyncRunMetric> {
+        val redactor = context.redactor()
+        return history.map { entry ->
+            entry.copy(
+                ruleId = redactor.redactRuleId(entry.ruleId),
+                outcome = redactor.redactText(entry.outcome),
+                deferredReason = entry.deferredReason?.let { redactor.redactText(it) },
+            )
+        }
+    }
+
     fun redactLogsForDisplay(state: AppState, logs: List<SyncLogEntry> = state.logs): List<SyncLogEntry> =
         redactLogsForDisplay(logs, redactionContext(state))
 
@@ -563,6 +593,9 @@ object SecurityUi {
             sensitiveValues = context.sensitiveValues,
             extraNotes = extraNotes,
             generatedAtEpochMs = nowMs,
+            transferDiagnostics = state.transferDiagnostics,
+            runHistory = state.runMetrics,
+            metricsSummary = SyncMetrics.summarize(state.runMetrics),
         )
     }
 

@@ -37,6 +37,44 @@ object StateCodec {
     fun decodeLogs(raw: String?): Decoded<List<SyncLogEntry>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncLogEntry.serializer()), emptyList())
 
+    /**
+     * XFER-09 local transfer diagnostics. Missing/legacy value decodes to an
+     * empty list (ok=true); corrupt JSON decodes to empty with ok=false so
+     * Store keeps a backup before replacement; decoded entries are normalized
+     * and capped to the newest [com.webdavsync.sync.SyncMetrics.MAX_DIAGNOSTIC_ENTRIES].
+     */
+    fun decodeTransferDiagnostics(raw: String?): Decoded<List<TransferDiagnosticEntry>> {
+        if (raw == null) return Decoded(emptyList(), ok = true)
+        return try {
+            val value = json.decodeFromString(
+                kotlinx.serialization.builtins.ListSerializer(TransferDiagnosticEntry.serializer()),
+                raw,
+            )
+            Decoded(com.webdavsync.sync.SyncMetrics.normalizeDiagnostics(value), ok = true)
+        } catch (_: Exception) {
+            Decoded(emptyList(), ok = false)
+        }
+    }
+
+    /**
+     * ARCH-08 local sync history metrics. Missing/legacy value decodes to an
+     * empty list (ok=true); corrupt JSON decodes to empty with ok=false;
+     * decoded entries are normalized and capped to the newest
+     * [com.webdavsync.sync.SyncMetrics.MAX_HISTORY_ENTRIES].
+     */
+    fun decodeRunMetrics(raw: String?): Decoded<List<SyncRunMetric>> {
+        if (raw == null) return Decoded(emptyList(), ok = true)
+        return try {
+            val value = json.decodeFromString(
+                kotlinx.serialization.builtins.ListSerializer(SyncRunMetric.serializer()),
+                raw,
+            )
+            Decoded(com.webdavsync.sync.SyncMetrics.normalizeHistory(value), ok = true)
+        } catch (_: Exception) {
+            Decoded(emptyList(), ok = false)
+        }
+    }
+
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()), emptyList())
 
@@ -381,6 +419,18 @@ object StateCodec {
 
     fun encodeLogs(value: List<SyncLogEntry>) =
         encode(value, kotlinx.serialization.builtins.ListSerializer(SyncLogEntry.serializer()))
+
+    fun encodeTransferDiagnostics(value: List<TransferDiagnosticEntry>) =
+        encode(
+            com.webdavsync.sync.SyncMetrics.normalizeDiagnostics(value),
+            kotlinx.serialization.builtins.ListSerializer(TransferDiagnosticEntry.serializer()),
+        )
+
+    fun encodeRunMetrics(value: List<SyncRunMetric>) =
+        encode(
+            com.webdavsync.sync.SyncMetrics.normalizeHistory(value),
+            kotlinx.serialization.builtins.ListSerializer(SyncRunMetric.serializer()),
+        )
 
     fun encodeSynced(value: List<SyncedFileRecord>) =
         encode(value, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()))
