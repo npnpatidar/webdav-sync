@@ -2,9 +2,13 @@ package com.webdavsync
 
 import com.webdavsync.crypto.FileCrypto
 import com.webdavsync.data.SyncMode
+import com.webdavsync.sync.ChecksumAlgorithm
 import com.webdavsync.sync.ContentHash
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.RangeGetResult
+import com.webdavsync.sync.ResumeKeyProvider
+import com.webdavsync.sync.ResumeSidecar
+import com.webdavsync.sync.ServerChecksum
 import com.webdavsync.sync.SyncEngine
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +48,33 @@ class CrossRunResumeTest {
 
     private fun sidecarName(ruleId: String, relativePath: String, remotePath: String): String =
         ".wds-resume-" + keyFor(ruleId, relativePath, remotePath)
+
+    private fun rewriteSidecar(
+        f: EngineFixture,
+        root: FakeLocalFs.Node,
+        ruleId: String,
+        relativePath: String,
+        remotePath: String,
+        metadata: ResumeSidecar.Metadata,
+        key: ByteArray = testResumeKey,
+    ) {
+        val node = (f.fs.children(root).firstOrNull {
+            it.isFile && it.name == sidecarName(ruleId, relativePath, remotePath)
+        } ?: f.fs.addFile(root, sidecarName(ruleId, relativePath, remotePath)))
+            as FakeLocalFs.Node
+        val bytes = ResumeSidecar.encode(metadata, key)
+        assertNotNull("valid test sidecar must encode", bytes)
+        node.content = bytes!!
+    }
+
+    private fun decodeSidecar(f: EngineFixture, root: FakeLocalFs.Node, ruleId: String, relativePath: String, remotePath: String): ResumeSidecar.Metadata {
+        val node = f.fs.children(root).single {
+            it.isFile && it.name == sidecarName(ruleId, relativePath, remotePath)
+        } as FakeLocalFs.Node
+        val result = ResumeSidecar.decode(node.content, testResumeKey)
+        assertTrue("sidecar must decode as valid v2: $result", result is ResumeSidecar.DecodeResult.Valid)
+        return (result as ResumeSidecar.DecodeResult.Valid).metadata
+    }
 
     private fun hasResumeResidue(f: EngineFixture, name: String = ""): Boolean =
         f.fs.allNodes.any {
@@ -97,11 +128,16 @@ class CrossRunResumeTest {
         val sidecar = f.fs.children(root).single { it.name == sidecarName(rule.id, "a.bin", "sync/a.bin") }
         assertEquals(6, (temp as FakeLocalFs.Node).content.size)
         val sidecarText = String((sidecar as FakeLocalFs.Node).content, Charsets.UTF_8)
-        assertTrue(sidecarText.contains("v=1"))
+        assertTrue(sidecarText.contains("v=2"))
         assertTrue(sidecarText.contains("size=16"))
         assertTrue(sidecarText.contains("enc=0"))
         assertFalse("sidecar must not leak plaintext name", sidecarText.contains("a.bin"))
         assertFalse("sidecar must not leak content", sidecarText.contains("0123456789"))
+        val meta = decodeSidecar(f, root, rule.id, "a.bin", "sync/a.bin")
+        assertEquals(6L, meta.receivedBytes)
+        assertEquals(16L, meta.expectedSize)
+        assertEquals(sha(content.copyOf(6)), meta.sha256)
+        assertEquals(keyFor(rule.id, "a.bin", "sync/a.bin"), meta.bindingId)
 
         f.remote.openGetRangeHandler = null
         f.remote.rangeGetCalls.clear()
@@ -232,6 +268,9 @@ class CrossRunResumeTest {
         val sidecarText = String((sidecar as FakeLocalFs.Node).content, Charsets.UTF_8)
         assertTrue(sidecarText.contains("size=${cipher.size}"))
         assertTrue(sidecarText.contains("enc=1"))
+        val meta = decodeSidecar(f, root, rule.id, "a.txt", "vault/a.txt.enc")
+        assertEquals(half.toLong(), meta.receivedBytes)
+        assertEquals(sha(cipher.copyOf(half)), meta.sha256)
         assertEquals(
             half,
             (f.fs.children(root).single {
@@ -764,26 +803,62 @@ class CrossRunResumeTest {
     fun strictSidecarParserRejectsMalformedNegativesAndStartsFresh() {
         fun b64(value: String): String =
             Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray())
-        val etag = b64("\"e1\"")
-        val valid = "v=1\nsize=16\netag=$etag\nenc=0\n"
-        val invalid = listOf(
-            "future v=2" to valid.replace("v=1", "v=2"),
-            "duplicate line" to "v=1\nsize=16\nsize=16\netag=$etag\nenc=0\n",
-            "malformed line" to "v=1\nsize=16\nnot-a-line\netag=$etag\nenc=0\n",
-            "missing enc" to "v=1\nsize=16\netag=$etag\n",
-            "missing v" to "size=16\netag=$etag\nenc=0\n",
-            "unknown key" to "$valid extra=1\n",
-            "bad base64" to "v=1\nsize=16\netag=!!!\nenc=0\n",
-            "negative size" to "v=1\nsize=-1\netag=$etag\nenc=0\n",
-            "bad enc" to "v=1\nsize=16\netag=$etag\nenc=2\n",
-            "oversized" to valid + "x".repeat(1100) + "\n",
+        val content = "0123456789ABCDEF".toByteArray()
+        val binding = keyFor("r1", "a.bin", "sync/a.bin")
+        val validMeta = ResumeSidecar.Metadata(
+            expectedSize = 16L,
+            receivedBytes = 6L,
+            etag = "\"e1\"",
+            encrypted = false,
+            sha256 = sha(content.copyOf(6)),
+            bindingId = binding,
         )
-        for ((caseName, text) in invalid) {
+        val validBytes = ResumeSidecar.encode(validMeta, testResumeKey)!!
+        val validText = String(validBytes, Charsets.US_ASCII)
+        fun flipField(marker: String): ByteArray {
+            val idx = validText.indexOf(marker)
+            require(idx >= 0)
+            val pos = idx + marker.length
+            val replacement = if (validText[pos] == '0') '1' else '0'
+            return (validText.substring(0, pos) + replacement + validText.substring(pos + 1))
+                .toByteArray(Charsets.US_ASCII)
+        }
+        val legacy = "v=1\nsize=16\netag=${b64("\"e1\"")}\nenc=0\n".toByteArray(Charsets.US_ASCII)
+        val invalid = listOf(
+            "legacy v1" to legacy,
+            "future v3" to validText.replace("\nv=2\n", "\nv=3\n").toByteArray(Charsets.US_ASCII),
+            "duplicate line" to validText.replace("\nsize=16\n", "\nsize=16\nsize=16\n")
+                .toByteArray(Charsets.US_ASCII),
+            "malformed line" to validText.replace("\nrecv=6\n", "\nnot-a-line\n")
+                .toByteArray(Charsets.US_ASCII),
+            "missing bind" to validText.lines().filterNot { it.startsWith("bind=") }
+                .joinToString("\n", postfix = "\n").toByteArray(Charsets.US_ASCII),
+            "missing magic" to validText.lines().drop(1).joinToString("\n", postfix = "\n")
+                .toByteArray(Charsets.US_ASCII),
+            "unknown key" to validText.replace("\nmac=", "\nextra=1\nmac=")
+                .toByteArray(Charsets.US_ASCII),
+            "bad base64" to validText.replace(Regex("\netag=[^\n]+"), "\netag=!!!")
+                .toByteArray(Charsets.US_ASCII),
+            "negative size" to validText.replace("\nsize=16\n", "\nsize=-1\n")
+                .toByteArray(Charsets.US_ASCII),
+            "bad enc" to validText.replace("\nenc=0\n", "\nenc=2\n")
+                .toByteArray(Charsets.US_ASCII),
+            "oversized" to (validText + "x".repeat(2100) + "\n").toByteArray(Charsets.US_ASCII),
+            "truncated" to validText.dropLast(5).toByteArray(Charsets.US_ASCII),
+            "tampered tag" to flipField("mac="),
+            "tampered digest" to flipField("sha="),
+            "tampered binding" to flipField("bind="),
+            "tampered recv" to validText.replace("\nrecv=6\n", "\nrecv=5\n")
+                .toByteArray(Charsets.US_ASCII),
+            "tampered enc" to validText.replace("\nenc=0\n", "\nenc=1\n")
+                .toByteArray(Charsets.US_ASCII),
+            "control byte" to validBytes.copyOf().also { it[it.size / 2] = 0 },
+        )
+        for ((caseName, bytes) in invalid) {
             val f = EngineFixture()
             val root = f.tree()
             val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
             f.setState(listOf(rule))
-            val content = "0123456789ABCDEF".toByteArray()
             f.remote.addFile("sync/a.bin", content)
             f.remote.etags["sync/a.bin"] = "\"e1\""
             partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
@@ -791,7 +866,7 @@ class CrossRunResumeTest {
             val sidecar = f.fs.children(root).single {
                 it.name == sidecarName(rule.id, "a.bin", "sync/a.bin")
             } as FakeLocalFs.Node
-            sidecar.content = text.toByteArray()
+            sidecar.content = bytes
 
             f.remote.openGetRangeHandler = null
             f.remote.rangeGetCalls.clear()
@@ -962,6 +1037,17 @@ class CrossRunResumeTest {
             it.name == tempName(rule.id, "a.bin", "sync/a.bin")
         } as FakeLocalFs.Node
         temp.content = content.copyOf() // simulate complete wire temp left before promote
+        rewriteSidecar(
+            f, root, rule.id, "a.bin", "sync/a.bin",
+            ResumeSidecar.Metadata(
+                expectedSize = content.size.toLong(),
+                receivedBytes = content.size.toLong(),
+                etag = "\"e1\"",
+                encrypted = false,
+                sha256 = sha(content),
+                bindingId = keyFor(rule.id, "a.bin", "sync/a.bin"),
+            ),
+        )
 
         f.remote.openGetRangeHandler = null
         f.remote.rangeGetCalls.clear()
@@ -1078,4 +1164,319 @@ class CrossRunResumeTest {
         assertArrayEquals("keep".toByteArray(), f.remote.files["sync/keep.txt"])
         assertEquals(setOf("gone.txt", "keep.txt"), f.store.state.syncedFiles.map { it.relativePath }.toSet())
     }
+
+    // ---- SYNC-03: digest/HMAC tamper, legacy, keys, checkpoints -------------
+
+    @Test
+    fun tamperedPartialTempByteDetectedBeforeSpliceAndRedownloadsFull() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+        val temp = f.fs.children(root).single {
+            it.name == tempName(rule.id, "a.bin", "sync/a.bin")
+        } as FakeLocalFs.Node
+        assertEquals(6, temp.content.size)
+        temp.content[0] = (temp.content[0].toInt() xor 0x01).toByte()
+
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.downloaded)
+        assertEquals("tampered partial must never be spliced", listOf(0L), f.remote.rangeGetCalls.map { it.offset })
+        val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertFalse(hasResumeResidue(f))
+        assertEquals(sha(content), f.store.state.syncedFiles.single().localHash)
+    }
+
+    @Test
+    fun tamperedPartialWithFailureKeepsOldLocalAndRecordAndNeverSplices() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val old = "abc".toByteArray()
+        val node = f.fs.addFile(root, "a.txt", old, modified = 500L)
+        val newContent = "0123456789abcdef".toByteArray()
+        f.remote.addFile("sync/a.txt", newContent)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e2\"", localHash = sha(old),
+        )
+        f.setState(listOf(rule), listOf(rec))
+        partialThen503(f, newContent, deliverBytes = 6, path = "sync/a.txt")
+        assertEquals(1, sync(f.engine).errors)
+        val temp = f.fs.children(root).single {
+            it.name == tempName(rule.id, "a.txt", "sync/a.txt")
+        } as FakeLocalFs.Node
+        temp.content[2] = (temp.content[2].toInt() xor 0x40).toByte()
+
+        f.remote.openGetRangeHandler = { _, _ ->
+            throw HttpStatusException(503, "GET sync/a.txt: unavailable (503)")
+        }
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(1, s2.errors)
+        assertEquals(0, s2.downloaded)
+        assertTrue("tampered partial must not be sent as a range", f.remote.rangeGetCalls.all { it.offset == 0L })
+        assertArrayEquals("old local untouched", old, node.content)
+        assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertEquals(1, f.store.state.syncedFiles.size)
+        assertEquals(node.uri, f.store.state.syncedFiles.single().localUri)
+        assertEquals(sha(old), f.store.state.syncedFiles.single().localHash)
+        assertFalse(hasResumeResidue(f))
+    }
+
+    @Test
+    fun legacyV1SidecarRejectedDiscardedAndFullRedownloaded() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+        val etag = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("\"e1\"".toByteArray(Charsets.UTF_8))
+        val sidecar = f.fs.children(root).single {
+            it.name == sidecarName(rule.id, "a.bin", "sync/a.bin")
+        } as FakeLocalFs.Node
+        sidecar.content = "v=1\nsize=16\netag=$etag\nenc=0\n".toByteArray(Charsets.UTF_8)
+
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.downloaded)
+        assertEquals(listOf(0L), f.remote.rangeGetCalls.map { it.offset })
+        val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertFalse(hasResumeResidue(f))
+    }
+
+    @Test
+    fun tornSidecarOrCrashBetweenTempAndSidecarFailsClosed() {
+        val content = "0123456789ABCDEF".toByteArray()
+        for (mode in listOf("temp-advanced", "sidecar-truncated", "temp-shortened", "temp-byte-flipped")) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/a.bin", content)
+            f.remote.etags["sync/a.bin"] = "\"e1\""
+            partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+            assertEquals("$mode first errors", 1, sync(f.engine).errors)
+            val temp = f.fs.children(root).single {
+                it.name == tempName(rule.id, "a.bin", "sync/a.bin")
+            } as FakeLocalFs.Node
+            val sidecar = f.fs.children(root).single {
+                it.name == sidecarName(rule.id, "a.bin", "sync/a.bin")
+            } as FakeLocalFs.Node
+            when (mode) {
+                "temp-advanced" -> temp.content = temp.content + "XY".toByteArray()
+                "sidecar-truncated" -> sidecar.content = sidecar.content.copyOf(sidecar.content.size / 2)
+                "temp-shortened" -> temp.content = temp.content.copyOf(3)
+                "temp-byte-flipped" -> temp.content[5] = (temp.content[5].toInt() xor 0x01).toByte()
+            }
+
+            f.remote.openGetRangeHandler = null
+            f.remote.rangeGetCalls.clear()
+            val s2 = sync(f.engine)
+            assertEquals("$mode errors", 0, s2.errors)
+            assertEquals("$mode downloaded", 1, s2.downloaded)
+            assertEquals("$mode fresh GET", listOf(0L), f.remote.rangeGetCalls.map { it.offset })
+            val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+            assertArrayEquals("$mode content", content, (local as FakeLocalFs.Node).content)
+            assertFalse("$mode residue", hasResumeResidue(f))
+        }
+    }
+
+    @Test
+    fun missingRotatedOrCorruptKeyRejectsResumeFailSafe() {
+        val content = "0123456789ABCDEF".toByteArray()
+        val otherKey = ByteArray(32) { 0x5A }
+        val providers = listOf(
+            "rotated" to ResumeKeyProvider { otherKey },
+            "null" to ResumeKeyProvider { null },
+            "short" to ResumeKeyProvider { ByteArray(5) },
+            "throws" to ResumeKeyProvider { throw IllegalStateException("keystore unavailable") },
+        )
+        for ((label, provider) in providers) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/a.bin", content)
+            f.remote.etags["sync/a.bin"] = "\"e1\""
+            partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+            assertEquals("$label first errors", 1, sync(f.engine).errors)
+
+            val alternate = SyncEngine(f.deps.copy(resumeKeyProvider = provider))
+            f.remote.openGetRangeHandler = null
+            f.remote.rangeGetCalls.clear()
+            val s2 = sync(alternate)
+            assertEquals("$label errors", 0, s2.errors)
+            assertEquals("$label downloaded", 1, s2.downloaded)
+            assertEquals("$label must not splice", listOf(0L), f.remote.rangeGetCalls.map { it.offset })
+            val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+            assertArrayEquals("$label content", content, (local as FakeLocalFs.Node).content)
+            assertFalse("$label residue", hasResumeResidue(f))
+            assertEquals(sha(content), f.store.state.syncedFiles.single().localHash)
+        }
+    }
+
+    @Test
+    fun sidecarBindsFileIdentityEtagSizeEncryptedFlagEvenWithValidHmac() {
+        val content = "0123456789ABCDEF".toByteArray()
+        val partial = content.copyOf(6)
+        fun meta(
+            binding: String,
+            expected: Long = 16L,
+            etag: String = "\"e1\"",
+            encrypted: Boolean = false,
+        ) = ResumeSidecar.Metadata(
+            expectedSize = expected,
+            receivedBytes = 6L,
+            etag = etag,
+            encrypted = encrypted,
+            sha256 = sha(partial),
+            bindingId = binding,
+        )
+        data class Case(val label: String, val build: (String) -> ResumeSidecar.Metadata)
+        val cases = listOf(
+            Case("cross-file binding") { meta("f".repeat(32)) },
+            Case("etag mismatch") { binding -> meta(binding, etag = "\"e2\"") },
+            Case("size mismatch") { binding -> meta(binding, expected = 17L) },
+            Case("encrypted flag mismatch") { binding -> meta(binding, encrypted = true) },
+        )
+        for (case in cases) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/a.bin", content)
+            f.remote.etags["sync/a.bin"] = "\"e1\""
+            f.fs.addFile(
+                root, tempName(rule.id, "a.bin", "sync/a.bin"), partial,
+                modified = f.now,
+            )
+            val binding = keyFor(rule.id, "a.bin", "sync/a.bin")
+            rewriteSidecar(
+                f, root, rule.id, "a.bin", "sync/a.bin",
+                case.build(binding), key = testResumeKey,
+            )
+
+            f.remote.rangeGetCalls.clear()
+            val s = sync(f.engine)
+            assertEquals("${case.label} errors", 0, s.errors)
+            assertEquals("${case.label} downloaded", 1, s.downloaded)
+            assertEquals(
+                "${case.label} must not splice",
+                listOf(0L),
+                f.remote.rangeGetCalls.map { it.offset },
+            )
+            val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+            assertArrayEquals("${case.label} content", content, (local as FakeLocalFs.Node).content)
+            assertFalse("${case.label} residue", hasResumeResidue(f))
+        }
+    }
+
+    @Test
+    fun resumedDownloadChecksumMismatchDeletesPairAndNeverPromotesOrRecords() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = "0123456789ABCDEF".toByteArray()
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        f.remote.checksums["sync/a.bin"] = ServerChecksum(ChecksumAlgorithm.SHA256, "0".repeat(64))
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+        assertTrue(hasResumeResidue(f))
+
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(1, s2.errors)
+        assertEquals(0, s2.downloaded)
+        assertEquals(listOf(6L), f.remote.rangeGetCalls.map { it.offset })
+        assertTrue(f.store.state.logs.last().message.contains("checksum mismatch"))
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.fs.children(root).none { it.isFile && it.name == "a.bin" })
+        assertFalse(hasResumeResidue(f))
+    }
+
+    @Test
+    fun cancellationDuringResumedAppendCheckpointsMatchingDigestForNextRun() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val content = ByteArray(256 * 1024) { (it % 251).toByte() }
+        f.remote.addFile("sync/a.bin", content)
+        f.remote.etags["sync/a.bin"] = "\"e1\""
+        partialThen503(f, content, deliverBytes = 6, path = "sync/a.bin")
+        assertEquals(1, sync(f.engine).errors)
+
+        val entered = CountDownLatch(1)
+        lateinit var job: Job
+        val remaining = content.copyOfRange(6, content.size)
+        f.remote.openGetRangeHandler = { call, _ ->
+            if (call.offset == 6L) {
+                RangeGetResult.Partial(
+                    body = scriptedResponseBody(
+                        remaining,
+                        onRead = { read ->
+                            if (read >= 64 * 1024) {
+                                entered.countDown()
+                                job.cancel()
+                            }
+                        },
+                    ),
+                    start = 6L,
+                    endInclusive = content.size - 1L,
+                    total = content.size.toLong(),
+                )
+            } else {
+                throw HttpStatusException(503, "GET sync/a.bin: unavailable (503)")
+            }
+        }
+        job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { f.engine.runAll() }
+        job.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        job.join()
+        assertTrue(job.isCancelled)
+        val temp = f.fs.children(root).single {
+            it.name == tempName(rule.id, "a.bin", "sync/a.bin")
+        } as FakeLocalFs.Node
+        assertTrue("resumed append kept partial bytes", temp.content.size > 6)
+        assertTrue("partial incomplete", temp.content.size < content.size)
+        val partialSize = temp.content.size.toLong()
+        val meta = decodeSidecar(f, root, rule.id, "a.bin", "sync/a.bin")
+        assertEquals(partialSize, meta.receivedBytes)
+        assertEquals(sha(temp.content.copyOf(partialSize.toInt())), meta.sha256)
+
+        f.remote.openGetRangeHandler = null
+        f.remote.rangeGetCalls.clear()
+        val s2 = sync(f.engine)
+        assertEquals(0, s2.errors)
+        assertEquals(1, s2.downloaded)
+        assertEquals(partialSize, f.remote.rangeGetCalls.first().offset)
+        val local = f.fs.children(root).single { it.isFile && it.name == "a.bin" }
+        assertArrayEquals(content, (local as FakeLocalFs.Node).content)
+        assertFalse(hasResumeResidue(f))
+        assertEquals(sha(content), f.store.state.syncedFiles.single().localHash)
+    }
+
 }
