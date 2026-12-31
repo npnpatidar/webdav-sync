@@ -39,6 +39,10 @@ Options:
   --skip-docs-version   Skip README/PLAN/HANDOFF/TESTING freshness check.
   --allow-unreleased    Relax version/tag/changelog/docs-version checks for
                         pre-release dev builds (reported as WARN, not FAIL).
+  --ambient-env, --no-project-env
+                        Do not source apk-build/env.sh; require a valid ambient
+                        JAVA_HOME/ANDROID_HOME toolchain (also enabled by
+                        RELEASE_CHECK_AMBIENT_ENV=1).
   --help, -h            Show this help and exit.
 
 Checks:
@@ -51,9 +55,10 @@ Checks:
     current versionName (e.g. "## [0.6.0] - 2026-12-29").
   * Docs freshness: README.md, PLAN.md, HANDOFF.md and TESTING.md must each
     mention the current version string or tag.
-  * Gradle: sources apk-build/env.sh when present (preserving exported
-    variables, e.g. ANDROID_HOME/JAVA_HOME) and appends
-    $WEBDAV_AAPT2_OVERRIDE when set. Runs
+  * Gradle: prefers a valid ambient JAVA_HOME/ANDROID_HOME toolchain (with
+    build-tools aapt2); otherwise sources apk-build/env.sh when present and
+    validates the resulting toolchain paths (failing and restoring the
+    previous environment on errors). Appends $WEBDAV_AAPT2_OVERRIDE when set. Runs
     :app:testDebugUnitTest :app:lintDebug :app:lintRelease
     :app:assembleDebug :app:assembleDebugAndroidTest.
     If release signing is configured (WEBDAV_RELEASE_* env vars or
@@ -102,6 +107,7 @@ SKIP_LIVE=0
 SKIP_APK=0
 SKIP_DOCS_VERSION=0
 ALLOW_UNRELEASED=0
+AMBIENT_ENV=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -155,6 +161,7 @@ while [ "$#" -gt 0 ]; do
     --skip-apk) SKIP_APK=1; shift ;;
     --skip-docs-version) SKIP_DOCS_VERSION=1; shift ;;
     --allow-unreleased) ALLOW_UNRELEASED=1; shift ;;
+    --ambient-env|--no-project-env) AMBIENT_ENV=1; shift ;;
     --)
       shift
       [ "$#" -eq 0 ] || die_usage "unexpected positional argument: $1"
@@ -167,6 +174,10 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "${RELEASE_CHECK_AMBIENT_ENV:-}" = "1" ] || [ "${RELEASE_CHECK_AMBIENT_ENV:-}" = "true" ]; then
+  AMBIENT_ENV=1
+fi
 
 if [ ! -d "$ROOT" ]; then
   echo "release-check: --root directory not found: $ROOT" >&2
@@ -225,9 +236,34 @@ LIVE_TMPDIR=""
 LIVE_RCLONE_PID=""
 
 stop_live_server() {
-  if [ -n "${LIVE_RCLONE_PID:-}" ]; then
-    kill "$LIVE_RCLONE_PID" 2>/dev/null || true
-    wait "$LIVE_RCLONE_PID" 2>/dev/null || true
+  local pid="${LIVE_RCLONE_PID:-}"
+  if [ -n "$pid" ]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      local tenths="${RELEASE_CHECK_LIVE_STOP_TENTHS:-50}"
+      local i=0 state=""
+      while [ "$i" -lt "$tenths" ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+          break
+        fi
+        state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+        state="${state//[[:space:]]/}"
+        case "$state" in
+          Z*) break ;;
+        esac
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+        state="${state//[[:space:]]/}"
+        case "$state" in
+          Z*) ;;
+          *) kill -KILL "$pid" 2>/dev/null || true ;;
+        esac
+      fi
+    fi
+    wait "$pid" 2>/dev/null || true
     LIVE_RCLONE_PID=""
   fi
   if [ -n "${LIVE_TMPDIR:-}" ] && [ -d "$LIVE_TMPDIR" ]; then
@@ -250,33 +286,164 @@ trap 'exit 129' HUP
 
 # ---- helpers ---------------------------------------------------------------
 
-ENV_SOURCED=0
-ensure_project_env() {
-  if [ "$ENV_SOURCED" -eq 1 ]; then
+ENV_DONE=0
+ENV_OK=1
+
+nonblank() {
+  [[ "${1:-}" =~ [^[:space:]] ]]
+}
+
+override_path_valid() {
+  local override="${WEBDAV_AAPT2_OVERRIDE:-}"
+  if [ -z "$override" ]; then
     return 0
   fi
-  ENV_SOURCED=1
-  local env_file="$ROOT_ABS/apk-build/env.sh"
-  if [ -f "$env_file" ]; then
-    local rc=0
-    set +u
-    set +e
-    # Source into this shell so JAVA_HOME/ANDROID_HOME/WEBDAV_AAPT2_OVERRIDE
-    # persist. Route the env script's informational output to stderr so the
-    # checklist stdout stays clean.
-    # shellcheck disable=SC1091
-    . "$env_file" >&2
-    rc=$?
-    set -e
-    set -u
-    if [ "$rc" -ne 0 ]; then
-      record FAIL "Project environment" "apk-build/env.sh failed (exit $rc)"
-    else
-      record PASS "Project environment" "sourced apk-build/env.sh"
+  local -a tokens=()
+  read -r -a tokens <<< "$override"
+  local tok path found=0
+  for tok in "${tokens[@]}"; do
+    case "$tok" in
+      -Pandroid.aapt2FromMavenOverride=*)
+        path="${tok#*=}"
+        if [ -n "$path" ] && [ -e "$path" ]; then
+          found=1
+        fi
+        ;;
+    esac
+  done
+  [ "$found" -eq 1 ]
+}
+
+has_build_tools_aapt2() {
+  local sdk="$1" d
+  [ -n "$sdk" ] && [ -d "$sdk/build-tools" ] || return 1
+  for d in "$sdk"/build-tools/*; do
+    [ -d "$d" ] || continue
+    if [ -x "$d/aapt2" ]; then
+      return 0
     fi
-  else
-    record SKIP "Project environment" "no apk-build/env.sh present; using ambient environment"
+  done
+  return 1
+}
+
+ambient_toolchain_problems() {
+  local problems="" sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME:-}/bin/java" ]; then
+    problems="$problems JAVA_HOME (java executable)"
   fi
+  if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+    problems="$problems ANDROID_HOME (directory)"
+  elif ! has_build_tools_aapt2 "$sdk"; then
+    problems="$problems ANDROID_HOME/build-tools/aapt2"
+  fi
+  if ! override_path_valid; then
+    problems="$problems WEBDAV_AAPT2_OVERRIDE (aapt2 path)"
+  fi
+  printf '%s' "$problems"
+}
+
+sourced_env_problems() {
+  local problems="" sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME:-}/bin/java" ]; then
+    problems="$problems JAVA_HOME (java executable)"
+  fi
+  if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+    problems="$problems ANDROID_HOME (directory)"
+  elif ! has_build_tools_aapt2 "$sdk"; then
+    problems="$problems ANDROID_HOME/build-tools/aapt2"
+  fi
+  if ! override_path_valid; then
+    problems="$problems WEBDAV_AAPT2_OVERRIDE (aapt2 path)"
+  fi
+  printf '%s' "$problems"
+}
+
+ensure_project_env() {
+  if [ "$ENV_DONE" -eq 1 ]; then
+    [ "$ENV_OK" -eq 1 ]
+    return
+  fi
+  ENV_DONE=1
+
+  local env_file="$ROOT_ABS/apk-build/env.sh"
+  local problems=""
+
+  if [ "$AMBIENT_ENV" -eq 1 ]; then
+    problems="$(ambient_toolchain_problems)"
+    if [ -n "$problems" ]; then
+      record FAIL "Project environment" "ambient environment requested but incomplete:${problems# }"
+      ENV_OK=0
+      return 1
+    fi
+    record PASS "Project environment" "using ambient toolchain (project env skipped)"
+    ENV_OK=1
+    return 0
+  fi
+
+  # Prefer a valid ambient toolchain; only source the host-specific project
+  # env when ambient is incomplete and the script exists.
+  problems="$(ambient_toolchain_problems)"
+  if [ -z "$problems" ]; then
+    local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+    record PASS "Project environment" "using valid ambient environment (JAVA_HOME=$JAVA_HOME ANDROID_HOME=$sdk)"
+    ENV_OK=1
+    return 0
+  fi
+
+  if [ ! -f "$env_file" ]; then
+    record SKIP "Project environment" "no apk-build/env.sh present; using ambient environment"
+    ENV_OK=1
+    return 0
+  fi
+
+  # Snapshot the variables the env script may change so a failed or broken
+  # script can be rolled back instead of poisoning later checks.
+  local had_java=0 old_java="" had_android=0 old_android=""
+  local had_sdkroot=0 old_sdkroot="" had_override=0 old_override=""
+  local old_path="$PATH"
+  if [ "${JAVA_HOME+x}" = x ]; then had_java=1; old_java="$JAVA_HOME"; fi
+  if [ "${ANDROID_HOME+x}" = x ]; then had_android=1; old_android="$ANDROID_HOME"; fi
+  if [ "${ANDROID_SDK_ROOT+x}" = x ]; then had_sdkroot=1; old_sdkroot="$ANDROID_SDK_ROOT"; fi
+  if [ "${WEBDAV_AAPT2_OVERRIDE+x}" = x ]; then had_override=1; old_override="$WEBDAV_AAPT2_OVERRIDE"; fi
+
+  local rc=0
+  set +u
+  set +e
+  # Source into this shell so JAVA_HOME/ANDROID_HOME/WEBDAV_AAPT2_OVERRIDE
+  # persist. Route the env script's informational output to stderr so the
+  # checklist stdout stays clean.
+  # shellcheck disable=SC1091
+  . "$env_file" >&2
+  rc=$?
+  set -e
+  set -u
+
+  if [ "$rc" -ne 0 ]; then
+    if [ "$had_java" -eq 1 ]; then export JAVA_HOME="$old_java"; else unset JAVA_HOME || true; fi
+    if [ "$had_android" -eq 1 ]; then export ANDROID_HOME="$old_android"; else unset ANDROID_HOME || true; fi
+    if [ "$had_sdkroot" -eq 1 ]; then export ANDROID_SDK_ROOT="$old_sdkroot"; else unset ANDROID_SDK_ROOT || true; fi
+    if [ "$had_override" -eq 1 ]; then export WEBDAV_AAPT2_OVERRIDE="$old_override"; else unset WEBDAV_AAPT2_OVERRIDE || true; fi
+    export PATH="$old_path"
+    record FAIL "Project environment" "apk-build/env.sh failed (exit $rc); restored previous environment"
+    ENV_OK=0
+    return 1
+  fi
+
+  problems="$(sourced_env_problems)"
+  if [ -n "$problems" ]; then
+    if [ "$had_java" -eq 1 ]; then export JAVA_HOME="$old_java"; else unset JAVA_HOME || true; fi
+    if [ "$had_android" -eq 1 ]; then export ANDROID_HOME="$old_android"; else unset ANDROID_HOME || true; fi
+    if [ "$had_sdkroot" -eq 1 ]; then export ANDROID_SDK_ROOT="$old_sdkroot"; else unset ANDROID_SDK_ROOT || true; fi
+    if [ "$had_override" -eq 1 ]; then export WEBDAV_AAPT2_OVERRIDE="$old_override"; else unset WEBDAV_AAPT2_OVERRIDE || true; fi
+    export PATH="$old_path"
+    record FAIL "Project environment" "apk-build/env.sh set invalid environment (missing:${problems# }); restored previous environment"
+    ENV_OK=0
+    return 1
+  fi
+
+  record PASS "Project environment" "sourced apk-build/env.sh"
+  ENV_OK=1
+  return 0
 }
 
 GRADLE_CMD=()
@@ -428,8 +595,59 @@ VERSION_CODE=""
 if [ ! -f "$GRADLE_FILE" ]; then
   record FAIL "Version parse" "missing app/build.gradle.kts at $GRADLE_FILE"
 else
-  VERSION_NAME="$(sed -nE 's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$GRADLE_FILE" | head -n 1)"
-  VERSION_CODE="$(sed -nE 's/.*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$GRADLE_FILE" | head -n 1)"
+  version_info="$(awk '
+    function strip_comments(line,   i, n, c, nxt, out, q) {
+      out = ""
+      q = ""
+      i = 1
+      n = length(line)
+      while (i <= n) {
+        c = substr(line, i, 1)
+        nxt = substr(line, i + 1, 1)
+        if (in_block) {
+          if (c == "*" && nxt == "/") { in_block = 0; i += 2; continue }
+          i++
+          continue
+        }
+        if (q != "") {
+          out = out c
+          if (c == q && (i == 1 || substr(line, i - 1, 1) != "\\")) q = ""
+          i++
+          continue
+        }
+        if (c == "\"" || c == "'"'"'") { q = c; out = out c; i++; continue }
+        if (c == "/" && nxt == "/") break
+        if (c == "/" && nxt == "*") { in_block = 1; i += 2; continue }
+        out = out c
+        i++
+      }
+      return out
+    }
+    BEGIN { in_block = 0; vname = ""; vcode = "" }
+    {
+      line = strip_comments($0)
+      if (vname == "" && line ~ /^[[:space:]]*versionName[[:space:]]*=/) {
+        rest = line
+        sub(/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*/, "", rest)
+        q = substr(rest, 1, 1)
+        if (q == "\"" || q == "'"'"'") {
+          rest = substr(rest, 2)
+          idx = index(rest, q)
+          if (idx > 1) vname = substr(rest, 1, idx - 1)
+        }
+      }
+      if (vcode == "" && line ~ /^[[:space:]]*versionCode[[:space:]]*=/) {
+        rest = line
+        sub(/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*/, "", rest)
+        if (match(rest, /^[0-9]+/)) vcode = substr(rest, RSTART, RLENGTH)
+      }
+    }
+    END { print vname; print vcode }
+  ' "$GRADLE_FILE")"
+  {
+    IFS= read -r VERSION_NAME || true
+    IFS= read -r VERSION_CODE || true
+  } <<< "$version_info"
   if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
     record FAIL "Version parse" "could not parse versionName/versionCode from app/build.gradle.kts"
     VERSION_NAME=""
@@ -569,18 +787,42 @@ fi
 
 # ---- 5. Gradle tests/lint/build -------------------------------------------
 
-release_signing_configured=0
-if [ -n "${WEBDAV_RELEASE_STORE_FILE:-}" ] && [ -n "${WEBDAV_RELEASE_STORE_PASSWORD:-}" ] && \
-   [ -n "${WEBDAV_RELEASE_KEY_ALIAS:-}" ] && [ -n "${WEBDAV_RELEASE_KEY_PASSWORD:-}" ]; then
-  release_signing_configured=1
-fi
-if [ -f "$ROOT_ABS/keystore.properties" ]; then
-  if grep -Eq '^[[:space:]]*storeFile[[:space:]]*=' "$ROOT_ABS/keystore.properties" && \
-     grep -Eq '^[[:space:]]*storePassword[[:space:]]*=' "$ROOT_ABS/keystore.properties" && \
-     grep -Eq '^[[:space:]]*keyAlias[[:space:]]*=' "$ROOT_ABS/keystore.properties" && \
-     grep -Eq '^[[:space:]]*keyPassword[[:space:]]*=' "$ROOT_ABS/keystore.properties"; then
-    release_signing_configured=1
+keystore_property_nonblank() {
+  local file="$1" key="$2"
+  [ -f "$file" ] || return 1
+  awk -v key="$key" '
+    BEGIN { found = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*[#!]/) next
+      sub(/^[[:space:]]+/, "", line)
+      if (index(line, key) == 1) {
+        rest = substr(line, length(key) + 1)
+        if (rest ~ /^[[:space:]]*[=:]/ || rest ~ /^[[:space:]]+/) {
+          sub(/^[[:space:]]*[=:]?[[:space:]]*/, "", rest)
+          if (rest ~ /[^[:space:]]/) { found = 1; exit }
+        }
+      }
+    }
+    END { exit found ? 0 : 1 }
+  ' "$file"
+}
+
+signing_field_nonblank() {
+  local env_value="$1" key="$2"
+  if nonblank "$env_value"; then
+    return 0
   fi
+  keystore_property_nonblank "$ROOT_ABS/keystore.properties" "$key"
+}
+
+release_signing_configured=0
+if signing_field_nonblank "${WEBDAV_RELEASE_STORE_FILE:-}" "storeFile" && \
+   signing_field_nonblank "${WEBDAV_RELEASE_STORE_PASSWORD:-}" "storePassword" && \
+   signing_field_nonblank "${WEBDAV_RELEASE_KEY_ALIAS:-}" "keyAlias" && \
+   signing_field_nonblank "${WEBDAV_RELEASE_KEY_PASSWORD:-}" "keyPassword"; then
+  release_signing_configured=1
 fi
 
 if [ "$SKIP_GRADLE" -eq 1 ]; then
@@ -589,8 +831,10 @@ if [ "$SKIP_GRADLE" -eq 1 ]; then
 elif [ "$SKIP_BUILD" -eq 1 ]; then
   record SKIP "Gradle tests/lint/build" "--skip-build: reusing existing test results without running Gradle"
 else
-  ensure_project_env
-  if [ ! -f "$ROOT_ABS/gradlew" ]; then
+  ensure_project_env || true
+  if [ "$ENV_OK" -ne 1 ]; then
+    record SKIP "Gradle tests/lint/build" "skipped: project environment validation failed"
+  elif [ ! -f "$ROOT_ABS/gradlew" ]; then
     record FAIL "Gradle tests/lint/build" "gradlew not found at $ROOT_ABS/gradlew"
   else
     setup_gradle_cmd
@@ -649,7 +893,11 @@ pick_free_port() {
 }
 
 run_live_webdav() {
-  ensure_project_env
+  ensure_project_env || true
+  if [ "$ENV_OK" -ne 1 ]; then
+    record SKIP "Live WebDAV matrix" "skipped: project environment validation failed"
+    return 0
+  fi
   if [ ! -f "$ROOT_ABS/gradlew" ]; then
     record FAIL "Live WebDAV matrix" "gradlew not found at $ROOT_ABS/gradlew"
     return 0
@@ -673,21 +921,41 @@ run_live_webdav() {
     --user testuser --pass testpass >"$LIVE_TMPDIR/rclone.log" 2>&1 &
   LIVE_RCLONE_PID=$!
 
-  local ready=0 attempt
-  for attempt in $(seq 1 30); do
+  local ready=0 attempt probe_rc=0 probe_status="" probe_err=""
+  local attempts="${RELEASE_CHECK_LIVE_READY_ATTEMPTS:-30}"
+  local interval="${RELEASE_CHECK_LIVE_READY_INTERVAL:-1}"
+  local attempts_done=0
+  local curl_err_file="$LIVE_TMPDIR/curl-readiness.err"
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    attempts_done=$attempt
     if ! kill -0 "$LIVE_RCLONE_PID" 2>/dev/null; then
       break
     fi
-    if curl -s -o /dev/null --max-time 2 -u testuser:testpass \
-      -X PROPFIND -H "Depth: 0" "http://127.0.0.1:$port/" >/dev/null 2>&1; then
+    probe_status=""
+    probe_rc=0
+    probe_err=""
+    probe_status="$(curl -sS --fail --connect-timeout 2 --max-time 2 \
+      -o /dev/null -w '%{http_code}' -u testuser:testpass \
+      -X PROPFIND -H "Depth: 0" "http://127.0.0.1:$port/" 2>"$curl_err_file")" || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ] && { [ "$probe_status" = "207" ] || [ "$probe_status" = "200" ]; }; then
       ready=1
       break
     fi
-    sleep 1
+    probe_err="$(head -n 1 "$curl_err_file" 2>/dev/null || true)"
+    if [ "$attempt" -lt "$attempts" ]; then
+      sleep "$interval"
+    fi
   done
 
   if [ "$ready" -ne 1 ]; then
-    record FAIL "Live WebDAV matrix" "rclone WebDAV server did not become ready on 127.0.0.1:$port"
+    local diag="curl_exit=$probe_rc http_status=${probe_status:-none} attempts=$attempts_done"
+    if [ -n "$probe_err" ]; then
+      diag="$diag curl_error=$probe_err"
+    fi
+    if ! kill -0 "$LIVE_RCLONE_PID" 2>/dev/null; then
+      diag="$diag rclone_exited_early=yes"
+    fi
+    record FAIL "Live WebDAV matrix" "rclone WebDAV server did not become ready on 127.0.0.1:$port ($diag)"
     stop_live_server
     return 0
   fi
@@ -776,10 +1044,58 @@ find_apksigner() {
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   [ -n "$sdk" ] || return 1
   [ -d "$sdk/build-tools" ] || return 1
+  local d name entries=()
+  for d in "$sdk"/build-tools/*; do
+    [ -d "$d" ] || continue
+    [ -f "$d/apksigner" ] || continue
+    name="${d##*/}"
+    entries+=("$name"$'\t'"$d/apksigner")
+  done
+  [ "${#entries[@]}" -gt 0 ] || return 1
   local latest=""
-  latest="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
-  if [ -n "$latest" ] && [ -f "$latest/apksigner" ]; then
-    printf '%s\n' "$latest/apksigner"
+  latest="$(printf '%s\n' "${entries[@]}" | awk -F '\t' '
+    function cmpver(a, b,   pa, pb, na, nb, n, i, x, y, ma, mb, sa, sb) {
+      na = split(a, pa, ".")
+      nb = split(b, pb, ".")
+      n = (na > nb ? na : nb)
+      for (i = 1; i <= n; i++) {
+        x = (i <= na ? pa[i] : "0")
+        y = (i <= nb ? pb[i] : "0")
+        if (match(x, /^[0-9]+/)) {
+          ma = substr(x, 1, RLENGTH)
+          sa = substr(x, RLENGTH + 1)
+        } else {
+          ma = "0"; sa = x
+        }
+        if (match(y, /^[0-9]+/)) {
+          mb = substr(y, 1, RLENGTH)
+          sb = substr(y, RLENGTH + 1)
+        } else {
+          mb = "0"; sb = y
+        }
+        sub(/^0+/, "", ma); if (ma == "") ma = "0"
+        sub(/^0+/, "", mb); if (mb == "") mb = "0"
+        if (length(ma) != length(mb)) return (length(ma) < length(mb)) ? -1 : 1
+        if (ma != mb) return ((ma + 0) < (mb + 0)) ? -1 : 1
+        if (sa == "" && sb != "") return 1
+        if (sa != "" && sb == "") return -1
+        if (sa != sb) return (sa < sb) ? -1 : 1
+      }
+      return 0
+    }
+    BEGIN { best = ""; bestpath = "" }
+    {
+      name = $1
+      path = $2
+      if (best == "" || cmpver(name, best) > 0) {
+        best = name
+        bestpath = path
+      }
+    }
+    END { if (bestpath != "") print bestpath }
+  ')"
+  if [ -n "$latest" ] && [ -f "$latest" ]; then
+    printf '%s\n' "$latest"
     return 0
   fi
   return 1
@@ -817,20 +1133,34 @@ verify_apk_checksum_files() {
   fi
   local candidate
   for candidate in "${candidates[@]}"; do
-    if awk -v expected="$apk_sha" '
+    if awk -v expected="$apk_sha" -v base="$base" '
+      function basename(p,   parts, n) {
+        n = split(p, parts, "/")
+        return parts[n]
+      }
       /^[[:space:]]*$/ { next }
       /^[[:space:]]*#/ { next }
       {
         line=$0
         gsub(/\r/, "", line)
+        sub(/^[[:space:]]+/, "", line)
         n=split(line, fields, /[[:space:]]+/)
-        if (n >= 1 && tolower(fields[1]) == tolower(expected)) { found=1; exit }
+        if (n >= 2 && tolower(fields[1]) == tolower(expected)) {
+          fname=fields[2]
+          sub(/^\*/, "", fname)
+          sub(/^\.\//, "", fname)
+          bn=basename(fname)
+          if (bn == base || bn == "app-release.apk" || fname == base || fname == "app-release.apk") {
+            found=1
+            exit
+          }
+        }
       }
       END { exit found ? 0 : 1 }
     ' "$candidate"; then
-      record PASS "APK checksum file" "$candidate contains matching SHA-256"
+      record PASS "APK checksum file" "$candidate contains matching SHA-256 for $base"
     else
-      record FAIL "APK checksum file" "$candidate does not contain expected SHA-256 $apk_sha"
+      record FAIL "APK checksum file" "$candidate does not contain expected SHA-256 $apk_sha for $base"
     fi
   done
 }
@@ -858,9 +1188,11 @@ else
       record PASS "APK artifact" "$APK_PATH exists; sha256=$apk_sha"
       verify_apk_checksum_files "$APK_PATH" "$apk_sha"
 
-      ensure_project_env
+      ensure_project_env || true
       apksigner_bin=""
-      if ! apksigner_bin="$(find_apksigner)"; then
+      if [ "$ENV_OK" -ne 1 ]; then
+        record SKIP "APK signature" "project environment validation failed"
+      elif ! apksigner_bin="$(find_apksigner)"; then
         record FAIL "APK signature" "apksigner not found (APKSIGNER=${APKSIGNER:-<unset>}); set APKSIGNER or ANDROID_HOME with build-tools"
       else
         signer_output=""

@@ -144,7 +144,16 @@ EOF
 
   printf 'fake release apk fixture\n' > "$FIX/app/build/outputs/apk/release/app-release.apk"
 
+  mkdir -p "$FIX/fake-jdk/bin" "$FIX/fake-sdk/build-tools/37.0.0"
+  printf '#!/bin/sh\nexit 0\n' > "$FIX/fake-jdk/bin/java"
+  printf '#!/bin/sh\nexit 0\n' > "$FIX/fake-aapt2"
+  printf '#!/bin/sh\nexit 0\n' > "$FIX/fake-sdk/build-tools/37.0.0/aapt2"
+  chmod +x "$FIX/fake-jdk/bin/java" "$FIX/fake-aapt2" "$FIX/fake-sdk/build-tools/37.0.0/aapt2"
+
   cat > "$FIX/apk-build/env.sh" <<EOF
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/fake-sdk"
+export ANDROID_SDK_ROOT="$FIX/fake-sdk"
 export WEBDAV_AAPT2_OVERRIDE="-Pandroid.aapt2FromMavenOverride=$FIX/fake-aapt2"
 if [ -n "\${ENV_MARKER:-}" ]; then
   printf 'sourced\n' >> "\$ENV_MARKER"
@@ -216,6 +225,10 @@ fi
 if [ -n "${RCLONE_ROOT_FILE:-}" ]; then
   printf '%s\n' "${3:-}" > "$RCLONE_ROOT_FILE"
 fi
+if [ "${RCLONE_IGNORE_TERM:-0}" = "1" ]; then
+  trap '' TERM
+  exec sleep 300
+fi
 exec sleep 300
 EOF
   chmod +x "$FIX/bin/rclone"
@@ -226,13 +239,31 @@ set -euo pipefail
 if [ -n "${CURL_LOG:-}" ]; then
   printf '%s\n' "$*" >> "$CURL_LOG"
 fi
-exit 0
+case "${CURL_MODE:-ok}" in
+  timeout)
+    printf 'curl: (28) Operation timed out after 2000 milliseconds\n' >&2
+    exit 28
+    ;;
+  fail)
+    printf 'curl: (22) The requested URL returned error: 500\n' >&2
+    printf '500'
+    exit 22
+    ;;
+  badstatus)
+    printf '404'
+    exit 0
+    ;;
+  *)
+    printf '207'
+    exit 0
+    ;;
+esac
 EOF
   chmod +x "$FIX/bin/curl"
 
   export PATH="$FIX/bin:$ORIG_PATH"
   export APKSIGNER="$FIX/bin/apksigner"
-  unset ANDROID_HOME ANDROID_SDK_ROOT 2>/dev/null || true
+  unset ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME WEBDAV_AAPT2_OVERRIDE 2>/dev/null || true
   export GRADLE_ARG_LOG="$FIX/gradle-args.log"
   export APKSIGNER_LOG="$FIX/apksigner.log"
   export RCLONE_LOG="$FIX/rclone.log"
@@ -245,6 +276,9 @@ EOF
   unset GRADLE_EXIT GRADLE_LIVE_EXIT APKSIGNER_FAIL 2>/dev/null || true
   unset WEBDAV_RELEASE_STORE_FILE WEBDAV_RELEASE_STORE_PASSWORD \
     WEBDAV_RELEASE_KEY_ALIAS WEBDAV_RELEASE_KEY_PASSWORD 2>/dev/null || true
+  unset CURL_MODE RCLONE_IGNORE_TERM RELEASE_CHECK_AMBIENT_ENV \
+    RELEASE_CHECK_LIVE_READY_ATTEMPTS RELEASE_CHECK_LIVE_READY_INTERVAL \
+    RELEASE_CHECK_LIVE_STOP_TENTHS 2>/dev/null || true
 }
 
 run_check() {
@@ -593,10 +627,13 @@ new_fixture
 mkdir -p "$FIX/sdk/build-tools/36.0.0" "$FIX/sdk/build-tools/37.0.0"
 cp "$FIX/bin/apksigner" "$FIX/sdk/build-tools/36.0.0/apksigner"
 cp "$FIX/bin/apksigner" "$FIX/sdk/build-tools/37.0.0/apksigner"
+cp "$FIX/fake-aapt2" "$FIX/sdk/build-tools/36.0.0/aapt2"
+cp "$FIX/fake-aapt2" "$FIX/sdk/build-tools/37.0.0/aapt2"
 chmod +x "$FIX/sdk/build-tools/36.0.0/apksigner" "$FIX/sdk/build-tools/37.0.0/apksigner"
 unset APKSIGNER
 export ANDROID_HOME="$FIX/sdk"
-run_check "$FIX" --skip-build --skip-live
+export JAVA_HOME="$FIX/fake-jdk"
+run_check "$FIX" --skip-build --skip-live --ambient-env
 assert_rc 0 "latest ANDROID_HOME build-tools apksigner selected"
 assert_file_contains "build-tools 37 selected" "$FIX/apksigner.log" "37.0.0/apksigner"
 
@@ -639,7 +676,317 @@ else
   echo "skip - git not available; repository cleanliness tests skipped" >&2
 fi
 
+# ---- 8. Environment sourcing, ambient toolchain and broken env scripts -----
+
+# Workflow explicitly opts into the ambient env so host-specific env.sh is skipped.
+if grep -Fq -- "--ambient-env" "$SCRIPT_DIR/../.github/workflows/release-check.yml"; then
+  pass "release-check workflow passes --ambient-env"
+else
+  fail "release-check workflow passes --ambient-env"
+fi
+
+# Valid ambient toolchain is preferred automatically even when env.sh exists.
+new_fixture
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/fake-sdk"
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 0 "valid ambient toolchain passes without sourcing env.sh"
+assert_contains "ambient toolchain preferred" "using valid ambient environment"
+if [ ! -e "$FIX/env.marker" ]; then
+  pass "env.sh not sourced when ambient toolchain is valid"
+else
+  fail "env.sh not sourced when ambient toolchain is valid"
+fi
+assert_file_contains "ambient gradle lacks aapt2 override" "$FIX/gradle-args.log" "AAPT2="
+if grep -Fq -- "AAPT2=-Pandroid" "$FIX/gradle-args.log"; then
+  fail "ambient run did not receive project aapt2 override"
+else
+  pass "ambient run did not receive project aapt2 override"
+fi
+
+# Explicit --ambient-env and --no-project-env skip env.sh even without gradle.
+new_fixture
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/fake-sdk"
+run_check "$FIX" --skip-live --skip-apk --ambient-env
+assert_rc 0 "--ambient-env succeeds with valid toolchain"
+assert_contains "--ambient-env records project env skip" "using ambient toolchain (project env skipped)"
+if [ ! -e "$FIX/env.marker" ]; then
+  pass "--ambient-env does not source env.sh"
+else
+  fail "--ambient-env does not source env.sh"
+fi
+
+new_fixture
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/fake-sdk"
+run_check "$FIX" --skip-live --skip-apk --no-project-env
+assert_rc 0 "--no-project-env alias succeeds with valid toolchain"
+if [ ! -e "$FIX/env.marker" ]; then
+  pass "--no-project-env does not source env.sh"
+else
+  fail "--no-project-env does not source env.sh"
+fi
+
+new_fixture
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/fake-sdk"
+export RELEASE_CHECK_AMBIENT_ENV=1
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 0 "RELEASE_CHECK_AMBIENT_ENV=1 succeeds with valid toolchain"
+if [ ! -e "$FIX/env.marker" ]; then
+  pass "RELEASE_CHECK_AMBIENT_ENV=1 does not source env.sh"
+else
+  fail "RELEASE_CHECK_AMBIENT_ENV=1 does not source env.sh"
+fi
+
+# --ambient-env with missing toolchain fails clearly instead of falling back.
+new_fixture
+run_check "$FIX" --skip-live --skip-apk --ambient-env
+assert_rc 1 "--ambient-env with incomplete toolchain fails"
+assert_contains "ambient incomplete diagnostic" "ambient environment requested but incomplete"
+assert_contains "ambient incomplete names JAVA_HOME" "JAVA_HOME"
+assert_contains "ambient failure skips gradle" "skipped: project environment validation failed"
+if [ ! -e "$FIX/env.marker" ]; then
+  pass "--ambient-env failure does not source env.sh"
+else
+  fail "--ambient-env failure does not source env.sh"
+fi
+
+# Broken env.sh that exits 0 but exports nonexistent paths must fail and restore.
+new_fixture
+cat > "$FIX/apk-build/env.sh" <<EOF
+export JAVA_HOME="$FIX/missing-jdk"
+export ANDROID_HOME="$FIX/missing-sdk"
+export ANDROID_SDK_ROOT="$FIX/missing-sdk"
+export WEBDAV_AAPT2_OVERRIDE="-Pandroid.aapt2FromMavenOverride=$FIX/missing-aapt2"
+EOF
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 1 "env.sh with broken paths fails despite exit 0"
+assert_contains "broken env reports invalid environment" "apk-build/env.sh set invalid environment"
+assert_contains "broken env names missing paths" "JAVA_HOME"
+assert_contains "broken env mentions restore" "restored previous environment"
+assert_contains "broken env skips gradle" "skipped: project environment validation failed"
+if [ ! -f "$FIX/gradle-args.log" ]; then
+  pass "gradle not run after broken env.sh"
+else
+  fail "gradle not run after broken env.sh"
+fi
+
+# env.sh exiting nonzero is detected and also fails clearly.
+new_fixture
+cat > "$FIX/apk-build/env.sh" <<'EOF'
+return 3
+EOF
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 1 "nonzero env.sh exit fails"
+assert_contains "nonzero env.sh exit reported" "apk-build/env.sh failed (exit 3)"
+assert_contains "nonzero env.sh mentions restore" "restored previous environment"
+
+# ---- 9. Version parsing robustness ----------------------------------------
+
+new_fixture
+cat > "$FIX/app/build.gradle.kts" <<'EOF'
+/*
+ * versionName = "9.9.9"
+ * versionCode = 999
+ */
+android {
+    defaultConfig {
+        // versionName = "8.8.8"
+        // versionCode = 888
+        /* versionName = "7.7.7"; versionCode = 777 */
+        someVersionName = "4.4.4"
+        otherVersionCode = 55
+        versionCode   =    42 // trailing comment
+        versionName   =   '1.2.3'
+    }
+}
+EOF
+run_check "$FIX" --tag v1.2.3 --skip-live --skip-apk
+assert_rc 0 "version parser ignores comments/decoys and handles single quotes"
+assert_contains "single-quoted versionName parsed" "versionName=1.2.3 versionCode=42"
+
+new_fixture
+cat > "$FIX/app/build.gradle.kts" <<'EOF'
+android {
+    defaultConfig {
+        // versionName = "0.0.1"
+        versionName = "1.2.3"
+        versionCode = 42
+    }
+}
+EOF
+run_check "$FIX" --tag v1.2.3 --skip-live --skip-apk
+assert_rc 0 "version parser handles double quotes with commented decoy"
+assert_contains "double-quoted versionName parsed" "versionName=1.2.3 versionCode=42"
+
+# ---- 10. Checksum filename binding ----------------------------------------
+
+new_fixture
+APK_DIR="$FIX/app/build/outputs/apk/release"
+sha="$(sha256sum "$APK_DIR/app-release.apk" | awk '{print $1}')"
+printf '%s  wrong-name.apk\n' "$sha" > "$APK_DIR/SHA256SUMS"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 1 "matching hash with different filename fails checksum"
+assert_contains "different filename checksum failure" "does not contain expected SHA-256"
+
+new_fixture
+APK_DIR="$FIX/app/build/outputs/apk/release"
+(cd "$APK_DIR" && sha="$(sha256sum app-release.apk | awk '{print $1}')" && printf '%s *app-release.apk\n' "$sha" > SHA256SUMS)
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "SHA256SUMS binary marker *filename passes"
+
+# Custom APK may be listed as app-release.apk or its own basename.
+new_fixture
+APK_DIR="$FIX/app/build/outputs/apk/release"
+mv "$APK_DIR/app-release.apk" "$FIX/custom.apk"
+sha="$(sha256sum "$FIX/custom.apk" | awk '{print $1}')"
+printf '%s  app-release.apk\n' "$sha" > "$FIX/SHA256SUMS"
+run_check "$FIX" --skip-build --skip-live --apk "$FIX/custom.apk"
+assert_rc 0 "SHA256SUMS app-release.apk name allowed for custom APK basename"
+
+# ---- 11. Signing detection requires non-blank values ---------------------
+
+new_fixture
+cat > "$FIX/keystore.properties" <<'EOF'
+storeFile=
+storePassword=   
+keyAlias=
+keyPassword=
+EOF
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 0 "blank keystore.properties still passes checklist"
+if [ -f "$FIX/gradle-args.log" ] && grep -Fq -- ":app:assembleRelease" "$FIX/gradle-args.log"; then
+  fail "blank keystore.properties does not add assembleRelease"
+else
+  pass "blank keystore.properties does not add assembleRelease"
+fi
+
+new_fixture
+cat > "$FIX/keystore.properties" <<'EOF'
+storeFile=/tmp/dummy.keystore
+storePassword=
+keyAlias=dummy
+keyPassword=dummy
+EOF
+run_check "$FIX" --skip-live --skip-apk
+assert_rc 0 "partially blank keystore.properties passes checklist"
+if [ -f "$FIX/gradle-args.log" ] && grep -Fq -- ":app:assembleRelease" "$FIX/gradle-args.log"; then
+  fail "partially blank keystore.properties does not add assembleRelease"
+else
+  pass "partially blank keystore.properties does not add assembleRelease"
+fi
+
+new_fixture
+export WEBDAV_RELEASE_STORE_FILE="   "
+export WEBDAV_RELEASE_STORE_PASSWORD="   "
+export WEBDAV_RELEASE_KEY_ALIAS="   "
+export WEBDAV_RELEASE_KEY_PASSWORD="   "
+run_check "$FIX" --skip-live --skip-apk
+unset WEBDAV_RELEASE_STORE_FILE WEBDAV_RELEASE_STORE_PASSWORD \
+  WEBDAV_RELEASE_KEY_ALIAS WEBDAV_RELEASE_KEY_PASSWORD
+assert_rc 0 "blank release signing env vars pass checklist"
+if [ -f "$FIX/gradle-args.log" ] && grep -Fq -- ":app:assembleRelease" "$FIX/gradle-args.log"; then
+  fail "blank release signing env vars do not add assembleRelease"
+else
+  pass "blank release signing env vars do not add assembleRelease"
+fi
+
+# ---- 12. Live readiness failure, timeout and stubborn server cleanup ------
+
+new_fixture
+export CURL_MODE=fail
+export RELEASE_CHECK_LIVE_READY_ATTEMPTS=2
+export RELEASE_CHECK_LIVE_READY_INTERVAL=0
+run_check "$FIX" --skip-apk
+assert_rc 1 "live readiness HTTP failure fails checklist"
+assert_contains "readiness failure diagnostic" "did not become ready"
+assert_contains "readiness failure reports curl exit" "curl_exit=22"
+assert_contains "readiness failure reports status" "http_status=500"
+assert_file_contains "readiness probe uses curl --fail" "$FIX/curl.log" "--fail"
+if [ -f "$FIX/rclone.pid" ] && ! kill -0 "$(cat "$FIX/rclone.pid")" 2>/dev/null; then
+  pass "rclone cleaned up after readiness failure"
+else
+  fail "rclone cleaned up after readiness failure"
+fi
+if [ -f "$FIX/rclone.root" ] && [ ! -e "$(cat "$FIX/rclone.root")" ]; then
+  pass "live temp directory cleaned up after readiness failure"
+else
+  fail "live temp directory cleaned up after readiness failure"
+fi
+
+new_fixture
+export CURL_MODE=timeout
+export RELEASE_CHECK_LIVE_READY_ATTEMPTS=2
+export RELEASE_CHECK_LIVE_READY_INTERVAL=0
+run_check "$FIX" --skip-apk
+assert_rc 1 "live readiness timeout fails checklist"
+assert_contains "readiness timeout diagnostic" "did not become ready"
+assert_contains "readiness timeout reports curl error" "Operation timed out"
+assert_contains "readiness timeout reports curl exit" "curl_exit=28"
+if [ -f "$FIX/rclone.pid" ] && ! kill -0 "$(cat "$FIX/rclone.pid")" 2>/dev/null; then
+  pass "rclone cleaned up after readiness timeout"
+else
+  fail "rclone cleaned up after readiness timeout"
+fi
+
+new_fixture
+export RCLONE_IGNORE_TERM=1
+export RELEASE_CHECK_LIVE_STOP_TENTHS=5
+run_check "$FIX" --skip-apk
+assert_rc 0 "live matrix passes with server ignoring TERM (KILL escalation)"
+if [ -f "$FIX/rclone.pid" ]; then
+  stubborn_pid="$(cat "$FIX/rclone.pid")"
+  if kill -0 "$stubborn_pid" 2>/dev/null; then
+    fail "TERM-ignoring rclone killed after escalation"
+    kill -KILL "$stubborn_pid" 2>/dev/null || true
+  else
+    pass "TERM-ignoring rclone killed after escalation"
+  fi
+else
+  fail "TERM-ignoring rclone pid recorded"
+fi
+if [ -f "$FIX/rclone.root" ] && [ ! -e "$(cat "$FIX/rclone.root")" ]; then
+  pass "live temp directory cleaned up after stubborn server"
+else
+  fail "live temp directory cleaned up after stubborn server"
+fi
+
+# ---- 13. Portable apksigner selection and non-bash shebang ---------------
+
+new_fixture
+unset APKSIGNER
+mkdir -p "$FIX/sdk-ver/build-tools/9.0.0" "$FIX/sdk-ver/build-tools/10.0.0"
+cp "$FIX/bin/apksigner" "$FIX/sdk-ver/build-tools/9.0.0/apksigner"
+cp "$FIX/bin/apksigner" "$FIX/sdk-ver/build-tools/10.0.0/apksigner"
+cp "$FIX/fake-aapt2" "$FIX/sdk-ver/build-tools/9.0.0/aapt2"
+cp "$FIX/fake-aapt2" "$FIX/sdk-ver/build-tools/10.0.0/aapt2"
+chmod +x "$FIX/sdk-ver/build-tools/9.0.0/apksigner" "$FIX/sdk-ver/build-tools/10.0.0/apksigner"
+export JAVA_HOME="$FIX/fake-jdk"
+export ANDROID_HOME="$FIX/sdk-ver"
+run_check "$FIX" --skip-build --skip-live --ambient-env
+assert_rc 0 "numeric build-tools 10.0.0 selected over 9.0.0"
+assert_file_contains "build-tools 10 selected portably" "$FIX/apksigner.log" "10.0.0/apksigner"
+
+new_fixture
+cat > "$FIX/posix-apksigner" <<'EOF'
+#!/bin/sh
+set -eu
+if [ -n "${APKSIGNER_LOG:-}" ]; then
+  printf 'POSIX_SIGNER=%s\n' "$0" >> "$APKSIGNER_LOG"
+fi
+printf 'Signer #1 certificate DN: CN=%s, OU=Release, O=Test, L=Test, C=IN\n' "${FAKE_CERT_CN:-WebDAV Sync}"
+printf 'Signer #1 certificate SHA-256 digest: %s\n' "${FAKE_CERT_SHA:-b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d}"
+EOF
+chmod +x "$FIX/posix-apksigner"
+export APKSIGNER="$FIX/posix-apksigner"
+run_check "$FIX" --skip-build --skip-live
+assert_rc 0 "non-bash posix apksigner is executed directly"
+assert_file_contains "posix apksigner invoked" "$FIX/apksigner.log" "POSIX_SIGNER=$FIX/posix-apksigner"
+
 # ---- Summary ---------------------------------------------------------------
+
 
 TOTAL=$((TESTS_PASSED + TESTS_FAILED))
 printf '\n%s passed, %s failed (%s assertions)\n' "$TESTS_PASSED" "$TESTS_FAILED" "$TOTAL"
