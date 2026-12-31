@@ -5,6 +5,7 @@ import com.webdavsync.sync.SyncCollection
 import com.webdavsync.sync.SyncCollectionErrorCode
 import com.webdavsync.sync.SyncCollectionHttpErrorKind
 import com.webdavsync.sync.SyncCollectionLimits
+import com.webdavsync.sync.SyncCollectionResponse
 import com.webdavsync.sync.SyncLevel
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -48,6 +49,24 @@ class SyncCollectionTest {
         append(extra)
     }
 
+    private fun assertFailedClosed(result: SyncCollectionResponse, expected: SyncCollectionErrorCode) {
+        assertFalse(result.ok)
+        assertTrue(result.requiresFallback)
+        assertNotNull(result.error)
+        assertEquals(expected, result.error?.code)
+        assertNull(result.error?.href)
+        val message = result.error?.message.orEmpty()
+        assertFalse(message.contains("secret"))
+        assertFalse(message.contains(token1))
+        assertNull(result.syncToken)
+        assertNull(result.nextSyncToken)
+        assertFalse(result.syncTokenPresent)
+        assertTrue(result.changed.isEmpty())
+        assertTrue(result.removed.isEmpty())
+        assertFalse(result.truncated)
+        assertTrue(result.error!!.message.length <= 256)
+    }
+
     // ---------------------------------------------------------------------
     // Request builder
     // ---------------------------------------------------------------------
@@ -75,11 +94,21 @@ class SyncCollectionTest {
     @Test
     fun buildsIncrementalLevelOneAndLimitBodyInRfcOrder() {
         val body = SyncCollection.buildReportBody(token1, SyncLevel.ONE, limit = 25)
-        assertTrue(body.contains("<D:sync-token>$token1</D:sync-token>"))
-        assertTrue(body.contains("<D:sync-level>1</D:sync-level>"))
+        assertEquals(
+            """<?xml version="1.0" encoding="utf-8"?>""" +
+                """<D:sync-collection xmlns:D="DAV:">""" +
+                """<D:sync-token>$token1</D:sync-token>""" +
+                """<D:sync-level>1</D:sync-level>""" +
+                """<D:limit><D:nresults>25</D:nresults></D:limit>""" +
+                """<D:prop>""" +
+                """<D:resourcetype/><D:getcontentlength/><D:getlastmodified/>""" +
+                """<D:getetag/><D:getcontentmd5/><D:checksum/>""" +
+                """</D:prop></D:sync-collection>""",
+            body,
+        )
         val tokenIndex = body.indexOf("<D:sync-token>")
         val levelIndex = body.indexOf("<D:sync-level>")
-        val limitIndex = body.indexOf("<D:limit><D:nresults>25</D:nresults></D:limit>")
+        val limitIndex = body.indexOf("<D:limit>")
         val propIndex = body.indexOf("<D:prop>")
         assertTrue(tokenIndex in 0 until levelIndex)
         assertTrue(levelIndex < limitIndex)
@@ -180,6 +209,12 @@ class SyncCollectionTest {
         assertFalse(SyncCollection.syncTokensEqual(token1, null))
         assertFalse(SyncCollection.syncTokensEqual(null, token1))
         assertFalse(SyncCollection.syncTokensEqual("http://x/a%20b", "http://x/a b"))
+        // Invalid inputs are never considered equal, even when byte-identical.
+        assertFalse(SyncCollection.syncTokensEqual("not-valid", "not-valid"))
+        assertFalse(SyncCollection.syncTokensEqual(" http://x/a", " http://x/a"))
+        // Unpaired surrogates must not collide through UTF-8 replacement.
+        assertFalse(SyncCollection.syncTokensEqual("http://x/\uD800", "http://x/\uDC00"))
+        assertFalse(SyncCollection.syncTokensEqual("http://x/\uD800", "http://x/\uD800"))
     }
 
     // ---------------------------------------------------------------------
@@ -202,7 +237,7 @@ class SyncCollectionTest {
                     ),
                 ),
         )
-        val result = SyncCollection.parse(xml, root)
+        val result = SyncCollection.parse(xml, root, initialSync = true)
         assertNull(result.error)
         assertTrue(result.ok)
         assertTrue(result.complete)
@@ -269,19 +304,33 @@ class SyncCollectionTest {
     }
 
     @Test
-    fun propstat404AloneIsNotARemovedMemberAndFailsClosed() {
+    fun propstat404AloneYieldsChangedEntryWithUnknownPropsFlag() {
         val xml = multistatus(
             """<D:response><D:href>/dav/root/x</D:href>
                 <D:propstat><D:prop><D:resourcetype/><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
             </D:response>""",
         )
         val result = SyncCollection.parse(xml, root)
-        assertNotNull(result.error)
-        assertEquals(SyncCollectionErrorCode.NO_SUCCESSFUL_PROPSTAT, result.error?.code)
+        assertTrue(result.ok)
+        assertTrue(result.complete)
         assertTrue(result.removed.isEmpty())
-        assertTrue(result.changed.isEmpty())
-        assertNull(result.syncToken)
-        assertFalse(result.ok)
+        val entry = result.changed.single()
+        assertEquals("x", entry.relativePath)
+        assertTrue(entry.propsUnavailable)
+        assertEquals(-1L, entry.size)
+        assertNull(entry.etag)
+        assertNull(entry.lastModifiedEpochMs)
+        assertNull(entry.checksum)
+        assertFalse(entry.isCollection)
+        assertFalse(entry.checksumMalformed)
+        assertEquals(token1, result.nextSyncToken)
+
+        val selfOnly404 = multistatus(
+            """<D:response><D:href>/dav/root/</D:href>
+                <D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+            </D:response>""",
+        )
+        assertFailedClosed(SyncCollection.parse(selfOnly404, root), SyncCollectionErrorCode.INVALID_SELF_ENTRY)
     }
 
     @Test
@@ -318,10 +367,10 @@ class SyncCollectionTest {
 
         val selfFile = multistatus(changed("/dav/root/", props = "<D:resourcetype/>"))
         val fileResult = SyncCollection.parse(selfFile, root)
-        assertEquals(SyncCollectionErrorCode.INVALID_SELF_ENTRY, fileResult.error?.code)
+        assertFailedClosed(fileResult, SyncCollectionErrorCode.INVALID_SELF_ENTRY)
 
         val selfRemoved = multistatus("""<D:response><D:href>/dav/root/</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""")
-        assertEquals(SyncCollectionErrorCode.INVALID_SELF_ENTRY, SyncCollection.parse(selfRemoved, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(selfRemoved, root), SyncCollectionErrorCode.INVALID_SELF_ENTRY)
     }
 
     @Test
@@ -336,13 +385,13 @@ class SyncCollectionTest {
 
         val otherHost = multistatus(changed("https://evil.example.net/dav/root/a.txt", props = fileProps()))
         val rejected = SyncCollection.parse(otherHost, root, expectedOrigin = origin)
-        assertEquals(SyncCollectionErrorCode.OUT_OF_ROOT_HREF, rejected.error?.code)
+        assertFailedClosed(rejected, SyncCollectionErrorCode.OUT_OF_ROOT_HREF)
 
         val otherScheme = multistatus(changed("http://cloud.example.com/dav/root/a.txt", props = fileProps()))
-        assertEquals(SyncCollectionErrorCode.OUT_OF_ROOT_HREF, SyncCollection.parse(otherScheme, root, expectedOrigin = origin).error?.code)
+        assertFailedClosed(SyncCollection.parse(otherScheme, root, expectedOrigin = origin), SyncCollectionErrorCode.OUT_OF_ROOT_HREF)
 
         val noOrigin = multistatus(changed("https://cloud.example.com/dav/root/a.txt", props = fileProps()))
-        assertEquals(SyncCollectionErrorCode.INVALID_HREF, SyncCollection.parse(noOrigin, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(noOrigin, root), SyncCollectionErrorCode.INVALID_HREF)
     }
 
     @Test
@@ -371,22 +420,30 @@ class SyncCollectionTest {
         assertTrue(SyncCollection.parse(customPrefix, root).ok)
 
         val wrongRootNs = defaultNs.replace("xmlns=\"DAV:\"", "xmlns=\"urn:not-dav\"")
-        assertEquals(SyncCollectionErrorCode.WRONG_ROOT, SyncCollection.parse(wrongRootNs, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(wrongRootNs, root), SyncCollectionErrorCode.WRONG_ROOT)
 
         val wrongTokenNs = """<D:multistatus xmlns:D="DAV:" xmlns:X="urn:evil">
-            <D:sync-token>http://example.com/sync/1</D:sync-token>
+            <X:sync-token>http://example.com/sync/1</X:sync-token>
             <X:response><X:href>/dav/root/a</X:href></X:response></D:multistatus>"""
-        // Wrong-namespace response is an extension element: ignored, but a missing
-        // required resourcetype on DAV entries cannot happen if none are parsed.
+        assertFailedClosed(SyncCollection.parse(wrongTokenNs, root), SyncCollectionErrorCode.WRONG_NAMESPACE)
         val wrongToken = """<D:multistatus xmlns:D="DAV:" xmlns:X="urn:evil"><X:sync-token>http://example.com/sync/1</X:sync-token></D:multistatus>"""
-        assertEquals(SyncCollectionErrorCode.MISSING_SYNC_TOKEN, SyncCollection.parse(wrongToken, root).error?.code)
-        assertTrue(SyncCollection.parse(wrongTokenNs, root).ok)
-        assertTrue(SyncCollection.parse(wrongTokenNs, root).changed.isEmpty())
+        assertFailedClosed(SyncCollection.parse(wrongToken, root), SyncCollectionErrorCode.WRONG_NAMESPACE)
+
+        val wrongResponseOnly = """<D:multistatus xmlns:D="DAV:" xmlns:X="urn:evil">
+            <D:sync-token>$token1</D:sync-token>
+            <X:response><X:href>/dav/root/a</X:href></X:response></D:multistatus>"""
+        assertFailedClosed(SyncCollection.parse(wrongResponseOnly, root), SyncCollectionErrorCode.WRONG_NAMESPACE)
+
+        val wrongResponseMixed = """<D:multistatus xmlns:D="DAV:" xmlns:X="urn:evil">
+            <D:sync-token>$token1</D:sync-token>
+            ${changed("/dav/root/ok", props = fileProps())}
+            <X:response><X:href>/dav/root/a</X:href></X:response></D:multistatus>"""
+        assertFailedClosed(SyncCollection.parse(wrongResponseMixed, root), SyncCollectionErrorCode.WRONG_NAMESPACE)
 
         val wrongPropNs = multistatus(
             """<D:response><D:href>/dav/root/a</D:href><X:propstat xmlns:X="urn:evil"><X:prop><X:resourcetype/></X:prop><X:status>HTTP/1.1 200 OK</X:status></X:propstat></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.MALFORMED_PROPSTAT, SyncCollection.parse(wrongPropNs, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(wrongPropNs, root), SyncCollectionErrorCode.MALFORMED_PROPSTAT)
 
         val unbound = """<X:multistatus><X:response/></X:multistatus>"""
         assertNotNull(SyncCollection.parse(unbound, root).error)
@@ -413,19 +470,19 @@ class SyncCollectionTest {
     @Test
     fun rejectsDoctypeEntityDeclarationsAndUnknownOrInvalidEntities() {
         val doctype = """<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "boom">]><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>"""
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_DECLARATION, SyncCollection.parse(doctype, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(doctype, root), SyncCollectionErrorCode.UNSUPPORTED_DECLARATION)
 
         val entityDecl = """<?xml version="1.0"?><!ENTITY x "boom"><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>"""
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_DECLARATION, SyncCollection.parse(entityDecl, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(entityDecl, root), SyncCollectionErrorCode.UNSUPPORTED_DECLARATION)
 
         val unknownEntity = multistatus(changed("/dav/root/a&xxe;.txt", props = fileProps()))
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_ENTITY, SyncCollection.parse(unknownEntity, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(unknownEntity, root), SyncCollectionErrorCode.UNSUPPORTED_ENTITY)
 
         val invalidNumeric = multistatus(changed("/dav/root/a&#0;.txt", props = fileProps()))
-        assertEquals(SyncCollectionErrorCode.MALFORMED_XML, SyncCollection.parse(invalidNumeric, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(invalidNumeric, root), SyncCollectionErrorCode.MALFORMED_XML)
 
         val bareAmp = multistatus(changed("/dav/root/a&b.txt", props = fileProps()))
-        assertEquals(SyncCollectionErrorCode.MALFORMED_XML, SyncCollection.parse(bareAmp, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(bareAmp, root), SyncCollectionErrorCode.MALFORMED_XML)
     }
 
     // ---------------------------------------------------------------------
@@ -441,12 +498,12 @@ class SyncCollectionTest {
                     <D:error><D:sync-traversal-supported/></D:error></D:response>""" +
                 """<D:response><D:href>/dav/root/other/</D:href>
                     <D:status>HTTP/1.1 403 Forbidden</D:status>
-                    <D:error><D:supported-report/></D:error></D:response>""",
+                    <D:error><D:supported-report/></D:error></D:response>""" +
+                """<D:response><D:href>/dav/root/gone.txt</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""",
         )
         val result = SyncCollection.parse(xml, root)
-        assertEquals(1, result.changed.size)
-        assertTrue(result.unsupportedTraversal.isNotEmpty())
         assertEquals(2, result.unsupportedTraversal.size)
+        assertTrue(result.unsupportedTraversal.isNotEmpty())
         assertEquals(setOf("sync-traversal-supported"), result.unsupportedTraversal[0].errorElements)
         assertEquals(setOf("supported-report"), result.unsupportedTraversal[1].errorElements)
         assertEquals("shared", result.unsupportedTraversal[0].relativePath)
@@ -454,8 +511,13 @@ class SyncCollectionTest {
         assertTrue(result.requiresFallback)
         assertFalse(result.ok)
         assertFalse(result.complete)
-        assertNull(result.nextSyncToken)
         assertNull(result.error)
+        assertNull(result.syncToken)
+        assertNull(result.nextSyncToken)
+        assertFalse(result.syncTokenPresent)
+        assertFalse(result.truncated)
+        assertTrue(result.changed.isEmpty())
+        assertTrue(result.removed.isEmpty())
     }
 
     @Test
@@ -463,17 +525,17 @@ class SyncCollectionTest {
         val generic403 = multistatus(
             """<D:response><D:href>/dav/root/secret</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS, SyncCollection.parse(generic403, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(generic403, root), SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS)
 
         val wrongNs403 = multistatus(
             """<D:response><D:href>/dav/root/shared/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status><D:error><X:supported-report xmlns:X="urn:evil"/></D:error></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS, SyncCollection.parse(wrongNs403, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(wrongNs403, root), SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS)
 
         val propstat403 = multistatus(
             """<D:response><D:href>/dav/root/shared/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status><D:error><D:supported-report/></D:error><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.AMBIGUOUS_RESPONSE, SyncCollection.parse(propstat403, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(propstat403, root), SyncCollectionErrorCode.AMBIGUOUS_RESPONSE)
     }
 
     @Test
@@ -501,12 +563,12 @@ class SyncCollectionTest {
         val other = multistatus(
             """<D:response><D:href>/dav/root/child/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS, SyncCollection.parse(other, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(other, root), SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS)
 
         val ambiguous = multistatus(
             """<D:response><D:href>/dav/root/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
         )
-        assertEquals(SyncCollectionErrorCode.AMBIGUOUS_RESPONSE, SyncCollection.parse(ambiguous, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(ambiguous, root), SyncCollectionErrorCode.AMBIGUOUS_RESPONSE)
     }
 
     @Test
@@ -517,32 +579,30 @@ class SyncCollectionTest {
         val result = SyncCollection.parse(xml, root, expectedOrigin = origin)
         assertTrue(result.truncated)
         assertTrue(result.ok)
+        assertFalse(result.complete)
+        assertEquals(token1, result.nextSyncToken)
     }
 
     @Test
     fun requiresExactlyOneValidMultistatusSyncToken() {
         val noToken = multistatus(changed("/dav/root/a", props = fileProps()), token = null)
         val missing = SyncCollection.parse(noToken, root)
-        assertEquals(SyncCollectionErrorCode.MISSING_SYNC_TOKEN, missing.error?.code)
-        assertNull(missing.syncToken)
-        assertFalse(missing.syncTokenPresent)
+        assertFailedClosed(missing, SyncCollectionErrorCode.MISSING_SYNC_TOKEN)
 
         val duplicate = """<D:multistatus xmlns:D="DAV:">
             <D:sync-token>$token1</D:sync-token><D:sync-token>$token1</D:sync-token></D:multistatus>"""
-        assertEquals(SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN, SyncCollection.parse(duplicate, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(duplicate, root), SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN)
 
-        for (bad in listOf("", "not-a-uri", "http://x/a b", "http://x/a&#9;b", "http://x/a#f", "http://x/%ZZ", "&lt;tok&gt;")) {
+        for (bad in listOf("", "not-a-uri", "http://x/a b", "http://x/a&#9;b", "http://x/a#f", "http://x/%ZZ", "&lt;tok&gt;", " $token1", "$token1 ", "$token1\n")) {
             val xml = multistatus(changed("/dav/root/a", props = fileProps()), token = bad)
             val r = SyncCollection.parse(xml, root)
-            assertNotNull("token should fail: $bad", r.error)
-            assertEquals(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, r.error?.code)
-            assertNull(r.syncToken)
+            assertFailedClosed(r, SyncCollectionErrorCode.INVALID_SYNC_TOKEN)
         }
         val tooLong = multistatus("", token = "h:" + "a".repeat(SyncCollection.MAX_SYNC_TOKEN_CHARS))
-        assertEquals(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, SyncCollection.parse(tooLong, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(tooLong, root), SyncCollectionErrorCode.INVALID_SYNC_TOKEN)
 
         val tokenChild = """<D:multistatus xmlns:D="DAV:"><D:sync-token>$token1<D:x/></D:sync-token></D:multistatus>"""
-        assertEquals(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, SyncCollection.parse(tokenChild, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(tokenChild, root), SyncCollectionErrorCode.INVALID_SYNC_TOKEN)
     }
 
     @Test
@@ -567,6 +627,7 @@ class SyncCollectionTest {
             multistatus(changed("/dav/root/a", props = fileProps()) + changed("/dav/root/a", props = fileProps())),
             multistatus(changed("/dav/root/a", props = fileProps()) + changed("/dav/root/%61", props = fileProps())),
             multistatus(changed("/dav/root/dir/", props = "<D:resourcetype><D:collection/></D:resourcetype>") + changed("/dav/root/dir", props = "<D:resourcetype><D:collection/></D:resourcetype>")),
+            multistatus(changed("/dav/root/dir/", props = "<D:resourcetype><D:collection/></D:resourcetype>") + changed("/dav/root/dir", props = fileProps())),
             multistatus(changed("/dav/root/a", props = fileProps()) + """<D:response><D:href>/dav/root/a</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"""),
             multistatus(
                 changed("/dav/root/a", props = fileProps()) +
@@ -575,9 +636,7 @@ class SyncCollectionTest {
         )
         for (xml in duplicates) {
             val result = SyncCollection.parse(xml, root, expectedOrigin = origin)
-            assertEquals(SyncCollectionErrorCode.DUPLICATE_HREF, result.error?.code)
-            assertTrue(result.changed.isEmpty())
-            assertTrue(result.removed.isEmpty())
+            assertFailedClosed(result, SyncCollectionErrorCode.DUPLICATE_HREF)
         }
     }
 
@@ -600,26 +659,31 @@ class SyncCollectionTest {
         )
         for ((body, expected) in cases) {
             val result = SyncCollection.parse(multistatus(body), root)
-            assertEquals("body=$body", expected, result.error?.code)
-            assertFalse(result.ok)
-            assertNull(result.nextSyncToken)
-            assertTrue(result.changed.isEmpty())
+            assertFailedClosed(result, expected)
         }
     }
 
     @Test
     fun rejectsMissingOrMultipleOrNonTextHrefs() {
-        assertEquals(
+        assertFailedClosed(
+            SyncCollection.parse(multistatus("""<D:response><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"""), root),
             SyncCollectionErrorCode.MISSING_HREF,
-            SyncCollection.parse(multistatus("""<D:response><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"""), root).error?.code,
         )
-        assertEquals(
+        assertFailedClosed(
+            SyncCollection.parse(multistatus("""<D:response><D:href>/dav/root/a</D:href><D:href>/dav/root/b</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"""), root),
             SyncCollectionErrorCode.MULTIPLE_HREFS,
-            SyncCollection.parse(multistatus("""<D:response><D:href>/dav/root/a</D:href><D:href>/dav/root/b</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"""), root).error?.code,
         )
-        assertEquals(
+        assertFailedClosed(
+            SyncCollection.parse(multistatus("""<D:response><D:href><D:x/></D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"""), root),
             SyncCollectionErrorCode.INVALID_HREF,
-            SyncCollection.parse(multistatus("""<D:response><D:href><D:x/></D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"""), root).error?.code,
+        )
+        assertFailedClosed(
+            SyncCollection.parse(multistatus("""<D:response><D:href/></D:response>"""), root),
+            SyncCollectionErrorCode.MISSING_HREF,
+        )
+        assertFailedClosed(
+            SyncCollection.parse(multistatus("""<D:response><D:href></D:href></D:response>"""), root),
+            SyncCollectionErrorCode.MISSING_HREF,
         )
     }
 
@@ -643,8 +707,11 @@ class SyncCollectionTest {
             val result = SyncCollection.parse(xml, root)
             assertNotNull("expected failure for ${xml.take(40)}", result.error)
             assertFalse(result.ok)
+            assertTrue(result.requiresFallback)
             assertFalse(result.syncTokenPresent)
             assertNull(result.syncToken)
+            assertNull(result.nextSyncToken)
+            assertNull(result.error?.href)
             assertTrue(result.changed.isEmpty())
             assertTrue(result.removed.isEmpty())
         }
@@ -653,38 +720,46 @@ class SyncCollectionTest {
     @Test
     fun malformedHrefsTraversalAndOutOfRootAreRejected() {
         val badHrefs = listOf(
-            "/dav/root/../secret",
-            "/dav/root/./a",
-            "/dav/root/%2e%2e/secret",
-            "/dav/root/a/../../secret",
-            "/dav/other/a",
-            "/dav/root2/a",
-            "/dav/root/a%2Fb",
-            "/dav/root/a%2fb",
-            "/dav/root/a%5Cb",
-            "/dav/root/a%00b",
-            "/dav/root/a\\b",
-            "/dav/root/a%01b",
-            "/dav/root/a b",
-            "/dav/root/a%ZZ",
-            "/dav/root/%C3%28",
-            "/dav/root/a?x=1",
-            "/dav/root/a#frag",
-            "relative/a.txt",
-            "//evil.example.com/dav/root/a",
-            "ftp://cloud.example.com/dav/root/a",
-            "https://user@cloud.example.com/dav/root/a",
-            "https://evil.example.com/dav/root/a",
-            "/dav/root/" + "a".repeat(SyncCollection.MAX_HREF_CHARS),
-            "/dav/root/a%2",
+            "/dav/root/../secret" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/./a" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/%2e%2e/secret" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a/../../secret" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/%2E" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/%2E%2E/x" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/%2e/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%3Fq=1" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%23frag" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a?x=1" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a#frag" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/ /a" to SyncCollectionErrorCode.INVALID_HREF,
+            " /dav/root/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a " to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/\n/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/other/a" to SyncCollectionErrorCode.OUT_OF_ROOT_HREF,
+            "/dav/root2/a" to SyncCollectionErrorCode.OUT_OF_ROOT_HREF,
+            "/dav/root/a%2Fb" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%2fb" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%5Cb" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%00b" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a\\b" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%01b" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a b" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%ZZ" to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/%C3%28" to SyncCollectionErrorCode.INVALID_HREF,
+            "relative/a.txt" to SyncCollectionErrorCode.INVALID_HREF,
+            "//evil.example.com/dav/root/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "ftp://cloud.example.com/dav/root/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "https://user@cloud.example.com/dav/root/a" to SyncCollectionErrorCode.INVALID_HREF,
+            "https://evil.example.com/dav/root/a" to SyncCollectionErrorCode.OUT_OF_ROOT_HREF,
+            "/dav/root/" + "a".repeat(SyncCollection.MAX_HREF_CHARS) to SyncCollectionErrorCode.INVALID_HREF,
+            "/dav/root/a%2" to SyncCollectionErrorCode.INVALID_HREF,
         )
-        for (href in badHrefs) {
+        for ((href, expected) in badHrefs) {
             val xml = multistatus(
                 """<D:response><D:href>$href</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
             )
             val result = SyncCollection.parse(xml, root, expectedOrigin = origin)
-            assertNotNull("expected href rejection: ${href.take(60)}", result.error)
-            assertTrue(result.changed.isEmpty())
+            assertFailedClosed(result, expected)
         }
     }
 
@@ -698,11 +773,186 @@ class SyncCollectionTest {
         assertEquals("a b.txt", result.changed.single().relativePath)
         assertEquals("/a b.txt", result.changed.single().href)
 
-        assertEquals(SyncCollectionErrorCode.INVALID_REQUEST_PATH, SyncCollection.parse(multistatus(""), "relative").error?.code)
-        assertEquals(SyncCollectionErrorCode.INVALID_REQUEST_PATH, SyncCollection.parse(multistatus(""), "/dav/../x").error?.code)
-        assertEquals(SyncCollectionErrorCode.INVALID_REQUEST_PATH, SyncCollection.parse(multistatus(""), "/dav//x").error?.code)
-        assertEquals(SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN, SyncCollection.parse(multistatus(""), root, expectedOrigin = "https://h/path").error?.code)
-        assertEquals(SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN, SyncCollection.parse(multistatus(""), root, expectedOrigin = "not a uri").error?.code)
+        assertFailedClosed(SyncCollection.parse(multistatus(""), "relative"), SyncCollectionErrorCode.INVALID_REQUEST_PATH)
+        assertFailedClosed(SyncCollection.parse(multistatus(""), "/dav/../x"), SyncCollectionErrorCode.INVALID_REQUEST_PATH)
+        assertFailedClosed(SyncCollection.parse(multistatus(""), "/dav//x"), SyncCollectionErrorCode.INVALID_REQUEST_PATH)
+        assertFailedClosed(SyncCollection.parse(multistatus(""), root, expectedOrigin = "https://h/path"), SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN)
+        assertFailedClosed(SyncCollection.parse(multistatus(""), root, expectedOrigin = "not a uri"), SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN)
+    }
+
+    @Test
+    fun singleDecodesPercentEncodedHrefsWithoutDoubleDecoding() {
+        val xml = multistatus(
+            changed("/dav/root/a%252e%252e/b", props = fileProps()) +
+                changed("/dav/root/a%2Eb.txt", props = fileProps()) +
+                changed("/dav/root/a%252Fb", props = fileProps()),
+        )
+        val result = SyncCollection.parse(xml, root)
+        assertTrue(result.ok)
+        assertEquals(
+            listOf("a%2e%2e/b", "a.b.txt", "a%2Fb"),
+            result.changed.map { it.relativePath },
+        )
+        // Single decode must not collapse the literal %2e%2e segment to "..".
+        assertTrue(result.changed.none { it.relativePath.split('/').any { p -> p == ".." } })
+    }
+
+    @Test
+    fun rejectsPaddedAndEmptyHrefsButAcceptsEncodedWhitespace() {
+        val encodedSpace = SyncCollection.parse(
+            multistatus(changed("/dav/root/a%20b", props = fileProps())),
+            root,
+        )
+        assertTrue(encodedSpace.ok)
+        assertEquals("a b", encodedSpace.changed.single().relativePath)
+
+        for (href in listOf(" /dav/root/a", "/dav/root/a ", "\t/dav/root/a", "/dav/root/a\n")) {
+            assertFailedClosed(
+                SyncCollection.parse(multistatus(changed(href, props = fileProps())), root),
+                SyncCollectionErrorCode.INVALID_HREF,
+            )
+        }
+        for (href in listOf("", "   ", "\t\n")) {
+            assertFailedClosed(
+                SyncCollection.parse(
+                    multistatus("""<D:response><D:href>$href</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"""),
+                    root,
+                ),
+                SyncCollectionErrorCode.MISSING_HREF,
+            )
+        }
+    }
+
+    @Test
+    fun rejectsContradictoryAncestorDescendantDeltaTrees() {
+        val collectionProps = "<D:resourcetype><D:collection/></D:resourcetype>"
+        fun removed(href: String) =
+            """<D:response><D:href>$href</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"""
+        val contradictions = listOf(
+            // Removed collection + changed descendant.
+            multistatus(removed("/dav/root/dir/") + changed("/dav/root/dir/a.txt", props = fileProps())),
+            // Removed collection + removed descendant.
+            multistatus(removed("/dav/root/dir/") + removed("/dav/root/dir/sub/a.txt")),
+            // Removed child + changed parent collection.
+            multistatus(changed("/dav/root/dir/", props = collectionProps) + removed("/dav/root/dir/a.txt")),
+            // Changed file (non-collection) + changed descendant (including distant).
+            multistatus(changed("/dav/root/file", props = fileProps()) + changed("/dav/root/file/deep/a.txt", props = fileProps())),
+            // Changed file + removed descendant.
+            multistatus(changed("/dav/root/file", props = fileProps()) + removed("/dav/root/file/child")),
+            // Removed file + changed parent file-like entry.
+            multistatus(changed("/dav/root/parent", props = fileProps()) + removed("/dav/root/parent/child")),
+            // Trailing/encoded canonical aliases still conflict in hierarchy.
+            multistatus(changed("/dav/root/file", props = fileProps()) + changed("/dav/root/%66ile/child", props = fileProps())),
+        )
+        for (xml in contradictions) {
+            assertFailedClosed(SyncCollection.parse(xml, root), SyncCollectionErrorCode.CONTRADICTORY_HREF)
+        }
+    }
+
+    @Test
+    fun allowsChangedCollectionWithChangedDescendantsAndUnrelatedRemovals() {
+        val collectionProps = "<D:resourcetype><D:collection/></D:resourcetype>"
+        val xml = multistatus(
+            changed("/dav/root/dir/", props = collectionProps) +
+                changed("/dav/root/dir/a.txt", props = fileProps()) +
+                changed("/dav/root/dir/sub/", props = collectionProps) +
+                changed("/dav/root/dir/sub/b.txt", props = fileProps()) +
+                changed("/dav/root/other.txt", props = fileProps()) +
+                """<D:response><D:href>/dav/root/old.txt</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""" +
+                """<D:response><D:href>/dav/root/old-dir/</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""",
+        )
+        val result = SyncCollection.parse(xml, root)
+        assertTrue(result.ok)
+        assertTrue(result.complete)
+        assertEquals(
+            listOf("dir", "dir/a.txt", "dir/sub", "dir/sub/b.txt", "other.txt"),
+            result.changed.map { it.relativePath },
+        )
+        assertEquals(listOf("old.txt", "old-dir"), result.removed.map { it.relativePath })
+        // Removed directory is never expanded into inferred descendants.
+        assertTrue(result.removed.none { it.relativePath.startsWith("old-dir/") })
+    }
+
+    @Test
+    fun initialSyncContextRejectsRemovedEntriesAndAllowsTokenOnlyResponse() {
+        val tokenOnly = """<D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>"""
+        for (initial in listOf(true, false)) {
+            val r = SyncCollection.parse(tokenOnly, root, initialSync = initial)
+            assertTrue(r.ok)
+            assertTrue(r.complete)
+            assertTrue(r.changed.isEmpty())
+            assertTrue(r.removed.isEmpty())
+            assertEquals(token1, r.syncToken)
+            assertEquals(token1, r.nextSyncToken)
+        }
+        val withChangedAndRemoved = multistatus(
+            changed("/dav/root/a.txt", props = fileProps()) +
+                """<D:response><D:href>/dav/root/gone.txt</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>""",
+        )
+        val incremental = SyncCollection.parse(withChangedAndRemoved, root, initialSync = false)
+        assertTrue(incremental.ok)
+        assertEquals(1, incremental.changed.size)
+        assertEquals(1, incremental.removed.size)
+        assertFailedClosed(
+            SyncCollection.parse(withChangedAndRemoved, root, initialSync = true),
+            SyncCollectionErrorCode.INITIAL_SYNC_REMOVED_ENTRY,
+        )
+        val changedOnly = multistatus(changed("/dav/root/a.txt", props = fileProps()))
+        assertTrue(SyncCollection.parse(changedOnly, root, initialSync = true).ok)
+    }
+
+    @Test
+    fun rejectsInvalidXmlCommentsProcessingInstructionsCdataEndDeclarationsAndDuplicateAttrs() {
+        val bad = listOf(
+            """<D:multistatus xmlns:D="DAV:"><!-- bad -- comment --><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><!-- bad ---><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<?pi data?><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><?pi data?><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token>]]></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token><D:getetag>x]]>y</D:getetag></D:multistatus>""",
+            """  <?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<?xml version="1.0"?><?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus><?xml version="1.0"?>""",
+            """<D:multistatus xmlns:D="DAV:" xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+            """<D:multistatus xmlns:D="DAV:"><D:response a="1" a="2"><D:href>/dav/root/a</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response><D:sync-token>$token1</D:sync-token></D:multistatus>""",
+        )
+        for (xml in bad) {
+            assertFailedClosed(SyncCollection.parse(xml, root), SyncCollectionErrorCode.MALFORMED_XML)
+        }
+        val ok = """<?xml version="1.0"?><!-- ok - comment --><D:multistatus xmlns:D="DAV:"><D:sync-token>$token1</D:sync-token></D:multistatus>"""
+        assertTrue(SyncCollection.parse(ok, root).ok)
+    }
+
+    @Test
+    fun preservesMixedLeafTextWhitespaceAcrossCdataAndComments() {
+        val xml = """<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+            <D:response>
+              <D:href>/dav/root/a<![CDATA[%20]]>b.txt</D:href>
+              <D:propstat><D:prop>
+                <D:resourcetype/>
+                <D:getcontentlength>12</D:getcontentlength>
+                <D:getetag>"a<![CDATA[ ]]>b"</D:getetag>
+              </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+            </D:response>
+            <D:response>
+              <D:href>/dav/root/comment<![CDATA[%20]]><!-- split -->cut</D:href>
+              <D:propstat><D:prop><D:resourcetype/><D:getetag>"x<!-- split --> y"</D:getetag></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+            </D:response>
+            <D:sync-token>$token1</D:sync-token>
+        </D:multistatus>"""
+        val result = SyncCollection.parse(xml, root)
+        assertTrue(result.ok)
+        assertEquals(listOf("a b.txt", "comment cut"), result.changed.map { it.relativePath })
+        assertEquals("\"a b\"", result.changed[0].etag)
+        assertEquals("\"x y\"", result.changed[1].etag)
+
+        // A raw space preserved from CDATA in href is rejected rather than
+        // silently concatenated into "ab".
+        val rawSpaceHref = multistatus(
+            """<D:response><D:href>/dav/root/a<![CDATA[ ]]>b</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
+        )
+        assertFailedClosed(SyncCollection.parse(rawSpaceHref, root), SyncCollectionErrorCode.INVALID_HREF)
     }
 
     // ---------------------------------------------------------------------
@@ -714,54 +964,101 @@ class SyncCollectionTest {
         val tiny = SyncCollectionLimits(maxXmlBytes = 64)
         val body = multistatus(changed("/dav/root/a", props = fileProps()))
         val over = SyncCollection.parse(body, root, limits = tiny)
-        assertEquals(SyncCollectionErrorCode.INPUT_TOO_LARGE, over.error?.code)
+        assertFailedClosed(over, SyncCollectionErrorCode.INPUT_TOO_LARGE)
 
         val exactAllowed = SyncCollection.parse(body, root, limits = SyncCollectionLimits(maxXmlBytes = body.toByteArray().size))
         assertTrue(exactAllowed.ok)
 
         val overStream = SyncCollection.parse(ByteArrayInputStream(body.toByteArray()), root, limits = tiny)
-        assertEquals(SyncCollectionErrorCode.INPUT_TOO_LARGE, overStream.error?.code)
+        assertFailedClosed(overStream, SyncCollectionErrorCode.INPUT_TOO_LARGE)
 
         val okStream = SyncCollection.parse(ByteArrayInputStream(("\uFEFF" + body).toByteArray(Charsets.UTF_8)), root)
         assertTrue(okStream.ok)
 
         val badUtf8 = SyncCollection.parse(ByteArrayInputStream(byteArrayOf(0xC3.toByte(), 0x28)), root)
-        assertEquals(SyncCollectionErrorCode.INVALID_ENCODING, badUtf8.error?.code)
+        assertFailedClosed(badUtf8, SyncCollectionErrorCode.INVALID_ENCODING)
 
         val failing = object : InputStream() {
             override fun read(): Int = throw IOException("boom")
         }
-        assertEquals(SyncCollectionErrorCode.INPUT_READ_ERROR, SyncCollection.parse(failing, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(failing, root), SyncCollectionErrorCode.INPUT_READ_ERROR)
+
+        // A stream returning 0 for a non-empty read must fail closed, not spin.
+        var zeroCalls = 0
+        val zeroRead = object : InputStream() {
+            override fun read(): Int {
+                zeroCalls++
+                return 0
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                zeroCalls++
+                return 0
+            }
+        }
+        assertFailedClosed(SyncCollection.parse(zeroRead, root), SyncCollectionErrorCode.INPUT_READ_ERROR)
+        assertTrue(zeroCalls in 1..2)
+
+        // Over-read is capped to maxXmlBytes + 1 consumed bytes.
+        var consumed = 0
+        val endless = object : InputStream() {
+            override fun read(): Int {
+                consumed++
+                return 'a'.code
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                b.fill('a'.code.toByte(), off, off + len)
+                consumed += len
+                return len
+            }
+        }
+        assertFailedClosed(
+            SyncCollection.parse(endless, root, limits = SyncCollectionLimits(maxXmlBytes = 16)),
+            SyncCollectionErrorCode.INPUT_TOO_LARGE,
+        )
+        assertTrue("over-read exceeded cap: $consumed", consumed <= 17)
+
+        // Exact maxXmlBytes stream is accepted; stream overload supports initialSync.
+        val exactBytes = body.toByteArray(Charsets.UTF_8)
+        assertTrue(
+            SyncCollection.parse(
+                ByteArrayInputStream(exactBytes),
+                root,
+                limits = SyncCollectionLimits(maxXmlBytes = exactBytes.size),
+                initialSync = true,
+            ).ok,
+        )
     }
 
     @Test
     fun enforcesDepthNodeResponseAndTextCaps() {
         val deepXml = "<D:multistatus xmlns:D=\"DAV:\">" + "<D:x>".repeat(80) + "</D:x>".repeat(80) + "<D:sync-token>$token1</D:sync-token></D:multistatus>"
-        assertEquals(SyncCollectionErrorCode.DEPTH_EXCEEDED, SyncCollection.parse(deepXml, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(deepXml, root), SyncCollectionErrorCode.DEPTH_EXCEEDED)
         val depthBoundary = "<D:multistatus xmlns:D=\"DAV:\"><D:sync-token>$token1</D:sync-token>" + "<D:x>".repeat(63) + "</D:x>".repeat(63) + "</D:multistatus>"
         // root=1 + 63 nested x = 64 nodes deep at the leaf: allowed.
         assertTrue(SyncCollection.parse(depthBoundary, root).ok)
         val depthOver = "<D:multistatus xmlns:D=\"DAV:\"><D:sync-token>$token1</D:sync-token>" + "<D:x>".repeat(64) + "</D:x>".repeat(64) + "</D:multistatus>"
-        assertEquals(SyncCollectionErrorCode.DEPTH_EXCEEDED, SyncCollection.parse(depthOver, root).error?.code)
+        assertFailedClosed(SyncCollection.parse(depthOver, root), SyncCollectionErrorCode.DEPTH_EXCEEDED)
 
         val response = changed("/dav/root/a", props = fileProps())
         val twoResponses = multistatus(response + changed("/dav/root/b", props = fileProps()))
         val maxTwo = SyncCollection.parse(twoResponses, root, limits = SyncCollectionLimits(maxResponses = 2))
         assertTrue(maxTwo.ok)
         val maxOne = SyncCollection.parse(twoResponses, root, limits = SyncCollectionLimits(maxResponses = 1))
-        assertEquals(SyncCollectionErrorCode.TOO_MANY_RESPONSES, maxOne.error?.code)
+        assertFailedClosed(maxOne, SyncCollectionErrorCode.TOO_MANY_RESPONSES)
 
         val longEtag = "e".repeat(SyncCollection.MAX_PROPERTY_TEXT_CHARS)
         val textMax = SyncCollection.parse(multistatus(changed("/dav/root/a", props = "<D:resourcetype/><D:getetag>$longEtag</D:getetag>")), root)
         assertTrue(textMax.ok)
         assertEquals(SyncCollection.MAX_PROPERTY_TEXT_CHARS, textMax.changed.single().etag?.length)
         val textOver = SyncCollection.parse(multistatus(changed("/dav/root/a", props = "<D:resourcetype/><D:getetag>$longEtag" + "e" + "</D:getetag>")), root)
-        assertEquals(SyncCollectionErrorCode.TEXT_TOO_LARGE, textOver.error?.code)
+        assertFailedClosed(textOver, SyncCollectionErrorCode.TEXT_TOO_LARGE)
 
         val manyNodes = "<D:multistatus xmlns:D=\"DAV:\"><D:sync-token>$token1</D:sync-token>" + "<D:x/>".repeat(20) + "</D:multistatus>"
-        assertEquals(
+        assertFailedClosed(
+            SyncCollection.parse(manyNodes, root, limits = SyncCollectionLimits(maxNodes = 10)),
             SyncCollectionErrorCode.NODE_LIMIT_EXCEEDED,
-            SyncCollection.parse(manyNodes, root, limits = SyncCollectionLimits(maxNodes = 10)).error?.code,
         )
         val urlPrefix = "/dav/root/"
         val exactHref = urlPrefix + "a".repeat(SyncCollection.MAX_HREF_CHARS - urlPrefix.length)
@@ -783,7 +1080,7 @@ class SyncCollectionTest {
             root,
             limits = SyncCollectionLimits(maxHrefChars = exactHref.length),
         )
-        assertEquals(SyncCollectionErrorCode.INVALID_HREF, overHref.error?.code)
+        assertFailedClosed(overHref, SyncCollectionErrorCode.INVALID_HREF)
 
         val props = "<D:resourcetype/><D:getetag>1234567890123456</D:getetag>"
         val exactProps = SyncCollection.parse(
@@ -797,7 +1094,7 @@ class SyncCollectionTest {
             root,
             limits = SyncCollectionLimits(maxPropertyTextChars = 16),
         )
-        assertEquals(SyncCollectionErrorCode.TEXT_TOO_LARGE, overProps.error?.code)
+        assertFailedClosed(overProps, SyncCollectionErrorCode.TEXT_TOO_LARGE)
     }
 
     @Test
@@ -811,11 +1108,53 @@ class SyncCollectionTest {
     }
 
     @Test
+    fun customLimitsCanOnlyTightenHardCaps() {
+        val overCap = SyncCollectionLimits(
+            maxXmlBytes = SyncCollection.MAX_XML_BYTES + 1,
+            maxDepth = SyncCollection.MAX_DEPTH + 10,
+            maxNodes = SyncCollection.MAX_NODES + 10,
+            maxResponses = SyncCollection.MAX_RESPONSES + 10,
+            maxHrefChars = SyncCollection.MAX_HREF_CHARS + 10,
+            maxPropertyTextChars = SyncCollection.MAX_PROPERTY_TEXT_CHARS + 10,
+        )
+        assertEquals(SyncCollectionLimits(), overCap.clamped())
+
+        // Over-cap custom limits still reject just past the hard defaults.
+        val overHref = "/dav/root/" + "a".repeat(SyncCollection.MAX_HREF_CHARS)
+        assertFailedClosed(
+            SyncCollection.parse(
+                multistatus(changed(overHref, props = fileProps())),
+                root,
+                limits = SyncCollectionLimits(maxHrefChars = SyncCollection.MAX_HREF_CHARS + 100),
+            ),
+            SyncCollectionErrorCode.INVALID_HREF,
+        )
+        val overText = "e".repeat(SyncCollection.MAX_PROPERTY_TEXT_CHARS + 1)
+        assertFailedClosed(
+            SyncCollection.parse(
+                multistatus(changed("/dav/root/a", props = "<D:resourcetype/><D:getetag>$overText</D:getetag>"), token = "urn:a"),
+                root,
+                limits = SyncCollectionLimits(maxPropertyTextChars = SyncCollection.MAX_PROPERTY_TEXT_CHARS + 100),
+            ),
+            SyncCollectionErrorCode.TEXT_TOO_LARGE,
+        )
+        val deepXml = "<D:multistatus xmlns:D=\"DAV:\"><D:sync-token>$token1</D:sync-token>" +
+            "<D:x>".repeat(SyncCollection.MAX_DEPTH) + "</D:x>".repeat(SyncCollection.MAX_DEPTH) + "</D:multistatus>"
+        assertFailedClosed(
+            SyncCollection.parse(deepXml, root, limits = SyncCollectionLimits(maxDepth = SyncCollection.MAX_DEPTH + 100)),
+            SyncCollectionErrorCode.DEPTH_EXCEEDED,
+        )
+    }
+
+    @Test
     fun validatesSizeAndDateConsistentlyWithPropfindParser() {
         val xml = multistatus(
             changed("/dav/root/empty-size", props = "<D:resourcetype/><D:getcontentlength/><D:getlastmodified>not-a-date</D:getlastmodified>") +
                 changed("/dav/root/zero-size", props = "<D:resourcetype/><D:getcontentlength>0</D:getcontentlength>") +
-                changed("/dav/root/bad-size", props = "<D:resourcetype/><D:getcontentlength>abc</D:getcontentlength>"),
+                changed("/dav/root/bad-size", props = "<D:resourcetype/><D:getcontentlength>abc</D:getcontentlength>") +
+                changed("/dav/root/neg-size", props = "<D:resourcetype/><D:getcontentlength>-5</D:getcontentlength>") +
+                changed("/dav/root/minus-one-size", props = "<D:resourcetype/><D:getcontentlength>-1</D:getcontentlength>") +
+                changed("/dav/root/overflow-size", props = "<D:resourcetype/><D:getcontentlength>999999999999999999999999</D:getcontentlength>"),
         )
         val result = SyncCollection.parse(xml, root)
         assertTrue(result.ok)
@@ -824,6 +1163,9 @@ class SyncCollectionTest {
         assertEquals("not-a-date", result.changed[0].lastModifiedRaw)
         assertEquals(0L, result.changed[1].size)
         assertEquals(-1L, result.changed[2].size)
+        assertEquals(-1L, result.changed[3].size)
+        assertEquals(-1L, result.changed[4].size)
+        assertEquals(-1L, result.changed[5].size)
     }
 
     // ---------------------------------------------------------------------
@@ -848,7 +1190,13 @@ class SyncCollectionTest {
             assertEquals(SyncCollectionHttpErrorKind.VALID_SYNC_TOKEN, SyncCollection.classifyHttpError(403, body))
             assertFalse(SyncCollection.isLimitExceededResponse(403, body))
             assertFalse(SyncCollection.isTokenExpiredResponse(507, body))
+            val wrongStatus = SyncCollection.parseErrorBody(507, body)
+            assertFalse(wrongStatus.validSyncToken)
+            assertFalse(wrongStatus.numberOfMatchesWithinLimits)
+            assertEquals(SyncCollectionHttpErrorKind.OTHER, wrongStatus.kind)
+            assertTrue("valid-sync-token" in wrongStatus.elements)
             assertEquals(SyncCollectionHttpErrorKind.OTHER, SyncCollection.classifyHttpError(507, body))
+            assertFalse(SyncCollection.parseErrorBody(500, body).validSyncToken)
         }
     }
 
@@ -891,6 +1239,12 @@ class SyncCollectionTest {
             assertEquals(SyncCollectionHttpErrorKind.NUMBER_OF_MATCHES_WITHIN_LIMITS, parsed.kind)
             assertFalse(SyncCollection.isLimitExceededResponse(403, body))
             assertFalse(SyncCollection.isTokenExpiredResponse(507, body))
+            val wrongStatus = SyncCollection.parseErrorBody(403, body)
+            assertFalse(wrongStatus.numberOfMatchesWithinLimits)
+            assertFalse(wrongStatus.validSyncToken)
+            assertEquals(SyncCollectionHttpErrorKind.OTHER, wrongStatus.kind)
+            assertTrue("number-of-matches-within-limits" in wrongStatus.elements)
+            assertFalse(SyncCollection.parseErrorBody(500, body).numberOfMatchesWithinLimits)
         }
         assertFalse(SyncCollection.isLimitExceededResponse(507, "storage full"))
         assertFalse(SyncCollection.isLimitExceededResponse(507, null))
@@ -955,20 +1309,34 @@ class SyncCollectionTest {
                     repeat(rng.nextInt(0, 120)) { append((' ' + rng.nextInt(95))) }
                 }
             }
-            val result = SyncCollection.parse(input, root, expectedOrigin = origin)
-            if (result.error == null) {
-                assertTrue(result.syncToken == null || SyncCollection.isValidSyncToken(result.syncToken!!))
+            val initialSync = iter % 2 == 0
+            val result = SyncCollection.parse(input, root, expectedOrigin = origin, initialSync = initialSync)
+            if (result.ok) {
+                assertFalse(result.requiresFallback)
+                assertNotNull("ok response must carry a token", result.syncToken)
+                assertTrue(result.syncTokenPresent)
+                assertTrue(SyncCollection.isValidSyncToken(result.syncToken!!))
+                assertEquals(result.syncToken, result.nextSyncToken)
+                assertEquals(result.complete, !result.truncated)
                 assertTrue(result.changed.all { entry ->
                     isSafeRelative(entry.relativePath)
                 })
                 assertTrue(result.removed.all { r ->
                     isSafeRelative(r.relativePath)
                 })
+                if (initialSync) assertTrue(result.removed.isEmpty())
             } else {
+                assertTrue(result.requiresFallback)
                 assertTrue(result.changed.isEmpty())
                 assertTrue(result.removed.isEmpty())
                 assertNull(result.syncToken)
-                assertTrue(result.error!!.message.length <= 256)
+                assertNull(result.nextSyncToken)
+                assertFalse(result.syncTokenPresent)
+                assertFalse(result.truncated)
+                if (result.error != null) {
+                    assertNull(result.error!!.href)
+                    assertTrue(result.error!!.message.length <= 256)
+                }
             }
             // Error-body parser follows the same never-throw invariant.
             val status = when (iter % 3) { 0 -> 403; 1 -> 507; else -> 500 }

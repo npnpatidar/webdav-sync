@@ -60,8 +60,16 @@ data class SyncCollectionLimits(
  * slash. Both are bounded and validated to be strict descendants of that
  * root before this entry is produced. The engine MUST still apply
  * `SafetyPaths` / rule-root descendant checks before touching remote or local
- * files. [size] is `-1` when the server omitted or returned a non-numeric
- * `<getcontentlength>` (unknown, never 0), matching [PropfindEntry].
+ * files. [size] is `-1` when the server omitted, returned a non-numeric or
+ * negative `<getcontentlength>` (unknown, never negative), matching
+ * [PropfindEntry].
+ *
+ * [propsUnavailable] is true when a changed member response contained only
+ * non-2xx (for example 404) propstats (RFC 6578 §3.13 / RFC 4918 §9.1.2).
+ * The entry is still reported as changed with unknown properties (`size=-1`,
+ * no etag/date/checksum, `isCollection=false`) rather than failing the whole
+ * delta; callers that need exact listing properties should treat this entry
+ * conservatively (re-stat/fallback) before using it as a baseline.
  */
 data class SyncCollectionEntry(
     /** Decoded absolute server path as returned (e.g. `/dav/root/a b.txt`). */
@@ -75,6 +83,8 @@ data class SyncCollectionEntry(
     val etag: String? = null,
     val checksum: ServerChecksum? = null,
     val checksumMalformed: Boolean = false,
+    /** True when all propstats were non-2xx and listing properties are unknown. */
+    val propsUnavailable: Boolean = false,
 ) {
     val isDirectory: Boolean get() = isCollection
     val fileName: String get() = relativePath.trimEnd('/').substringAfterLast('/')
@@ -136,9 +146,17 @@ enum class SyncCollectionErrorCode {
     MISSING_RESOURCETYPE,
     AMBIGUOUS_RESPONSE,
     UNSUPPORTED_RESPONSE_STATUS,
+    WRONG_NAMESPACE,
+    CONTRADICTORY_HREF,
+    INITIAL_SYNC_REMOVED_ENTRY,
 }
 
-/** Structured protocol error; messages are bounded static text and never echo raw tokens. */
+/**
+ * Structured protocol error; messages are bounded static text and never echo
+ * raw tokens or raw hrefs. [href] is retained for API compatibility but is
+ * currently always null on parser errors (callers/logs must not assume server
+ * path text is safe); [status] is a validated numeric HTTP status when known.
+ */
 data class SyncCollectionError(
     val code: SyncCollectionErrorCode,
     val message: String,
@@ -150,26 +168,41 @@ data class SyncCollectionError(
  * Parsed outcome of a 207 `DAV:multistatus` response to a
  * `REPORT sync-collection` request (RFC 6578 §3.2 / §3.6 / §6.4).
  *
- * A hard protocol/security failure is reported in [error] with no usable
- * entries/token (fail closed). A server-truncated page keeps [truncated] true
- * and exposes [nextSyncToken] (the partial-set token per RFC 6578 §3.6 /
- * §3.10) with [complete] false so the caller can request the next page. A
- * child-collection 403 is surfaced in [unsupportedTraversal] and
- * [requiresFallback] true. [ok] is false whenever an error or unsupported
- * traversal is present; [complete] additionally requires `!truncated`.
+ * Result contract:
+ * - On `ok == true`, [syncToken] (and [nextSyncToken]) is a validated token
+ *   and [changed]/[removed] are the complete parsed page. For a truncated
+ *   page ([truncated] true, [complete] false) [nextSyncToken] is the
+ *   partial-set token to request the next page (RFC 6578 §3.6 / §3.10); it
+ *   MUST NOT be committed as a final rule token until a page with
+ *   `ok && complete` is obtained. On a complete page ([complete] true)
+ *   [nextSyncToken] is safe to commit after records/snapshot are persisted.
+ * - On `requiresFallback` (`!ok`, whether due to [error] or
+ *   [unsupportedTraversal]) all delta fields are cleared: [changed] and
+ *   [removed] are empty, [syncToken] and [nextSyncToken] are null,
+ *   [syncTokenPresent] is false and [truncated] is false. Callers MUST
+ *   discard any in-memory incremental merge and perform a full PROPFIND.
+ * - A token-only 207 (no `<response>` children) is valid both for an empty
+ *   collection on an initial report and for a no-change incremental report;
+ *   it does not by itself prove that an initial baseline captured all members
+ *   if the server is buggy, so periodic full reconciliation is mandatory.
+ *
+ * Callers (S2/S5) MUST gate all state changes on `ok`, `complete` and
+ * `nextSyncToken`; never replace the snapshot with `changed` alone; never
+ * treat an ambiguous/initial REPORT as an authoritative full baseline without
+ * a full listing reconciliation.
  */
 data class SyncCollectionResponse(
-    /** Validated multistatus-level token; null when absent/invalid or a hard error occurred. */
+    /** Validated multistatus-level token; null when absent/invalid or a hard error/fallback occurred. */
     val syncToken: String? = null,
-    /** True when exactly one valid multistatus-level `<sync-token>` element was present. */
+    /** True only when exactly one valid multistatus-level `<sync-token>` was accepted in an ok response. */
     val syncTokenPresent: Boolean = false,
-    /** Changed/added/moved-in members. Use only when [ok] is true. */
+    /** Changed/added/moved-in members. Empty unless [ok] is true. */
     val changed: List<SyncCollectionEntry> = emptyList(),
-    /** Removed member paths only; never synthesised or expanded here. Use only when [ok] is true. */
+    /** Removed member paths only; never synthesised or expanded here. Empty unless [ok] is true. */
     val removed: List<SyncCollectionRemoved> = emptyList(),
     /** Child collections that cannot be traversed under `sync-level: infinite` (RFC 6578 §3.3). */
     val unsupportedTraversal: List<SyncCollectionTraversalFailure> = emptyList(),
-    /** A 207 contains a 507 response for the request-URI (RFC 6578 §3.6 / §3.10). */
+    /** A 207 contains a 507 response for the request-URI (RFC 6578 §3.6 / §3.10). True only when [ok]. */
     val truncated: Boolean = false,
     /** Non-null only for a hard protocol/security failure (fail closed). */
     val error: SyncCollectionError? = null,
@@ -184,9 +217,10 @@ data class SyncCollectionResponse(
     val complete: Boolean get() = ok && !truncated
 
     /**
-     * Token to commit or to use for the next truncation page. Present for a
-     * complete delta and for a valid truncated page; null on any error or
-     * unsupported-traversal fallback.
+     * Token to commit (only when `ok && complete`) or to use for the next
+     * truncation page (when `ok && truncated`). Null on any error or
+     * unsupported-traversal fallback. A truncated page token is a valid
+     * partial-set token for paging, never a final commit token by itself.
      */
     val nextSyncToken: String? get() = if (ok) syncToken else null
 }
@@ -230,15 +264,45 @@ data class SyncCollectionErrorBody(
  *   unknown entities, resolves namespaces strictly to `DAV:`, and enforces
  *   byte/depth/node/response/text/href caps before trusting any input.
  * - Every member href must be a strict safe descendant of the decoded
- *   collection path after strict percent-decoding; absolute hrefs must match
- *   the supplied request origin. Traversal/dot segments, encoded separators,
- *   controls, NUL, reverse solidus, query/fragment components and oversize
- *   hrefs are rejected. Callers must nevertheless apply `SafetyPaths` and
- *   rule-root descendant checks to the resulting relative paths.
- * - Sync tokens are opaque, validated as bounded absolute URIs, never
- *   normalised/logged, and compared exactly (constant-time helper available).
+ *   collection path after strict percent-decoding (single decode only);
+ *   absolute hrefs must match the supplied request origin. Traversal/dot
+ *   segments, encoded separators/query/fragment delimiters, controls, NUL,
+ *   reverse solidus, query/fragment components and oversize hrefs are
+ *   rejected. Raw query/fragment components are rejected fail-closed even
+ *   though RFC 4918 §8.3 Simple-ref permits a query, because a delta member
+ *   is identified by its DAV path; callers must fall back on any ambiguity.
+ *   Callers must nevertheless apply `SafetyPaths` and rule-root descendant
+ *   checks to the resulting relative paths.
+ * - Responses are fail-closed on namespace/structure ambiguity: non-DAV
+ *   `<response>`/`<sync-token>`/`<responsedescription>` elements are rejected,
+ *   multiple `<D:href>` per `<response>` is rejected despite RFC 4918 §14.24
+ *   permitting a multi-href response grammar (a sync delta member must map to
+ *   one URL), malformed comments/PIs/misplaced XML declarations/`]]>` in
+ *   text/duplicate attributes are rejected (only one leading XML declaration
+ *   is allowed and all other processing instructions are rejected), and
+ *   padded token/href text is rejected rather than silently trimmed.
+ * - Delta hierarchy validation rejects exact duplicates and contradictory
+ *   ancestor/descendant trees: any pair involving a removed entry (e.g. a
+ *   removed collection plus changed/removed descendants, or a removed child
+ *   plus changed parent) is rejected; a changed non-collection (file) with
+ *   any descendant entry is rejected; changed collections with changed
+ *   descendants are allowed (a collection ETag may change with descendants
+ *   per RFC 6578 §3.5.1). Removed directories are never expanded here (S2).
+ * - Sync tokens are opaque, validated as bounded absolute URIs without
+ *   fragments (stricter than RFC 6578 §4 "any valid URI": fragment/`#` is
+ *   rejected fail-closed for consistency with RFC 4918 absolute-URI/If
+ *   state-token use), never normalised/logged/echoed in errors, and compared
+ *   exactly via [syncTokensEqual], which validates both inputs first.
  * - A removed-member 404 response is reported only; no remote DELETE is ever
  *   synthesised. Collection removals are not expanded here.
+ * - `parse(..., initialSync = true)` models RFC 6578 §3.4 empty-token initial
+ *   REPORT: removed (404) entries are rejected. Incremental reports
+ *   (`initialSync = false`, default) allow 404 removals. The parser cannot
+ *   prove completeness against server bugs; S2/S5 must reconstruct the full
+ *   snapshot, gate commits on `ok && complete && nextSyncToken`, never
+ *   replace the snapshot with `changed` alone, never treat an ambiguous
+ *   initial REPORT as an authoritative baseline, and run periodic full
+ *   PROPFIND reconciliation.
  */
 object SyncCollection {
     const val NAMESPACE = "DAV:"
@@ -356,7 +420,10 @@ object SyncCollection {
      * §3.2: token MUST be valid URI; §4: any valid URI). Rejects empty,
      * over [MAX_SYNC_TOKEN_CHARS], control/NUL/whitespace, fragments (`#`),
      * angle brackets, non-absolute/invalid URI syntax and malformed percent
-     * escapes. The value is returned unchanged and never normalised.
+     * escapes. Rejecting fragments/`#` is intentionally stricter than RFC
+     * 6578 §4 ("any valid URI") because RFC 4918 Coded-URL/absolute-URI use in
+     * `If` disallows fragments; callers fall back fail-closed on rejection.
+     * The value is returned unchanged and never normalised.
      */
     fun validateSyncToken(token: String): String {
         require(token.isNotEmpty()) { "Sync token cannot be empty" }
@@ -377,10 +444,17 @@ object SyncCollection {
 
     /**
      * Exact, opaque token equality with constant-time byte comparison
-     * (MessageDigest.isEqual). No trimming/normalisation is performed.
+     * (MessageDigest.isEqual). Both non-null inputs are validated first; any
+     * invalid token (including equal invalid strings or unpaired-surrogate
+     * inputs that UTF-8 replacement could otherwise collide) returns false.
+     * Valid tokens are ASCII, so no UTF-8 replacement can occur. No trimming/
+     * normalisation is performed. Constant-time is approximate: Java's
+     * `MessageDigest.isEqual` may expose token length/validity timing and this
+     * is not intended as a general-purpose secret comparison primitive.
      */
     fun syncTokensEqual(a: String?, b: String?): Boolean {
         if (a == null || b == null) return a == b
+        if (!isValidSyncToken(a) || !isValidSyncToken(b)) return false
         return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
     }
 
@@ -406,6 +480,7 @@ object SyncCollection {
         val limits: SyncCollectionLimits,
         val requestPath: String,
         val origin: ExpectedOrigin?,
+        val initialSync: Boolean,
     )
 
     private data class ExpectedOrigin(val scheme: String, val host: String, val port: Int)
@@ -425,6 +500,7 @@ object SyncCollection {
         val etag: String?,
         val checksum: ServerChecksum?,
         val checksumMalformed: Boolean,
+        val propsUnavailable: Boolean = false,
     )
 
     /**
@@ -437,20 +513,33 @@ object SyncCollection {
      * `https://cloud.example.com`) is required to accept same-origin absolute
      * hrefs such as the RFC 6578 §3.8 examples; if null, absolute hrefs are
      * rejected fail-closed. Hrefs outside the collection root, traversal or
-     * encoded separators, duplicate member URLs, malformed propstats/statuses,
-     * missing/duplicate/invalid sync-tokens and XML safety/limit violations
-     * all return a fail-closed [SyncCollectionResponse.error]. No exception is
-     * thrown for hostile/malformed input.
+     * encoded separators, duplicate or contradictory ancestor/descendant
+     * member URLs, malformed propstats/statuses, missing/duplicate/invalid
+     * sync-tokens, non-DAV structural elements and XML safety/limit
+     * violations all return a fail-closed [SyncCollectionResponse.error]. No
+     * exception is thrown for hostile/malformed input.
+     *
+     * [initialSync] selects RFC 6578 §3.4 semantics: when true (empty token
+     * initial REPORT) any removed (404) member is rejected with
+     * [SyncCollectionErrorCode.INITIAL_SYNC_REMOVED_ENTRY]; when false
+     * (incremental REPORT, default for backward compatibility) 404 removals
+     * are accepted. A token-only 207 (no member responses) is accepted in
+     * both contexts: it is valid for an empty collection initially and for a
+     * no-change incremental report. Because the parser cannot verify that a
+     * server actually returned all members on an initial report, callers must
+     * not treat it as a complete baseline without S2/S5 contract checks and
+     * periodic full PROPFIND reconciliation.
      */
     fun parse(
         xml: String,
         requestPath: String,
         expectedOrigin: String? = null,
         limits: SyncCollectionLimits = SyncCollectionLimits(),
+        initialSync: Boolean = false,
     ): SyncCollectionResponse {
         val eff = limits.clamped()
         return try {
-            val ctx = buildContext(requestPath, expectedOrigin, eff)
+            val ctx = buildContext(requestPath, expectedOrigin, eff, initialSync)
             if (xml.isEmpty()) {
                 fail(SyncCollectionErrorCode.EMPTY_INPUT, "empty multistatus body")
             }
@@ -478,16 +567,19 @@ object SyncCollection {
     /**
      * Byte-stream overload of [parse]; reads at most `maxXmlBytes + 1` bytes
      * from [input] under a strict UTF-8 decoder (does not close [input]).
+     * A stream returning zero bytes for a non-empty read fails closed as
+     * [SyncCollectionErrorCode.INPUT_READ_ERROR] rather than spinning.
      */
     fun parse(
         input: InputStream,
         requestPath: String,
         expectedOrigin: String? = null,
         limits: SyncCollectionLimits = SyncCollectionLimits(),
+        initialSync: Boolean = false,
     ): SyncCollectionResponse {
         val eff = limits.clamped()
         try {
-            buildContext(requestPath, expectedOrigin, eff)
+            buildContext(requestPath, expectedOrigin, eff, initialSync)
         } catch (e: XmlParseException) {
             return SyncCollectionResponse(error = e.error)
         }
@@ -512,18 +604,19 @@ object SyncCollection {
                 "response body is not valid UTF-8",
             ),
         )
-        return parse(text, requestPath, expectedOrigin, eff)
+        return parse(text, requestPath, expectedOrigin, eff, initialSync)
     }
 
     private fun buildContext(
         requestPath: String,
         expectedOrigin: String?,
         limits: SyncCollectionLimits,
+        initialSync: Boolean,
     ): ParseContext {
         val canonical = normalizeRequestPath(requestPath, limits)
             ?: fail(SyncCollectionErrorCode.INVALID_REQUEST_PATH, "invalid collection request path")
         val origin = parseExpectedOrigin(expectedOrigin, limits)
-        return ParseContext(limits, canonical, origin)
+        return ParseContext(limits, canonical, origin, initialSync)
     }
 
     private fun normalizeRequestPath(raw: String, limits: SyncCollectionLimits): String? {
@@ -576,9 +669,28 @@ object SyncCollection {
         return effective.takeIf { it in 1..65535 }
     }
 
+    private data class MemberInfo(
+        val relativePath: String,
+        val isRemoved: Boolean,
+        val isCollection: Boolean,
+    )
+
     private fun parseMultiStatus(root: XmlNode, ctx: ParseContext): SyncCollectionResponse {
         if (root.namespace != DAV_NS || root.localName != "multistatus") {
             fail(SyncCollectionErrorCode.WRONG_ROOT, "response root is not DAV:multistatus")
+        }
+        // Fail closed if a response-like structural element (or sync-token)
+        // is in another namespace instead of silently ignoring it as an
+        // extension and reporting a successful empty delta.
+        for (child in root.children) {
+            if (child.namespace != DAV_NS &&
+                child.localName in setOf("response", "responsedescription", "sync-token")
+            ) {
+                fail(
+                    SyncCollectionErrorCode.WRONG_NAMESPACE,
+                    "multistatus contains a non-DAV response-like element",
+                )
+            }
         }
         val tokenNodes = root.childrenDav("sync-token")
         val responseNodes = root.childrenDav("response")
@@ -595,7 +707,11 @@ object SyncCollection {
         if (tokenNode.children.isNotEmpty()) {
             fail(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, "DAV:sync-token must contain only text")
         }
-        val token = tokenNode.textValue()
+        val rawToken = tokenNode.rawTextValue()
+        if (rawToken != rawToken.trim()) {
+            fail(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, "DAV:sync-token must not have surrounding whitespace")
+        }
+        val token = rawToken
         if (!isValidSyncToken(token)) {
             fail(SyncCollectionErrorCode.INVALID_SYNC_TOKEN, "DAV:sync-token is not a valid bounded URI token")
         }
@@ -611,16 +727,75 @@ object SyncCollection {
                 if (isTruncation) truncated = true
             }
         }
+        validateDeltaHierarchy(changed, removed)
+
+        // A fallback/unsupported-traversal response is not a usable delta:
+        // expose no partial entries or tokens so callers cannot accidentally
+        // apply or commit them.
+        if (traversal.isNotEmpty()) {
+            return SyncCollectionResponse(
+                syncToken = null,
+                syncTokenPresent = false,
+                changed = emptyList(),
+                removed = emptyList(),
+                unsupportedTraversal = traversal,
+                truncated = false,
+                error = null,
+            )
+        }
 
         return SyncCollectionResponse(
             syncToken = token,
             syncTokenPresent = true,
             changed = changed,
             removed = removed,
-            unsupportedTraversal = traversal,
+            unsupportedTraversal = emptyList(),
             truncated = truncated,
             error = null,
         )
+    }
+
+    /**
+     * Rejects contradictory delta trees in linear-ish time (ancestor prefix
+     * lookup per member):
+     * - any ancestor/descendant pair involving a removed entry is rejected;
+     * - a changed non-collection (file) may not have any descendant entry;
+     * - changed collections with changed descendants are allowed (RFC 6578
+     *   §3.5.1 permits a collection ETag change alongside descendant changes).
+     * Exact duplicates are rejected earlier during href resolution.
+     */
+    private fun validateDeltaHierarchy(
+        changed: List<SyncCollectionEntry>,
+        removed: List<SyncCollectionRemoved>,
+    ) {
+        val byPath = HashMap<String, MemberInfo>(changed.size + removed.size)
+        for (entry in changed) {
+            byPath[entry.relativePath] = MemberInfo(entry.relativePath, false, entry.isCollection)
+        }
+        for (entry in removed) {
+            byPath[entry.relativePath] = MemberInfo(entry.relativePath, true, false)
+        }
+        for (info in byPath.values) {
+            var slash = info.relativePath.indexOf('/')
+            while (slash > 0) {
+                val ancestor = byPath[info.relativePath.substring(0, slash)]
+                if (ancestor != null) {
+                    if (info.isRemoved || ancestor.isRemoved) {
+                        fail(
+                            SyncCollectionErrorCode.CONTRADICTORY_HREF,
+                            "removed member conflicts with an ancestor or descendant entry",
+                        )
+                    }
+                    if (!ancestor.isCollection) {
+                        fail(
+                            SyncCollectionErrorCode.CONTRADICTORY_HREF,
+                            "non-collection member has a descendant entry",
+                        )
+                    }
+                }
+                slash = info.relativePath.indexOf('/', slash + 1)
+            }
+        }
     }
 
     /**
@@ -640,18 +815,20 @@ object SyncCollection {
             fail(SyncCollectionErrorCode.MISSING_HREF, "response is missing DAV:href")
         }
         if (hrefNodes.size > 1) {
+            // Fail closed: RFC 4918 §14.24 allows an href* grammar for a generic
+            // multistatus response, but a sync-collection delta member must
+            // identify exactly one URL; reject ambiguity and fall back.
             fail(SyncCollectionErrorCode.MULTIPLE_HREFS, "response has multiple DAV:href elements")
         }
         val hrefNode = hrefNodes.single()
         if (hrefNode.children.isNotEmpty()) {
             fail(SyncCollectionErrorCode.INVALID_HREF, "DAV:href must contain only text")
         }
-        val resolved = resolveHref(hrefNode.textValue(), ctx)
+        val resolved = resolveHref(hrefNode.rawTextValue(), ctx)
         if (!seen.add(resolved.canonicalPath)) {
             fail(
                 SyncCollectionErrorCode.DUPLICATE_HREF,
                 "duplicate member URL in sync-collection response",
-                href = resolved.canonicalPath,
             )
         }
 
@@ -667,7 +844,6 @@ object SyncCollection {
                 fail(
                     SyncCollectionErrorCode.AMBIGUOUS_RESPONSE,
                     "response must not contain both DAV:status and DAV:propstat",
-                    href = resolved.canonicalPath,
                 )
             }
             val status = parseStatusNode(statusNodes.single(), resolved, ctx)
@@ -677,9 +853,15 @@ object SyncCollection {
                         ?: fail(
                             SyncCollectionErrorCode.INVALID_SELF_ENTRY,
                             "collection request-URI cannot be reported as removed",
-                            href = resolved.canonicalPath,
                             status = 404,
                         )
+                    if (ctx.initialSync) {
+                        fail(
+                            SyncCollectionErrorCode.INITIAL_SYNC_REMOVED_ENTRY,
+                            "initial sync response must not contain removed members",
+                            status = 404,
+                        )
+                    }
                     removed += SyncCollectionRemoved(href = resolved.decodedPath, relativePath = rel)
                     false
                 }
@@ -688,7 +870,6 @@ object SyncCollection {
                         ?: fail(
                             SyncCollectionErrorCode.INVALID_SELF_ENTRY,
                             "collection request-URI cannot be reported as an unsupported child",
-                            href = resolved.canonicalPath,
                             status = 403,
                         )
                     val markers = collectErrorElements(errorNodes, allowEmptyNamespace = false)
@@ -697,7 +878,6 @@ object SyncCollection {
                         fail(
                             SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS,
                             "unsupported per-resource 403 response without traversal error",
-                            href = resolved.canonicalPath,
                             status = 403,
                         )
                     }
@@ -714,7 +894,6 @@ object SyncCollection {
                         fail(
                             SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS,
                             "507 truncation marker is only valid for the request-URI",
-                            href = resolved.canonicalPath,
                             status = 507,
                         )
                     }
@@ -723,7 +902,6 @@ object SyncCollection {
                 else -> fail(
                     SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS,
                     "unsupported per-resource status in sync-collection response",
-                    href = resolved.canonicalPath,
                     status = status.code,
                 )
             }
@@ -733,7 +911,6 @@ object SyncCollection {
             fail(
                 SyncCollectionErrorCode.MALFORMED_PROPSTAT,
                 "response has neither DAV:status nor DAV:propstat",
-                href = resolved.canonicalPath,
             )
         }
         val props = parseChangedProps(propstatNodes, resolved, ctx)
@@ -746,7 +923,6 @@ object SyncCollection {
                 fail(
                     SyncCollectionErrorCode.INVALID_SELF_ENTRY,
                     "collection request-URI entry is not a collection",
-                    href = resolved.canonicalPath,
                 )
             }
             return false
@@ -761,6 +937,7 @@ object SyncCollection {
             etag = props.etag,
             checksum = props.checksum,
             checksumMalformed = props.checksumMalformed,
+            propsUnavailable = props.propsUnavailable,
         )
         return false
     }
@@ -834,10 +1011,20 @@ object SyncCollection {
             }
         }
         if (okProps.isEmpty()) {
-            fail(
-                SyncCollectionErrorCode.NO_SUCCESSFUL_PROPSTAT,
-                "changed member has no 2xx DAV:propstat",
-                href = resolved.canonicalPath,
+            // RFC 6578 §3.13 / RFC 4918 §9.1.2 tolerance: a changed response
+            // carrying only non-2xx (e.g. 404) propstats still identifies a
+            // changed member, but none of the listing properties are usable.
+            // Report it with unknown props and an explicit flag instead of
+            // failing the whole delta; callers can re-stat/fallback safely.
+            return ParsedProps(
+                size = -1L,
+                lastModifiedEpochMs = null,
+                lastModifiedRaw = null,
+                isCollection = false,
+                etag = null,
+                checksum = null,
+                checksumMalformed = false,
+                propsUnavailable = true,
             )
         }
 
@@ -857,7 +1044,7 @@ object SyncCollection {
             prop.childrenDav("getcontentlength").firstOrNull()?.let { node ->
                 val text = textProperty(node, "getcontentlength", resolved, ctx)
                 val parsed = text.toLongOrNull()
-                if (parsed != null && size == null) size = parsed
+                if (parsed != null && parsed >= 0 && size == null) size = parsed
             }
             prop.childrenDav("getlastmodified").firstOrNull()?.let { node ->
                 val text = textProperty(node, "getlastmodified", resolved, ctx)
@@ -953,10 +1140,10 @@ object SyncCollection {
     // ---------------------------------------------------------------------
 
     private fun resolveHref(rawText: String, ctx: ParseContext): ResolvedHref {
-        val raw = rawText.trim()
-        if (raw.isEmpty()) {
+        if (rawText.isEmpty() || rawText.all { isXmlSpace(it) }) {
             fail(SyncCollectionErrorCode.MISSING_HREF, "empty DAV:href")
         }
+        val raw = rawText
         if (raw.length > ctx.limits.maxHrefChars) {
             fail(SyncCollectionErrorCode.INVALID_HREF, "DAV:href exceeds length limit")
         }
@@ -964,6 +1151,9 @@ object SyncCollection {
             fail(SyncCollectionErrorCode.INVALID_HREF, "DAV:href contains whitespace or control characters")
         }
         if ('?' in raw || '#' in raw) {
+            // RFC 4918 §8.3 Simple-ref permits a query component, but a DAV
+            // sync member is identified by its path; reject query/fragment
+            // (raw or percent-encoded) fail-closed and fall back.
             fail(SyncCollectionErrorCode.INVALID_HREF, "DAV:href must not contain query or fragment")
         }
 
@@ -1014,6 +1204,9 @@ object SyncCollection {
         val decoded = decodeHrefPath(rawPath, ctx.limits.maxHrefChars)
         if (decoded.any { it == '\u0000' || it.isISOControl() || it == '\\' }) {
             fail(SyncCollectionErrorCode.INVALID_HREF, "decoded DAV:href contains forbidden characters")
+        }
+        if (decoded.any { it == '?' || it == '#' }) {
+            fail(SyncCollectionErrorCode.INVALID_HREF, "decoded DAV:href contains encoded query or fragment delimiter")
         }
         if (!decoded.startsWith("/") || decoded.startsWith("//") || decoded.contains("//")) {
             fail(SyncCollectionErrorCode.INVALID_HREF, "decoded DAV:href is not a canonical absolute path")
@@ -1110,6 +1303,14 @@ object SyncCollection {
      * explicit other namespace is ignored/malformed. HTML/empty/malformed
      * bodies report `malformed = true` and no flags, so a generic 403 remains
      * a permission error and is never masked as token expiry.
+     *
+     * [SyncCollectionErrorBody.validSyncToken] and
+     * [SyncCollectionErrorBody.numberOfMatchesWithinLimits] are status-gated:
+     * the former is true only when [httpStatus] == 403 and the DAV element is
+     * present; the latter only when [httpStatus] == 507 and its DAV element is
+     * present. [SyncCollectionErrorBody.elements] still lists recognized
+     * element names regardless of status, so callers must use [kind] / the
+     * status-gated flags rather than raw element presence.
      */
     fun parseErrorBody(
         httpStatus: Int,
@@ -1151,8 +1352,8 @@ object SyncCollection {
             )
         }
         val elements = collectErrorElements(listOf(root), allowEmptyNamespace = true)
-        val validToken = "valid-sync-token" in elements
-        val numberMatches = "number-of-matches-within-limits" in elements
+        val validToken = httpStatus == 403 && "valid-sync-token" in elements
+        val numberMatches = httpStatus == 507 && "number-of-matches-within-limits" in elements
         val kind = when {
             httpStatus == 403 && validToken -> SyncCollectionHttpErrorKind.VALID_SYNC_TOKEN
             httpStatus == 507 && numberMatches -> SyncCollectionHttpErrorKind.NUMBER_OF_MATCHES_WITHIN_LIMITS
@@ -1195,12 +1396,13 @@ object SyncCollection {
 
     private class XmlParseException(val error: SyncCollectionError) : RuntimeException(error.message)
 
+    @Suppress("UNUSED_PARAMETER")
     private fun fail(
         code: SyncCollectionErrorCode,
         message: String,
         href: String? = null,
         status: Int? = null,
-    ): Nothing = throw XmlParseException(SyncCollectionError(code, message, href, status))
+    ): Nothing = throw XmlParseException(SyncCollectionError(code, message, href = null, status))
 
     private class XmlNode(
         val rawName: String,
@@ -1211,11 +1413,14 @@ object SyncCollection {
     ) {
         val children = ArrayList<XmlNode>(4)
         val text = StringBuilder()
+        var textHasNonWhitespace = false
 
         fun childrenDav(local: String): List<XmlNode> =
             children.filter { it.namespace == DAV_NS && it.localName == local }
 
-        fun textValue(): String = text.toString().trim()
+        fun rawTextValue(): String = text.toString()
+
+        fun textValue(): String = rawTextValue().trim()
     }
 
     private fun lookupNamespace(
@@ -1262,11 +1467,21 @@ object SyncCollection {
                 validateXmlCharacters(raw)
                 raw
             } else {
+                if (raw.contains("]]>")) {
+                    fail(SyncCollectionErrorCode.MALFORMED_XML, "']]>' is not allowed in XML character data")
+                }
                 decodeXmlEntities(raw)
             }
             if (decoded.isEmpty()) return
-            if (decoded.all { isXmlSpace(it) }) return
-            if (node.text.length + decoded.length > limits.maxPropertyTextChars) {
+            // Preserve whitespace chunks inside leaf/mixed text; inter-element
+            // whitespace is harmless on structural nodes (their text is not
+            // read) and total input size is already capped by maxXmlBytes.
+            // Only apply the per-property text cap once meaningful text is
+            // present, so large pretty-printed structural documents still parse.
+            if (decoded.any { !isXmlSpace(it) }) node.textHasNonWhitespace = true
+            if ((node.textHasNonWhitespace || decoded.any { !isXmlSpace(it) }) &&
+                node.text.length + decoded.length > limits.maxPropertyTextChars
+            ) {
                 fail(SyncCollectionErrorCode.TEXT_TOO_LARGE, "XML text node exceeds size limit")
             }
             node.text.append(decoded)
@@ -1286,6 +1501,10 @@ object SyncCollection {
                 xml.startsWith("<!--", i) -> {
                     val end = xml.indexOf("-->", i + 4)
                     if (end < 0) fail(SyncCollectionErrorCode.MALFORMED_XML, "unterminated XML comment")
+                    val content = xml.substring(i + 4, end)
+                    if (content.contains("--") || content.endsWith("-")) {
+                        fail(SyncCollectionErrorCode.MALFORMED_XML, "invalid XML comment")
+                    }
                     i = end + 3
                 }
                 xml.startsWith("<![CDATA[", i) -> {
@@ -1300,6 +1519,16 @@ object SyncCollection {
                 xml.startsWith("<?", i) -> {
                     val end = xml.indexOf("?>", i + 2)
                     if (end < 0) fail(SyncCollectionErrorCode.MALFORMED_XML, "unterminated processing instruction")
+                    val isLeadingXmlDeclaration = i == 0 &&
+                        xml.startsWith("<?xml", 0) &&
+                        xml.length > 5 &&
+                        isXmlSpace(xml[5])
+                    if (!isLeadingXmlDeclaration) {
+                        fail(
+                            SyncCollectionErrorCode.MALFORMED_XML,
+                            "processing instructions and misplaced/duplicate XML declarations are not allowed",
+                        )
+                    }
                     i = end + 2
                 }
                 xml.startsWith("<!", i) -> {
@@ -1587,9 +1816,10 @@ object SyncCollection {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
-            val read = input.read(buffer)
+            val want = minOf(buffer.size, maxBytes - out.size() + 1)
+            val read = input.read(buffer, 0, want)
             if (read < 0) break
-            if (read == 0) continue
+            if (read == 0) throw IOException("input stream returned zero bytes for a non-empty read")
             if (out.size() + read > maxBytes) return null
             out.write(buffer, 0, read)
         }
