@@ -22,6 +22,9 @@ import com.webdavsync.sync.ServerCapabilities
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncedFileRecord
+import com.webdavsync.data.TransferDiagnosticEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.ui.AppLockController
@@ -192,8 +195,140 @@ class WebDavUrlAndCodecTest {
     fun appStateDefaultsAreEmptyAndConsistent() {
         val empty = AppState()
         assertTrue(empty.profiles.isEmpty() && empty.rules.isEmpty() && empty.logs.isEmpty())
+        assertTrue(empty.transferDiagnostics.isEmpty() && empty.runMetrics.isEmpty())
         assertTrue(empty.corruptKeys.isEmpty())
         assertFalse(empty.storeReset)
+    }
+
+    @Test
+    fun observabilityCollectionsRoundTripLegacyDefaultsCorruptAndBounds() {
+        val diagnostics = listOf(
+            TransferDiagnosticEntry(
+                timestampEpochMs = 1_700_000_000_000L,
+                ruleId = "r1",
+                relativePath = "docs/a.txt",
+                direction = "DOWNLOAD",
+                localBytes = 10L,
+                wireBytes = 20L,
+                durationMs = 125L,
+                attempts = 2,
+                retries = 1,
+                outcome = "FAILURE",
+                errorClass = "CHECKSUM_MISMATCH",
+                statusCode = null,
+                checksumVerified = false,
+                quotaBlocked = false,
+                resumeUsed = true,
+                ambiguousUpload = false,
+                ambiguousRecovery = false,
+                encrypted = true,
+            ),
+        )
+        val history = listOf(
+            SyncRunMetric(
+                timestampEpochMs = 1_700_000_000_000L,
+                ruleId = "r1",
+                outcome = "SUCCESS",
+                durationMs = 500L,
+                uploaded = 2,
+                downloaded = 1,
+                deletedExpired = 1,
+                conflicts = 1,
+                errors = 0,
+                retries = 1,
+                quotaBlocked = 2,
+                safetyBlocked = false,
+                paused = false,
+                cancelled = false,
+                deferredReason = null,
+                bytesUploaded = 100L,
+                bytesDownloaded = 50L,
+                wireBytesUploaded = 120L,
+                wireBytesDownloaded = 60L,
+                diagnosticsOmitted = 3,
+            ),
+        )
+        val diagDecoded = StateCodec.decodeTransferDiagnostics(
+            StateCodec.encodeTransferDiagnostics(diagnostics),
+        )
+        assertTrue(diagDecoded.ok)
+        assertEquals(diagnostics, diagDecoded.value)
+        val historyDecoded = StateCodec.decodeRunMetrics(StateCodec.encodeRunMetrics(history))
+        assertTrue(historyDecoded.ok)
+        assertEquals(history, historyDecoded.value)
+
+        // Missing/legacy storage defaults to empty ok=true.
+        val legacyDiag = StateCodec.decodeTransferDiagnostics(null)
+        assertTrue(legacyDiag.ok && legacyDiag.value.isEmpty())
+        val legacyHistory = StateCodec.decodeRunMetrics(null)
+        assertTrue(legacyHistory.ok && legacyHistory.value.isEmpty())
+        assertTrue(StateCodec.decodeTransferDiagnostics("[]").ok)
+        assertTrue(StateCodec.decodeRunMetrics("[]").ok)
+
+        // Corrupt JSON fails closed to empty with ok=false.
+        val corruptDiag = StateCodec.decodeTransferDiagnostics("{not json")
+        assertFalse(corruptDiag.ok)
+        assertTrue(corruptDiag.value.isEmpty())
+        val corruptHistory = StateCodec.decodeRunMetrics("[broken")
+        assertFalse(corruptHistory.ok)
+        assertTrue(corruptHistory.value.isEmpty())
+
+        // Unknown fields are tolerated (forward compatibility).
+        val forwardDiag = StateCodec.decodeTransferDiagnostics(
+            """[{"timestampEpochMs":1,"relativePath":"a","futureField":true}]""",
+        )
+        assertTrue(forwardDiag.ok)
+        assertEquals("a", forwardDiag.value.single().relativePath)
+        val forwardHistory = StateCodec.decodeRunMetrics(
+            """[{"timestampEpochMs":1,"outcome":"SUCCESS","futureField":1}]""",
+        )
+        assertTrue(forwardHistory.ok)
+        assertEquals("SUCCESS", forwardHistory.value.single().outcome)
+
+        // Decode caps to newest N and normalizes corrupt numeric bounds.
+        val manyDiag = (1..SyncMetrics.MAX_DIAGNOSTIC_ENTRIES + 5).map { i ->
+            TransferDiagnosticEntry(timestampEpochMs = i.toLong(), relativePath = "f$i")
+        }
+        val cappedDiag = StateCodec.decodeTransferDiagnostics(
+            StateCodec.encodeTransferDiagnostics(manyDiag),
+        )
+        assertTrue(cappedDiag.ok)
+        assertEquals(SyncMetrics.MAX_DIAGNOSTIC_ENTRIES, cappedDiag.value.size)
+        assertEquals("f6", cappedDiag.value.first().relativePath)
+        val manyHistory = (1..SyncMetrics.MAX_HISTORY_ENTRIES + 5).map { i ->
+            SyncRunMetric(timestampEpochMs = i.toLong(), ruleId = "r$i")
+        }
+        val cappedHistory = StateCodec.decodeRunMetrics(
+            StateCodec.encodeRunMetrics(manyHistory),
+        )
+        assertTrue(cappedHistory.ok)
+        assertEquals(SyncMetrics.MAX_HISTORY_ENTRIES, cappedHistory.value.size)
+        assertEquals("r6", cappedHistory.value.first().ruleId)
+
+        val normalizedDiag = StateCodec.decodeTransferDiagnostics(
+            """[{"timestampEpochMs":-1,"relativePath":"x","localBytes":-5,"wireBytes":-2,"durationMs":-4,"attempts":0,"retries":-3,"direction":"","outcome":"","statusCode":7}]""",
+        )
+        assertTrue(normalizedDiag.ok)
+        val nd = normalizedDiag.value.single()
+        assertEquals(0L, nd.timestampEpochMs)
+        assertEquals(-1L, nd.localBytes)
+        assertEquals(-1L, nd.wireBytes)
+        assertEquals(0L, nd.durationMs)
+        assertEquals(1, nd.attempts)
+        assertEquals(0, nd.retries)
+        assertEquals("UPLOAD", nd.direction)
+        assertEquals("SUCCESS", nd.outcome)
+        assertNull(nd.statusCode)
+        val normalizedHistory = StateCodec.decodeRunMetrics(
+            """[{"timestampEpochMs":-1,"durationMs":-5,"uploaded":-1,"bytesUploaded":-9,"outcome":""}]""",
+        )
+        assertTrue(normalizedHistory.ok)
+        val nh = normalizedHistory.value.single()
+        assertEquals(0L, nh.timestampEpochMs)
+        assertEquals(0L, nh.durationMs)
+        assertEquals(0, nh.uploaded)
+        assertEquals(0L, nh.bytesUploaded)
+        assertEquals("SUCCESS", nh.outcome)
     }
 
     @Test
@@ -1184,5 +1319,58 @@ class WebDavUrlAndCodecTest {
         assertNull(fixed2.downloadLimitKiBps)
         assertNull(fixed2.meteredUploadLimitKiBps)
         assertNull(fixed2.meteredDownloadLimitKiBps)
+    }
+    @Test
+    fun observabilityStateCodecBoundsOversizedFieldsAndFailsClosedForCorruptEnums() {
+        val hugePath = "dir/" + "x".repeat(20_000) + "/password=hunter2/secret.txt"
+        val hugeRuleId = "r".repeat(5_000)
+        val json = """[{"timestampEpochMs":1,"ruleId":"$hugeRuleId","relativePath":"$hugePath","direction":"SECRET_DIRECTION","outcome":"SECRET_OUTCOME","errorClass":"SECRET_ERROR"}]"""
+        val decoded = StateCodec.decodeTransferDiagnostics(json)
+        assertTrue(decoded.ok)
+        val diag = decoded.value.single()
+        assertTrue(diag.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(diag.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertFalse(diag.relativePath.contains('\n'))
+        assertEquals("UNKNOWN", diag.direction)
+        assertEquals("UNKNOWN", diag.outcome)
+        assertEquals("UNKNOWN", diag.errorClass)
+
+        val encoded = StateCodec.encodeTransferDiagnostics(
+            listOf(
+                TransferDiagnosticEntry(
+                    timestampEpochMs = 1L,
+                    relativePath = "docs/\u0000bad\nname.txt",
+                    direction = "not-a-direction",
+                    outcome = "not-an-outcome",
+                    errorClass = "not-an-error",
+                ),
+            ),
+        )
+        val redecoded = StateCodec.decodeTransferDiagnostics(encoded)
+        assertTrue(redecoded.ok)
+        val safe = redecoded.value.single()
+        assertEquals("docs/badname.txt", safe.relativePath)
+        assertEquals("UNKNOWN", safe.direction)
+        assertEquals("UNKNOWN", safe.outcome)
+        assertEquals("UNKNOWN", safe.errorClass)
+
+        val encodedHistory = StateCodec.encodeRunMetrics(
+            listOf(
+                SyncRunMetric(
+                    timestampEpochMs = 1L,
+                    ruleId = hugeRuleId,
+                    outcome = "SECRET_OUTCOME",
+                    deferredReason = "SECRET_REASON",
+                ),
+            ),
+        )
+        assertFalse(encodedHistory.contains("SECRET_OUTCOME"))
+        assertFalse(encodedHistory.contains("SECRET_REASON"))
+        val history = StateCodec.decodeRunMetrics(encodedHistory)
+        assertTrue(history.ok)
+        val metric = history.value.single()
+        assertTrue(metric.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+        assertEquals("UNKNOWN", metric.outcome)
+        assertEquals("UNKNOWN", metric.deferredReason)
     }
 }

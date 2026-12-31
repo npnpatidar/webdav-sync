@@ -8,9 +8,12 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.DebugBundleInput
 import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.ui.SecurityUi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -362,14 +365,33 @@ class DebugBundleExportTest {
 
     @Test
     fun emptyStateStillBuildsValidSanitizedBundle() {
-        val bundle = DiagnosticsBundle.build(
-            inputFor(AppState(), LogRedactionLevel.NONE),
-        )
+        val input = inputFor(AppState(), LogRedactionLevel.NONE)
+        assertNull(input.metricsSummary)
+        val bundle = DiagnosticsBundle.build(input)
         val root = parse(bundle)
         assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
-        assertEquals(0, root["counts"]!!.jsonObject["profiles"]!!.jsonPrimitive.content.toInt())
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(0, counts["profiles"]!!.jsonPrimitive.content.toInt())
         assertTrue((root["logs"] as JsonArray).isEmpty())
         assertTrue(root["settings"]!!.jsonObject.containsKey("logRedactionLevel"))
+        // Legacy/empty state keeps the exact pre-observability shape.
+        assertFalse(root.containsKey("metrics"))
+        assertFalse(root.containsKey("transferDiagnostics"))
+        assertFalse(counts.containsKey("diagnosticsTotal"))
+        assertFalse(counts.containsKey("diagnosticsIncluded"))
+        assertFalse(counts.containsKey("diagnosticsOmitted"))
+        assertFalse(counts.containsKey("historyTotal"))
+        assertFalse(counts.containsKey("historyIncluded"))
+        assertFalse(counts.containsKey("historyOmitted"))
+        val truncation = root["truncation"]!!.jsonObject
+        assertFalse(truncation.containsKey("maxDiagnosticEntries"))
+        assertFalse(truncation.containsKey("maxHistoryEntries"))
+        // Same output whether legacy state has empty observability lists or
+        // a caller explicitly passes an empty summary.
+        assertEquals(
+            bundle,
+            DiagnosticsBundle.build(input.copy(metricsSummary = SyncMetrics.Summary())),
+        )
     }
 
     @Test
@@ -693,6 +715,60 @@ class DebugBundleExportTest {
             assertTrue(bundle.contains("user@host"))
             assertTrue(bundle.contains("mode=fast"))
         }
+    }
+
+    @Test
+    fun bundleExportWiresStateDiagnosticsAndRunMetricsWithRedaction() {
+        val diag = TransferDiagnosticEntry(
+            timestampEpochMs = nowMs - 500L,
+            ruleId = "r1",
+            relativePath = "docs/Secret Report.pdf",
+            direction = "UPLOAD",
+            localBytes = 1234L,
+            wireBytes = 2345L,
+            durationMs = 250L,
+            attempts = 1,
+            retries = 0,
+            outcome = "SUCCESS",
+        )
+        val run = SyncRunMetric(
+            timestampEpochMs = nowMs - 500L,
+            ruleId = "r1",
+            outcome = SyncMetrics.Outcome.SUCCESS,
+            durationMs = 300L,
+            uploaded = 1,
+            bytesUploaded = 1234L,
+            wireBytesUploaded = 2345L,
+        )
+        val state = realisticState("PATHS").copy(
+            transferDiagnostics = listOf(diag),
+            runMetrics = listOf(run),
+        )
+        val input = inputFor(state, LogRedactionLevel.NONE)
+        assertEquals(listOf(diag), input.transferDiagnostics)
+        assertEquals(listOf(run), input.runHistory)
+        assertEquals(SyncMetrics.summarize(listOf(run)), input.metricsSummary)
+        val bundle = DiagnosticsBundle.build(input)
+        val root = parse(bundle)
+        assertEquals("PATHS", root["redactionLevel"]!!.jsonPrimitive.content)
+        assertTrue(root.containsKey("transferDiagnostics"))
+        assertTrue(root.containsKey("metrics"))
+        val summary = root["metrics"]!!.jsonObject["summary"]!!.jsonObject
+        assertEquals(1, summary["totalRuns"]!!.jsonPrimitive.content.toInt())
+        assertEquals(1234L, summary["bytesUploaded"]!!.jsonPrimitive.content.toLong())
+        val exportedDiag = root["transferDiagnostics"]!!.jsonArray.single().jsonObject
+        assertTrue(exportedDiag["relativePath"]!!.jsonPrimitive.content.contains("<path:"))
+        assertEquals("r1", exportedDiag["ruleId"]!!.jsonPrimitive.content)
+        assertAbsent(bundle, listOf("Secret Report.pdf", "docs/Secret"))
+
+        val strict = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.STRICT))
+        val strictRoot = parse(strict)
+        val strictRuleId = strictRoot["transferDiagnostics"]!!.jsonArray.single()
+            .jsonObject["ruleId"]!!.jsonPrimitive.content
+        assertTrue(strictRuleId.matches(Regex("""<id:[0-9a-f]{12}>""")))
+        assertAbsent(strict, listOf("Secret Report.pdf", "docs/Secret"))
+        assertFalse(strict.contains("Photos Backup"))
+        assertFalse(strict.contains("Home NAS"))
     }
 
 }

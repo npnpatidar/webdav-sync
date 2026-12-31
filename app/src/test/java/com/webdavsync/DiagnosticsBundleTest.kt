@@ -2,9 +2,12 @@ package com.webdavsync
 
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.DebugBundleInput
 import com.webdavsync.sync.DiagnosticsBundle
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.buildDiagnosticsBundle
 import com.webdavsync.sync.diagnosticsBundleFileName
 import kotlinx.serialization.json.Json
@@ -909,6 +912,171 @@ class DiagnosticsBundleTest {
 
 
     @Test
+    fun debugBundleIncludesRedactedTransferDiagnosticsAndMetricsSummary() {
+        val diag = TransferDiagnosticEntry(
+            timestampEpochMs = 1_700_000_000_000L,
+            ruleId = "rule-uuid-1234",
+            relativePath = "secret-dir/Secret Report.pdf",
+            direction = "UPLOAD",
+            localBytes = 2048L,
+            wireBytes = 4096L,
+            durationMs = 1500L,
+            attempts = 2,
+            retries = 1,
+            outcome = "SUCCESS",
+            checksumVerified = true,
+            encrypted = true,
+        )
+        val run = SyncRunMetric(
+            timestampEpochMs = 1_700_000_000_000L,
+            ruleId = "rule-uuid-1234",
+            outcome = SyncMetrics.Outcome.ERROR,
+            durationMs = 2500L,
+            uploaded = 1,
+            errors = 1,
+            retries = 1,
+            quotaBlocked = 2,
+            bytesUploaded = 2048L,
+            wireBytesUploaded = 4096L,
+            diagnosticsOmitted = 3,
+        )
+        val log = baseInput().logs.single().copy(
+            message = "Uploaded secret-dir/Secret Report.pdf password=hunter2",
+        )
+        for (level in LogRedactionLevel.values()) {
+            val input = baseInput().copy(
+                logs = listOf(log),
+                transferDiagnostics = listOf(diag),
+                runHistory = listOf(run),
+                metricsSummary = SyncMetrics.summarize(listOf(run)),
+                redactionLevel = level,
+                knownSecrets = listOf("hunter2"),
+                filePaths = listOf("secret-dir/Secret Report.pdf"),
+            )
+            val bundle = DiagnosticsBundle.build(input)
+            assertNoSecrets(bundle, listOf("hunter2"))
+            assertTrue(bundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+            val root = parse(bundle)
+            val counts = root["counts"]!!.jsonObject
+            assertEquals(1, counts["diagnosticsTotal"]!!.jsonPrimitive.content.toInt())
+            assertEquals(1, counts["diagnosticsIncluded"]!!.jsonPrimitive.content.toInt())
+            assertEquals(0, counts["diagnosticsOmitted"]!!.jsonPrimitive.content.toInt())
+            assertEquals(1, counts["historyTotal"]!!.jsonPrimitive.content.toInt())
+            assertEquals(1, counts["historyIncluded"]!!.jsonPrimitive.content.toInt())
+            val diagnostics = root["transferDiagnostics"]!!.jsonArray
+            assertEquals(1, diagnostics.size)
+            val exported = diagnostics.single().jsonObject
+            assertEquals(1500L, exported["durationMs"]!!.jsonPrimitive.content.toLong())
+            assertEquals(2, exported["attempts"]!!.jsonPrimitive.content.toInt())
+            assertEquals(1, exported["retries"]!!.jsonPrimitive.content.toInt())
+            assertEquals(true, exported["checksumVerified"]!!.jsonPrimitive.content.toBoolean())
+            assertEquals(true, exported["encrypted"]!!.jsonPrimitive.content.toBoolean())
+            val metrics = root["metrics"]!!.jsonObject
+            val summary = metrics["summary"]!!.jsonObject
+            assertEquals(1, summary["totalRuns"]!!.jsonPrimitive.content.toInt())
+            assertEquals(1, summary["errorRuns"]!!.jsonPrimitive.content.toInt())
+            assertEquals(2, summary["quotaBlocked"]!!.jsonPrimitive.content.toInt())
+            assertEquals(2048L, summary["bytesUploaded"]!!.jsonPrimitive.content.toLong())
+            assertEquals(4096L, summary["wireBytesUploaded"]!!.jsonPrimitive.content.toLong())
+            assertEquals(1, metrics["runHistory"]!!.jsonArray.size)
+            val exportedRun = metrics["runHistory"]!!.jsonArray.single().jsonObject
+            assertEquals(3, exportedRun["diagnosticsOmitted"]!!.jsonPrimitive.content.toInt())
+            assertEquals(
+                DiagnosticsBundle.MAX_DIAGNOSTIC_ENTRIES,
+                root["truncation"]!!.jsonObject["maxDiagnosticEntries"]!!.jsonPrimitive.content.toInt(),
+            )
+            assertEquals(
+                DiagnosticsBundle.MAX_HISTORY_ENTRIES,
+                root["truncation"]!!.jsonObject["maxHistoryEntries"]!!.jsonPrimitive.content.toInt(),
+            )
+            val exportedPath = exported["relativePath"]!!.jsonPrimitive.content
+            val exportedRuleId = if (exported["ruleId"] is kotlinx.serialization.json.JsonNull) {
+                null
+            } else {
+                exported["ruleId"]!!.jsonPrimitive.content
+            }
+            when (level) {
+                LogRedactionLevel.NONE -> {
+                    assertEquals("secret-dir/Secret Report.pdf", exportedPath)
+                    assertEquals("rule-uuid-1234", exportedRuleId)
+                    assertTrue(bundle.contains("secret-dir/Secret Report.pdf"))
+                }
+                LogRedactionLevel.PATHS -> {
+                    assertTrue(exportedPath.contains("<path:"))
+                    assertFalse(bundle.contains("secret-dir"))
+                    assertFalse(bundle.contains("Report.pdf"))
+                    assertEquals("rule-uuid-1234", exportedRuleId)
+                }
+                LogRedactionLevel.STRICT -> {
+                    assertTrue(exportedPath.contains("<path:"))
+                    assertTrue(exportedRuleId!!.matches(Regex("""<id:[0-9a-f]{12}>""")))
+                    assertFalse(bundle.contains("rule-uuid-1234"))
+                    assertFalse(bundle.contains("secret-dir"))
+                    assertFalse(bundle.contains("Report.pdf"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun debugBundleCapsHugeDiagnosticsAndHistoryUnderSizeLimit() {
+        val longText = "x".repeat(500)
+        val diagnostics = (0 until DiagnosticsBundle.MAX_DIAGNOSTIC_ENTRIES + 150).map { i ->
+            TransferDiagnosticEntry(
+                timestampEpochMs = i.toLong(),
+                ruleId = "r$i-${"i".repeat(120)}",
+                relativePath = "dir/$i-$longText.txt",
+                direction = "UPLOAD-$longText",
+                outcome = "OUTCOME-$longText",
+                errorClass = "CLASS-$longText",
+                durationMs = 10L,
+            )
+        }
+        val history = (0 until DiagnosticsBundle.MAX_HISTORY_ENTRIES + 20).map { i ->
+            SyncRunMetric(
+                timestampEpochMs = i.toLong(),
+                ruleId = "r$i-${"h".repeat(120)}",
+                outcome = SyncMetrics.Outcome.SUCCESS,
+                durationMs = 100L,
+                uploaded = 1,
+                bytesUploaded = 10L,
+                wireBytesUploaded = 20L,
+            )
+        }
+        val input = baseInput(
+            linkedMapOf("scheduleHours" to "4", "networkMode" to "WIFI_ONLY"),
+        ).copy(
+            logs = emptyList(),
+            transferDiagnostics = diagnostics,
+            runHistory = history,
+            metricsSummary = SyncMetrics.summarize(history),
+            redactionLevel = LogRedactionLevel.NONE,
+            filePaths = emptyList(),
+            generatedAtEpochMs = 1L,
+        )
+        val bundle = DiagnosticsBundle.build(input)
+        val bytes = bundle.toByteArray(Charsets.UTF_8).size
+        assertTrue("bundle bytes $bytes exceeded cap", bytes <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+        val root = parse(bundle)
+        val counts = root["counts"]!!.jsonObject
+        assertEquals(diagnostics.size, counts["diagnosticsTotal"]!!.jsonPrimitive.content.toInt())
+        val included = counts["diagnosticsIncluded"]!!.jsonPrimitive.content.toInt()
+        val omitted = counts["diagnosticsOmitted"]!!.jsonPrimitive.content.toInt()
+        assertTrue(included <= DiagnosticsBundle.MAX_DIAGNOSTIC_ENTRIES)
+        assertEquals(diagnostics.size, included + omitted)
+        assertEquals(history.size, counts["historyTotal"]!!.jsonPrimitive.content.toInt())
+        val includedHistory = counts["historyIncluded"]!!.jsonPrimitive.content.toInt()
+        assertTrue(includedHistory <= DiagnosticsBundle.MAX_HISTORY_ENTRIES)
+        assertTrue(root["transferDiagnostics"]!!.jsonArray.size <= DiagnosticsBundle.MAX_DIAGNOSTIC_ENTRIES)
+        assertTrue(root["metrics"]!!.jsonObject["runHistory"]!!.jsonArray.size <= DiagnosticsBundle.MAX_HISTORY_ENTRIES)
+        val truncation = root["truncation"]!!.jsonObject
+        assertTrue(truncation["truncated"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(truncation["sizeLimited"]!!.jsonPrimitive.content.toBoolean())
+        // Deterministic output.
+        assertEquals(bundle, DiagnosticsBundle.build(input))
+    }
+
+    @Test
     fun failedRunBundleHidesSpacedUrlFileUriAndDelimitedPaths() {
         val message = """
             Failed upload photos/2026/My Report final.pdf and C:\Users\A\My Report final.pdf
@@ -950,4 +1118,63 @@ class DiagnosticsBundleTest {
         assertTrue(bundle.contains("mode=fast"))
     }
 
+    @Test
+    fun emptySuppliedSummaryIsAbsentAndOversizedDiagnosticsAreBoundedRedacted() {
+        val plain = DiagnosticsBundle.build(baseInput())
+        val withEmptySummary = DiagnosticsBundle.build(
+            baseInput().copy(metricsSummary = SyncMetrics.Summary()),
+        )
+        assertEquals(plain, withEmptySummary)
+        val plainRoot = parse(plain)
+        assertFalse(plainRoot.containsKey("metrics"))
+        assertFalse(plainRoot.containsKey("transferDiagnostics"))
+        val plainCounts = plainRoot["counts"]!!.jsonObject
+        assertFalse(plainCounts.containsKey("diagnosticsTotal"))
+        assertFalse(plainCounts.containsKey("historyTotal"))
+        val plainTruncation = plainRoot["truncation"]!!.jsonObject
+        assertFalse(plainTruncation.containsKey("maxDiagnosticEntries"))
+        assertFalse(plainTruncation.containsKey("maxHistoryEntries"))
+
+        val hugePath = "SecretDir/SecretReport.pdf/password=hunter2/" + "x".repeat(10_000)
+        val diag = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "r".repeat(5000),
+            relativePath = hugePath,
+            direction = "SECRET_DIRECTION_PROSE",
+            outcome = "SECRET_OUTCOME_PROSE",
+            errorClass = "SECRET_ERROR_PROSE",
+        )
+        val log = baseInput().logs.single().copy(
+            message = "Failed upload SecretDir/SecretReport.pdf password=hunter2",
+        )
+        for (level in LogRedactionLevel.values()) {
+            val input = baseInput().copy(
+                logs = listOf(log),
+                transferDiagnostics = listOf(diag),
+                redactionLevel = level,
+                knownSecrets = listOf("hunter2"),
+            )
+            val bundle = DiagnosticsBundle.build(input)
+            assertTrue(bundle.toByteArray(Charsets.UTF_8).size <= DiagnosticsBundle.MAX_BUNDLE_BYTES)
+            assertNoSecrets(bundle, listOf("hunter2", "SECRET_DIRECTION_PROSE", "SECRET_OUTCOME_PROSE", "SECRET_ERROR_PROSE"))
+            val root = parse(bundle)
+            val exported = root["transferDiagnostics"]!!.jsonArray.single().jsonObject
+            val exportedPath = exported["relativePath"]!!.jsonPrimitive.content
+            val exportedRuleId = exported["ruleId"]!!.jsonPrimitive.content
+            assertTrue(exportedPath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+            assertTrue(exportedRuleId.length <= DiagnosticsBundle.MAX_ID_CHARS)
+            assertEquals("UNKNOWN", exported["direction"]!!.jsonPrimitive.content)
+            assertEquals("UNKNOWN", exported["outcome"]!!.jsonPrimitive.content)
+            assertEquals("UNKNOWN", exported["errorClass"]!!.jsonPrimitive.content)
+            assertEquals(true, root["truncation"]!!.jsonObject["fieldsTruncated"]!!.jsonPrimitive.content.toBoolean())
+            when (level) {
+                LogRedactionLevel.NONE -> assertTrue(bundle.contains("SecretDir/SecretReport.pdf"))
+                LogRedactionLevel.PATHS, LogRedactionLevel.STRICT -> {
+                    assertTrue(exportedPath.contains("<path:"))
+                    assertFalse(bundle.contains("SecretDir"))
+                    assertFalse(bundle.contains("SecretReport.pdf"))
+                }
+            }
+        }
+    }
 }

@@ -39,6 +39,7 @@ import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.SyncConstraints
 import com.webdavsync.sync.SyncEngine
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferControl
@@ -345,6 +346,11 @@ class SyncWorker(
                                 ),
                             )
                         }
+                        recordDeferredObservability(
+                            store = store,
+                            blocked = blocked,
+                            nowMs = System.currentTimeMillis(),
+                        )
                     }
                 }
                 return when (decision) {
@@ -796,6 +802,30 @@ class SyncWorker(
         const val KEY_SAFETY_NONCE = "safety_approval_nonce"
         /** UI-computed metered-network hint (fallback when the worker cannot read capabilities). */
         const val KEY_METERED_NETWORK = "metered_network"
+
+        /**
+         * Records bounded per-rule DEFERRED history entries for a gate-blocked
+         * tick. Repeated identical deferrals are coalesced by
+         * [SyncMetrics.mergeHistory] into one row per rule/reason (updating its
+         * timestamp) so WorkManager retries do not crowd the 50-run history.
+         */
+        internal suspend fun recordDeferredObservability(
+            store: com.webdavsync.data.SyncStore,
+            blocked: List<Pair<FolderRule, RuleConditions.Status>>,
+            nowMs: Long,
+        ) {
+            if (blocked.isEmpty()) return
+            store.recordSyncObservability(
+                diagnostics = emptyList(),
+                history = blocked.map { (rule, status) ->
+                    SyncMetrics.deferredMetric(
+                        ruleId = rule.id,
+                        timestampEpochMs = nowMs,
+                        reason = status.name,
+                    )
+                },
+            )
+        }
 
         /**
          * Pure XFER-04 metered-profile selection: a connected live snapshot

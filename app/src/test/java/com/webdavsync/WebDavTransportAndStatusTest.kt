@@ -6,6 +6,7 @@ import com.webdavsync.sync.HttpDates
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.IfHeader
 import com.webdavsync.sync.RetryAfter
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
 import com.webdavsync.sync.WebDavPaths
@@ -359,6 +360,95 @@ class WebDavTransportAndStatusTest {
         assertNull(mapped.retryAfterSeconds)
         takeRequest()
         assertEquals(7, server.requestCount)
+    }
+
+    @Test
+    fun statusMappingExplainsNewTimeoutPreconditionAndGatewayStatuses() {
+        val client = WebDavClient(
+            baseUrl = server.url("/dav/").toString(),
+            username = "u",
+            password = "p",
+            http = OkHttpClient.Builder().retryOnConnectionFailure(false).build(),
+            globalBackoffMaxSeconds = 0,
+        )
+        val body = "x".toRequestBody(null)
+        val expected = listOf(
+            408 to "timed out (408)",
+            412 to "precondition failed (412)",
+            500 to "HTTP 500",
+            502 to "HTTP 502",
+            504 to "HTTP 504",
+            503 to "server unavailable",
+        )
+        for ((code, fragment) in expected) {
+            server.enqueue(MockResponse().setResponseCode(code))
+            val e = assertThrows(IOException::class.java) { client.put("a.txt", body) }
+            val mapped = e as HttpStatusException
+            assertEquals(code, mapped.code)
+            assertTrue("$code message: ${mapped.message}", mapped.message!!.contains(fragment))
+            assertFalse("$code must not leak response body", mapped.message!!.contains("secret-body"))
+            takeRequest()
+        }
+    }
+
+    @Test
+    fun requestRetryCountTracksClientRetriesPerOperation() {
+        val client = WebDavClient(
+            server.url("/dav/").toString(),
+            "u",
+            "p",
+            retries = 2,
+            globalBackoffMaxSeconds = 0L,
+        )
+        assertEquals(0L, client.requestRetryCount())
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+        val failed = assertThrows(IOException::class.java) { client.openGet("a.txt") }
+        assertEquals(429, (failed as HttpStatusException).code)
+        assertEquals(2, server.requestCount)
+        assertEquals(1L, client.requestRetryCount())
+        takeRequest()
+        takeRequest()
+
+        // Successful operation after a retry adds exactly one more (502 is
+        // retried by our interceptor; 503 Retry-After:0 is retried by OkHttp
+        // internally before the application interceptor sees it).
+        server.enqueue(MockResponse().setResponseCode(502).setHeader("Retry-After", "0"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        val body = client.openGet("b.txt")
+        assertEquals("ok", body.string())
+        assertEquals(4, server.requestCount)
+        assertEquals(2L, client.requestRetryCount())
+        takeRequest()
+        takeRequest()
+    }
+
+    @Test
+    fun digestAuthReplayIncrementsRequestRetryCount() {
+        val client = WebDavClient(
+            server.url("/dav/").toString(),
+            "alice",
+            "s3cret",
+            auth = WebDavAuth.DIGEST,
+        )
+        assertEquals(0L, client.requestRetryCount())
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setHeader(
+                    "WWW-Authenticate",
+                    "Digest realm=\"dav\", nonce=\"abc123\", qop=\"auth\", algorithm=MD5, opaque=\"op\"",
+                ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        val body = client.openGet("a.txt")
+        assertEquals("ok", body.string())
+        assertEquals(2, server.requestCount)
+        assertEquals(1L, client.requestRetryCount())
+        val first = takeRequest()
+        val second = takeRequest()
+        assertNull(first.getHeader("Authorization"))
+        assertTrue(second.getHeader("Authorization")?.startsWith("Digest ") == true)
     }
 
     @Test
@@ -972,6 +1062,7 @@ class WebDavTransportAndStatusTest {
             assertEquals("(<$lockToken>)", requests[1].headers["if"])
             assertEquals("hello", requests[1].body)
             assertEquals(0, raw.firstConnectionBodyBytes)
+            assertEquals(1L, client.requestRetryCount())
         } finally {
             raw.close()
         }

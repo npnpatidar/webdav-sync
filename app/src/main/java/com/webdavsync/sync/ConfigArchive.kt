@@ -328,8 +328,11 @@ private data class ArchiveCipher(
  * [SyncedFileRecord] fields (including tombstones, sizes, ETags, hashes,
  * integrity-mismatch markers and timestamps) are included. AppState has no separate version/trash metadata
  * collection; physical trash folders and sync resume sidecars live on the
- * SAF/remote filesystem and are not part of this archive. Logs and corruption
- * flags are not config and are excluded.
+ * SAF/remote filesystem and are not part of this archive. Logs, local
+ * transfer diagnostics (XFER-09), sync history/metrics (ARCH-08) and
+ * corruption flags are not config and are excluded (archives remain
+ * backward-compatible; the new local observability/store collections are
+ * never read or modified by import).
  */
 object ConfigArchive {
     const val FORMAT = "webdav-sync-config"

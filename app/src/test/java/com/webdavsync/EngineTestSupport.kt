@@ -13,6 +13,7 @@ import com.webdavsync.sync.EncryptedNames
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.PutResult
@@ -400,6 +401,9 @@ class FakeRemote : RemoteApi {
     var beforeDeleteRemote: ((String) -> Unit)? = null
     var failMove: ((String, String) -> Exception?)? = null
     var moveResultOverride: Boolean? = null
+    /** XFER-09 fake monotonically increasing retry counter (tests set/advance it). */
+    var reportedRetryCount: Long = 0L
+    override fun requestRetryCount(): Long = reportedRetryCount
 
     val rangeGetCalls = mutableListOf<RangeGetCall>()
     /** Scripted per-request response; return null to fall back to default range behavior. */
@@ -692,11 +696,18 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         return next
     }
 
+    /** Optional one-shot exception for persistence-failure/mid-run tests. */
+    var updateSyncedIfRuleError: Exception? = null
+
     override suspend fun updateSyncedIfRule(
         ruleId: String,
         ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean {
+        updateSyncedIfRuleError?.let { error ->
+            updateSyncedIfRuleError = null
+            throw error
+        }
         val fresh = state.rules.firstOrNull { it.id == ruleId }
         if (!ruleMatches(fresh, state.profiles)) return false
         state = state.copy(syncedFiles = transform(state.syncedFiles))
@@ -706,6 +717,21 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
     override suspend fun appendLog(entry: SyncLogEntry) {
         state = state.copy(logs = state.logs + entry)
         onAppendLog?.invoke(entry)
+    }
+
+    override suspend fun recordSyncObservability(
+        diagnostics: List<com.webdavsync.data.TransferDiagnosticEntry>,
+        history: List<com.webdavsync.data.SyncRunMetric>,
+    ) {
+        val evicted = SyncMetrics.evictedDiagnosticsCount(state.transferDiagnostics, diagnostics)
+        val historyWithOmitted = SyncMetrics.addDiagnosticsOmitted(history, evicted)
+        state = state.copy(
+            transferDiagnostics = SyncMetrics.mergeDiagnostics(
+                state.transferDiagnostics,
+                diagnostics,
+            ),
+            runMetrics = SyncMetrics.mergeHistory(state.runMetrics, historyWithOmitted),
+        )
     }
 
     fun setRules(rules: List<FolderRule>) {
@@ -758,12 +784,14 @@ class EngineFixture(
     val secrets: FakeSecrets = FakeSecrets(),
 ) {
     var now: Long = 10_000_000_000L
+    var monotonicNow: Long = 1_000_000L
     val deps = EngineDeps(
         store = store,
         fs = fs,
         remotes = { _, _ -> remote },
         secrets = secrets,
         clock = EngineClock { now },
+        monotonicClockMs = { monotonicNow },
     )
     init {
         // Provider-created files inherit the fixture clock's mtime so

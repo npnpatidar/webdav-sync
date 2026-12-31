@@ -8,6 +8,12 @@ import com.webdavsync.data.LogOutcome
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.sync.TransferOutcome
+import com.webdavsync.sync.TransferErrorClass
+import com.webdavsync.sync.TransferDirection
+import com.webdavsync.sync.SyncMetrics
+import com.webdavsync.data.TransferDiagnosticEntry
+import com.webdavsync.data.SyncRunMetric
 import com.webdavsync.sync.LogRedactionLevel
 import com.webdavsync.ui.SecurityUi
 import com.webdavsync.ui.SyncPresentation
@@ -567,4 +573,69 @@ class SecurityUiTest {
         assertFalse(output.contains("alice_cloud"))
     }
 
+    @Test
+    fun observabilityDisplayHelpersBoundAndRedactCorruptPersistedFields() {
+        val hugePath = "SecretDir/SecretReport.pdf/password=hunter2/" + "x".repeat(5_000)
+        val diag = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "rule-secret-id-" + "r".repeat(5_000),
+            relativePath = hugePath,
+            direction = "SECRET_DIRECTION_PROSE",
+            outcome = "SECRET_OUTCOME_PROSE",
+            errorClass = "SECRET_ERROR_PROSE",
+            localBytes = 10L,
+            wireBytes = 20L,
+        )
+        val run = SyncRunMetric(
+            timestampEpochMs = 1L,
+            ruleId = "rule-secret-id-" + "r".repeat(5_000),
+            outcome = SyncMetrics.Outcome.DEFERRED,
+            deferredReason = "SECRET_REASON password=hunter2",
+        )
+        for (level in LogRedactionLevel.values()) {
+            val ctx = SecurityUi.redactionContext(state(level.name), level)
+            val outDiag = SecurityUi.redactTransferDiagnosticsForDisplay(listOf(diag), ctx).single()
+            assertTrue(outDiag.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+            assertTrue(outDiag.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+            assertFalse(outDiag.relativePath.contains("hunter2"))
+            assertFalse(outDiag.ruleId!!.contains("SECRET"))
+            assertEquals(TransferDirection.UNKNOWN, outDiag.direction)
+            assertEquals(TransferOutcome.UNKNOWN, outDiag.outcome)
+            assertEquals(TransferErrorClass.UNKNOWN, outDiag.errorClass)
+            if (level == LogRedactionLevel.NONE) {
+                assertTrue(outDiag.relativePath.startsWith("SecretDir/"))
+                assertTrue(outDiag.ruleId!!.startsWith("rule-secret-id-"))
+            } else {
+                assertTrue(outDiag.relativePath, outDiag.relativePath.contains("<path:"))
+                assertFalse(outDiag.relativePath.contains("SecretDir"))
+                assertFalse(outDiag.relativePath.contains("SecretReport.pdf"))
+                if (level == LogRedactionLevel.STRICT) {
+                    assertTrue(outDiag.ruleId!!.startsWith("<id:"))
+                    assertFalse(outDiag.ruleId!!.contains("rule-secret-id"))
+                }
+            }
+
+            val outRun = SecurityUi.redactRunMetricsForDisplay(listOf(run), ctx).single()
+            assertEquals(SyncMetrics.Outcome.DEFERRED, outRun.outcome)
+            assertEquals(SyncMetrics.DeferredReason.UNKNOWN, outRun.deferredReason)
+            assertTrue(outRun.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+            assertFalse(outRun.deferredReason!!.contains("SECRET"))
+            assertFalse(outRun.deferredReason!!.contains("hunter2"))
+            if (level == LogRedactionLevel.STRICT) {
+                assertTrue(outRun.ruleId!!.startsWith("<id:"))
+                assertFalse(outRun.ruleId!!.contains("rule-secret-id"))
+            }
+
+            val summary = SyncMetrics.summarize(listOf(outRun))
+            val summaryLines = SyncPresentation.metricsSummaryLines(summary)
+            assertTrue(summaryLines.any { it.contains("Unknown deferral reason") })
+            assertFalse(summaryLines.joinToString(" ").contains("SECRET"))
+            val historyRow = SyncPresentation.historyRow(outRun, "Rule")
+            assertFalse(historyRow.contains("SECRET"))
+            assertFalse(historyRow.contains("hunter2"))
+            val diagLine = SyncPresentation.transferDiagnosticLine(outDiag)
+            assertFalse(diagLine.contains("SECRET_"))
+            assertTrue(diagLine.contains("Unknown error"))
+        }
+    }
 }

@@ -1,6 +1,8 @@
 package com.webdavsync.sync
 
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.SyncRunMetric
+import com.webdavsync.data.TransferDiagnosticEntry
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -44,6 +46,19 @@ data class DebugBundleInput(
      * [DiagnosticsBundle.fileName].
      */
     val generatedAtEpochMs: Long = 0L,
+    /** XFER-09 local transfer diagnostics (bounded/redacted in the bundle). */
+    val transferDiagnostics: List<TransferDiagnosticEntry> = emptyList(),
+    /** ARCH-08 recent run history metrics (bounded/redacted in the bundle). */
+    val runHistory: List<SyncRunMetric> = emptyList(),
+    /**
+     * Optional precomputed local metrics summary. When null or an all-zero
+     * default [SyncMetrics.Summary] (legacy/empty state) and [runHistory] is
+     * non-empty the bundle summarizes [runHistory] automatically; with no
+     * diagnostics/history/non-empty summary the observability sections,
+     * counts and truncation keys are omitted entirely so legacy output is
+     * byte-for-byte unchanged.
+     */
+    val metricsSummary: SyncMetrics.Summary? = null,
 )
 
 /**
@@ -75,6 +90,9 @@ data class DebugBundleInput(
  * - JSON encoding escapes newlines/control characters safely.
  * - Negative [DebugBundleInput.generatedAtEpochMs] values are coerced to `0`
  *   consistently in JSON and exported filenames.
+ * - Observability (`metrics`, `transferDiagnostics`, extra counts/truncation
+ *   keys) is emitted only when diagnostics, history or a non-empty summary is
+ *   present; an empty/legacy state keeps the exact pre-observability shape.
  * - Duplicate settings keys after trimming are resolved deterministically
  *   (the lexicographically smallest value wins), independent of map iteration
  *   order.
@@ -87,6 +105,8 @@ object DiagnosticsBundle {
     const val MAX_LOG_ENTRIES: Int = 200
     const val MAX_CONFLICTS_PER_LOG: Int = 20
     const val MAX_CONFLICTS_TOTAL: Int = 200
+    const val MAX_DIAGNOSTIC_ENTRIES: Int = SyncMetrics.MAX_DIAGNOSTIC_ENTRIES
+    const val MAX_HISTORY_ENTRIES: Int = SyncMetrics.MAX_HISTORY_ENTRIES
 
     /** Maximum encoded bundle size in UTF-8 bytes. */
     const val MAX_BUNDLE_BYTES: Int = 128 * 1024
@@ -143,6 +163,57 @@ object DiagnosticsBundle {
 
         var fieldsTruncated = false
 
+        // XFER-09/ARCH-08 observability: cap raw entries before redaction/JSON.
+        val totalDiagnostics = input.transferDiagnostics.size
+        val diagnosticsRaw = if (totalDiagnostics > MAX_DIAGNOSTIC_ENTRIES) {
+            fieldsTruncated = true
+            input.transferDiagnostics.takeLast(MAX_DIAGNOSTIC_ENTRIES)
+        } else {
+            input.transferDiagnostics
+        }
+        if (diagnosticsRaw.any { entry ->
+                entry.relativePath.length > SyncMetrics.MAX_RELATIVE_PATH_CHARS ||
+                    (entry.ruleId?.length ?: 0) > SyncMetrics.MAX_RULE_ID_CHARS ||
+                    entry.direction.length > MAX_METADATA_CHARS ||
+                    entry.outcome.length > MAX_METADATA_CHARS ||
+                    (entry.errorClass?.length ?: 0) > MAX_METADATA_CHARS
+            }
+        ) {
+            fieldsTruncated = true
+        }
+        val totalHistory = input.runHistory.size
+        val historyRaw = if (totalHistory > MAX_HISTORY_ENTRIES) {
+            fieldsTruncated = true
+            input.runHistory.takeLast(MAX_HISTORY_ENTRIES)
+        } else {
+            input.runHistory
+        }
+        // Treat an all-zero/empty supplied summary as absent so legacy/empty
+        // state exports don't gain observability sections, extra counts or
+        // truncation keys. Non-empty history always yields a summary.
+        val providedSummary = input.metricsSummary
+        val summary = when {
+            providedSummary != null && providedSummary != SyncMetrics.Summary() -> providedSummary
+            historyRaw.isNotEmpty() -> SyncMetrics.summarize(historyRaw)
+            else -> null
+        }
+        val includeObservability = diagnosticsRaw.isNotEmpty() || summary != null
+        // Diagnostic relative paths join the file-path dictionary so any same
+        // path appearing in log prose is redacted consistently at PATHS/STRICT.
+        // Normalize first so an oversized persisted path cannot enter the
+        // dictionary unbounded or bypass input-cap matching.
+        val effectiveFilePaths: Collection<String> = if (diagnosticsRaw.isEmpty()) {
+            filePaths
+        } else {
+            val merged = LinkedHashSet<String>()
+            merged.addAll(filePaths)
+            for (entry in diagnosticsRaw) {
+                val safePath = SyncMetrics.normalizeDiagnostic(entry).relativePath
+                if (safePath.isNotBlank()) merged.add(safePath)
+            }
+            merged
+        }
+
         fun redactCap(raw: String, maxChars: Int): String {
             val redacted = LogRedaction.redactText(
                 raw,
@@ -150,7 +221,7 @@ object DiagnosticsBundle {
                 secrets,
                 ruleNames,
                 profileNames,
-                filePaths,
+                effectiveFilePaths,
                 sensitive,
             )
             val capped = truncate(redacted, maxChars)
@@ -232,12 +303,44 @@ object DiagnosticsBundle {
             secrets,
             ruleNames,
             profileNames,
-            filePaths,
+            effectiveFilePaths,
             sensitive,
         )
         val preparedLogs: List<JsonObject> = redactedLogs.map { entry ->
             buildLogJson(entry, ::redactCap, ::capOnly)
         }
+
+        val redactedDiagnostics = if (diagnosticsRaw.isEmpty()) {
+            emptyList()
+        } else {
+            LogRedaction.redactDiagnostics(
+                diagnosticsRaw,
+                level,
+                secrets,
+                ruleNames,
+                profileNames,
+                effectiveFilePaths,
+                sensitive,
+            ).map { entry ->
+                normalizeDiagnosticForBundle(entry) { fieldsTruncated = true }
+            }
+        }
+        val preparedDiagnostics: List<JsonObject> = redactedDiagnostics.map { entry ->
+            buildDiagnosticJson(entry, ::capOnly)
+        }
+        val redactedHistory = SyncMetrics.normalizeHistory(historyRaw).map { entry ->
+            val cappedRuleId = LogRedaction.redactRuleId(entry.ruleId, level)?.let { id ->
+                val capped = truncate(id, MAX_ID_CHARS)
+                if (capped.length < id.length) fieldsTruncated = true
+                capped
+            }
+            entry.copy(
+                ruleId = cappedRuleId,
+                outcome = redactCap(entry.outcome, MAX_METADATA_CHARS),
+                deferredReason = entry.deferredReason?.let { redactCap(it, MAX_METADATA_CHARS) },
+            )
+        }
+        val preparedHistory: List<JsonObject> = redactedHistory.map(::buildHistoryJson)
 
         val totalLogs = input.logs.size
         val totalProfileCount = input.profileCount.coerceAtLeast(0)
@@ -249,9 +352,16 @@ object DiagnosticsBundle {
             includeNotes: Boolean,
             sizeLimited: Boolean,
             truncationFields: Boolean,
+            selectedDiagnostics: List<JsonObject> = preparedDiagnostics,
+            selectedHistory: List<JsonObject> = preparedHistory,
+            includeObservabilitySections: Boolean = includeObservability,
         ): String {
             val omittedLogs = (totalLogs - selectedLogs.size).coerceAtLeast(0)
-            val effectiveFieldsTruncated = truncationFields || !includeSettings || !includeNotes
+            val omittedDiagnostics =
+                (totalDiagnostics - selectedDiagnostics.size).coerceAtLeast(0)
+            val omittedHistory = (totalHistory - selectedHistory.size).coerceAtLeast(0)
+            val effectiveFieldsTruncated = truncationFields || !includeSettings || !includeNotes ||
+                (includeObservabilitySections && (omittedDiagnostics > 0 || omittedHistory > 0))
             val root = buildJsonObject {
                 put("format", FORMAT)
                 put("formatVersion", FORMAT_VERSION)
@@ -269,6 +379,14 @@ object DiagnosticsBundle {
                     put("logsTotal", totalLogs)
                     put("logsIncluded", selectedLogs.size)
                     put("logsOmitted", omittedLogs)
+                    if (includeObservabilitySections) {
+                        put("diagnosticsTotal", totalDiagnostics)
+                        put("diagnosticsIncluded", selectedDiagnostics.size)
+                        put("diagnosticsOmitted", omittedDiagnostics)
+                        put("historyTotal", totalHistory)
+                        put("historyIncluded", selectedHistory.size)
+                        put("historyOmitted", omittedHistory)
+                    }
                 }
                 put("redactionLevel", level.name)
                 putJsonObject("settings") {
@@ -284,12 +402,56 @@ object DiagnosticsBundle {
                 putJsonArray("logs") {
                     for (log in selectedLogs) add(log)
                 }
+                if (includeObservabilitySections) {
+                    if (summary != null) {
+                        putJsonObject("metrics") {
+                            putJsonObject("summary") {
+                                put("totalRuns", summary.totalRuns)
+                                put("rulesRun", summary.rulesRun)
+                                put("successRuns", summary.successRuns)
+                                put("conflictRuns", summary.conflictRuns)
+                                put("errorRuns", summary.errorRuns)
+                                put("pausedRuns", summary.pausedRuns)
+                                put("cancelledRuns", summary.cancelledRuns)
+                                put("deferredRuns", summary.deferredRuns)
+                                put("safetyBlockedRuns", summary.safetyBlockedRuns)
+                                put("uploadedFiles", summary.uploadedFiles)
+                                put("downloadedFiles", summary.downloadedFiles)
+                                put("deletedExpiredFiles", summary.deletedExpiredFiles)
+                                put("conflicts", summary.conflicts)
+                                put("errors", summary.errors)
+                                put("retries", summary.retries)
+                                put("quotaBlocked", summary.quotaBlocked)
+                                put("bytesUploaded", summary.bytesUploaded)
+                                put("bytesDownloaded", summary.bytesDownloaded)
+                                put("wireBytesUploaded", summary.wireBytesUploaded)
+                                put("wireBytesDownloaded", summary.wireBytesDownloaded)
+                                put("totalDurationMs", summary.totalDurationMs)
+                                put("averageDurationMs", summary.averageDurationMs)
+                                summary.lastRunAtEpochMs?.let { put("lastRunAtEpochMs", it) }
+                                summary.lastDeferredReason?.let {
+                                    put("lastDeferredReason", redactCap(it, MAX_METADATA_CHARS))
+                                }
+                            }
+                            putJsonArray("runHistory") {
+                                for (item in selectedHistory) add(item)
+                            }
+                        }
+                    }
+                    putJsonArray("transferDiagnostics") {
+                        for (item in selectedDiagnostics) add(item)
+                    }
+                }
                 putJsonObject("truncation") {
                     put("truncated", omittedLogs > 0 || effectiveFieldsTruncated || sizeLimited)
                     put("sizeLimited", sizeLimited)
                     put("fieldsTruncated", effectiveFieldsTruncated)
                     put("logsOmitted", omittedLogs)
                     put("maxLogEntries", MAX_LOG_ENTRIES)
+                    if (includeObservabilitySections) {
+                        put("maxDiagnosticEntries", MAX_DIAGNOSTIC_ENTRIES)
+                        put("maxHistoryEntries", MAX_HISTORY_ENTRIES)
+                    }
                     put("maxBundleBytes", MAX_BUNDLE_BYTES)
                 }
             }
@@ -335,6 +497,87 @@ object DiagnosticsBundle {
             )
         }
 
+        if (includeObservability) {
+            // Logs/settings/notes are already at their fixed compact limits;
+            // keep the metrics summary plus the newest diagnostics/history
+            // subset that fits (valid JSON and 128 KiB cap always win).
+            var diagLow = 0
+            var diagHigh = preparedDiagnostics.size
+            var bestDiag = -1
+            while (diagLow <= diagHigh) {
+                val mid = (diagLow + diagHigh) ushr 1
+                val candidate = encode(
+                    selectedLogs = emptyList(),
+                    includeSettings = true,
+                    includeNotes = true,
+                    sizeLimited = true,
+                    truncationFields = fieldsTruncated,
+                    selectedDiagnostics = preparedDiagnostics.takeLast(mid),
+                    selectedHistory = preparedHistory,
+                )
+                if (utf8Size(candidate) <= MAX_BUNDLE_BYTES) {
+                    bestDiag = mid
+                    diagLow = mid + 1
+                } else {
+                    diagHigh = mid - 1
+                }
+            }
+            if (bestDiag >= 0) {
+                return encode(
+                    selectedLogs = emptyList(),
+                    includeSettings = true,
+                    includeNotes = true,
+                    sizeLimited = true,
+                    truncationFields = fieldsTruncated,
+                    selectedDiagnostics = preparedDiagnostics.takeLast(bestDiag),
+                    selectedHistory = preparedHistory,
+                )
+            }
+            var histLow = 0
+            var histHigh = preparedHistory.size
+            var bestHist = -1
+            while (histLow <= histHigh) {
+                val mid = (histLow + histHigh) ushr 1
+                val candidate = encode(
+                    selectedLogs = emptyList(),
+                    includeSettings = true,
+                    includeNotes = true,
+                    sizeLimited = true,
+                    truncationFields = fieldsTruncated,
+                    selectedDiagnostics = emptyList(),
+                    selectedHistory = preparedHistory.takeLast(mid),
+                )
+                if (utf8Size(candidate) <= MAX_BUNDLE_BYTES) {
+                    bestHist = mid
+                    histLow = mid + 1
+                } else {
+                    histHigh = mid - 1
+                }
+            }
+            if (bestHist >= 0) {
+                return encode(
+                    selectedLogs = emptyList(),
+                    includeSettings = true,
+                    includeNotes = true,
+                    sizeLimited = true,
+                    truncationFields = fieldsTruncated,
+                    selectedDiagnostics = emptyList(),
+                    selectedHistory = preparedHistory.takeLast(bestHist),
+                )
+            }
+            val summaryOnly = encode(
+                selectedLogs = emptyList(),
+                includeSettings = true,
+                includeNotes = false,
+                sizeLimited = true,
+                truncationFields = true,
+                selectedDiagnostics = emptyList(),
+                selectedHistory = emptyList(),
+                includeObservabilitySections = summary != null,
+            )
+            if (utf8Size(summaryOnly) <= MAX_BUNDLE_BYTES) return summaryOnly
+        }
+
         // Extremely defensive: even without logs the fixed caps should fit,
         // but drop notes/settings progressively and finally fall back to a
         // minimal, still-valid JSON document.
@@ -344,6 +587,9 @@ object DiagnosticsBundle {
             includeNotes = false,
             sizeLimited = true,
             truncationFields = true,
+            selectedDiagnostics = emptyList(),
+            selectedHistory = emptyList(),
+            includeObservabilitySections = false,
         )
         if (utf8Size(noLogs) <= MAX_BUNDLE_BYTES) return noLogs
         val noNotesNoSettings = encode(
@@ -352,6 +598,9 @@ object DiagnosticsBundle {
             includeNotes = false,
             sizeLimited = true,
             truncationFields = true,
+            selectedDiagnostics = emptyList(),
+            selectedHistory = emptyList(),
+            includeObservabilitySections = false,
         )
         if (utf8Size(noNotesNoSettings) <= MAX_BUNDLE_BYTES) return noNotesNoSettings
         return minimalFallback(input, totalProfileCount, totalRuleCount, totalLogs)
@@ -392,6 +641,88 @@ object DiagnosticsBundle {
                 for (conflict in conflicts) add(conflict)
             }
         }
+    }
+
+    private fun normalizeDiagnosticForBundle(
+        entry: TransferDiagnosticEntry,
+        onTruncated: () -> Unit,
+    ): TransferDiagnosticEntry {
+        val normalized = SyncMetrics.normalizeDiagnostic(entry)
+        if (entry.relativePath.length > SyncMetrics.MAX_RELATIVE_PATH_CHARS ||
+            (entry.ruleId?.length ?: 0) > SyncMetrics.MAX_RULE_ID_CHARS ||
+            entry.direction.length > MAX_METADATA_CHARS ||
+            entry.outcome.length > MAX_METADATA_CHARS ||
+            (entry.errorClass?.length ?: 0) > MAX_METADATA_CHARS
+        ) {
+            onTruncated()
+        }
+        fun cap(value: String, max: Int): String {
+            val out = truncate(value, max)
+            if (out.length < value.length) onTruncated()
+            return out
+        }
+        return normalized.copy(
+            relativePath = cap(normalized.relativePath, MAX_CONFLICT_PATH_CHARS),
+            ruleId = normalized.ruleId?.let { cap(it, MAX_ID_CHARS) },
+            direction = cap(normalized.direction, MAX_METADATA_CHARS),
+            outcome = cap(normalized.outcome, MAX_METADATA_CHARS),
+            errorClass = normalized.errorClass?.let { cap(it, MAX_METADATA_CHARS) },
+        )
+    }
+
+    private fun buildDiagnosticJson(
+        entry: TransferDiagnosticEntry,
+        capOnly: (String, Int) -> String,
+    ): JsonObject = buildJsonObject {
+        put("timestampEpochMs", entry.timestampEpochMs)
+        if (entry.ruleId == null) put("ruleId", JsonNull) else put("ruleId", capOnly(entry.ruleId, MAX_ID_CHARS))
+        put("relativePath", capOnly(entry.relativePath, MAX_CONFLICT_PATH_CHARS))
+        put("direction", capOnly(entry.direction, MAX_METADATA_CHARS))
+        put("localBytes", entry.localBytes)
+        put("wireBytes", entry.wireBytes)
+        put("durationMs", entry.durationMs)
+        put("attempts", entry.attempts)
+        put("retries", entry.retries)
+        put("outcome", capOnly(entry.outcome, MAX_METADATA_CHARS))
+        if (entry.errorClass == null) {
+            put("errorClass", JsonNull)
+        } else {
+            put("errorClass", capOnly(entry.errorClass, MAX_METADATA_CHARS))
+        }
+        if (entry.statusCode == null) put("statusCode", JsonNull) else put("statusCode", entry.statusCode)
+        put("checksumVerified", entry.checksumVerified)
+        put("quotaBlocked", entry.quotaBlocked)
+        put("resumeUsed", entry.resumeUsed)
+        put("ambiguousUpload", entry.ambiguousUpload)
+        put("ambiguousRecovery", entry.ambiguousRecovery)
+        put("encrypted", entry.encrypted)
+    }
+
+    private fun buildHistoryJson(entry: SyncRunMetric): JsonObject = buildJsonObject {
+        put("timestampEpochMs", entry.timestampEpochMs)
+        if (entry.ruleId == null) put("ruleId", JsonNull) else put("ruleId", entry.ruleId)
+        put("outcome", entry.outcome)
+        put("durationMs", entry.durationMs)
+        put("uploaded", entry.uploaded)
+        put("downloaded", entry.downloaded)
+        put("deletedExpired", entry.deletedExpired)
+        put("conflicts", entry.conflicts)
+        put("errors", entry.errors)
+        put("retries", entry.retries)
+        put("quotaBlocked", entry.quotaBlocked)
+        put("safetyBlocked", entry.safetyBlocked)
+        put("paused", entry.paused)
+        put("cancelled", entry.cancelled)
+        if (entry.deferredReason == null) {
+            put("deferredReason", JsonNull)
+        } else {
+            put("deferredReason", entry.deferredReason)
+        }
+        put("bytesUploaded", entry.bytesUploaded)
+        put("bytesDownloaded", entry.bytesDownloaded)
+        put("wireBytesUploaded", entry.wireBytesUploaded)
+        put("wireBytesDownloaded", entry.wireBytesDownloaded)
+        put("diagnosticsOmitted", entry.diagnosticsOmitted)
     }
 
     internal fun minimalFallback(

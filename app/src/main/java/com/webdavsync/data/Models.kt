@@ -545,3 +545,90 @@ data class SyncLogEntry(
     /** Details of files kept on both sides (empty for legacy logs / non-conflict runs). */
     val conflicts: List<ConflictInfo> = emptyList(),
 )
+
+/**
+ * XFER-09 local-only per-transfer diagnostic record (structured, bounded,
+ * never leaves the device except through the sanitized debug bundle).
+ *
+ * Only logical/relative paths and stable enum-like names are stored; raw
+ * server response bodies, URLs, credentials and exception prose are never
+ * persisted. Normalization at the persistence/state boundary caps
+ * [relativePath] to 512 chars, [ruleId] to 128 chars, strips ASCII control
+ * characters, truncates safely with an `…[truncated]` marker and maps unknown
+ * [direction]/[outcome]/[errorClass] values onto `UNKNOWN` constants.
+ * Display/export redaction is applied at read time with the user's
+ * [AppSettings.logRedactionLevel] (paths hidden at PATHS/STRICT, rule ids
+ * hidden at STRICT). [localBytes]/[wireBytes] are -1 when honestly unknown
+ * (encrypted downloads never report plaintext size as wire bytes).
+ * [direction] is UPLOAD/DOWNLOAD/DELETE/CONFLICT/UNKNOWN; [outcome] is
+ * SUCCESS/FAILURE/CONFLICT/UNKNOWN; [errorClass] is a stable
+ * [com.webdavsync.sync.TransferErrorClass] name or UNKNOWN (null on
+ * success/conflict without error).
+ */
+@Serializable
+data class TransferDiagnosticEntry(
+    val timestampEpochMs: Long,
+    val ruleId: String? = null,
+    /** Logical path relative to the rule root (never a local URI or server URL). */
+    val relativePath: String = "",
+    val direction: String = "UPLOAD",
+    /** Known local/plaintext bytes, or -1 when unknown. */
+    val localBytes: Long = -1L,
+    /** Known on-wire bytes (ciphertext for encrypted rules), or -1 when unknown. */
+    val wireBytes: Long = -1L,
+    val durationMs: Long = 0L,
+    val attempts: Int = 1,
+    val retries: Int = 0,
+    val outcome: String = "SUCCESS",
+    val errorClass: String? = null,
+    val statusCode: Int? = null,
+    val checksumVerified: Boolean = false,
+    val quotaBlocked: Boolean = false,
+    val resumeUsed: Boolean = false,
+    val ambiguousUpload: Boolean = false,
+    val ambiguousRecovery: Boolean = false,
+    val encrypted: Boolean = false,
+)
+
+/**
+ * ARCH-08 local-only bounded sync run/history metric entry (one per rule run
+ * or app-level paused/cancelled/deferred stop). Stored locally; excluded from
+ * configuration archives like logs; included (sanitized/redacted) in the debug
+ * bundle. Counts/bytes are non-negative and saturating when aggregated;
+ * unknown/corrupt [outcome]/[deferredReason] values normalize to `UNKNOWN`.
+ * [diagnosticsOmitted] counts both per-run evictions and global-cap evictions
+ * attributed to the newest run metric in the recording batch; a batch with
+ * diagnostics but no history metric has no row to carry global evictions, so
+ * those eviction counts are not persisted. Repeated identical per-rule
+ * `DEFERRED` entries (same ruleId/reason) are coalesced into one row moved to
+ * the newest/end position so worker gate retries stay monotonic and do not
+ * crowd the 50-run history.
+ */
+@Serializable
+data class SyncRunMetric(
+    val timestampEpochMs: Long,
+    val ruleId: String? = null,
+    /** SUCCESS/CONFLICTS/ERROR/PAUSED/CANCELLED/DEFERRED/SAFETY_BLOCKED. */
+    val outcome: String = "SUCCESS",
+    val durationMs: Long = 0L,
+    val uploaded: Int = 0,
+    val downloaded: Int = 0,
+    val deletedExpired: Int = 0,
+    val conflicts: Int = 0,
+    val errors: Int = 0,
+    val retries: Int = 0,
+    val quotaBlocked: Int = 0,
+    val safetyBlocked: Boolean = false,
+    val paused: Boolean = false,
+    val cancelled: Boolean = false,
+    /** RuleConditions.Status name for deferred entries (no SSID/name prose). */
+    val deferredReason: String? = null,
+    /** Known local/plaintext bytes for successful uploads/downloads. */
+    val bytesUploaded: Long = 0L,
+    val bytesDownloaded: Long = 0L,
+    /** Known on-wire bytes for successful uploads/downloads (ciphertext for encrypted). */
+    val wireBytesUploaded: Long = 0L,
+    val wireBytesDownloaded: Long = 0L,
+    /** Per-transfer diagnostics dropped by the per-run cap (summary still counts them). */
+    val diagnosticsOmitted: Int = 0,
+)

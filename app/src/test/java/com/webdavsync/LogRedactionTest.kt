@@ -2,14 +2,20 @@ package com.webdavsync
 
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.SyncLogEntry
+import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.LogRedaction
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.SyncMetrics
+import com.webdavsync.sync.TransferDirection
+import com.webdavsync.sync.TransferErrorClass
+import com.webdavsync.sync.TransferOutcome
 import com.webdavsync.sync.redactEntries
 import com.webdavsync.sync.redactText
 import com.webdavsync.sync.redactUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -2355,6 +2361,89 @@ class LogRedactionTest {
 
 
     @Test
+    fun transferDiagnosticsRedactionRespectsLevelsSecretsAndIsIdempotent() {
+        val entry = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "rule-secret-id",
+            relativePath = "docs/My Secret Report.pdf",
+            direction = TransferDirection.UPLOAD,
+            localBytes = 100L,
+            wireBytes = 200L,
+            durationMs = 50L,
+            attempts = 2,
+            retries = 1,
+            outcome = TransferOutcome.FAILURE,
+            errorClass = TransferErrorClass.NETWORK,
+            encrypted = true,
+        )
+        val none = LogRedaction.redactDiagnostic(entry, LogRedactionLevel.NONE)
+        assertEquals("rule-secret-id", none.ruleId)
+        assertEquals("docs/My Secret Report.pdf", none.relativePath)
+        assertEquals(TransferDirection.UPLOAD, none.direction)
+        assertEquals(TransferErrorClass.NETWORK, none.errorClass)
+
+        val paths = LogRedaction.redactDiagnostic(
+            entry,
+            LogRedactionLevel.PATHS,
+            ruleNames = listOf("Photos"),
+            filePaths = listOf("docs/My Secret Report.pdf"),
+        )
+        assertEquals("rule-secret-id", paths.ruleId)
+        assertTrue(pathPlaceholder.matches(paths.relativePath))
+        assertFalse(paths.relativePath.contains("Secret"))
+        assertFalse(paths.relativePath.contains("Report.pdf"))
+        // Non-sensitive enum fields remain readable.
+        assertEquals(TransferDirection.UPLOAD, paths.direction)
+        assertEquals(TransferErrorClass.NETWORK, paths.errorClass)
+
+        val strict = LogRedaction.redactDiagnostic(
+            entry,
+            LogRedactionLevel.STRICT,
+            filePaths = listOf("docs/My Secret Report.pdf"),
+        )
+        assertTrue(idPlaceholder.matches(strict.ruleId!!))
+        assertFalse(strict.ruleId!!.contains("rule-secret-id"))
+        assertTrue(pathPlaceholder.matches(strict.relativePath))
+        assertEquals(strict, LogRedaction.redactDiagnostic(strict, LogRedactionLevel.STRICT))
+        assertEquals(paths, LogRedaction.redactDiagnostic(paths, LogRedactionLevel.PATHS))
+
+        // Batch redaction adds all diagnostic paths to the dictionary.
+        val batch = LogRedaction.redactDiagnostics(
+            listOf(entry, entry.copy(relativePath = "other/Private Photo.png", ruleId = "r2")),
+            LogRedactionLevel.PATHS,
+        )
+        assertEquals(2, batch.size)
+        assertTrue(batch.all { !it.relativePath.contains("Secret") && !it.relativePath.contains("Private") })
+        // Prepared redactor matches batch output.
+        val prepared = LogRedaction.prepare(
+            LogRedactionLevel.PATHS,
+            ruleNames = listOf("Photos"),
+            filePaths = listOf("docs/My Secret Report.pdf"),
+        )
+        assertEquals(
+            LogRedaction.redactDiagnostics(
+                listOf(entry),
+                LogRedactionLevel.PATHS,
+                filePaths = listOf("docs/My Secret Report.pdf"),
+            ),
+            prepared.redactDiagnostics(listOf(entry)),
+        )
+        // Secrets embedded in corrupt persisted fields are always removed.
+        val injected = entry.copy(relativePath = "docs/password=hunter2.txt")
+        val injectedOut = LogRedaction.redactDiagnostic(
+            injected,
+            LogRedactionLevel.NONE,
+            knownSecrets = listOf("hunter2"),
+        )
+        assertFalse(injectedOut.relativePath.contains("hunter2"))
+        // Rule-id placeholder itself is idempotent at STRICT.
+        val idOut = LogRedaction.redactRuleId("rule-secret-id", LogRedactionLevel.STRICT)
+        assertEquals(idOut, LogRedaction.redactRuleId(idOut, LogRedactionLevel.STRICT))
+        assertEquals("rule-secret-id", LogRedaction.redactRuleId("rule-secret-id", LogRedactionLevel.PATHS))
+        assertNull(LogRedaction.redactRuleId(null, LogRedactionLevel.STRICT))
+    }
+
+    @Test
     fun anchoredSpacedUrlAndDelimitedPathScanIsBoundedAndLinear() {
         val payload = (
             "photos/2026/My Report final.pdf " +
@@ -2378,4 +2467,70 @@ class LogRedactionTest {
         assertEquals(out, redactText(out, LogRedactionLevel.PATHS))
     }
 
+    @Test
+    fun oversizedAndManyDiagnosticPathsAreBoundedChunkedAndRedacted() {
+        val longPath = "SecretDir/SecretReport.pdf/password=hunter2/" +
+            "b".repeat(LogRedaction.MAX_INPUT_CHARS + 2048)
+        val entry = TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            ruleId = "secret-rule-id-" + "r".repeat(5000),
+            relativePath = longPath,
+            direction = "SECRET_DIRECTION_PROSE",
+            outcome = "SECRET_OUTCOME_PROSE",
+            errorClass = "SECRET_ERROR_PROSE",
+        )
+        for (level in LogRedactionLevel.values()) {
+            val out = LogRedaction.redactDiagnostic(
+                entry,
+                level,
+                knownSecrets = listOf("hunter2"),
+            )
+            assertTrue(out.relativePath.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+            assertTrue(out.ruleId!!.length <= SyncMetrics.MAX_RULE_ID_CHARS)
+            assertFalse(out.relativePath.contains("hunter2"))
+            assertFalse(out.relativePath.contains("SECRET_"))
+            assertEquals(TransferDirection.UNKNOWN, out.direction)
+            assertEquals(TransferOutcome.UNKNOWN, out.outcome)
+            assertEquals(TransferErrorClass.UNKNOWN, out.errorClass)
+            when (level) {
+                LogRedactionLevel.NONE -> {
+                    assertTrue(out.relativePath.startsWith("SecretDir/SecretReport.pdf"))
+                    assertTrue(out.ruleId!!.startsWith("secret-rule-id-"))
+                    assertEquals(SyncMetrics.MAX_RULE_ID_CHARS, out.ruleId!!.length)
+                }
+                LogRedactionLevel.PATHS -> {
+                    assertTrue(out.relativePath, out.relativePath.contains("<path:"))
+                    assertFalse(out.relativePath.contains("SecretDir"))
+                    assertFalse(out.relativePath.contains("SecretReport.pdf"))
+                    assertTrue(out.ruleId!!.startsWith("secret-rule-id-"))
+                }
+                LogRedactionLevel.STRICT -> {
+                    assertTrue(out.relativePath.contains("<path:"))
+                    assertFalse(out.relativePath.contains("SecretDir"))
+                    assertTrue(idPlaceholder.matches(out.ruleId!!))
+                    assertFalse(out.ruleId!!.contains("secret-rule-id"))
+                }
+            }
+            assertEquals(out, LogRedaction.redactDiagnostic(out, level, knownSecrets = listOf("hunter2")))
+        }
+
+        // More paths than one prepared dictionary chunk: every entry is still
+        // covered and direct/prepared batches match.
+        val many = (0 until 200).map { i ->
+            TransferDiagnosticEntry(
+                timestampEpochMs = i.toLong(),
+                ruleId = "rule-$i",
+                relativePath = "SecretDir$i/UniqueName$i-$i.pdf",
+                direction = TransferDirection.UPLOAD,
+                outcome = TransferOutcome.SUCCESS,
+            )
+        }
+        val direct = LogRedaction.redactDiagnostics(many, LogRedactionLevel.PATHS)
+        val prepared = LogRedaction.prepare(LogRedactionLevel.PATHS).redactDiagnostics(many)
+        assertEquals(direct, prepared)
+        assertTrue(direct.all { pathPlaceholder.matches(it.relativePath) })
+        assertTrue(direct.none { it.relativePath.contains("UniqueName") || it.relativePath.contains("SecretDir") })
+        val strictMany = LogRedaction.redactDiagnostics(many, LogRedactionLevel.STRICT)
+        assertTrue(strictMany.all { idPlaceholder.matches(it.ruleId!!) && pathPlaceholder.matches(it.relativePath) })
+    }
 }

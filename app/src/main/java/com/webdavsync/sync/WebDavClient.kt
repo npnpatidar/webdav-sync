@@ -210,6 +210,20 @@ class WebDavClient(
         sleepMs = backoffSleepMs,
     )
 
+    /**
+     * Total retries performed by this client's [RetryInterceptor], 417 Expect
+     * replays and Digest-auth replays, exposed to the engine through
+     * [RemoteApi.requestRetryCount] for per-transfer diagnostics. Best-effort:
+     * transparent retries performed internally by OkHttp's
+     * RetryAndFollowUpInterceptor (e.g. connection recovery or its own 503
+     * Retry-After handling before our application interceptor sees the
+     * response) are not counted. Monotonic process-local counter only; never
+     * persisted or sent anywhere.
+     */
+    private val requestRetries = java.util.concurrent.atomic.AtomicLong(0L)
+
+    override fun requestRetryCount(): Long = requestRetries.get()
+
     private val uploadLimiter: BandwidthLimiter? = BandwidthLimiter.forRate(
         uploadLimitBytesPerSec.coerceIn(0L, Bandwidth.MAX_LIMIT_BYTES_PER_SEC),
         clockNanos = bandwidthClockNanos,
@@ -273,12 +287,18 @@ class WebDavClient(
         effectiveReadTimeout?.let { readTimeout(it.toLong(), TimeUnit.SECONDS) }
         effectiveWriteTimeout?.let { writeTimeout(it.toLong(), TimeUnit.SECONDS) }
         if (!http2Enabled) protocols(listOf(Protocol.HTTP_1_1))
-        if (auth == WebDavAuth.DIGEST) authenticator(DigestAuthenticator(username, password))
+        if (auth == WebDavAuth.DIGEST) {
+            authenticator(DigestAuthenticator(username, password) { requestRetries.incrementAndGet() })
+        }
         // Global 429 cooldown is outermost so it observes the final response
         // of a request (including after per-request retries) and applies the
         // cooldown before every subsequent request on this client.
         addInterceptor(GlobalBackoffInterceptor(retryTracker))
-        if (effectiveRetries > 0) addInterceptor(RetryInterceptor(effectiveRetries, retryTracker))
+        if (effectiveRetries > 0) {
+            addInterceptor(RetryInterceptor(effectiveRetries, retryTracker) {
+                requestRetries.incrementAndGet()
+            })
+        }
         // DAV-05: proxy routing and Basic 407 proxy auth (applies to every request).
         ProxyConfig.apply(this, proxyType, proxyHost, proxyPort, proxyUsername, proxyPassword)
         // DAV-03: custom CA, client certificate and/or leaf pin (hostname checked always).
@@ -341,6 +361,7 @@ class WebDavClient(
             request.header("Expect") != null
         ) {
             first.close()
+            requestRetries.incrementAndGet()
             val retry = request.newBuilder().removeHeader("Expect").build()
             return client.newCall(retry).execute()
         }
@@ -361,14 +382,19 @@ class WebDavClient(
             404 -> "$method $path: not found (404) — wrong path. Nextcloud Base URL must be " +
                 "https://host/remote.php/dav/files/<username> (or https://host/remote.php/webdav/)."
             405 -> "$method $path: method not allowed (405)"
+            408 -> "$method $path: request timed out (408) — try again later"
             409 -> "$method $path: conflict (409) — parent folder missing or the path is not a folder"
+            412 -> "$method $path: precondition failed (412) — the remote file changed or a condition was not met"
             417 -> "$method $path: server rejected the Expect header (417) — retry without Expect failed"
             413 -> "$method $path: upload too large (413) — server rejected the file size; check the server upload limit"
             423 -> "$method $path: locked by another client or process (423) — try again later"
             424 -> "$method $path: failed dependency (424) — a required precondition or parent operation failed"
             429 -> "$method $path: rate limited (429) — too many requests" +
                 (retrySeconds?.let { "; retry after ${it}s" } ?: "")
+            500 -> "$method $path: server error (HTTP 500) — try again later"
+            502 -> "$method $path: bad gateway (HTTP 502) — upstream server unavailable; try again later"
             503 -> "$method $path: server unavailable or in maintenance mode (503)"
+            504 -> "$method $path: gateway timeout (HTTP 504) — upstream server timed out; try again later"
             507 -> "$method $path: insufficient storage (507) — server storage quota exceeded"
             else -> "$method $path: server answered HTTP $code"
         }
@@ -1751,6 +1777,7 @@ class WebDavClient(
     private class DigestAuthenticator(
         private val username: String,
         private val password: String,
+        private val onRetry: () -> Unit = {},
     ) : Authenticator {
         override fun authenticate(route: Route?, response: Response): Request? {
             if (response.code != 401) return null
@@ -1810,7 +1837,9 @@ class WebDavClient(
                 params["opaque"]?.let { append(", opaque=\"").append(escapeQuoted(it)).append('"') }
                 append(", algorithm=").append(algorithmHeader)
             }
-            return response.request.newBuilder().header("Authorization", header).build()
+            val replay = response.request.newBuilder().header("Authorization", header).build()
+            onRetry()
+            return replay
         }
     }
 
@@ -1842,6 +1871,7 @@ class WebDavClient(
     private class RetryInterceptor(
         private val maxAttempts: Int,
         private val retryTracker: RetryAfterTracker,
+        private val onRetry: () -> Unit = {},
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
@@ -1867,6 +1897,7 @@ class WebDavClient(
                         ?.let { minOf(it, 2L) * 1_000L }
                         ?: (300L * attempt)
                     response.close()
+                    onRetry()
                     sleepCancellable(chain, delay)
                     attempt++
                 } catch (e: IOException) {
@@ -1876,6 +1907,7 @@ class WebDavClient(
                     ) {
                         throw e
                     }
+                    onRetry()
                     sleepCancellable(chain, 300L * attempt)
                     attempt++
                 }
@@ -2157,6 +2189,15 @@ interface RemoteApi {
      * implemented by the remote; [WebDavClient] returns a structured result.
      */
     fun fetchQuota(): QuotaResult? = null
+
+    /**
+     * XFER-09: total retry attempts performed by this client so far (HTTP
+     * retry interceptor + 417 Expect retry + Digest-auth replay). Best-effort
+     * application-level count; OkHttp-internal transparent retries are not
+     * counted. Default 0 for fakes/other implementations; the engine records
+     * the before/after delta per transfer.
+     */
+    fun requestRetryCount(): Long = 0L
 
     /**
      * Optional capability probe (DAV-01). Default null keeps existing remote

@@ -13,6 +13,7 @@ import com.webdavsync.automation.AuditRecord
 import com.webdavsync.automation.AutomationSecurity
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.sync.ConfigState
+import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.WebDavUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,10 @@ data class AppState(
     val settings: AppSettings = AppSettings(),
     val syncedFiles: List<SyncedFileRecord> = emptyList(),
     val logs: List<SyncLogEntry> = emptyList(),
+    /** XFER-09 bounded local-only per-transfer diagnostics (newest last). */
+    val transferDiagnostics: List<TransferDiagnosticEntry> = emptyList(),
+    /** ARCH-08 bounded local-only sync run/history metrics (newest last). */
+    val runMetrics: List<SyncRunMetric> = emptyList(),
     /** Id of the newest log entry the user has already opened in Logs. */
     val lastSeenLogId: String? = null,
     /** Collections whose stored JSON could not be read (raw value kept as backup). */
@@ -56,6 +61,19 @@ interface SyncStore {
     ): Boolean
 
     suspend fun appendLog(entry: SyncLogEntry)
+
+    /**
+     * Persists one atomic batch of local-only observability data (XFER-09
+     * transfer diagnostics + ARCH-08 run history metrics), each bounded by its
+     * rolling cap. Default no-op keeps existing test fakes/source compatibility;
+     * [SyncEngine] and [com.webdavsync.worker.SyncWorker] call this after each
+     * rule run/deferral. Must not affect sync records/rules/logs.
+     */
+    suspend fun recordSyncObservability(
+        diagnostics: List<TransferDiagnosticEntry>,
+        history: List<SyncRunMetric>,
+    ) {
+    }
 }
 
 private const val DATASTORE_NAME = "webdav_sync"
@@ -100,10 +118,15 @@ private object StoreDataStore {
  * blocks inside DataStore.edit, so the engine and UI can update rules /
  * synced records / logs without clobbering each other's changes.
  */
-class Store(context: Context) : SyncStore {
+class Store private constructor(private val dataStore: DataStore<Preferences>) : SyncStore {
 
-    private val appContext = context.applicationContext
-    private val dataStore: DataStore<Preferences> = StoreDataStore.get(appContext)
+    constructor(context: Context) : this(StoreDataStore.get(context.applicationContext))
+
+    /** Test-only constructor allowing an isolated temp-file DataStore. */
+    internal constructor(
+        dataStore: DataStore<Preferences>,
+        @Suppress("UNUSED_PARAMETER") testOnly: Boolean,
+    ) : this(dataStore)
 
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
@@ -111,6 +134,8 @@ class Store(context: Context) : SyncStore {
         val settings = stringPreferencesKey("settings_json")
         val synced = stringPreferencesKey("synced_json")
         val logs = stringPreferencesKey("logs_json")
+        val transferDiagnostics = stringPreferencesKey("transfer_diagnostics_json")
+        val runMetrics = stringPreferencesKey("run_metrics_json")
         val lastSeenLog = stringPreferencesKey("last_seen_log_id")
         val backup = stringPreferencesKey("corrupt_backup_json")
         val storeReset = STORE_RESET_KEY
@@ -183,12 +208,16 @@ class Store(context: Context) : SyncStore {
         val settings = StateCodec.decodeSettings(prefs[Keys.settings])
         val synced = StateCodec.decodeSynced(prefs[Keys.synced])
         val logs = StateCodec.decodeLogs(prefs[Keys.logs])
+        val diagnostics = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
+        val runMetrics = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
         val corrupt = buildList {
             if (!profiles.ok) add("servers")
             if (!rules.ok) add("folder rules")
             if (!settings.ok) add("settings")
             if (!synced.ok) add("sync records")
             if (!logs.ok) add("logs")
+            if (!diagnostics.ok) add("transfer diagnostics")
+            if (!runMetrics.ok) add("sync history")
         }
         return AppState(
             profiles = profiles.value,
@@ -196,6 +225,8 @@ class Store(context: Context) : SyncStore {
             settings = settings.value,
             syncedFiles = synced.value,
             logs = logs.value,
+            transferDiagnostics = diagnostics.value,
+            runMetrics = runMetrics.value,
             lastSeenLogId = prefs[Keys.lastSeenLog],
             corruptKeys = corrupt,
             storeReset = prefs[Keys.storeReset] == "1",
@@ -221,6 +252,56 @@ class Store(context: Context) : SyncStore {
 
     suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) =
         editCollection(Keys.synced, { StateCodec.decodeSynced(it).ok }, StateCodec.encodeSynced(records))
+
+    suspend fun saveTransferDiagnostics(diagnostics: List<TransferDiagnosticEntry>) =
+        editCollection(
+            Keys.transferDiagnostics,
+            { StateCodec.decodeTransferDiagnostics(it).ok },
+            StateCodec.encodeTransferDiagnostics(diagnostics),
+        )
+
+    suspend fun saveRunMetrics(history: List<SyncRunMetric>) =
+        editCollection(
+            Keys.runMetrics,
+            { StateCodec.decodeRunMetrics(it).ok },
+            StateCodec.encodeRunMetrics(history),
+        )
+
+    /**
+     * Atomically appends bounded local observability data (diagnostics and run
+     * history) in one edit, backing up corrupt raw blobs like other collections.
+     * Logs/rules/profiles/synced records are never touched.
+     */
+    override suspend fun recordSyncObservability(
+        diagnostics: List<TransferDiagnosticEntry>,
+        history: List<SyncRunMetric>,
+    ) {
+        if (diagnostics.isEmpty() && history.isEmpty()) return
+        dataStore.edit { prefs ->
+            var historyToMerge = history
+            if (diagnostics.isNotEmpty()) {
+                val current = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
+                if (!current.ok) {
+                    prefs[Keys.backupKeyOf(Keys.transferDiagnostics)] =
+                        prefs[Keys.transferDiagnostics] ?: ""
+                }
+                val evicted = SyncMetrics.evictedDiagnosticsCount(current.value, diagnostics)
+                historyToMerge = SyncMetrics.addDiagnosticsOmitted(historyToMerge, evicted)
+                prefs[Keys.transferDiagnostics] = StateCodec.encodeTransferDiagnostics(
+                    SyncMetrics.mergeDiagnostics(current.value, diagnostics),
+                )
+            }
+            if (historyToMerge.isNotEmpty()) {
+                val current = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
+                if (!current.ok) {
+                    prefs[Keys.backupKeyOf(Keys.runMetrics)] = prefs[Keys.runMetrics] ?: ""
+                }
+                prefs[Keys.runMetrics] = StateCodec.encodeRunMetrics(
+                    SyncMetrics.mergeHistory(current.value, historyToMerge),
+                )
+            }
+        }
+    }
 
     /** Writes [encoded] under [key], first keeping a backup if the old raw JSON was corrupt. */
     private suspend fun editCollection(
@@ -430,7 +511,15 @@ class Store(context: Context) : SyncStore {
     /** Stores copies of any corrupt raw JSON blobs so later saves cannot lose them. */
     suspend fun preserveCorruptBackups() {
         dataStore.edit { prefs ->
-            listOf(Keys.profiles, Keys.rules, Keys.settings, Keys.synced, Keys.logs).forEach { key ->
+            listOf(
+                Keys.profiles,
+                Keys.rules,
+                Keys.settings,
+                Keys.synced,
+                Keys.logs,
+                Keys.transferDiagnostics,
+                Keys.runMetrics,
+            ).forEach { key ->
                 val old = prefs[key] ?: return@forEach
                 val ok = when (key) {
                     Keys.profiles -> StateCodec.decodeProfiles(old).ok
@@ -438,6 +527,8 @@ class Store(context: Context) : SyncStore {
                     Keys.settings -> StateCodec.decodeSettings(old).ok
                     Keys.synced -> StateCodec.decodeSynced(old).ok
                     Keys.logs -> StateCodec.decodeLogs(old).ok
+                    Keys.transferDiagnostics -> StateCodec.decodeTransferDiagnostics(old).ok
+                    Keys.runMetrics -> StateCodec.decodeRunMetrics(old).ok
                     else -> true
                 }
                 if (!ok && prefs[Keys.backupKeyOf(key)] == null) {
@@ -455,6 +546,8 @@ class Store(context: Context) : SyncStore {
             "settings" -> Keys.settings
             "sync records" -> Keys.synced
             "logs" -> Keys.logs
+            "transfer diagnostics" -> Keys.transferDiagnostics
+            "sync history" -> Keys.runMetrics
             else -> null
         } ?: return null
         return dataStore.data.first()[Keys.backupKeyOf(key)]
