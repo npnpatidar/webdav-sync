@@ -1249,6 +1249,16 @@ Refined into two layers:
 - **Limits/P2:** quota — no Depth-1 fallback, no cross-rule cache, no periodic refresh/stale race, 206 Digest ignored, no rollback of corrupt remote object; checksum — no vendor Nextcloud/ownCloud props, capability fields stay unknown, legacy APIs unchanged, corrupt remote not auto-deleted, streaming verify cancellation limit, marker requires explicit resolution/transfer; presets — no silent fallback, no rule rewriting, no Compose instrumentation tests, same-size remote edit window before next listing when stat disabled; performance/fuzz — XML parsing formatter-sensitive, report write non-atomic, no self-tests for some script flags, no PBKDF2 benchmark/fuzz, wall-clock fuzz assertion, reference oracle shares filter methods, remaining fuzz surfaces not covered. Reviews: perf/fuzz 1 review no P0/P1 (P2 notes above); DAV-08/09/13 3 specialist reviews no P0, P1s (upload checksum mismatch lost next-run BASELINE silent acceptance; encrypted/padded quota undercount) + P2s fixed `56aae78`; delta verification complete no P0/P1 (P2 note double late-quota skip note; `REVIEW.md` §§30–31).
 - **Files/tests:** new main `sync/Quota.kt`, `sync/Checksum.kt`, `sync/ServerPresets.kt`, `scripts/perf-harness.sh`; changed `data/Models.kt`, `data/StateCodec.kt`, `sync/ConfigArchive.kt`, `sync/Planner.kt`, `sync/PropfindParser.kt`, `sync/SyncEngine.kt`, `sync/WebDavClient.kt`, `ui/App.kt`, `ui/ServerSettingsUi.kt`, `worker/NotificationContent.kt`, `worker/SyncWorker.kt`; new tests `PerformanceHarnessTest` 9, `FuzzPropertyTest` 7, `QuotaAndChecksumTest` 33, `ServerPresetsTest` 11; changed tests `ConfigArchiveTest` 42→43, `PropfindParserTest` 19→20, `ServerSettingsUiHelpersTest` 13→14, `WebDavClientTest` 72→74, `WebDavUrlAndCodecTest` 27→30 and `EngineTestSupport.kt`.
 
+## R19. v0.8 Phase 8b: per-profile and per-rule bandwidth limits (XFER-04)
+
+- **Status:** **XFER-04 Done-with-limits/Partial**; merged locally at `8ab3752` on Phase 1 docs/PR `7781f62` (branch `feature/v1-webdav-sync`, 3 ahead of `origin/main`, no local `main`; docs pending commit/push/CI; **unreleased**, version remains `0.7.0`/10, `v0.8.0` pending owner). Commits since `7781f62`: `5f65bbe` feature (`feat/v08-bandwidth`), `3fad070` review fixes (`feat/v08-bandwidth-fix`), merge `8ab3752`. **Main combined live-rclone verification on `8ab3752` passed** (`/tmp/opencode/v08-bandwidth-live.log`, `EXIT:0`): **1402 total = 1401 passed + 1 rclone skip, 0 failures/errors, 70 suites**; lint debug+release clean (6 pre-existing hints); debug+androidTest APKs built. Worktree `/tmp/opencode/wt/v08-bandwidth-fix` XML: **1402 total = 1397 passed + 5 `LiveWebDavTest` skipped, 70 suites**. +55 tests/+2 suites vs Phase 1 `7781f62` 1347/68: new `BandwidthTest` 33, `BandwidthUiTest` 5; changed `ConfigArchiveTest` 43→44, `RulesAndWorkerTest` 44→46 (+2; Phase 1 doc count 45 corrected to actual base 44), `WebDavClientTest` 74→86, `WebDavUrlAndCodecTest` 30→32. Reviews: 3 specialist reviews (safety, implementation, tests/docs) no P0; P1 production pause/cancel did not interrupt bandwidth waits + P2s fixed `3fad070`; **delta verification complete: no P0/P1, all P1/P2 closed**; one P2 doc-only note `sync/Bandwidth.kt:45` KDoc “test-only” `cancelled` predicate vs production download hard-cancel `WebDavClient.kt:227` (`REVIEW.md` §32).
+- **Settings/model/codec:** units **KiB/s (1024 B/s)**; `0` = unlimited; valid range **0..1_000_000**. `AppSettings` 4 global fields appended (`uploadLimitKiBps`, `downloadLimitKiBps`, `meteredUploadLimitKiBps`, `meteredDownloadLimitKiBps`, default 0); `FolderRule` 4 nullable overrides appended (`uploadLimitKiBps`/`downloadLimitKiBps`/`meteredUploadLimitKiBps`/`meteredDownloadLimitKiBps`, `null` = inherit global, explicit `0` = unlimited). `StateCodec`: settings invalid/negative/wrong-type → 0, above max clamp to max; rule invalid/out-of-range/string → null/inherit while explicit 0 preserved; corrupt settings blob retains existing fail-closed behavior. `ConfigArchive` strictly rejects out-of-range globals/rule overrides (null/0/max valid). `RuleIdentity.sameIdentity` excludes all bandwidth fields (edits never clear records). FormPreservation/templates preserve values.
+- **Pure model/limiter/streams (`sync/Bandwidth.kt`):** pure `BandwidthLimits`/`Bandwidth.resolve` effective global vs per-rule + `meteredNetwork` (unmetered/Wi-Fi vs metered/mobile; conservative unknown/missing/disconnected → metered), validation/formatting/summaries, `BandwidthRuntime(released, cancelled, clock, sleep)`. Token-bucket `BandwidthLimiter`: burst `min(rate, 64 KiB)`, thread-safe aggregate reservation, injectable monotonic clock/sleep, ≤1 MiB chunking, ≤50 ms interrupt-aware sleep slices, unlimited no-op fast path, debt refund on aborted wait/throw/release (synchronized, no double refund), overflow-safe; one upload + one download limiter per WebDavClient / rule run shared across streams/transfers; predicates checked each slice. `ThrottledInputStream`/`ThrottledOutputStream` (+ Okio sources/sinks): `skip` paces skipped bytes, mark/reset delegates and re-paces on reset, `write` validates off/len/overflow bounds before sleeping, len==0 no-op, close/flush/error propagation.
+- **Throttled scope and composition:** only PUT request bodies and GET/Range response bodies are throttled (wire bytes including encrypted ciphertext); control requests/headers/probes/stat/quota picker connection-test/MKCOL/DELETE/COPY/MOVE/PROPFIND are never throttled; composes with progress/checksum/DigestSet/quota/safety.
+- **Pause/cancel wiring (P1 fix):** engine wires `TransferControl` pause/cancel to cooperative **release** and coroutine-job cancellation to hard-cancel+release; **uploads never abort mid-PUT** (pause/cancel releases pacing so current PUT finishes intact at link speed; engine stops at next safe file boundary; no partial remote overwrite); **downloads** release pacing and finish quickly with clean temp/resume state, worker cancellation hard-aborts waits with existing temp/resume cleanup; in-flight file still transfers remaining bytes at full link speed on pause/cancel (bounded by network, not cap); limiter checks every ≤50 ms slice; production `RemoteFactory`→factory→`WebDavClientConfig`→`WebDavClient` passes real runtime (not defaults); `resolveConflicts` metered wired from UI (`SyncViewModel.currentNetworkMetered`/pure `networkMeteredFromState`). Metered detection: worker live active-network snapshot with conservative metered fallback; manual sync writes `KEY_METERED_NETWORK` input hint fallback; pure `resolveMeteredNetwork` precedence; network profile sampled once per run (mid-run Wi-Fi→mobile handoff keeps sampled limits until next run, documented). Corrupt persisted bandwidth values fail open to unlimited/inherit (documented).
+- **UI:** Settings “Bandwidth limits” card 4 validated KiB/s fields (0 unlimited) with help explaining body-only transfers, shared per-run limits, schedules/conditions gate runs (no separate bandwidth schedule/window); FolderForm per-rule override toggle/fields blank=inherit/0=unlimited/global defaults shown/validation/preview; effective summaries/review/conditions card chip/inspector; `ui/BandwidthUi.kt` pure helpers + tests; no Compose instrumentation.
+- **Limits:** no cross-rule concurrency (rules sequential), fresh limiters per rule run, pause/cancel upload finish-at-link-speed residual, sampled-once network profile, corrupt values fail open, no separate bandwidth schedule/window, no Compose/device instrumentation tests; test gaps closed per fix agent (worker hint precedence, VM helper, factory→client integration, injected cancel predicate, encrypted/quota/checksum composition, 206 shared limiter, control bypasses stat/probe/quota/MOVE/COPY); P2 doc-only KDoc `test-only` note (`sync/Bandwidth.kt:45`). **Files:** new `sync/Bandwidth.kt`, `ui/BandwidthUi.kt`; changed `data/Models.kt`, `data/StateCodec.kt`, `sync/ConfigArchive.kt`, `sync/WebDavClient.kt`, `sync/WebDavClientConfig.kt`, `sync/SyncEngine.kt`, `worker/SyncWorker.kt`, `ui/SyncViewModel.kt`, `ui/App.kt`; tests new `BandwidthTest` 33, `BandwidthUiTest` 5; changed `ConfigArchiveTest` 44, `RulesAndWorkerTest` 46, `WebDavClientTest` 86, `WebDavUrlAndCodecTest` 32. Review `REVIEW.md` §32.
+
 ## Non-goals for v1
 - Real-time/instant sync on file change (polling only; SAF folders have no
   reliable change events). "Insta-sync" = manual immediate run.
@@ -1262,41 +1272,52 @@ Refined into two layers:
   cross-run resume under strong ETag + known size, Batch A `454036b`).
 - iOS/desktop clients.
 
-## Status (v0.8 Phase 1 merged locally at `c88a7b9`, unreleased, version remains `0.7.0`/10, `v0.8.0` pending owner; branch `feature/v1-webdav-sync`, 4 ahead of `origin/main` `7017f67`, no local `main`; docs pending commit/push/CI; main combined live-rclone verification on `c88a7b9` passed (`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): 1347 total = 1346 passed + 1 rclone skip, 0 failures/errors, 68 suites; lint clean (6 hints), debug+androidTest APKs built; worktree perf/fuzz 1295/66 (1290+5), DAV fix 1331/66 (1326+5); +68/+4 suites vs v0.7.0 1279/64; reviews no P0/P1; historical release baseline v0.7.0 released 2026-12-31 at `fb1a215`, tag `v0.7.0` remains there; pre-v0.8 mainline `81ccd57` post-release QA-07 parser hotfix CI green `52927249026`, then post-release docs `7017f67`; prior v0.6.0 released 2026-12-29 at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
+## Status (v0.8 Phase 8b merged locally at `8ab3752`, unreleased, version remains `0.7.0`/10, `v0.8.0` pending owner; branch `feature/v1-webdav-sync`, 3 ahead of `origin/main` `7781f62`, no local `main`; docs pending commit/push/CI; main combined live-rclone verification on `8ab3752` passed (`/tmp/opencode/v08-bandwidth-live.log`, `EXIT:0`): 1402 total = 1401 passed + 1 rclone skip, 0 failures/errors, 70 suites; lint debug+release clean (6 hints), debug+androidTest APKs built; worktree `/tmp/opencode/wt/v08-bandwidth-fix` 1402/70 (1397+5); +55/+2 suites vs Phase 1 1347/68; reviews no P0/P1, delta complete no P0/P1 with P2 doc-only KDoc note; Phase 1 at `c88a7b9`/`7781f62` 1347/68; historical release baseline v0.7.0 released 2026-12-31 at `fb1a215`, tag `v0.7.0` remains there; pre-v0.8 mainline `81ccd57` post-release QA-07 parser hotfix CI green `52927249026`, then post-release docs `7017f67`; prior v0.6.0 released 2026-12-29 at `f4ce09a`; prior v0.5.1 released 2026-12-28 at `727cb39`)
 
-Implemented: all R1–R18 above, plus **v0.8 Phase 1** at `c88a7b9`
-(commits `73097dc` perf/fuzz, `1515a11` DAV-08/09/13, `56aae78` review fixes,
-merge `c88a7b9` on post-release docs `7017f67`; **unreleased**, version remains
-`0.7.0`/10, `v0.8.0` pending owner):
-- **DAV-08 Done-with-limits/Partial, DAV-09 Done-with-limits/Partial, DAV-13
-  Partial/Done-with-limits, ARCH-07 Done-with-limits/Partial, QA-04
-  Done-with-limits/Partial**: see R18 (quota preflight/wire sizes/fail-open
-  notes/UI; checksum parsing/selection/wire-byte verification/persisted
-  `integrityMismatch` marker blocking silent corrupt acceptance; explicit
-  presets/`allowWeakServerEtags`/`disableDepth0Stat` fail-closed stat-disabled
-  behavior/confirmation UI; performance harness/script; seeded fuzz/property
-  tests; documented limits).
-- **Files:** new `sync/Quota.kt`, `sync/Checksum.kt`,
-  `sync/ServerPresets.kt`, `scripts/perf-harness.sh`; changed `Models.kt`,
-  `StateCodec.kt`, `ConfigArchive.kt`, `Planner.kt`, `PropfindParser.kt`,
-  `SyncEngine.kt`, `WebDavClient.kt`, `ui/App.kt`, `ui/ServerSettingsUi.kt`,
-  `worker/NotificationContent.kt`, `worker/SyncWorker.kt`; tests new
-  `PerformanceHarnessTest` 9, `FuzzPropertyTest` 7, `QuotaAndChecksumTest` 33,
-  `ServerPresetsTest` 11; changed `ConfigArchiveTest` 42→43,
-  `PropfindParserTest` 19→20, `ServerSettingsUiHelpersTest` 13→14,
-  `WebDavClientTest` 72→74, `WebDavUrlAndCodecTest` 27→30, support
-  `EngineTestSupport.kt`.
-- **Tests:** main combined live-rclone verification on `c88a7b9` passed
-  (`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): **1347 total = 1346 passed
-  + 1 rclone skip, 0 failures/errors, 68 suites**; worktree perf/fuzz
-  1295/66 (1290+5), DAV fix 1331/66 (1326+5); +68 tests/+4 suites vs v0.7.0
-  1279/64; lint clean (6 hints); debug+androidTest APKs built.
-- **Review:** perf/fuzz 1 review no P0/P1 (P2 notes non-atomic report/
-  formatter-sensitive XML parsing/no script self-tests/wall-clock fuzz
-  assertion/reference oracle share); DAV 3 specialist reviews no P0, P1s
-  (upload checksum mismatch lost next-run BASELINE silent acceptance;
-  encrypted/padded quota undercount) + P2s fixed `56aae78`; delta complete
-  no P0/P1 (P2 note double late-quota skip note; `REVIEW.md` §§30–31).
+Implemented: all R1–R19 above, plus **v0.8 Phase 8b (XFER-04)** at `8ab3752`
+(commits `5f65bbe` feature, `3fad070` review fixes, merge `8ab3752` on Phase 1
+docs/PR `7781f62`; **unreleased**, version remains `0.7.0`/10, `v0.8.0` pending
+owner):
+- **XFER-04 Done-with-limits/Partial**: see R19 (per-profile/per-rule KiB/s
+  upload/download limits 0=unlimited max 1_000_000 + metered profile; strict
+  config/archive/state normalization; token-bucket limiter; only PUT/GET/Range
+  bodies throttled wire bytes; pause/cancel cooperative release + hard-cancel
+  wiring uploads never abort mid-PUT; production factory runtime wiring;
+  resolveConflicts metered; Settings/FolderForm/summaries UI; limits no
+  cross-rule concurrency/fresh limiters per run/upload finish residual/
+  sampled-once network profile/corrupt fail-open/no separate bandwidth schedule
+  window/no Compose tests; P2 doc-only KDoc note).
+- **Files:** new `sync/Bandwidth.kt`, `ui/BandwidthUi.kt`; changed
+  `data/Models.kt`, `data/StateCodec.kt`, `sync/ConfigArchive.kt`,
+  `sync/WebDavClient.kt`, `sync/WebDavClientConfig.kt`, `sync/SyncEngine.kt`,
+  `worker/SyncWorker.kt`, `ui/SyncViewModel.kt`, `ui/App.kt`; tests new
+  `BandwidthTest` 33, `BandwidthUiTest` 5; changed `ConfigArchiveTest` 43→44,
+  `RulesAndWorkerTest` 44→46, `WebDavClientTest` 74→86,
+  `WebDavUrlAndCodecTest` 30→32.
+- **Tests:** main combined live-rclone verification on `8ab3752` passed
+  (`/tmp/opencode/v08-bandwidth-live.log`, `EXIT:0`): **1402 total = 1401
+  passed + 1 rclone skip, 0 failures/errors, 70 suites**; worktree
+  `/tmp/opencode/wt/v08-bandwidth-fix` 1402/70 (1397+5); +55 tests/+2 suites
+  vs Phase 1 1347/68; lint debug+release clean (6 hints); debug+androidTest
+  APKs built.
+- **Review:** 3 specialist reviews (safety, implementation, tests/docs) no P0;
+  P1 production pause/cancel did not interrupt bandwidth waits + P2s fixed
+  `3fad070`; delta complete **no P0/P1**, all P1/P2 closed; one P2 doc-only
+  KDoc note (`sync/Bandwidth.kt:45` “test-only” `cancelled` predicate vs
+  production download hard-cancel `WebDavClient.kt:227`; `REVIEW.md` §32).
+
+**Historical v0.8 Phase 1** at `c88a7b9` / docs PR `7781f62` (superseded by
+Phase 8b above; **unreleased**, 1347 tests/68 suites): DAV-08 Done-with-limits/
+Partial, DAV-09 Done-with-limits/Partial, DAV-13 Partial/Done-with-limits,
+ARCH-07 Done-with-limits/Partial, QA-04 Done-with-limits/Partial — see R18
+(quota preflight/wire sizes/fail-open notes/UI; checksum parsing/selection/
+wire-byte verification/persisted `integrityMismatch` marker blocking silent
+corrupt acceptance; explicit presets/`allowWeakServerEtags`/`disableDepth0Stat`
+fail-closed stat-disabled behavior/confirmation UI; performance harness/script;
+seeded fuzz/property tests; documented limits); main live-rclone on `c88a7b9`
+passed (`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): 1347 total = 1346
+passed + 1 rclone skip, 68 suites; worktrees 1295/66 and 1331/66; reviews/delta
+no P0/P1 (`REVIEW.md` §§30–31).
 
 **Historical v0.7.0 release** at `fb1a215` (annotated tag `v0.7.0`; GitHub
 Release published/verified; version `0.7.0`/10; 1279 tests/64 suites): all
@@ -1875,7 +1896,7 @@ partial-PUT probe, copy/share absent, sync-collection advertised-only,
 recommendations only (DAV-13); remaining DAV-10 If/lock tokens, COPY 207,
 If-Unmodified-Since, global 429 backoff.
 
-Remaining v0.8 work (plus optional/device/P2 work including Phase 2 and historical v0.6.0 items): continue v0.8 backlog XFER-04/09/01/07/08/05a, ARCH-03/04/05/06/01/02, DAV-02/07 research, SYNC-01/02/03, UX-01/12, QA-01/02/03; v0.8 Phase 1 limits (quota Depth-1 fallback/cross-rule cache/periodic refresh/stale race/206 Digest ignored/corrupt-remote rollback; checksum vendor props/capability fields unknown/legacy APIs/corrupt remote not auto-deleted/marker explicit resolution/streaming cancellation limit; presets silent fallback/rule rewriting/Compose instrumentation tests/same-size edit window when stat disabled; perf report non-atomic/formatter-sensitive XML parsing/no script self-tests for some flags/no PBKDF2 benchmark/shared filter oracle/wall-clock fuzz assertion/remaining fuzz surfaces); run Compose/instrumented UI and Android `Store` WorkerDeferrals tests
+Remaining v0.8 work (plus optional/device/P2 work including Phase 2 and historical v0.6.0 items): continue v0.8 backlog XFER-09/ARCH-08 transfer diagnostics/metrics, SYNC-01/02/03, XFER-01/ARCH-03, XFER-08, XFER-05a, ARCH-01/02/05/06, DAV-02/07 research, QA-01/02/03, UX-01/12, DAV-10 wiring; Phase 8b limits (no cross-rule concurrency/fresh limiters per rule run, pause/cancel upload finish-at-link-speed residual, sampled-once network profile, corrupt fail-open, no separate bandwidth schedule/window, no Compose/device tests, P2 doc-only KDoc note); Phase 1 limits (quota Depth-1 fallback/cross-rule cache/periodic refresh/stale race/206 Digest ignored/corrupt-remote rollback; checksum vendor props/capability fields unknown/legacy APIs/corrupt remote not auto-deleted/marker explicit resolution/streaming cancellation limit; presets silent fallback/rule rewriting/Compose instrumentation tests/same-size edit window when stat disabled; perf report non-atomic/formatter-sensitive XML parsing/no script self-tests for some flags/no PBKDF2 benchmark/shared filter oracle/wall-clock fuzz assertion/remaining fuzz surfaces); run Compose/instrumented UI and Android `Store` WorkerDeferrals tests
 on device/KVM; add custom saved templates, date picker, directory filters and
 non-conservative advanced-filter overlap analysis if pursued; run
 instrumented tests on device/KVM; on-device verification of SAF/Keystore/
