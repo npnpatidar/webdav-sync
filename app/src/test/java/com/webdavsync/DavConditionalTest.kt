@@ -107,6 +107,9 @@ class DavConditionalTest {
             "ftp://host/token?x=1",
             "custom+scheme:abc/def",
             "mailto:user@example.com",
+            "https://dav.example.com/locks/a%20b",
+            "urn:uuid:%41%42%2f",
+            "opaquelocktoken:a%2Fb",
         )) {
             assertEquals("<$validUri>", DavConditional.formatLockToken(validUri))
             assertEquals("<$validUri>", DavConditional.formatLockTokenHeader("<$validUri>"))
@@ -128,6 +131,16 @@ class DavConditionalTest {
             "urn:uuid:abc#frag",
             "https://dav.example.com/lock#frag",
             "no-scheme-token",
+            // RFC 3986 §2.1 pct-encoded = "%" HEXDIG HEXDIG.
+            "urn:a%",
+            "urn:a%2",
+            "urn:a%ZZ",
+            "urn:a%2G",
+            "https://dav.example.com/lock%",
+            "https://dav.example.com/lock%2",
+            "opaquelocktoken:%",
+            "urn:a%%20",
+            "urn:a%2f%zz",
             "opaquelocktoken:" + "a".repeat(DavConditional.MAX_LOCK_TOKEN_CHARS),
         )) {
             val e = assertThrows("lock token should be rejected: $bad", IllegalArgumentException::class.java) {
@@ -202,6 +215,8 @@ class DavConditionalTest {
             "(<opaquelocktoken:tok#frag>)",
             "(<urn:uuid:abc#frag>)",
             "(<https://host/a#frag>)",
+            "(<urn:a%>)",
+            "(<urn:a%ZZ>)",
             "(<>)",
             "(\"unquoted\")",
             "([\"\"])",
@@ -241,6 +256,19 @@ class DavConditionalTest {
     }
 
     @Test
+    fun toStringRedactsLockTokenConditions() {
+        val condition = Condition.lockToken(token)
+        val entityTag = Condition.entityTag("\"e1\"")
+        assertFalse("lock token leaked: $condition", condition.toString().contains(token))
+        assertTrue(condition.toString().contains("<redacted>"))
+        assertTrue(entityTag.toString().contains("\"e1\""))
+        val tagged = TaggedConditions("/dav/a.txt", listOf(listOf(condition)))
+        assertFalse(tagged.toString().contains(token))
+        val lists = listOf(listOf(condition))
+        assertFalse(lists.toString().contains(token))
+    }
+
+    @Test
     fun rejectsInvalidResourceTags() {
         val tokenCondition = listOf(Condition.lockToken(token))
         for (bad in listOf(
@@ -256,6 +284,9 @@ class DavConditionalTest {
             "https://host/a#frag",
             "/dav/a#frag",
             "//host/a",
+            "https://host/a%ZZ",
+            "/dav/a%",
+            "/dav/a%2",
             "/dav/" + "a".repeat(DavConditional.MAX_RESOURCE_TAG_CHARS),
         )) {
             assertThrows("resource tag should be rejected: $bad", IllegalArgumentException::class.java) {
@@ -274,6 +305,10 @@ class DavConditionalTest {
         assertEquals(
             "<custom+scheme:opaque> (<$token>)",
             IfHeader.build("custom+scheme:opaque", tokenCondition),
+        )
+        assertEquals(
+            "</dav/a%20b> (<$token>)",
+            IfHeader.build("/dav/a%20b", tokenCondition),
         )
         assertEquals(
             "(<$token>)",
