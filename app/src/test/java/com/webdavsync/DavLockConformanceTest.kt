@@ -293,11 +293,40 @@ class DavLockConformanceTest {
         assertEquals("http://example.com/workspace/webdav/proposal.doc", simple.lockRootHref)
         assertEquals(rfcToken, DavLock.parseLockTokenHeader("<$rfcToken>"))
 
-        // RFC 4918 §9.10.8 Example - Refreshing a Write Lock response body.
-        assertEquals(
-            simple,
-            DavLock.parseLockDiscovery(simpleLockExample)!!.singleOrNull(),
-        )
+        // RFC 4918 §9.10.8 Example - Refreshing a Write Lock response body
+        // (distinct literal from §9.10.7, including its href line breaks).
+        val refreshLockExample = """
+            <?xml version="1.0" encoding="utf-8" ?>
+            <D:prop xmlns:D="DAV:">
+              <D:lockdiscovery>
+                <D:activelock>
+                  <D:locktype><D:write/></D:locktype>
+                  <D:lockscope><D:exclusive/></D:lockscope>
+                  <D:depth>infinity</D:depth>
+                  <D:owner>
+                    <D:href>http://example.org/~ejw/contact.html</D:href>
+                  </D:owner>
+                  <D:timeout>Second-604800</D:timeout>
+                  <D:locktoken>
+                    <D:href
+                    >urn:uuid:e71d4fae-5dec-22d6-fea5-00a0c91e6be4</D:href>
+                  </D:locktoken>
+                  <D:lockroot>
+                    <D:href
+                    >http://example.com/workspace/webdav/proposal.doc</D:href>
+                  </D:lockroot>
+                </D:activelock>
+              </D:lockdiscovery>
+            </D:prop>
+        """.trimIndent()
+        val refresh = DavLock.parseLockDiscovery(refreshLockExample)!!.singleOrNull()!!
+        assertEquals(LockScope.EXCLUSIVE, refresh.scope)
+        assertEquals(LockDepth.INFINITY, refresh.depth)
+        assertEquals("http://example.org/~ejw/contact.html", refresh.owner)
+        assertEquals(LockTimeout.Seconds(604800), refresh.timeout)
+        assertEquals(rfcToken, refresh.token)
+        assertEquals("http://example.com/workspace/webdav/proposal.doc", refresh.lockRootHref)
+        assertEquals(simple, refresh)
 
         // RFC 4918 §15.10.1 Example - Retrieving DAV:supportedlock
         val supportedLockExample = """

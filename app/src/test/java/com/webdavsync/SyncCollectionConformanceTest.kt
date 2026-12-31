@@ -37,8 +37,11 @@ import javax.xml.parsers.DocumentBuilderFactory
  * [SyncCollection.parse] / [SyncCollection.parseErrorBody]. The spec examples
  * below are quoted from RFC 6578 (March 2012), sections 3.8-3.13, with
  * `DAV:resourcetype` added to 2xx propstats where this client's own request
- * always asks for it (RFC 4918 §9.1); the literal examples are also tested
- * separately to document the fail-closed missing-property behaviour.
+ * always asks for it (RFC 4918 §9.1); a literal §3.8 example is also tested
+ * separately to document the fail-closed `MISSING_RESOURCETYPE` behaviour.
+ * This is parser/request-builder conformance only: no DAV-02 engine or REPORT
+ * transport (S2/S4/S5) exists yet, so removal reporting is parser-level only
+ * and no remote DELETE behaviour is exercised.
  */
 class SyncCollectionConformanceTest {
 
@@ -177,8 +180,10 @@ class SyncCollectionConformanceTest {
             assertFalse(body.contains("<!DOCTYPE", ignoreCase = true))
         }
 
-        // Limits outside RFC 5323 §5.17 bounds and invalid tokens fail before
-        // any request is built.
+        // Limits outside this implementation's 1..MAX_LIMIT_RESULTS bound
+        // (RFC 5323 §5.17 only defines an unsigned integer; 100000 is the
+        // internal SyncCollection.MAX_LIMIT_RESULTS cap) and invalid tokens
+        // fail before any request is built.
         for (badLimit in listOf(0, -1, SyncCollection.MAX_LIMIT_RESULTS + 1)) {
             assertThrows(IllegalArgumentException::class.java) {
                 SyncCollection.buildReportBody(null, SyncLevel.ONE, badLimit)
@@ -380,8 +385,10 @@ class SyncCollectionConformanceTest {
         assertEquals("\"00002-abcd2\"", parsed.changed[1].etag)
         assertEquals(listOf("test.doc"), parsed.removed.map { it.relativePath })
 
-        // The parser only reports removed member URLs; it never synthesises a
-        // remote DELETE and issues no extra HTTP request.
+        // At parser level, removed member URLs are reported only; the parser
+        // never synthesises a remote DELETE. This pure protocol layer has no
+        // engine/REPORT transport, so the raw roundtrip issued only the single
+        // REPORT and no extra HTTP request.
         assertEquals(1, server.requestCount)
 
         // RFC 6578 §3.4: an initial (empty-token) synchronization must never
@@ -732,7 +739,7 @@ class SyncCollectionConformanceTest {
         assertFalse(traversalResult.ok)
         assertEquals(SyncCollectionErrorCode.INVALID_HREF, traversalResult.error?.code)
 
-        // Duplicate sync-token and duplicate member URLs both fail closed.
+        // Duplicate sync-token fails closed over the wire roundtrip.
         val duplicate = """
             <D:multistatus xmlns:D="DAV:">
               <D:sync-token>http://example.com/ns/sync/3</D:sync-token>
@@ -744,6 +751,24 @@ class SyncCollectionConformanceTest {
         val duplicateResult = SyncCollection.parse(duplicateBody, requestPath = "/dav/root")
         assertFalse(duplicateResult.ok)
         assertEquals(SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN, duplicateResult.error?.code)
+
+        // Duplicate member URLs also fail closed.
+        val duplicateHref = """
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/dav/root/a.txt</D:href><D:propstat>
+                <D:prop><D:resourcetype/></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status>
+              </D:propstat></D:response>
+              <D:response><D:href>/dav/root/a.txt</D:href><D:propstat>
+                <D:prop><D:resourcetype/></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status>
+              </D:propstat></D:response>
+              <D:sync-token>http://example.com/ns/sync/5</D:sync-token>
+            </D:multistatus>
+        """.trimIndent()
+        val duplicateHrefResult = SyncCollection.parse(duplicateHref, requestPath = "/dav/root")
+        assertFalse(duplicateHrefResult.ok)
+        assertEquals(SyncCollectionErrorCode.DUPLICATE_HREF, duplicateHrefResult.error?.code)
 
         // Hostile/malformed XML never throws.
         for (malformed in listOf(
@@ -766,13 +791,15 @@ class SyncCollectionConformanceTest {
     }
 
     @Test
-    fun literalRfc6578ExamplesOmittingRequestedResourcetypeFailClosed() {
-        // Literal RFC 6578 §3.8/§3.9 response bodies only carry the properties
-        // requested in those examples (getetag + proprietary bigbox). This
-        // client's REPORT always requests DAV:resourcetype, so a literal body
-        // lacking both a 2xx resourcetype and a 404 propstat for it is rejected
-        // fail-closed (MISSING_RESOURCETYPE) rather than guessing file vs
-        // collection. See the adapted spec-example tests above.
+    fun literalRfc6578Section38ExampleOmittingRequestedResourcetypeFailsClosed() {
+        // Literal RFC 6578 §3.8 example response body (its 2xx propstats carry
+        // only the properties requested in that example: getetag + proprietary
+        // bigbox). This client's REPORT always requests DAV:resourcetype, so a
+        // literal body lacking both a 2xx resourcetype and a 404 propstat for
+        // it is rejected fail-closed (MISSING_RESOURCETYPE) rather than
+        // guessing file vs collection. Strict note: the same fail-closed rule
+        // applies to RFC examples omitting requested properties; see the
+        // adapted §3.8/§3.9 tests above for compliant responses to our request.
         val literalSnippet = """
             <?xml version="1.0" encoding="utf-8" ?>
             <D:multistatus xmlns:D="DAV:">
