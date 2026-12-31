@@ -63,7 +63,7 @@ is skipped on rclone and passes on servers that enforce preconditions
 
 ## Current suite: 1279 tests (1274 worktree-passed + 5 opt-in `LiveWebDavTest` skipped; 64 suites)
 
-**Current release prep: v0.7.0 (2026-12-31, version `0.7.0`/10; tag/release pending supervisor)** on code/docs base **`399e1a8`** (pushed `origin/main`, CI green run `52918185552`; release-prep docs dirty pending supervisor commit/tag/release). Phase 8 polish code at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto Phase 7 docs `255d73f`; certificate expiry warnings + capability report copy/share UI). **Worktree polish
+**Current release: v0.7.0 released 2026-12-31 at `fb1a215` (annotated tag `v0.7.0`; version `0.7.0`/10; GitHub Release published/verified)**. Release workflow `52925532793` succeeded; assets `webdav-sync-v0.7.0.apk` (2,565,681 B) + `SHA256SUMS`; downloaded checksum verified `ca9bdd1c62fcf0c7b77d8141cafcca11ac6ae933bd2e9d4183b5ccbb736f39bd  webdav-sync-v0.7.0.apk`; `apksigner` V3 signer DN `CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN`, cert SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`; artifacts in `~/Download/webdav-sync-v0.7.0.apk` + `.SHA256SUMS` and `~/Download/webdav-sync-v0.7.0/`. Main CI on release commit `fb1a215` green (`52923520195` build + live-webdav). Local signed release build on `fb1a215` passed full unit/lint/debug/androidTest/assembleRelease (1279 tests, 0 failures); local APK SHA-256 `6faa11d3183e98a2c7342fe09218d3c5e25dae4197bec33a326548f80088ab24` differs from the published CI-built asset due non-reproducible build (published asset is authoritative; cert SHA matches). **Current mainline HEAD:** `81ccd57` post-release QA-07 release-check V3 parser hotfix (`fix: parse V3 apksigner signer output in release check`), CI green `52927249026`; post-release docs follow-up pending commit; tag `v0.7.0` remains at `fb1a215`. Phase 8 polish code at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto Phase 7 docs `255d73f`; certificate expiry warnings + capability report copy/share UI; built into v0.7.0). **Worktree polish
 `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**.
 **Main combined live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)**
@@ -81,8 +81,9 @@ Phase 4 backends (`5b1729a`, docs `ffc8d1e`, 1054/52), Phase 3c
 (`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
 (`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e`, docs `3b8c3c8`, 709/37)
 and Phase 1 (`5f4442a`/`68dbb61`/`95416d5`, docs `677c09f`, 631/34) are
-historical. Code/docs base is **`399e1a8`** (pushed `origin/main`, CI green
-`52918185552`); release-prep docs dirty pending supervisor commit/tag/release.
+historical. Released v0.7.0 is at `fb1a215` (tag `v0.7.0`); current mainline
+HEAD is `81ccd57` (post-release QA-07 parser hotfix, CI green `52927249026`);
+post-release docs follow-up pending commit.
 
 **Reviews:** Phase 8 polish 2 specialist reviews found **no P0/P1** (P2
 notes: EXPIRING_SOON warning uses error red styling; stale CA expiry warning
@@ -106,14 +107,20 @@ single edge/unreadable dedupe re-read fixed `81f8535`; instrumentation
 coverage gap; `REVIEW.md` §28).
 
 **Release checklist self-tests + gaps:** `scripts/release-check-test.sh`
-runs 172 assertions against stub binaries (clean git/version/tag/changelog/
+runs **220 assertions** against stub binaries (clean git/version/tag/changelog/
 docs, env sourcing/rollback/ambient, Gradle task matrix/signing detection,
 test XML parsing, live readiness/timeouts/TERM→KILL cleanup, APK CN/SHA256/
 `SHA256SUMS` filename binding, portable build-tools selection, atomic
-report, secrets). Not covered: real GitHub Actions workflow execution, real
-Gradle/Android SDK builds, real apksigner, no nested block comments/triple
-quotes in version parser, rollback beyond five env vars/PATH, rclone log in
-readiness diagnostics.
+report, secrets, and post-release hotfix `81ccd57`: legacy `Signer #N` and
+`Vx.y Signer:` v3 output, real v0.7.0 sample, mixed-output dedupe,
+multi-signer all-CN check, SHA-1/MD5 ignored, missing/SHA-1-only/no-signer
+failures, `--expected-cn`/`RELEASE_CHECK_EXPECTED_CN`). Script is 1422 lines.
+Actual real v0.7.0 APK parsing now passes the APK signature check
+(`81ccd57`; local worktree clean-git failure when tested was only because the
+tree was dirty). Not covered: real GitHub Actions workflow execution, real
+Gradle/Android SDK builds, nested block comments/triple quotes in version
+parser, rollback beyond five env vars/PATH, rclone log in readiness
+diagnostics (self-tests still use stub `apksigner`).
 
 **MediaStore test gaps / limits:** no device/instrumented MediaStore tests
 (pure JVM `MediaStoreLayoutTest` 14 covers layout/filtering/collision/cap/
@@ -300,18 +307,24 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
 ### Release checklist self-tests (QA-07)
 
 `scripts/release-check-test.sh` exercises `scripts/release-check.sh` with
-stub binaries and fixture repos: **172 assertions passed** (0 failed) on
-2026-12-31. Covers clean/dirty/non-git repo checks, comment/quote-aware
+stub binaries and fixture repos: **220 assertions passed** (0 failed) on
+2026-12-31 after post-release hotfix `81ccd57` (172 at Phase 7). Covers
+clean/dirty/non-git repo checks, comment/quote-aware
 version parsing and tag agreement, changelog/docs freshness/overrides,
 ambient vs `env.sh` sourcing + failure rollback, Gradle task selection
 (signing configured vs blank), test XML totals/failures, live readiness
 HTTP 500/timeout/curl diagnostics and TERM-ignoring server KILL cleanup,
 APK discovery/CN/SHA-256/`SHA256SUMS` binding (including renamed APK alias),
 portable numeric build-tools selection, atomic report, secret non-printing,
-and the manual GH workflow `--ambient-env` flag. Limits: stub binaries only
-(no real GitHub Actions/Gradle run), checksum alias `app-release.apk`,
-rollback only five env vars + PATH, readiness diagnostics lack rclone log,
-no nested block comments/triple quotes in parser, ambient strictness.
+the manual GH workflow `--ambient-env` flag, and (hotfix `81ccd57`) legacy
+`Signer #N` + v3 `Vx.y Signer:` parsing, real v0.7.0 release APK sample,
+mixed v1/v3 dedupe, multi-signer all-CN verification, SHA-1/MD5 ignored,
+`--expected-cn`/`RELEASE_CHECK_EXPECTED_CN`, and malformed/missing signer
+failure cases. Actual real v0.7.0 APK output passes APK signature parsing.
+Limits: stub binaries only (no real GitHub Actions/Gradle run), checksum
+alias `app-release.apk`, rollback only five env vars + PATH, readiness
+diagnostics lack rclone log, no nested block comments/triple quotes in
+parser, ambient strictness.
 
 ### Real bugs caught by the live suite
 
@@ -407,7 +420,8 @@ no nested block comments/triple quotes in parser, ambient strictness.
   (UNKNOWN by design), no push/automated rotation. P2 notes `REVIEW.md` §29.
 - Historical v0.7 Phase 7 MediaStore + release checklist: covered by JVM
   `MediaStoreLayoutTest` 14 and fake-FS `EngineSafetyTest` (33 total) plus
-  `scripts/release-check-test.sh` 172 stub assertions; worktree fix2 XML 1272
+  `scripts/release-check-test.sh` 172 stub assertions at Phase 7 (220 after
+  hotfix `81ccd57`); worktree fix2 XML 1272
   total = 1267 passed + 5 skipped, 63 suites; main combined live-rclone
   verification on `81f8535` passed (`/tmp/opencode/v07-phase7-live2.log`, `EXIT:0`):
   1272 total = 1271 passed + 1 rclone skip, 0 failures/errors, 63 suites. Not
@@ -712,11 +726,13 @@ no nested block comments/triple quotes in parser, ambient strictness.
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Current release-prep base: **`399e1a8`** (Phase 8 docs pushed `origin/main`,
-  CI green `52918185552`; release-prep docs dirty pending supervisor
-  commit/tag/release); Phase 8 code at **`b6c80b1`** (feature `20d9ed6`,
-  merge `b6c80b1` on Phase 7 docs `255d73f`); version **`0.7.0`/10**;
-  **v0.7.0 release prepared 2026-12-31** (tag/release pending supervisor).
+- Current release: **v0.7.0 released 2026-12-31 at `fb1a215`** (tag
+  `v0.7.0`; release workflow `52925532793` success; published APK + checksums
+  verified); Phase 8 code at **`b6c80b1`** (feature `20d9ed6`, merge
+  `b6c80b1` on Phase 7 docs `255d73f`); version **`0.7.0`/10**. Current
+  mainline HEAD **`81ccd57`** (post-release QA-07 V3 parser hotfix; CI green
+  `52927249026`; docs follow-up pending commit). Main CI on release commit
+  `fb1a215` green (`52923520195`).
   **Worktree polish
   `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed + 5
   `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined

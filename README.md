@@ -5,16 +5,24 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** **0.7.0 (versionCode 10)** — **v0.7.0 release prepared
-2026-12-31** (tag/release pending supervisor; release-prep docs dirty pending
-supervisor commit/tag/release). Code/docs base is `399e1a8` (pushed
-`origin/main`, CI green run `52918185552` — build + live-webdav jobs success). Prior `v0.6.0` was **released**
+**Current version:** **0.7.0 (versionCode 10)** — **v0.7.0 released
+2026-12-31 at `fb1a215`** (annotated tag `v0.7.0`; GitHub Release
+published/verified non-draft/non-prerelease). Assets: `webdav-sync-v0.7.0.apk`
+(2,565,681 B) + `SHA256SUMS`; published APK SHA-256
+`ca9bdd1c62fcf0c7b77d8141cafcca11ac6ae933bd2e9d4183b5ccbb736f39bd`, V3 signer
+DN `CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN`, cert
+SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`;
+release workflow `52925532793` success; main CI on `fb1a215` green
+(`52923520195` build + live-webdav). Current mainline HEAD is `81ccd57`
+(post-release QA-07 release-check V3 parser hotfix, CI green `52927249026`;
+post-release docs follow-up pending commit; tag `v0.7.0` remains at `fb1a215`).
+Prior `v0.6.0` was **released**
 2026-12-29 at `f4ce09a` (tag `v0.6.0`; changelog `[0.6.0] - 2026-12-29`).
 `v0.5.1` was released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1
 setup-gradle SHA bump merged as `f3502ad` with CI green; PR #3 Gradle wrapper
 + 10 deps deferred).
 
-**v0.7 "Everyday power & server compatibility" — Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is included in v0.7.0 release prep**
+**v0.7 "Everyday power & server compatibility" — Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is released in v0.7.0 (`fb1a215`, tag `v0.7.0`)**
 at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto
 Phase 7 docs `255d73f`).
 **Worktree polish `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed
@@ -72,10 +80,15 @@ passed 1271 + 1 rclone skip, 63 suites) delivered:
   freshness, clean git, Gradle tests/lint/APKs, test XML, optional live
   rclone matrix, APK CN/SHA-256/`SHA256SUMS`, atomic report, never
   commit/push/tag/sign/publish), `scripts/release-check-test.sh` (172
-  assertions) and manual `Release Check` workflow uploading the report.
-  Limits: stub self-tests, checksum filename alias, rollback five env vars +
-  PATH, readiness diagnostics without rclone log, parser limits, ambient
-  strictness, workflow skips live/APK signing (`REVIEW.md` §27).
+  assertions at Phase 7; **220 assertions after the post-release V3 parser
+  hotfix `81ccd57`**) and manual `Release Check` workflow uploading the report.
+  The post-release hotfix accepts both legacy `Signer #N` and `Vx.y Signer:`
+  `apksigner` output, dedupes mixed output, checks all signer CNs, ignores
+  SHA-1/MD5 and supports `--expected-cn`/`RELEASE_CHECK_EXPECTED_CN`; real
+  v0.7.0 APK parsing passes. Limits: stub self-tests, checksum filename alias,
+  rollback five env vars + PATH, readiness diagnostics without rclone log,
+  parser limits, ambient strictness, workflow skips live/APK signing
+  (`REVIEW.md` §27).
 
 **Historical Phase 6** delivered:
 - **AUTO-04 automation runtime wiring (Done-with-limits)** and
@@ -164,7 +177,7 @@ export. **Historical Phase 3** (`4f91d4c`, docs `e23e95e`; 892/46;
 reliability, pure security/privacy helpers, schedule/conditions UI.
 Historical Phase 2 (`64d5a2e`; 709/37; §15) and Phase 1 (`95416d5`; 631/34;
 §14). See [CHANGELOG.md](CHANGELOG.md) `[0.7.0] - 2026-12-31` for v0.7
-phases 1–8 (Phase 8 current/release-prep; Phases 7/6/5/4b/4/3c/3/2/1
+phases 1–8 (Phase 8 current/released in v0.7.0; Phases 7/6/5/4b/4/3c/3/2/1
 historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
 2026-12-28` for prior history.
 
@@ -355,8 +368,12 @@ historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
   pushes, tags, signs or publishes (manual owner release gate). It prefers a
   valid ambient toolchain, supports `--ambient-env`/`--no-project-env`,
   validates/sources `apk-build/env.sh` with rollback on failure, and prints no
-  secrets. `scripts/release-check-test.sh` covers it with 172 stub-binary
-  assertions; the manual `Release Check` GitHub workflow runs the checklist
+  secrets. `scripts/release-check-test.sh` covers it with **220** stub-binary
+  assertions (post-release hotfix `81ccd57`: parses both legacy
+  `Signer #N` and `Vx.y Signer:` `apksigner` output, dedupes mixed v1/v3
+  output, checks every signer CN, ignores SHA-1/MD5, `RELEASE_CHECK_EXPECTED_CN`
+  support; real v0.7.0 APK parsing passes); the manual `Release Check` GitHub
+  workflow runs the checklist
   (skipping live/APK signing) and uploads the report. Limits: self-tests use
   stub binaries (no real Actions/Gradle run), checksum alias
   `app-release.apk` accepted for renamed APKs, rollback covers only five
@@ -1231,7 +1248,7 @@ scripts/release-check.sh --skip-gradle --skip-apk --skip-live --allow-unreleased
   --report release-check-report.txt
 scripts/release-check.sh --help
 
-# Self-tests for the checklist scripts (stub binaries, 172 assertions)
+# Self-tests for the checklist scripts (stub binaries, 220 assertions)
 scripts/release-check-test.sh
 ```
 
@@ -1254,18 +1271,24 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1279 tests on v0.7.0 release-prep Phase 8 worktree (`b6c80b1`; 64 suites)** —
+**1279 tests on the v0.7.0 release (Phase 8 code at `b6c80b1`; released at `fb1a215`; 64 suites)** —
 `/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5 opt-in
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**. **Main combined
 live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 baseline
 1272/63: new `CertExpiryUiTest` 6; changed `ServerSettingsUiHelpersTest`
 12→13 (+1). `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug +
 androidTest APKs built. Phase 8 commits: feature `20d9ed6`, merge `b6c80b1`
-onto Phase 7 docs `255d73f`. Code/docs base `399e1a8` (pushed `origin/main`,
-CI green run `52918185552`); release-prep docs dirty pending supervisor
-commit/tag/release. Version is **`0.7.0`/10**; **v0.7.0 release prepared
-2026-12-31** (tag/release pending supervisor); prior `v0.6.0` released
-2026-12-29 at `f4ce09a`. Reviews: 2 specialist reviews found no P0/P1 (P2
+onto Phase 7 docs `255d73f`. **v0.7.0 released 2026-12-31 at `fb1a215`** (tag
+`v0.7.0`; release workflow `52925532793` success; published APK + `SHA256SUMS`
+verified; artifacts copied to `~/Download/webdav-sync-v0.7.0.apk` +
+`.SHA256SUMS` and `~/Download/webdav-sync-v0.7.0/`; main CI `52923520195`
+green). Local signed release build on `fb1a215` passed full unit/lint/debug/
+androidTest/assembleRelease (1279 tests, 0 failures; local APK SHA differs
+from published CI asset due non-reproducible build, cert SHA matches).
+Current mainline HEAD `81ccd57` (post-release QA-07 release-check V3 parser
+hotfix, CI green `52927249026`; post-release docs follow-up pending commit;
+tag `v0.7.0` remains at `fb1a215`). Version is **`0.7.0`/10**; prior
+`v0.6.0` released 2026-12-29 at `f4ce09a`. Reviews: 2 specialist reviews found no P0/P1 (P2
 notes: EXPIRING_SOON warning uses error red styling; stale CA warning lingers
 briefly when same profile CA changes; `CertExpiryUi` huge-input size cap
 after trim/isBlank; share-failure clipboard fallback marked error color; no
@@ -1277,7 +1300,8 @@ evaluated (fingerprint only); no push/automated rotation.
 Historical Phase 7 (`81f8535`, docs `e83ac33`): **1272 total = 1267 passed +
 5 skipped, 63 suites** worktree; main live passed 1272 total = 1271 passed +
 1 rclone skip, 63 suites; +38 tests/+1 suite vs Phase 6 1234/62; QA release-
-check self-tests **172 assertions passed**; QA + Media review deltas no
+check self-tests **172 assertions passed at Phase 7** (220 after post-release
+hotfix `81ccd57`); QA + Media review deltas no
 P0/P1 (`REVIEW.md` §§27–28); MediaStore and release-checklist limits remain.
 Historical Phase 6 (`2aaee30`, docs `e83ac33`): **1234 total = 1233 passed +
 1 rclone skip, 62 suites** (worktree fix2 1229 passed + 5 skipped, 62 suites;
@@ -1336,7 +1360,7 @@ helpers (`FileFilterTest` 19, `FilterFormUiTest` 18, `RuleTemplatesUiTest` 12,
 `SecurityUiTest` 13, `DebugBundleExportTest` 10,
 `ScheduleFormUiTest` 20, `ConditionFormUiTest` 5, `DiagnosticsUiTest` 6,
 MediaStore layout/permissions/fake FS (`MediaStoreLayoutTest` 14)),
-release-check shell script self-tests (172 assertions),
+release-check shell script self-tests (220 assertions after `81ccd57`),
 Keystore blob framing, trash/retention (40), Range resume (40), download caps
 (4), encrypted folders/padding (29), final review fixes (43), planner (30),
 hash hardening (25), content hash (3), verify contents (30), cross-run resume

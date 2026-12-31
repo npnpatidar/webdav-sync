@@ -6,7 +6,7 @@ background execution, UI/UX & accessibility, tests/build/CI/release, and
 requirements traceability. This file consolidates their findings, deduplicated
 and ordered by severity. Line numbers refer to commit `d192847`.
 
-> **Historical baseline review; current status is in §29 (v0.7 Phase 8, `b6c80b1`; included in v0.7.0 release prepared 2026-12-31, version `0.7.0`/10, code/docs base `399e1a8` pushed `origin/main`, CI green `52918185552`, tag/release pending supervisor; release-prep docs dirty pending supervisor commit/tag/release). Historical: §§27–28 Phase 7 (`81f8535`), §26 Phase 6 (`2aaee30`), §§24–25 Phase 5 (`436c9e4`), §§22–23 Phase 4b (`198d28e`), §§20–21 Phase 4 backends (`5b1729a`).**
+> **Historical baseline review; current status is in §29 (v0.7 Phase 8, `b6c80b1`; released in v0.7.0 on 2026-12-31 at `fb1a215`, tag `v0.7.0`, GitHub Release published/verified, version `0.7.0`/10; current main HEAD `81ccd57` post-release QA-07 release-check V3 parser hotfix CI green `52927249026`; post-release docs follow-up pending commit on `81ccd57`). Historical: §§27–28 Phase 7 (`81f8535`), §26 Phase 6 (`2aaee30`), §§24–25 Phase 5 (`436c9e4`), §§22–23 Phase 4b (`198d28e`), §§20–21 Phase 4 backends (`5b1729a`).**
 
 **Status: not ready for release-grade use.** 1 platform blocker, several
 high-severity data-loss/feedback/security issues, and real gaps in automated
@@ -2703,15 +2703,9 @@ fix2 `81f8535` +2 (1272); QA self-tests 172 assertions.
 
 ---
 
-## 29. v0.7 Phase 8 polish review: certificate expiry warnings + capability report copy/share UI — SEC-05 Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated; merged at `b6c80b1`; included in v0.7.0 release prepared 2026-12-31
+## 29. v0.7 Phase 8 polish review: certificate expiry warnings + capability report copy/share UI — SEC-05 Done-with-limits, UX-06 Done-with-limits, DAV-01 Partial updated; merged at `b6c80b1`; released in v0.7.0 on 2026-12-31 at `fb1a215`
 
-**Status (current release prep):** code/docs base `399e1a8` (Phase 8 docs
-pushed `origin/main`, CI green run `52918185552`; release-prep docs dirty
-pending supervisor commit/tag/release); version `0.7.0`/10;
-**v0.7.0 release prepared 2026-12-31** (tag/GitHub release/signed artifact
-verification pending supervisor); prior v0.6.0 released 2026-12-29 at
-`f4ce09a`. Phase 8 commits linear on Phase 7 docs `255d73f`: feature
-`20d9ed6` (`feat/v07-polish`), merge `b6c80b1`. Worktree polish
+**Status (released):** code built into **v0.7.0 released 2026-12-31 at `fb1a215`** (annotated tag `v0.7.0`; GitHub Release published/verified non-draft/non-prerelease; assets `webdav-sync-v0.7.0.apk` 2,565,681 B + `SHA256SUMS`, checksum `ca9bdd1c62fcf0c7b77d8141cafcca11ac6ae933bd2e9d4183b5ccbb736f39bd`, V3 signer DN `CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN`, cert SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`); release workflow `52925532793` success; main CI on `fb1a215` green (`52923520195` build + live-webdav); local signed release build on `fb1a215` passed unit/lint/debug/androidTest/assembleRelease (1279 tests, 0 failures; local APK SHA differs from published authoritative CI asset due non-reproducible build, cert SHA matches). **Current main HEAD:** `81ccd57` post-release QA-07 release-check V3 parser hotfix, CI green `52927249026`; post-release docs follow-up pending commit (tag `v0.7.0` remains at `fb1a215`). Version `0.7.0`/10; prior v0.6.0 released 2026-12-29 at `f4ce09a`. Phase 8 commits linear on Phase 7 docs `255d73f`: feature `20d9ed6` (`feat/v07-polish`), merge `b6c80b1`. Worktree polish
 `/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**; **main combined
 live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7
@@ -2764,7 +2758,6 @@ advertised-only/no REPORT trial remain).
 `ServerSettingsUiHelpersTest.kt` (12→13). Worktree polish XML **1279 total =
 1274 passed + 5 skipped, 64 suites**; main combined live-rclone verification
 on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`): 1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites.
-Release-prep metadata: version `0.7.0`/10; code/docs base `399e1a8` (pushed
-`origin/main`, CI green `52918185552`); release-prep docs dirty pending
-supervisor commit/tag/release; tag/GitHub release/signed artifact
-verification pending supervisor.
+**Post-release QA-07 hotfix (`81ccd57`, on `origin/main`):** `scripts/release-check.sh` failed APK signature verification on the real v3-only v0.7.0 release APK because it accepted only legacy `Signer #N` output; fixed to accept both `Signer #N certificate ...` (v1) and `Vx.y Signer: certificate ...` (v2/v3), deduplicate repeated signer DN/SHA-256 entries in mixed output, require every signer CN to match `--expected-cn`/`RELEASE_CHECK_EXPECTED_CN`, ignore SHA-1/MD5 digest lines, and print each signer cert SHA-256. Self-tests expanded 172→220 assertions (v3-only, real v0.7.0 sample, mixed dedupe, multi-signer, missing/SHA-1-only/no-signer, env CN, etc.) passing; actual real v0.7.0 APK parsing now passes the APK signature check. Script 1422 lines; hotfix CI run `52927249026` green; local worktree clean-git check failure was only because the tested tree was dirty. Tag `v0.7.0` remains at `fb1a215` (hotfix and docs follow-up not in tag; normal post-release state).
+
+Release metadata: version `0.7.0`/10; released at `fb1a215` (tag `v0.7.0`); current main HEAD `81ccd57` (post-release QA-07 hotfix, CI green `52927249026`); post-release docs follow-up pending commit.
