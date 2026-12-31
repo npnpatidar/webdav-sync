@@ -61,60 +61,53 @@ is skipped on rclone and passes on servers that enforce preconditions
 (e.g. Nextcloud); header/412 handling itself is covered by
 `WebDavClientTest`.
 
-## Current suite: 1208 tests (1207 live-passed + 1 rclone skip in main XML)
+## Current suite: 1234 tests (1233 live-passed + 1 rclone skip in main XML)
 
-**Current local mainline: v0.7 Phase 5 at `436c9e4`** (branch
-`feature/v1-webdav-sync`, 5 commits ahead of `origin/main` `92c9d3a`; docs
-dirty pending commit/push/CI). Commits since Phase 4b docs `92c9d3a`: safety
-`5c3110f` + review fixes `5f53991` (`feat/v07-safety`, `feat/v07-safety-fix`),
-DAV `a1126aa` + review fixes `36eea0f` (`feat/v07-dav`, `feat/v07-dav-fix`),
-merge `436c9e4` (DAV merged onto `5f53991`; safety fast-forwarded first).
-**Main live-rclone verification on `436c9e4` passed**
-(`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`): **1208 total = 1207 passed +
-1 rclone `LiveWebDavTest` skip, 0 failures/errors, 61 suites**. Non-live
-worktree equivalents: safety fix worktree
-`/tmp/opencode/wt/v07-safety-fix` XML = **1174 total = 1169 passed + 5
-`LiveWebDavTest` skipped, 59 suites**; DAV fix worktree
-`/tmp/opencode/wt/v07-dav-fix` XML = **1158 total = 1153 passed + 5
-`LiveWebDavTest` skipped, 58 suites**. +84 tests/+5 suites vs Phase 4b
-baseline 1124/56: new `SafetyTest` 19, `EngineSafetyTest` 20, `SafetyUiTest`
-9, `DavConditionalTest` 5, `RetryBackoffTest` 7 (+60); changed
-`WebDavTransportAndStatusTest` 11→22 (+11), `ServerCapabilitiesTest` 10→16
-(+6), `ServerSettingsUiHelpersTest` 9→12 (+3), `PropfindParserTest` 18→19
-(+1), `WebDavUrlAndCodecTest` 22→23 (+1), `RulesAndWorkerTest` 42→44 (+2).
-`ConfigArchiveTest` 41 and `SyncEngineTest` 87 are unchanged in the live XML;
-`WebDavClientTest` 72 and `TrashTest` 40 are also unchanged.
+**Current local mainline: v0.7 Phase 6 automation runtime wiring + fixes at
+`2aaee30`** (branch `feature/v1-webdav-sync`, 4 commits ahead of `origin/main`
+`3649eca`; docs dirty pending commit/push/CI). Commits since Phase 5 docs
+`3649eca`: `569734e` feature (`feat/v07-automation-runtime`), `c077603`
+review fixes (`feat/v07-automation-runtime-fix`), `74e8499` fix2
+(`feat/v07-automation-runtime-fix2`), merge `2aaee30` (automation onto docs
+`3649eca`). **Main live-rclone verification on `2aaee30` passed**
+(`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`): **1234 total = 1233 passed +
+1 rclone `LiveWebDavTest` skip, 0 failures/errors, 62 suites**. Fix2 worktree
+equivalent `/tmp/opencode/wt/v07-automation-runtime-fix2` XML = **1234 total =
+1229 passed + 5 `LiveWebDavTest` skipped, 0 failures/errors, 62 suites**.
++26 tests/+1 suite vs Phase 5 baseline 1208/61: new `AutomationRuntimeTest`
+25; changed `ConfigArchiveUiTest` 21→22 (+1, import forces automation plugins
+disabled); `RulesAndWorkerTest` remains 44 with added automation busy/failure
+assertions; `AutomationContractTest` 18 and `AutomationLinksAndPluginTest`
+14 unchanged; `ConfigArchiveTest` 41 and `SyncEngineTest` 87 unchanged.
 `lintDebug` + `lintRelease` clean (6 pre-existing hints); debug + androidTest
 APKs built. Version remains **`0.6.0`/9**; `v0.6.0` is **released** at
 `f4ce09a` (tag `v0.6.0`; 557 tests across 29 suites). Prior **`v0.5.1`
 released 2026-12-28 at `727cb39`** (468 tests; historical). Historical Phase
-4b (`198d28e`, docs `ffc8d1e`, 1124/56), Phase 4 backends (`5b1729a`, docs
-`ffc8d1e`, 1054/52), Phase 3c (`f8af5d3`/`0836f9c`/`d260a6f`/`d629a1c`, docs
-`f74e841`, 947/49), Phase 3 (`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
+5 (`436c9e4`, docs `92c9d3a`, 1208/61), Phase 4b (`198d28e`, docs `ffc8d1e`,
+1124/56), Phase 4 backends (`5b1729a`, docs `ffc8d1e`, 1054/52), Phase 3c
+(`f8af5d3`/`0836f9c`/`d260a6f`/`d629a1c`, docs `f74e841`, 947/49), Phase 3
+(`4f91d4c`, docs `e23e95e`, 892/46), Phase 2
 (`53c2e5b`/`e505a24`/`d772c00`/`5a27d4d`/`64d5a2e`, docs `3b8c3c8`, 709/37)
 and Phase 1 (`5f4442a`/`68dbb61`/`95416d5`, docs `677c09f`, 631/34) are
-historical. **`origin/main` is `92c9d3a`** until Phase 5 docs commit/push/CI.
-Reviews: safety 3 specialist reviews found no P0; P1 expiry brake/applyExpiry
-clock+snapshot divergence fixed `5f53991`; delta complete no P0/P1 (P2 notes:
-approval replay registry bounded 128 evict-oldest process-local, parse/
-evaluate expiry boundary asymmetry; `REVIEW.md` §24). DAV 3 specialist
-reviews found no P0; P1 global 429 blocking/uncancellable + wall-clock/
-extension, share-text URL/username leakage and Unicode/surrogate truncation
-fixed `36eea0f`; delta complete no P0/P1 (P2 notes: supplementary Unicode Cf
-tag controls not stripped by share control stripper, empty entity-tag
-strictness documented/intentional, share/copy builders not wired App dialog;
-`REVIEW.md` §25). Merge integrity verified.
+historical. **`origin/main` is `3649eca`** until Phase 6 docs commit/push/CI.
+Reviews: automation runtime 3 specialist reviews found **P0** async receivers
+using receiver-level `setResult` after `goAsync` (crash) + P1s (plugin crafted
+bundle/bypass, API<34 identity fail-open, queue KEEP drops, plugin log spam,
+deep-link/plugin-editor issues, ConfigArchive opt-in import), fixed `c077603`;
+delta found P1 chain drop on failure + P2s fixed `74e8499`; final delta
+verification complete **no P0/P1** (P2 notes: 5s enqueue timeout-but-runs
+audit caveat, import warning direct/merge nuance, best-effort approval clear
+outside transaction/shared prefs apply, no app queue cap/UUID names,
+pure-helper-only Android wiring tests; `REVIEW.md` §26). Merge integrity
+verified.
 P2/test gaps: pure-JVM/helper tests only (no Compose/instrumented UI tests;
-`androidTest` compile only); safety brakes exclude trash-retention sweep and
-explicit per-path resolveConflicts, multi-rule runs stop at first blocked rule
-and dialog lists only its files, no mass-rename brake or dry-run preview,
-process-local replay registry; opaque SAF provider cannot verify path
-hierarchy and temp cleanup is deferred on block; DAV conditionals/COPY/
-If-Unmodified-Since/429 backoff are exposed APIs/hooks not auto-wired into
-engine/locks/rename/mirror, cooldown memory-only/no persistence/reset API;
-DAV-01 share/copy helpers not wired into report dialog, partial PUT/digest
-unknown, sync-collection advertised-only/no REPORT trial; historical
-Phase 4b/4/3c/3/2/1 limits remain in their historical sections.
+`androidTest` compile only); automation pre-Android14 sender package
+unresolved (manifest signature permission control), plugin opt-in replay/
+bypass model, process-local denial audit cooldown, deep-link pending
+confirmation saved-state only, approval clear outside atomic import
+transaction/import warning nuance, no app queue cap/UUID names, OPEN_RULE
+background launch restrictions, audit entries unattributed `ruleId=null`;
+historical Phase 5/4b/4/3c/3/2/1 limits remain in their historical sections.
 
 **Historical Phase 4b verification** (`198d28e`, docs `ffc8d1e`): **1124
 total = 1123 passed + 1 rclone skip, 56 suites**; worktree UI fix 1092/54
@@ -198,7 +191,7 @@ tests total = 418 passed + 1 skipped, 0 failures/errors** (414 non-live passed,
 4 of 5 `LiveWebDavTest` passed, 1 precondition skipped on rclone; without live
 env 414 pass + 5 skipped). Per-suite counts below are read from the current
 Phase 4b main live XML `app/build/test-results/testDebugUnitTest/TEST-*.xml`
-results (`436c9e4`, 1208 total / 61 suites; main live-rclone verification
+results (`2aaee30`, 1234 total / 62 suites; main live-rclone verification
 passed) unless marked historical.
 
 | Suite | Tests | Focus |
@@ -236,7 +229,7 @@ passed) unless marked historical.
 | `ExpandedConditionsTest` | 9 | Phase 3 AUTO-02/AUTO-03: `NetworkSnapshot` Ethernet/USB/VPN/metered/speed/power-save/thermal combos, WIFI_ONLY unmetered+transport vs ANY_NETWORK metered+allow flags, conflicting snapshot conservative, VPN/SSID fail-closed, thermal MODERATE threshold, USB API guard behavior, unknown/0 speed never defers, transient vs routine status classification, `describeStatus` precedence/order, global vs per-folder schedule specs and mixed legacy/per-folder gating |
 | `ScheduleEvaluatorTest` | 26 | Phase 3 AUTO-02 evaluator: interval/weekday/window boundaries, multiple same-day half-open windows, due/never-run/catch-up once within current day's cron occurrences/no duplicate same-minute, cron+weekdays+windows+interval combination, skip-if-recent, spring-forward gap/window transition, fall-back earlier-offset once, DST/absolute intervals, 400-year weekday/cron contradiction validation, bounded `nextRun` (Feb 29/century gaps), next-3 preview alignment, priority clamp/validation, corrupt/invalid spec handling |
 | `RemoteFolderPickerTest` | 4 | breadcrumbs, parent, new-folder name validation, subdirectory filtering/search/sort/exact whitespace |
-| `RulesAndWorkerTest` | 44 | `RuleIdentity` (name/enabled/expiry/conditions ignored; behaviour incl. encryption flags, padSizes, folder names, passphrase compared; Phase 2 includes all advanced filter fields with normalized sorted/deduped order-insensitive glob sets and verbatim regex/whitespace; schedule/priority/condition flags not identity), duplicate profiles count as one account, docId percent-decoding + child-grant identity + opaque authority/docId identity, record membership filters (tree/filters/recursion + advanced path filters but not metadata), other-rule document guard, MIME types, `WorkerDecision` mapping incl. busy/battery deferral; Phase 2 `WorkerGate` keeps deferred rule blocked/retry until actual run and `WorkerDeferrals` emits per-rule attributed DEFERRED logs with global summary; Phase 3 scheduler plan min interval/constraints from legacy+specs, calendar restrictions 15-min tick vs interval-only, legacy Long clamp/corrupt values, reschedule receiver actions + catch-up decision/ExistingWorkPolicy KEEP + corrupt-state skip/manual-only cancel, rule toggle/delete reschedule, mixed eligible/blocked rules/no deferral flood, metered checks consistent; Phase 4 rich notifications/worker: `hideNotificationContent` StateCodec legacy/roundtrip/corrupt fail-closed behavior, action allowlist/no-extras/implicit/immutable PendingIntent safety, Pause/Cancel/Resume/Review/Retry routing + absent-process safety, retry enqueue manual `KEY_MANUAL=true`+`KEY_RETRY=true` KEEP constraints bypass schedule/conditions, cancel active retry cooperative only vs cancel pending retry for periodic/manual/no active, paused/result notification IDs/stale IDs/flicker prevention, completion summary counts/errors/generic remediation, privacy hides names/paths/error text keeping counts/status, `NotificationContentBuilder`/helper pure tests, `WorkerDecision` paused/cancelled SUCCESS; Phase 4b active-transfer ownership/release (`releaseIfOwner` never releases another run) and paused-card cancel plan dismisses notification/safe retry guard |
+| `RulesAndWorkerTest` | 44 | `RuleIdentity` (name/enabled/expiry/conditions ignored; behaviour incl. encryption flags, padSizes, folder names, passphrase compared; Phase 2 includes all advanced filter fields with normalized sorted/deduped order-insensitive glob sets and verbatim regex/whitespace; schedule/priority/condition flags not identity), duplicate profiles count as one account, docId percent-decoding + child-grant identity + opaque authority/docId identity, record membership filters (tree/filters/recursion + advanced path filters but not metadata), other-rule document guard, MIME types, `WorkerDecision` mapping incl. busy/battery deferral; Phase 2 `WorkerGate` keeps deferred rule blocked/retry until actual run and `WorkerDeferrals` emits per-rule attributed DEFERRED logs with global summary; Phase 3 scheduler plan min interval/constraints from legacy+specs, calendar restrictions 15-min tick vs interval-only, legacy Long clamp/corrupt values, reschedule receiver actions + catch-up decision/ExistingWorkPolicy KEEP + corrupt-state skip/manual-only cancel, rule toggle/delete reschedule, mixed eligible/blocked rules/no deferral flood, metered checks consistent; Phase 4 rich notifications/worker: `hideNotificationContent` StateCodec legacy/roundtrip/corrupt fail-closed behavior, action allowlist/no-extras/implicit/immutable PendingIntent safety, Pause/Cancel/Resume/Review/Retry routing + absent-process safety, retry enqueue manual `KEY_MANUAL=true`+`KEY_RETRY=true` KEEP constraints bypass schedule/conditions, cancel active retry cooperative only vs cancel pending retry for periodic/manual/no active, paused/result notification IDs/stale IDs/flicker prevention, completion summary counts/errors/generic remediation, privacy hides names/paths/error text keeping counts/status, `NotificationContentBuilder`/helper pure tests, `WorkerDecision` paused/cancelled SUCCESS; Phase 4b active-transfer ownership/release (`releaseIfOwner` never releases another run) and paused-card cancel plan dismisses notification/safe retry guard; Phase 6 automation busy retries indefinitely (no MAX_DEFERRALS drop) at attempts 0/2/100 while real sync errors remain bounded FAILURE |
 | `ScheduleFormUiTest` | 20 | Phase 3 schedule editor helpers: time parsing/formatting locale-independent bounded, spec draft/build round-trip, cron trim validation vs draft text, interval/skip/priority parsing validation, window half-open bounds/formats, weekdays ISO validation + cron intersections, cron human description safe on invalid, deterministic preview with injected clock/zone/last run, calendar-only vs cron+window previews, corrupt specs safe, summaries legacy/spec/calendar/cron/priority/scope, preservation round-trip incl. delimiters, worker tick mirrors scheduler incl. overflow/legacy clamp, canonical Settings dirty reset, hidden per-folder rebase/reset, quick build defers cron validation with pending save guard, legacy controls disabled/advanced override summary preserving legacy value |
 | `ConditionFormUiTest` | 5 | Phase 3 condition UI helpers: speed parsing blank/zero/positive/negative/invalid, build copies fields/blocks invalid speed, rule+settings draft round-trip, active chips/summaries only meaningful conditions, effective summary per-folder vs global |
 | `DiagnosticsUiTest` | 6 | Phase 3 diagnostics UI helpers: battery guidance labels for exempt/not/unknown states, worker tick description manual/minute/hour, scheduling/reliability help limits/reasons, diagnostics structure stable, settings worker tick preview uses edited draft with saved fallback, startup notification permission helper advanced-only/legacy schedules |
@@ -255,9 +248,10 @@ passed) unless marked historical.
 | `WebDavClientTest` (MockWebServer) | 72 | strict request-shape assertions: PROPFIND Depth 0/1 + UTF-8 Basic auth, Digest handshake/response, 401/403/404/405/409/413/423/429+Retry-After/503/507 mapped, 200 HTML/login and non-multistatus rejected, redirects refused (no follow, body not re-sent), malformed URL/userinfo rejected, list self-entry + 8 MiB cap, MKCOL cumulative paths/probe/trailing-slash retry/Nextcloud hint + segment whitespace preserved, Depth-0 `stat` parsing/nulls/encoding, PUT create-only + 412, conditional `putReplace`/`deleteRemoteConditional`/`openGetChecked` `If-Match` + 412, If-Match sanity (wildcard/malformed/control rejected, weak sent as header only when caller passes, blank omitted), `MOVE` (`Destination`, `Overwrite: F`, optional `If-Match`, 201/204 only, 412/409 false, never retried), Range GET (`Range`/`If-Range`/`If-Match`, `200`/`206`/412/416, wildcard/bytes `Content-Range` validation, strict response ETag match for 206 and conditional 200, expectedEtag 200/206 validation incl. weak RFC 9110 comparison and malformed expected rejection, weak/malformed If-Range omitted, forced-encoding rejection, status-preserving errors), HEAD outcomes, retries; Phase 4 `putWithProgress`/`putReplaceWithProgress`/`openGetRangeWithProgress` streaming progress callbacks, default no-op overloads, monotonic replay/no buffering, encrypted ciphertext mapped onto plaintext total |
 | `ConfigArchiveTest` | 41 | Phase 4 SEC-02 encrypted config archive engine: export/import round-trip with profiles/rules/settings/synced records incl tombstones/sync metadata; format/version/schema hardcoded + KDF PBKDF2WithHmacSHA256 310,000 export/import bounds 210,000..310,000 + random salt/nonce/AES-256-GCM tag; length-prefixed AAD binding fields tamper/wrong passphrase generic `DECRYPT_FAILED`; header errors specific secret-free; strict JSON/base64/UTF-8 + duplicate JSON keys rejected in envelope and authenticated payload incl nested/escaped-equivalent keys/bounded linear scanner depth 256; archive 16 MiB/payload 8 MiB/passphrase 1024/appVersion 64 printable/profiles 200/rules 1000/records 50k/list 1024/windows 256/field caps; passphrase min 8 raw+NFC length cap/NFC normalization export+import NFC/NFD; device-bound Keystore ciphertexts stripped by default + imported non-empty Keystore fields rejected; `includeSecrets=true` plaintext only inside payload + separate `ImportedSecrets` for Keystore contexts; redacting toString/secret-free exception; runtime-parity `FileFilter.validate`/`ScheduleEvaluator.validate`/`RuleOverlap.conflictsWith` enabled-rule/cross-overlap validation (disabled/disjoint-extension allowed) + ID/ref/dangling checks; REPLACE exact state/empty archive; MERGE keeps existing settings + FAIL/SKIP_EXISTING/REPLACE_EXISTING; SKIP_EXISTING account mismatch skip rules/records/secrets with `skippedRuleIds`/id-free warnings/same-account attach; REPLACE_EXISTING omitted records clears records (rescan)/changed account clears old rule records/skipped retain existing/imported secrets only added/replaced; pure no partial mutation; best-effort buffer zeroing; Phase 4b fresh-state openArchive-then-merge keeps concurrent record updates and existing secrets |
 | `TransferUiTest` | 14 | Phase 4b XFER-02/03/AUTO-07 UI/hub helpers: binary byte/speed/ETA formatting, progress bar bytes-then-files/no divide, phase/source labels, card model progress/queue/errors/actions, paused Resume/Cancel + new-run flag when control gone, hidden states never show stale cards, redaction hides paths/rule names by context, ActiveTransfer hub publish/observe/clear/owner-scoped publish, settings FormPreservation includes notification privacy toggle and external-settings rebase without loops, unit promotion at rounding boundary, terminal done/cancelled never paused card, redaction context cache retains during log/synced updates and drops on profile/rule/level change |
-| `ConfigArchiveUiTest` | 21 | Phase 4b SEC-02 backup UI helpers: passphrase length/NFC/confirmation validation matching raw+NFC engine bounds, safe export filename/size checks, bounded stream read rejects oversized before buffering, secret collection decrypts readable secrets with exact contexts + secret-free warnings, re-encryption exact contexts/clears old fields/failure never stores plaintext and warns per secret, applyImportedConfig preserves local-only logs/lastSeen/corrupt/storeReset, encrypted round-trip drives summary/secrets, summaries skipped/replaced/warnings/missing-secret note, mode/conflict descriptions/confirmation flags, pending export state survives rotation without relaunching picker, pending import read/apply failure/retry/cancel/APPLYING non-cancellable, defaultDisplayName percent-decodes without form `+`, merge preserves retained/skipped secrets and updates new only, import without secrets preserves retained/clears replaced, failed replaced encryption leaves blank no plaintext/old cipher, generation tokens ignore stale completions, fresh-state merge keeps concurrent records/retained secrets, fresh AppState apply preserves logs/lastSeen/corrupt/storeReset, secret collection/pre-encryption honor cancellation checks |
+| `ConfigArchiveUiTest` | 22 | Phase 4b SEC-02 backup UI helpers: passphrase length/NFC/confirmation validation matching raw+NFC engine bounds, safe export filename/size checks, bounded stream read rejects oversized before buffering, secret collection decrypts readable secrets with exact contexts + secret-free warnings, re-encryption exact contexts/clears old fields/failure never stores plaintext and warns per secret, applyImportedConfig preserves local-only logs/lastSeen/corrupt/storeReset, encrypted round-trip drives summary/secrets, summaries skipped/replaced/warnings/missing-secret note, mode/conflict descriptions/confirmation flags, pending export state survives rotation without relaunching picker, pending import read/apply failure/retry/cancel/APPLYING non-cancellable, defaultDisplayName percent-decodes without form `+`, merge preserves retained/skipped secrets and updates new only, import without secrets preserves retained/clears replaced, failed replaced encryption leaves blank no plaintext/old cipher, generation tokens ignore stale completions, fresh-state merge keeps concurrent records/retained secrets, fresh AppState apply preserves logs/lastSeen/corrupt/storeReset, secret collection/pre-encryption honor cancellation checks, import forces automationPluginsEnabled=false and clears old opt-in path |
 | `AutomationContractTest` | 18 | Phase 4b AUTO-04/SEC-08 contract: stable distinct action/permission constants, SyncRule defaults to respect conditions + explicit bypass variants, SyncAll/other actions parse without extras, invalid/unknown actions secret-free, ruleId validation rejects blank/malformed/oversized, strict boolean extras reject non-canonical variants, unexpected extras/oversized inputs rejected secret-free, extra value boundary exclusive, direct constructors reject invalid rule ids, trusted caller policy allows only same-app/permission/privileged-system, authorized parsing rejects untrusted before validation, audit record sanitizes caller/action/target/timestamp, audit detail redacts secrets/URLs/paths and bounds, strips Unicode controls/bidi/lone surrogates, optional redaction context default does not invent it, audit log entries never treated as actual rule runs by health/schedule, AuditRecord toString sanitizes raw fields, auditLogEntry maps existing log shape/defensively sanitizes |
 | `AutomationLinksAndPluginTest` | 14 | Phase 4b AUTO-04 deep links/plugin/schema: canonical deep-link build/round-trip, sync query defaults safe/accepts allowed variants, bypass is request only and requires user confirmation, length boundary exclusive, rejects malformed scheme/routes/lengths, rejects traversal/encoded slash/destructive routes, validates query syntax/boolean/percent decoding, builders reject invalid rule ids, Locale plugin standard constant strings, bundle+JSON round-trip all supported actions, direct constructors reject invalid rule ids, bundle rejects invalid keys/values/versions/secrets, JSON codec strict format/duplicates/bounds, notice blurbs deterministic secret-free/bounded |
+| `AutomationRuntimeTest` | 25 | Phase 6 AUTO-04/SEC-08 runtime wiring helpers/contracts: worker input defaults/bypass false/rule filter/validation; automation planner respects RuleConditions by default and bypasses conditions only explicitly; target filtering/priority ordering; caller policy Binder/PackageManager/privileged allowlist; intent extras strictness/caps/hostile maps; untrusted denied before parsing while allowed parses; deep-link intent mapping/routing never auto-syncs; plugin extras reject non-string/unknown/oversize/accept valid; plugin security gate fails closed disabled/malformed; automationPluginsEnabled default false/corrupt fail-closed; FormPreservation includes toggle; audit log entry sanitized/bounded/ruleless/ignored by rule health; transfer source mapping automation/flags; manifest permission/exported receiver/deep-link/fire/editor declarations; receiver result finisher exactly-once; scheduler independent per-request unique WorkManager inputs; dispatch audits TRIGGERED only after accepted enqueue; plugin approvals canonical hash/bounds/prune; pre-34 caller identity uses permission-verified never own package; rate limiter 60s cooldown per key/bounded state; plugin editor gate fail-closed/fresh bypass confirmation; deep-link saveable state/pending confirmation/dirty prompt; plugin query fast-path bounded notice without UI; approvals clear policy disable/import; bounded key iteration stops at limit without materializing all keys |
 | `SafetyTest` | 19 | Phase 5 SYNC-11/15 pure safety: counted destructive ops and denominator max(localVisible,remoteVisible,tracked,1), defaults 25%/50/min 5, count > maxCount vs percent >= floor && percent > maxPercent boundaries, empty-side guard including both 0 + tracked, per-rule nullable override validation/normalized global fallback, `allowMassDeletes`, one-shot `SafetyApproval` fingerprint/TTL/nonce/parse bounds/invalid-expired-mismatch-replay `APPROVAL_REPLAY`, bounded 128 evict-oldest replay registry, `SafetyPaths` blank/root/dot/dot-dot/separator/backslash/NUL/control rejection, remote strictly below root, local resolved descendants never tree root, opaque SAF authority+doc-id fallback, legal names preserved, path/root helpers |
 | `EngineSafetyTest` | 20 | Phase 5 end-to-end safety: blocked rule evaluated after plan+expiry before destructive mutation/root MKCOL/temp cleanup/record pruning/expiry/trash sweep, blocked return no file/remote/record/baseline changes, earlier rules may run/run stops at first blocked rule + `safetyBlockedCount`, temp cleanup/MKCOL deferred until allowed, manual approval fresh nonce/one-shot replay, scheduled worker require manual confirm or allowMassDeletes, expiry candidate/precomputed brake incl clock+snapshot alignment (fix `5f53991`), root/path/local/remote resolution guards, non-tombstone baseline required for delete propagation/untracked+tombstone protected, engine refuses delete without baseline, deferred delete record pruning, expiry exact child+root check, download replace backup root check, null display-name fail-closed, resolveConflicts path/root guards, 404/proxy empty-listing guard/root creation after safety |
 | `SafetyUiTest` | 9 | Phase 5 SYNC-11 UI/presentation: blocked dialog counts/percent/reason/fingerprint/rule, manual confirmation fresh nonce/rerun plan, scheduled requires manual or allowMassDeletes, privacy-aware blocked wording/notification, Explainable health/why-didn't-run safety branch ahead of ERROR, scope help note, override/approval draft validation/form preservation |
@@ -390,6 +384,23 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   branch — known note; no other issues); live-rclone verification on main
   (`64d5a2e`) passed 709 total = 708 passed + 1 rclone skip, 0 failures, 37
   suites.
+- v0.7 Phase 6 automation runtime wiring: covered by JVM/helper tests
+  (`AutomationRuntimeTest` 25; expanded `ConfigArchiveUiTest` 22,
+  `RulesAndWorkerTest` 44; main live 1234 total = 1233 passed + 1 rclone
+  skip, 62 suites; fix2 worktree 1229 passed + 5 skipped, 62 suites). Not
+  covered on this host: real Android BroadcastReceiver/goAsync PendingResult
+  lifecycle and receiver-level result crash regression (pure finisher helper
+  only); WorkManager enqueue/5s await/unique UUID names/KEEP/backoff/busy
+  retry on device; actual manifest permission enforcement and API<34/34+
+  sentFromUid resolution; Activity deep-link delivery/lifecycle/rotation/
+  saved-state/restored-intent behavior and dirty-form discard dialog; plugin
+  editor Compose UI, Keyguard device-credential prompt/gate rotation/process
+  death, Locale/Tasker host interop and REQUEST_QUERY round-trip; plugin
+  approval SharedPreferences persistence across real processes; Settings
+  Automation card UI; audit persistence through real DataStore/Logs UI;
+  background OPEN_RULE launch restrictions; no Android/Compose/WorkManager
+  instrumentation tests (androidTest compile only); P2 notes `REVIEW.md`
+  §26.
 - v0.7 Phase 5 safety brakes/root protection/DAV conditionals-deep probe:
   covered by JVM tests (`SafetyTest` 19, `EngineSafetyTest` 20,
   `SafetyUiTest` 9, `DavConditionalTest` 5, `RetryBackoffTest` 7; expanded
@@ -618,42 +629,51 @@ app data and restores captured empty state on teardown), `MainActivitySmokeTest`
   **BUILD SUCCESSFUL — 468 total = 467 passed + 1 skipped, 0 failures** (4/5
   `LiveWebDavTest` pass; 1 rclone precondition skip), `lintDebug` +
   `lintRelease` clean; without live env 463 passed + 5 skipped.
-- Current local HEAD: **v0.7 Phase 5 at `436c9e4`** (branch
-  `feature/v1-webdav-sync`, 5 ahead of `origin/main` `92c9d3a`): safety
-  `5c3110f`+`5f53991`, DAV `a1126aa`+`36eea0f`, merge `436c9e4`, linear on
-  Phase 4b docs `92c9d3a`; `origin/main` still `92c9d3a` (docs dirty pending
-  commit/push/CI); version **`0.6.0`/9**; **v0.7.0 release pending owner**.
-  **Main live-rclone verification on `436c9e4` passed**
-  (`/tmp/opencode/v07-phase5-live.log`, `EXIT:0`): **1208 total = 1207 passed
-  + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 61 suites**; non-live
-  worktree equivalents safety fix **1174 total = 1169 passed + 5 skipped, 59
-  suites**, DAV fix **1158 total = 1153 passed + 5 skipped, 58 suites**; +84
-  tests/+5 suites vs Phase 4b baseline 1124/56 (new `SafetyTest` 19,
-  `EngineSafetyTest` 20, `SafetyUiTest` 9, `DavConditionalTest` 5,
-  `RetryBackoffTest` 7; changed `WebDavTransportAndStatusTest` 11→22,
-  `ServerCapabilitiesTest` 10→16, `ServerSettingsUiHelpersTest` 9→12,
-  `PropfindParserTest` 18→19, `WebDavUrlAndCodecTest` 22→23,
-  `RulesAndWorkerTest` 42→44; `ConfigArchiveTest` 41/SyncEngineTest 87
-  unchanged); lint debug+release clean (6 pre-existing hints); debug+androidTest
-  APKs built. Review: safety 3 specialist reviews (no P0; P1 expiry brake/
-  applyExpiry clock+snapshot divergence fixed `5f53991`; delta no P0/P1; P2
-  approval replay registry bounded 128 process-local, parse/evaluate expiry
-  boundary asymmetry; `REVIEW.md` §24); DAV 3 specialist reviews (no P0; P1
-  global 429 blocking/uncancellable + wall-clock/extension and share-text
-  URL/username leakage + Unicode/surrogate truncation fixed `36eea0f`; delta
-  no P0/P1; P2 supplementary Unicode Cf tag controls not stripped, empty
-  entity-tag strictness documented/intentional, share/copy builders not wired
-  App dialog; `REVIEW.md` §25); merge integrity verified. Historical Phase 4b
-  (`198d28e`, docs `ffc8d1e`): 1124/56 (worktrees UI 1092/54, automation
-  1086/54; P0/P1 fixed `82b4aaa`/`cf9f062`, deltas no P0/P1); historical
-  Phase 4 backends (`5b1729a`, docs `ffc8d1e`): 1054/52; historical Phase 3c
-  (`d629a1c`, docs `f74e841`): 947/49; historical Phase 3 (`4f91d4c`, docs
-  `e23e95e`): 892/46; historical Phase 2 (`64d5a2e`): 709/37; historical
-  Phase 1 (`95416d5`): 631/34; historical released **`v0.6.0`** at `f4ce09a`
-  (tag `v0.6.0`; release-prep docs `15ae7f8`): 557 tests across 29 suites,
-  live rclone passed 556 passed + 1 skipped, without live env 552 passed + 5
+- Current local HEAD: **v0.7 Phase 6 at `2aaee30`** (branch
+  `feature/v1-webdav-sync`, 4 ahead of `origin/main` `3649eca`): feature
+  `569734e`, review fixes `c077603`, fix2 `74e8499`, merge `2aaee30`
+  (automation onto Phase 5 docs `3649eca`); `origin/main` still `3649eca`
+  (docs dirty pending commit/push/CI); version **`0.6.0`/9**; **v0.7.0
+  release pending owner**. **Main live-rclone verification on `2aaee30`
+  passed** (`/tmp/opencode/v07-phase6-live.log`, `EXIT:0`): **1234 total =
+  1233 passed + 1 rclone `LiveWebDavTest` skip, 0 failures/errors, 62
+  suites**; fix2 worktree equivalent **1234 total = 1229 passed + 5 skipped,
+  62 suites**; +26 tests/+1 suite vs Phase 5 baseline 1208/61 (new
+  `AutomationRuntimeTest` 25; changed `ConfigArchiveUiTest` 21→22;
+  `RulesAndWorkerTest` 44 unchanged count with automation busy/failure
+  assertions); lint debug+release clean (6 pre-existing hints);
+  debug+androidTest APKs built. Review: 3 specialist reviews found P0 async
+  receivers using receiver-level setResult after goAsync (crash) + P1s
+  (plugin crafted bundle/bypass, API<34 identity fail-open, queue KEEP
+  drops, plugin log spam, deep-link/editor issues, ConfigArchive opt-in
+  import), fixed `c077603`; delta found P1 chain drop on failure + P2s fixed
+  `74e8499`; final delta no P0/P1 (P2 notes: 5s enqueue timeout-but-runs
+  audit caveat, import warning direct/merge nuance, best-effort approval
+  clear outside transaction/shared prefs apply, no app queue cap/UUID names,
+  pure-helper-only Android wiring tests; `REVIEW.md` §26). Historical Phase
+  5 (`436c9e4`, docs `92c9d3a`): 1208/61 (worktrees safety 1174/59, DAV
+  1158/58; deltas no P0/P1); historical Phase 4b (`198d28e`, docs `ffc8d1e`):
+  1124/56 (worktrees UI 1092/54, automation 1086/54; P0/P1 fixed
+  `82b4aaa`/`cf9f062`, deltas no P0/P1); historical Phase 4 backends
+  (`5b1729a`, docs `ffc8d1e`): 1054/52; historical Phase 3c (`d629a1c`, docs
+  `f74e841`): 947/49; historical Phase 3 (`4f91d4c`, docs `e23e95e`):
+  892/46; historical Phase 2 (`64d5a2e`): 709/37; historical Phase 1
+  (`95416d5`): 631/34; historical released **`v0.6.0`** at `f4ce09a` (tag
+  `v0.6.0`; release-prep docs `15ae7f8`): 557 tests across 29 suites, live
+  rclone passed 556 passed + 1 skipped, without live env 552 passed + 5
   skipped; prior v0.5.1 released 2026-12-28 at `727cb39`; PR #1 merged
   `f3502ad`, PR #3 deferred.
+- Current v0.7 Phase 6 limitations: automation pre-Android14 sender package
+  unresolved (manifest signature permission is the control; audit shows
+  `permission-verified`/`unknown`); plugin opt-in default-off but any
+  installed app can replay an approved configured bundle incl confirmed
+  bypass while enabled; approval clear on disable/import best-effort outside
+  atomic import transaction; import warning direct/merge nuance/core
+  ConfigArchive unsanitized outside UI wrapper; process-local 60s denial
+  audit cooldown; deep-link pending confirmation saved-state only (process
+  death/task clear loses it); no app-level automation queue cap/UUID names;
+  OPEN_RULE launch restrictions; audit entries unattributed `ruleId=null`;
+  no Android/Compose/WorkManager instrumentation tests.
 - Historical v0.7 Phase 2 limitations: filters match file paths only (no
   directory pruning), overlap checks stay conservative, deterministic
   char-access ReDoS budget not hard timeout/no absolute ReDoS guarantee,
