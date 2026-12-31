@@ -96,6 +96,8 @@ class ConfigArchiveTest {
             notes = listOf("note ✓"),
         ),
         lastCapabilitiesAtEpochMs = 1_700_000_000_123L,
+        allowWeakServerEtags = true,
+        disableDepth0Stat = true,
     )
 
     private fun rule(

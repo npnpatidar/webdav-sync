@@ -13,7 +13,13 @@ data class LocalEntry(
     val contentHash: String? = null,
 )
 
-data class RemoteEntry(val relativePath: String, val size: Long, val lastModifiedMs: Long = 0L, val etag: String? = null)
+data class RemoteEntry(
+    val relativePath: String,
+    val size: Long,
+    val lastModifiedMs: Long = 0L,
+    val etag: String? = null,
+    val checksum: ServerChecksum? = null,
+)
 
 data class SyncPlan(
     val uploads: List<String> = emptyList(),

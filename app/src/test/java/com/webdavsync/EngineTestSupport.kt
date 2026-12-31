@@ -15,10 +15,13 @@ import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
+import com.webdavsync.sync.PutResult
+import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.RangeGetResult
 import com.webdavsync.sync.RemoteApi
 import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.SecretCrypto
+import com.webdavsync.sync.ServerChecksum
 import com.webdavsync.sync.WebDavPaths
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -383,6 +386,8 @@ class FakeRemote : RemoteApi {
     var failPut: ((String) -> Exception?)? = null
     /** Runs after [RequestBody.writeTo] finishes; simulates a lost response after the bytes arrived. */
     var failPutAfterBody: ((String, ByteArray) -> Exception?)? = null
+    /** Runs after the body was stored; simulates a lost response with the object present. */
+    var failPutAfterStore: ((String, ByteArray) -> Exception?)? = null
     var beforePut: ((String) -> Unit)? = null
     var beforeGet: ((String) -> Unit)? = null
     var failList: ((String) -> Exception?)? = null
@@ -408,6 +413,20 @@ class FakeRemote : RemoteApi {
      * null override is returned (simulating a missing/unsupported stat).
      */
     val statOverrides = mutableMapOf<String, RemoteStat?>()
+
+    /** DAV-08 fresh quota returned by [fetchQuota]; null means the fake has no quota support. */
+    var quotaResult: QuotaResult? = null
+    var quotaCalls: Int = 0
+    /** DAV-09 listing checksum per normalized path. */
+    val checksums = mutableMapOf<String, ServerChecksum>()
+    val malformedChecksumPaths = mutableSetOf<String>()
+    /** Optional DAV-09 response checksum providers (path, stored/wire bytes). */
+    var putResponseChecksum: ((String, ByteArray) -> ServerChecksum?)? = null
+    var putReplaceResponseChecksum: ((String, ByteArray) -> ServerChecksum?)? = null
+    var headResponseChecksum: ((String, ByteArray) -> ServerChecksum?)? = null
+    var getResponseChecksum: ((String, ByteArray) -> ServerChecksum?)? = null
+    var putWithChecksumCalls: Int = 0
+    var putReplaceWithChecksumCalls: Int = 0
 
     fun addFile(path: String, content: ByteArray, modified: Long? = null, modifiedMs: Long? = null) {
         val p = WebDavPaths.normalizeRelativePath(path)
@@ -444,11 +463,18 @@ class FakeRemote : RemoteApi {
                     listedSizes[path] ?: files[path]!!.size.toLong(),
                     lastModifiedEpochMs = lastModified[path],
                     etag = etags[path],
+                    checksum = checksums[path],
+                    checksumMalformed = path in malformedChecksumPaths,
                 )
             }
         }
         for (d in dirs) entries += PropfindEntry("/$prefix$d/", -1L, isCollection = true)
         return entries
+    }
+
+    override fun fetchQuota(): QuotaResult? {
+        quotaCalls++
+        return quotaResult
     }
 
     override fun ensureCollection(remoteRelativePath: String) {
@@ -467,13 +493,32 @@ class FakeRemote : RemoteApi {
         val written = buffer.readByteArray()
         failPutAfterBody?.invoke(path, written)?.let { throw it }
         files[path] = written
+        failPutAfterStore?.invoke(path, written)?.let { throw it }
+    }
+
+    override fun putWithChecksum(remoteRelativePath: String, body: RequestBody): ServerChecksum? {
+        putWithChecksumCalls++
+        put(remoteRelativePath, body)
+        val path = norm(remoteRelativePath)
+        return putResponseChecksum?.invoke(path, files[path] ?: ByteArray(0))
+    }
+
+    override fun putWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        onProgress: (Long) -> Unit,
+    ): ServerChecksum? {
+        putWithChecksumCalls++
+        putWithProgress(remoteRelativePath, body, onProgress)
+        val path = norm(remoteRelativePath)
+        return putResponseChecksum?.invoke(path, files[path] ?: ByteArray(0))
     }
 
     override fun head(remoteRelativePath: String): HeadResult {
         val path = norm(remoteRelativePath)
         headOverrides[path]?.let { return it }
         val bytes = files[path] ?: return HeadResult.Failed(404, "HTTP 404")
-        return HeadResult.Size(bytes.size.toLong())
+        return HeadResult.Size(bytes.size.toLong(), headResponseChecksum?.invoke(path, bytes))
     }
 
     override fun stat(remoteRelativePath: String): RemoteStat? {
@@ -518,8 +563,9 @@ class FakeRemote : RemoteApi {
         if (!ifMatchEtag.isNullOrBlank() && knownEtag != null && knownEtag != ifMatchEtag) {
             return RangeGetResult.PreconditionFailed("GET $path: remote file changed since listing (412)")
         }
+        val checksumFor = getResponseChecksum?.invoke(path, bytes)
         if (offset == 0L) {
-            return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
+            return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()), checksumFor)
         }
         if (ifRangeEtag != null) {
             val strong = ifRangeEtag.length >= 3 &&
@@ -527,7 +573,10 @@ class FakeRemote : RemoteApi {
                 ifRangeEtag.endsWith("\"") &&
                 ifRangeEtag.indexOf('"', 1) == ifRangeEtag.length - 1
             if (!strong || knownEtag != ifRangeEtag) {
-                return RangeGetResult.Full(bytes.toResponseBody("application/octet-stream".toMediaType()))
+                return RangeGetResult.Full(
+                    bytes.toResponseBody("application/octet-stream".toMediaType()),
+                    checksumFor,
+                )
             }
         }
         if (offset >= bytes.size) {
@@ -566,6 +615,31 @@ class FakeRemote : RemoteApi {
         putReplaceResult?.let { if (!it) return false }
         val buffer = Buffer(); body.writeTo(buffer); files[path] = buffer.readByteArray()
         return true
+    }
+
+    override fun putReplaceWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+    ): PutResult {
+        putReplaceWithChecksumCalls++
+        val ok = putReplace(remoteRelativePath, body, ifMatchEtag)
+        if (!ok) return PutResult(false)
+        val path = norm(remoteRelativePath)
+        return PutResult(true, putReplaceResponseChecksum?.invoke(path, files[path] ?: ByteArray(0)))
+    }
+
+    override fun putReplaceWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        onProgress: (Long) -> Unit,
+    ): PutResult {
+        putReplaceWithChecksumCalls++
+        val ok = putReplaceWithProgress(remoteRelativePath, body, ifMatchEtag, onProgress)
+        if (!ok) return PutResult(false)
+        val path = norm(remoteRelativePath)
+        return PutResult(true, putReplaceResponseChecksum?.invoke(path, files[path] ?: ByteArray(0)))
     }
 
     override fun deleteRemoteConditional(remoteRelativePath: String, ifMatchEtag: String?): Boolean {

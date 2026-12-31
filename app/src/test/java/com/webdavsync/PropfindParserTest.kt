@@ -420,5 +420,35 @@ class PropfindParserTest {
         assertNull(negativeQuota.quotaAvailableBytes)
         assertNull(negativeQuota.quotaUsedBytes)
     }
+
+    @Test
+    fun parsesListingChecksumPropertiesAndIgnoresMalformed() {
+        val sha256 = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("hello".toByteArray())
+        val shaHex = sha256.joinToString("") { "%02x".format(it) }
+        val md5Hex = java.security.MessageDigest.getInstance("MD5")
+            .digest("hello".toByteArray()).joinToString("") { "%02x".format(it) }
+        val xml = """
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/a.txt</d:href><d:propstat><d:prop>
+                <d:getcontentlength>5</d:getcontentlength>
+                <d:getcontentmd5>$md5Hex</d:getcontentmd5>
+                <d:checksum>sha-256=${java.util.Base64.getEncoder().encodeToString(sha256)}</d:checksum>
+              </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/b.txt</d:href><d:propstat><d:prop>
+                <d:getcontentlength>5</d:getcontentlength>
+                <d:getcontentmd5>bogus</d:getcontentmd5>
+              </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            </d:multistatus>
+        """.trimIndent()
+        val entries = PropfindParser.parse(xml).associateBy { it.fileName }
+        val a = entries.getValue("a.txt")
+        assertEquals(com.webdavsync.sync.ChecksumAlgorithm.SHA256, a.checksum!!.algorithm)
+        assertEquals(shaHex, a.checksum!!.hexDigest)
+        assertFalse(a.checksumMalformed)
+        val b = entries.getValue("b.txt")
+        assertNull(b.checksum)
+        assertTrue(b.checksumMalformed)
+    }
 }
 

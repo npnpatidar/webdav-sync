@@ -169,6 +169,21 @@ data class ServerProfile(
     val lastCapabilities: com.webdavsync.sync.ServerCapabilities? = null,
     /** Epoch millis when [lastCapabilities] was captured. */
     val lastCapabilitiesAtEpochMs: Long? = null,
+    /**
+     * DAV-13 explicit profile preset field: allow rules using this profile to
+     * proceed with weak/missing/unusable server ETags (trash-backed fallbacks,
+     * fail-closed otherwise). Default false preserves per-rule behavior; this
+     * is never enabled automatically. Rules with their own
+     * [FolderRule.allowWeakServerEtags] enabled remain enabled.
+     */
+    val allowWeakServerEtags: Boolean = false,
+    /**
+     * DAV-13 explicit profile preset field: skip Depth-0 per-file stat probes
+     * (post-upload baselines come from the next listing; replace/delete checks
+     * fail closed unless weak ETag compatibility is also enabled). Default
+     * false preserves standard behavior.
+     */
+    val disableDepth0Stat: Boolean = false,
 )
 
 @Serializable

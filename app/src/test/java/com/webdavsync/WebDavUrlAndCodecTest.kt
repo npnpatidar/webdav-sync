@@ -283,6 +283,29 @@ class WebDavUrlAndCodecTest {
         assertTrue(decoded.ok)
         assertEquals(profiles, decoded.value)
     }
+
+    @Test
+    fun profileCompatibilityPresetFieldsRoundTripAndLegacyDefaults() {
+        val profiles = listOf(
+            ServerProfile(
+                "p1", "NAS", "https://nas.local/dav", "me", "enc",
+                allowWeakServerEtags = true,
+                disableDepth0Stat = true,
+            ),
+        )
+        val decoded = StateCodec.decodeProfiles(StateCodec.encodeProfiles(profiles))
+        assertTrue(decoded.ok)
+        assertEquals(profiles, decoded.value)
+        assertTrue(decoded.value.single().allowWeakServerEtags)
+        assertTrue(decoded.value.single().disableDepth0Stat)
+        val legacy = StateCodec.decodeProfiles(
+            """[{"id":"p2","name":"Old","baseUrl":"https://h/dav","username":"me","encryptedPassword":"enc"}]""",
+        )
+        assertTrue(legacy.ok)
+        val old = legacy.value.single()
+        assertFalse(old.allowWeakServerEtags)
+        assertFalse(old.disableDepth0Stat)
+    }
     @Test
     fun profileTransportControlsRoundTripAndLegacyDefaults() {
         val legacy = StateCodec.decodeProfiles(
