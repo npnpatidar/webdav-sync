@@ -728,6 +728,24 @@ class DavLockTest {
             ),
         )
 
+        // Valid percent-encoding accepted; malformed/truncated escapes rejected
+        // in lockroot hrefs (RFC 3986 §2.1).
+        assertEquals(
+            "/dav/a%20b.txt",
+            DavLock.parseLockDiscovery(discoveryXml(activeLockXml(lockRoot = "/dav/a%20b.txt")))!!
+                .singleOrNull()!!.lockRootHref,
+        )
+        for (badRoot in listOf("/dav/%ZZ", "/dav/%", "/dav/%2", "/dav/a%2G")) {
+            assertNull(
+                "lockroot should reject malformed percent escape: $badRoot",
+                DavLock.parseLockDiscovery(discoveryXml(activeLockXml(lockRoot = badRoot))),
+            )
+            assertNull(
+                "prop-wrapper lockroot should reject malformed percent escape: $badRoot",
+                DavLock.parseLockDiscovery(lockInfoXml(lockRoot = badRoot)),
+            )
+        }
+
         // Exact href boundary.
         val maxHref = "/" + "h".repeat(DavLock.MAX_HREF_CHARS - 1)
         assertEquals(
@@ -949,6 +967,13 @@ class DavLockTest {
         assertEquals(listOf("/a"), r3.hrefsFor(LockErrorCondition.LOCK_TOKEN_SUBMITTED))
         assertEquals(listOf("/b", "/c"), r3.hrefsFor(LockErrorCondition.NO_CONFLICTING_LOCK))
 
+        // Valid percent-encoded error href accepted.
+        val percentHref = "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+            "<D:href>/dav/a%20b.txt</D:href></D:lock-token-submitted></D:error>"
+        val percentResult = DavLock.parseLockError(percentHref)
+        assertTrue(percentResult.isDavError)
+        assertEquals(listOf("/dav/a%20b.txt"), percentResult.hrefsFor(LockErrorCondition.LOCK_TOKEN_SUBMITTED))
+
         // InputStream overload.
         assertEquals(r1, DavLock.parseLockError(ByteArrayInputStream(submitted.toByteArray())))
 
@@ -987,6 +1012,14 @@ class DavLockTest {
                 "<D:href>bad\nhref</D:href></D:lock-token-submitted></D:error>",
             "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
                 "<D:href>${"h".repeat(DavLock.MAX_HREF_CHARS + 1)}</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>/dav/%ZZ</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>/dav/%</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted>" +
+                "<D:href>/dav/%2</D:href></D:lock-token-submitted></D:error>",
+            "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
+                "<D:href>/dav/a%2G</D:href></D:no-conflicting-lock></D:error>",
             "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
                 "text<D:href>/a</D:href></D:no-conflicting-lock></D:error>",
             "<D:error xmlns:D=\"DAV:\"><D:no-conflicting-lock>" +
@@ -1199,6 +1232,80 @@ class DavLockTest {
                 "/dav/a.txt",
             ),
         )
+
+        // Lockroot inside multistatus lockdiscovery also validates percent escapes.
+        val percentDiscovery = "<D:lockdiscovery>" +
+            activeLockXml(
+                scope = "exclusive",
+                depth = "0",
+                timeout = "Second-60",
+                tokenHref = token,
+                lockRoot = "/dav/a%20b.txt",
+            ) + "</D:lockdiscovery>"
+        val msPercentRoot = multistatus(
+            response("/dav/a%20b.txt", propstat("200 OK", percentDiscovery)),
+        )
+        assertEquals(
+            "/dav/a%20b.txt",
+            DavLock.parseLockDiscoveryFromMultistatus(msPercentRoot, "/dav/a%20b.txt")!!
+                .singleOrNull()!!.lockRootHref,
+        )
+        val malformedRootDiscovery = "<D:lockdiscovery>" +
+            activeLockXml(
+                scope = "exclusive",
+                depth = "0",
+                timeout = "Second-60",
+                tokenHref = token,
+                lockRoot = "/dav/%ZZ",
+            ) + "</D:lockdiscovery>"
+        assertNull(
+            DavLock.parseLockDiscoveryFromMultistatus(
+                multistatus(response("/dav/a.txt", propstat("200 OK", malformedRootDiscovery))),
+                "/dav/a.txt",
+            ),
+        )
+
+        // Status lines: only HTTP/1.0 or HTTP/1.1 and 100..599 accepted; 2xx consumed.
+        val http10 = multistatus(
+            response(
+                "/dav/a.txt",
+                "<D:propstat><D:prop>$exclusiveWrite</D:prop>" +
+                    "<D:status>HTTP/1.0 200 OK</D:status></D:propstat>",
+            ),
+        )
+        assertTrue(DavLock.parseSupportedLockFromMultistatus(http10, "/dav/a.txt")!!.supportsExclusiveWrite)
+        val http299 = multistatus(
+            response(
+                "/dav/a.txt",
+                "<D:propstat><D:prop>$exclusiveWrite</D:prop>" +
+                    "<D:status>HTTP/1.1 299 Custom</D:status></D:propstat>",
+            ),
+        )
+        assertTrue(DavLock.parseSupportedLockFromMultistatus(http299, "/dav/a.txt")!!.supportsExclusiveWrite)
+        for (badStatus in listOf(
+            "HTTP/1.1 000 Bad",
+            "HTTP/1.1 099 Bad",
+            "HTTP/1.1 600 Bad",
+            "HTTP/1.1 999 Bad",
+            "HTTP/2.0 200 OK",
+            "HTTP/1.2 200 OK",
+            "HTTP/0.9 200 OK",
+            "http/1.1 200 OK",
+            "HTTP/1.1 2000 OK",
+            "HTTP/1.1",
+        )) {
+            val badStatusMs = multistatus(
+                response(
+                    "/dav/a.txt",
+                    "<D:propstat><D:prop>$exclusiveWrite</D:prop>" +
+                        "<D:status>$badStatus</D:status></D:propstat>",
+                ),
+            )
+            assertNull(
+                "status should reject: $badStatus",
+                DavLock.parseSupportedLockFromMultistatus(badStatusMs, "/dav/a.txt"),
+            )
+        }
 
         // 404 propstat before or after 200 is ignored; only 404 yields null.
         val with404 = multistatus(

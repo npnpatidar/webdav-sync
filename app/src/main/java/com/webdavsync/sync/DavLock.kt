@@ -145,7 +145,10 @@ object DavLock {
     private val PATH_ABSOLUTE = Regex(
         "^/(?!/)[A-Za-z0-9._~:/?\\[\\]@!\$&'()*+,;=%-]*$",
     )
-    private val HTTP_STATUS_LINE = Regex("^HTTP/[0-9]+\\.[0-9]+ +([0-9]{3})(?: .*)?$")
+    // Strict HTTP/1.0 or HTTP/1.1 status-line status code (100..599 checked
+    // after matching). Fail closed on bogus versions/codes such as HTTP/2.0,
+    // HTTP/1.2, 000, 099 or 999 in DAV:propstat/status.
+    private val HTTP_STATUS_LINE = Regex("^HTTP/1\\.[01] +([0-9]{3})(?: .*)?$")
     private val XML_DECL_ENCODING = Regex("[A-Za-z][A-Za-z0-9._-]*")
 
     /** Lock scope per RFC 4918 §6.2 and §14.13 (`lockscope`). */
@@ -940,6 +943,8 @@ object DavLock {
         if (CONTROL.containsMatchIn(value)) return null
         if (value.any { it.isWhitespace() }) return null
         if ('<' in value || '>' in value) return null
+        // RFC 3986 §2.1: percent-encoding must be `% HEXDIG HEXDIG`.
+        if (!hasValidPercentEncoding(value)) return null
         return value
     }
 
@@ -1041,7 +1046,9 @@ object DavLock {
         val value = raw.trim { isXmlWhitespace(it) }
         if (value.isEmpty() || value.length > 128 || CONTROL.containsMatchIn(value)) return null
         val match = HTTP_STATUS_LINE.matchEntire(value) ?: return null
-        return match.groupValues[1].toIntOrNull()
+        val code = match.groupValues[1].toIntOrNull() ?: return null
+        if (code !in 100..599) return null
+        return code
     }
 
     private fun <T> extractPropertyFromMultistatus(
