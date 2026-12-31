@@ -58,6 +58,10 @@ data class PropfindEntry(
     val lastModifiedEpochMs: Long? = null,
     val isCollection: Boolean = false,
     val etag: String? = null,
+    /** Best validated server checksum property (DAV-09); malformed props are ignored. */
+    val checksum: com.webdavsync.sync.ServerChecksum? = null,
+    /** True when a checksum property was present but malformed/unsupported. */
+    val checksumMalformed: Boolean = false,
 ) {
     val isDirectory: Boolean get() = isCollection
     val fileName: String get() = decodedPath.trimEnd('/').substringAfterLast('/')
@@ -245,6 +249,8 @@ object PropfindParser {
             var isCollection = false
             var modifiedRaw: String? = null
             var etagRaw: String? = null
+            val checksumCandidates = mutableListOf<ServerChecksum>()
+            var checksumMalformed = false
             for (prop in okPropBlocks) {
                 prop.child("getcontentlength")?.textValue()?.toLongOrNull()?.let { if (size == null) size = it }
                 val resType = prop.child("resourcetype")
@@ -255,6 +261,16 @@ object PropfindParser {
                 prop.child("getetag")?.textValue()?.trim()?.takeIf { it.isNotEmpty() }?.let {
                     if (etagRaw == null) etagRaw = it
                 }
+                prop.child("getcontentmd5")?.textValue()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    val parsed = Checksum.parseContentMd5(raw)
+                    if (parsed != null) checksumCandidates += parsed else checksumMalformed = true
+                }
+                for (tag in listOf("checksum", "digest")) {
+                    prop.child(tag)?.textValue()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                        val parsed = Checksum.parseChecksumProperty(raw)
+                        if (parsed.isNotEmpty()) checksumCandidates += parsed else checksumMalformed = true
+                    }
+                }
             }
             entries += PropfindEntry(
                 decodedPath = normalizeDecodedHref(href),
@@ -262,6 +278,8 @@ object PropfindParser {
                 lastModifiedEpochMs = modifiedRaw?.let { parseHttpDate(it) },
                 isCollection = isCollection,
                 etag = etagRaw,
+                checksum = Checksum.preferred(checksumCandidates),
+                checksumMalformed = checksumMalformed,
             )
         }
         return entries

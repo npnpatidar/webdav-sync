@@ -78,6 +78,13 @@ object WorkerDecision {
             runAttemptCount < MAX_DEFERRALS -> Outcome.RETRY
             else -> Outcome.SUCCESS
         }
+        // Quota-blocked uploads need user action (free server space or adjust
+        // files); retrying cannot fix server quota. Pure quota failures with no
+        // completed transfers fail immediately without WorkManager backoff
+        // churn. Mixed errors still use the bounded retry below.
+        summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 &&
+            summary.quotaBlockedUploads > 0 && summary.quotaBlockedUploads >= summary.errors ->
+            Outcome.FAILURE
         // Automation requests have independent work items, so a real sync
         // error still retries only boundedly and cannot cancel other requests.
         summary.errors > 0 && summary.uploaded == 0 && summary.downloaded == 0 ->
@@ -492,6 +499,22 @@ class SyncWorker(
             val approval = readSafetyApproval()
             val summary = SyncEngine(applicationContext, store, tracker, control)
                 .runRules(eligibleIds, eligibleOrder, approval)
+            // Dedicated quota log hint (path/rule-name free) in addition to the
+            // per-rule engine log, so background runs point users to remediation.
+            NotificationContentBuilder.quotaRemediationHint(summary)?.let { quotaHint ->
+                withContext(NonCancellable) {
+                    runCatching {
+                        store.addLog(
+                            store.newLog(
+                                title = "Upload blocked by server quota",
+                                message = quotaHint,
+                                success = false,
+                                outcome = LogOutcome.ERROR,
+                            ),
+                        )
+                    }
+                }
+            }
             // Clear the active control before posting the paused notification so
             // a Resume tap immediately enqueues a fresh worker instead of racing
             // a finished run.

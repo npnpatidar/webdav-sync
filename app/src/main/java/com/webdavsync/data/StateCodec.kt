@@ -44,11 +44,18 @@ object StateCodec {
      * JSON field `retryCount` (0..10; treated as maximum total attempts) into
      * `maxRequestAttempts` (1..10; 0/1 -> 1, 5 -> 5). Encoding always emits
      * only the current field. v0.6.0 profiles have neither and default to 2.
+     * Corrupt non-boolean DAV-13 preset flags (`allowWeakServerEtags`,
+     * `disableDepth0Stat`) reject the blob (empty list, ok=false).
      */
     fun decodeProfiles(raw: String?): Decoded<List<ServerProfile>> {
         if (raw == null) return Decoded(emptyList(), ok = true)
         return try {
             val element = json.parseToJsonElement(raw)
+            // Corrupt non-boolean DAV-13 preset flags must fail the profile
+            // decode (fail closed) instead of being coerced/unread.
+            if (element is JsonArray && element.any { !hasValidPresetBooleanFields(it) }) {
+                return Decoded(emptyList(), ok = false)
+            }
             val migrated = when (element) {
                 is JsonArray -> JsonArray(element.map(::migrateLegacyProfileElement))
                 else -> element
@@ -58,6 +65,18 @@ object StateCodec {
         } catch (_: Exception) {
             Decoded(emptyList(), ok = false)
         }
+    }
+
+    private fun hasValidPresetBooleanFields(element: JsonElement): Boolean {
+        if (element !is JsonObject) return true
+        for (key in listOf("allowWeakServerEtags", "disableDepth0Stat")) {
+            val raw = element[key] ?: continue
+            val primitive = raw as? JsonPrimitive ?: return false
+            val isBoolean = !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) return false
+        }
+        return true
     }
 
     private fun migrateLegacyProfileElement(element: JsonElement): JsonElement {

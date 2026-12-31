@@ -325,8 +325,8 @@ private data class ArchiveCipher(
  * secret strings should avoid logging them.
  *
  * ## Trash/version notes
- * [SyncedFileRecord] fields (including tombstones, sizes, ETags, hashes and
- * timestamps) are included. AppState has no separate version/trash metadata
+ * [SyncedFileRecord] fields (including tombstones, sizes, ETags, hashes,
+ * integrity-mismatch markers and timestamps) are included. AppState has no separate version/trash metadata
  * collection; physical trash folders and sync resume sidecars live on the
  * SAF/remote filesystem and are not part of this archive. Logs and corruption
  * flags are not config and are excluded.

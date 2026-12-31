@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit
 /** Result of a HEAD size probe. */
 sealed class HeadResult {
     /** Trustworthy file size in bytes. */
-    data class Size(val bytes: Long) : HeadResult()
+    data class Size(val bytes: Long, val checksum: ServerChecksum? = null) : HeadResult()
     /** Server encoded the response (gzip despite identity): length untrusted but object exists. */
     object Encoded : HeadResult()
     /**
@@ -57,10 +57,21 @@ sealed class RangeGetResult {
         val start: Long,
         val endInclusive: Long,
         val total: Long?,
+        /**
+         * Parsed `Digest` response header when present and valid (DAV-09).
+         * On a 206 this covers only this partial byte range, NOT the assembled
+         * full file; the engine intentionally does not treat it as a full-file
+         * checksum (listing checksum still applies to the assembled file).
+         */
+        val checksum: ServerChecksum? = null,
     ) : RangeGetResult()
 
     /** HTTP 200 full resource (including when the server ignored Range). */
-    data class Full(val body: ResponseBody) : RangeGetResult()
+    data class Full(
+        val body: ResponseBody,
+        /** Parsed `Digest` response header when present and valid (DAV-09). */
+        val checksum: ServerChecksum? = null,
+    ) : RangeGetResult()
 
     /** HTTP 412 precondition failed (If-Match). */
     data class PreconditionFailed(val message: String) : RangeGetResult()
@@ -68,6 +79,12 @@ sealed class RangeGetResult {
     /** HTTP 416 requested range not satisfiable; [total] parsed from Content-Range when present. */
     data class Unsatisfiable(val total: Long?, val message: String) : RangeGetResult()
 }
+
+/** Parsed GET response with optional server `Digest` checksum metadata (DAV-09). */
+data class GetResponse(
+    val body: ResponseBody,
+    val checksum: ServerChecksum? = null,
+)
 
 /**
  * Post-upload / post-listing remote file metadata. Fields are null when the
@@ -241,9 +258,19 @@ class WebDavClient(
             // (rclone does this) would report the *compressed* Content-Length
             // for HEAD — breaking upload size verification.
             .header("Accept-Encoding", "identity")
+            // DAV-09: ask GET/PUT/HEAD for common strong checksums. Servers
+            // that do not implement Digest simply ignore the header.
+            .apply {
+                if (method == "GET" || method == "PUT" || method == "HEAD") {
+                    header("Want-Digest", Checksum.WANT_DIGEST)
+                }
+            }
             .apply { if (expectContinue && method == "PUT") header("Expect", "100-continue") }
             .method(method, body)
             .build()
+
+    private fun responseChecksum(resp: Response): ServerChecksum? =
+        Checksum.preferred(Checksum.parseDigestHeaders(resp.headers("Digest")))
 
     /**
      * Executes a PUT. When `Expect: 100-continue` was sent and the server
@@ -535,19 +562,38 @@ class WebDavClient(
     }
 
     override fun put(remoteRelativePath: String, body: RequestBody) {
+        putWithChecksum(remoteRelativePath, body)
+    }
+
+    override fun putWithChecksum(remoteRelativePath: String, body: RequestBody): ServerChecksum? =
+        putCreateWithChecksum(remoteRelativePath, body, null)
+
+    override fun putWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        onProgress: (Long) -> Unit,
+    ): ServerChecksum? = putCreateWithChecksum(remoteRelativePath, body, onProgress)
+
+    private fun putCreateWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        onProgress: ((Long) -> Unit)?,
+    ): ServerChecksum? {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         // Create-only guard where the server honours it: if another device
         // created this name after our listing, fail instead of overwriting.
-        val req = request(url, "PUT", body)
+        val effectiveBody = if (onProgress != null) body.withProgressCallback(onProgress) else body
+        val req = request(url, "PUT", effectiveBody)
             .newBuilder().header("If-None-Match", "*").build()
         executePut(req).use { resp ->
             if (resp.code == 207) {
                 requireMultiStatusSuccess(resp, "PUT", remoteRelativePath)
-                return@use
+                return responseChecksum(resp)
             }
             if (!resp.isSuccessful) {
                 throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
             }
+            return responseChecksum(resp)
         }
     }
 
@@ -568,8 +614,11 @@ class WebDavClient(
                         HeadResult.Encoded
                     } else {
                         val length = resp.header("Content-Length")?.toLongOrNull()
-                        if (length != null && length >= 0) HeadResult.Size(length)
-                        else HeadResult.Unsupported(code) // exists but length unknown
+                        if (length != null && length >= 0) {
+                            HeadResult.Size(length, responseChecksum(resp))
+                        } else {
+                            HeadResult.Unsupported(code) // exists but length unknown
+                        }
                     }
                 }
                 code == 405 || code == 501 -> HeadResult.Unsupported(code)
@@ -598,7 +647,11 @@ class WebDavClient(
         }
     }
 
-    override fun openGet(remoteRelativePath: String): ResponseBody {
+    override fun openGet(remoteRelativePath: String): ResponseBody =
+        openGetWithChecksum(remoteRelativePath).body
+
+    /** GET exposing parsed `Digest` response metadata (DAV-09). */
+    fun openGetWithChecksum(remoteRelativePath: String): GetResponse {
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val req = request(url, "GET", null)
         val resp = client.newCall(req).execute()
@@ -614,10 +667,12 @@ class WebDavClient(
                 "GET $remoteRelativePath: server forced Content-Encoding: $encoding — cannot save raw file",
             )
         }
-        return resp.body ?: run {
+        val checksum = responseChecksum(resp)
+        val body = resp.body ?: run {
             resp.close()
             throw IOException("GET $remoteRelativePath: empty response body")
         }
+        return GetResponse(body, checksum)
     }
 
     /**
@@ -628,7 +683,14 @@ class WebDavClient(
      * the Base URL are handled. Used to recognise (and skip) the collection
      * itself in PROPFIND replies.
      */
-    override fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody {
+    override fun openGetChecked(remoteRelativePath: String, ifMatchEtag: String?): ResponseBody =
+        openGetCheckedWithChecksum(remoteRelativePath, ifMatchEtag).body
+
+    /** Checked GET exposing parsed `Digest` response metadata (DAV-09). */
+    fun openGetCheckedWithChecksum(
+        remoteRelativePath: String,
+        ifMatchEtag: String?,
+    ): GetResponse {
         val sentIfMatch = requireValidIfMatchHeader(ifMatchEtag, "GET $remoteRelativePath")
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = request(url, "GET", null).newBuilder()
@@ -648,10 +710,12 @@ class WebDavClient(
             resp.close()
             throw IOException("GET $remoteRelativePath: server forced Content-Encoding: $encoding — cannot save raw file")
         }
-        return resp.body ?: run {
+        val checksum = responseChecksum(resp)
+        val body = resp.body ?: run {
             resp.close()
             throw IOException("GET $remoteRelativePath: empty response body")
         }
+        return GetResponse(body, checksum)
     }
 
     override fun deleteRemote(remoteRelativePath: String): Boolean =
@@ -742,11 +806,12 @@ class WebDavClient(
                     "GET $remoteRelativePath: 200 response cannot be verified against the sent If-Match ETag",
                 )
             }
+            val checksum = responseChecksum(resp)
             val body = resp.body ?: run {
                 resp.close()
                 throw InvalidResponseException("GET $remoteRelativePath: empty response body")
             }
-            return RangeGetResult.Full(body)
+            return RangeGetResult.Full(body, checksum)
         }
         val parsed = parseContentRange(resp.header("Content-Range"))
         if (parsed == null) {
@@ -781,15 +846,41 @@ class WebDavClient(
                 "GET $remoteRelativePath: 206 response cannot be verified against the sent ETag",
             )
         }
+        val checksum = responseChecksum(resp)
         val body = resp.body ?: run {
             resp.close()
             throw InvalidResponseException("GET $remoteRelativePath: empty response body")
         }
-        return RangeGetResult.Partial(body = body, start = start, endInclusive = end, total = total)
+        return RangeGetResult.Partial(
+            body = body,
+            start = start,
+            endInclusive = end,
+            total = total,
+            checksum = checksum,
+        )
     }
 
     override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean =
-        putReplaceConditional(remoteRelativePath, body, ifMatchEtag, null, null)
+        putReplaceWithChecksum(remoteRelativePath, body, ifMatchEtag).success
+
+    override fun putReplaceWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+    ): PutResult = putReplaceConditionalWithChecksum(remoteRelativePath, body, ifMatchEtag, null, null)
+
+    override fun putReplaceWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        onProgress: (Long) -> Unit,
+    ): PutResult = putReplaceConditionalWithChecksum(
+        remoteRelativePath,
+        body.withProgressCallback(onProgress),
+        ifMatchEtag,
+        null,
+        null,
+    )
 
     /**
      * Conditional replace PUT with optional `If` header and
@@ -805,7 +896,17 @@ class WebDavClient(
         ifMatchEtag: String?,
         ifUnmodifiedSinceMs: Long?,
         ifHeader: String?,
-    ): Boolean {
+    ): Boolean = putReplaceConditionalWithChecksum(
+        remoteRelativePath, body, ifMatchEtag, ifUnmodifiedSinceMs, ifHeader,
+    ).success
+
+    override fun putReplaceConditionalWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): PutResult {
         val what = "PUT $remoteRelativePath"
         val url = WebDavPaths.joinUrl(normalizedBase, remoteRelativePath)
         val builder = applyConditionalHeaders(
@@ -816,13 +917,13 @@ class WebDavClient(
             ifHeader,
         )
         executePut(builder.build()).use { resp ->
-            if (resp.code == 412) return false
+            if (resp.code == 412) return PutResult(false)
             if (resp.code == 207) {
                 requireMultiStatusSuccess(resp, "PUT", remoteRelativePath)
-                return true
+                return PutResult(true, responseChecksum(resp))
             }
             if (!resp.isSuccessful) throw httpFailure("PUT", remoteRelativePath, resp.code, retryAfter(resp))
-            return true
+            return PutResult(true, responseChecksum(resp))
         }
     }
 
@@ -1199,6 +1300,81 @@ class WebDavClient(
         )
     }
 
+    /**
+     * Fresh non-mutating quota query (DAV-08): root collection PROPFIND
+     * Depth 0 requesting only quota/resourcetype properties. Never throws for
+     * HTTP/network/malformed failures (reported in [QuotaResult.error]); only
+     * cancellation propagates. Unsupported/invalid values return
+     * `supported=false` with nulls rather than guessing.
+     */
+    override fun fetchQuota(): QuotaResult {
+        if (Thread.currentThread().isInterrupted) throw CancellationException("Canceled")
+        var activeCall: okhttp3.Call? = null
+        return try {
+            val rootUrl = normalizedBase + "/"
+            val selfPath = decodedServerPath("").trimEnd('/')
+            val req = request(rootUrl, "PROPFIND", QUOTA_PROPFIND_BODY)
+                .newBuilder().header("Depth", "0").build()
+            val call = client.newCall(req)
+            activeCall = call
+            val resp = try {
+                call.execute()
+            } catch (e: IOException) {
+                if (call.isCanceled() || Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Canceled")
+                }
+                throw e
+            }
+            resp.use { resp ->
+                when {
+                    resp.code == 207 -> {
+                        val text = readBodyCapped(resp, "PROPFIND quota")
+                        if (!PropfindParser.isMultistatus(text)) {
+                            return QuotaResult(error = "PROPFIND quota /: HTTP 207 response is not a WebDAV multistatus")
+                        }
+                        val result = PropfindParser.parseRootCapabilityResult(text, selfPath)
+                        val props = result.props
+                        if (props == null) {
+                            return QuotaResult(
+                                error = result.diagnosis ?: "PROPFIND quota /: root properties unavailable",
+                            )
+                        }
+                        val available = Quota.normalizeBytes(props.quotaAvailableBytes)
+                        val used = Quota.normalizeBytes(props.quotaUsedBytes)
+                        val supported = props.hasQuotaProps || available != null || used != null
+                        if (!supported) {
+                            QuotaResult(
+                                supported = false,
+                                error = "Server did not report quota-available-bytes or quota-used-bytes",
+                            )
+                        } else {
+                            QuotaResult(
+                                supported = true,
+                                availableBytes = available,
+                                usedBytes = used,
+                            )
+                        }
+                    }
+                    resp.code in REDIRECT_CODES -> QuotaResult(
+                        error = redirectDiagnosis("PROPFIND", resp.code, resp.header("Location")),
+                    )
+                    else -> QuotaResult(
+                        error = httpFailure("PROPFIND", "/", resp.code, retryAfter(resp)).message,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            if (activeCall?.isCanceled() == true || Thread.currentThread().isInterrupted) {
+                throw CancellationException("Canceled")
+            }
+            QuotaResult(error = "PROPFIND quota /: ${e.message ?: e::class.java.simpleName}")
+        } catch (e: Exception) {
+            QuotaResult(error = "PROPFIND quota /: ${e.message ?: e::class.java.simpleName}")
+        }
+    }
+
     private fun redirectDiagnosis(method: String, code: Int, location: String?): String {
         val target = location?.trim().orEmpty()
         return when {
@@ -1293,7 +1469,10 @@ class WebDavClient(
         }
 
         private val PROPFIND_BODY =
-            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>"""
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/><getcontentmd5/><checksum/></prop></propfind>"""
+                .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        private val QUOTA_PROPFIND_BODY =
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val CAPABILITY_PROPFIND_BODY =
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
@@ -1870,6 +2049,58 @@ interface RemoteApi {
         ifUnmodifiedSinceMs: Long? = null,
         ifHeader: String? = null,
     ): Boolean = throw IOException("copy not supported by this remote implementation")
+    /**
+     * Optional checksum-aware create-only PUT (DAV-09). Default delegates to
+     * [put]/[putWithProgress] and reports no response checksum so existing
+     * fakes keep compiling and behaving unchanged.
+     */
+    fun putWithChecksum(remoteRelativePath: String, body: RequestBody): ServerChecksum? {
+        put(remoteRelativePath, body)
+        return null
+    }
+
+    fun putWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        onProgress: (Long) -> Unit,
+    ): ServerChecksum? {
+        putWithProgress(remoteRelativePath, body, onProgress)
+        return null
+    }
+
+    /** Optional checksum-aware conditional replace PUT (DAV-09). */
+    fun putReplaceWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+    ): PutResult = PutResult(putReplace(remoteRelativePath, body, ifMatchEtag))
+
+    fun putReplaceWithProgressAndChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        onProgress: (Long) -> Unit,
+    ): PutResult = PutResult(
+        putReplaceWithProgress(remoteRelativePath, body, ifMatchEtag, onProgress),
+    )
+
+    /** Optional checksum-aware conditional replace PUT with IF headers (DAV-09). */
+    fun putReplaceConditionalWithChecksum(
+        remoteRelativePath: String,
+        body: RequestBody,
+        ifMatchEtag: String?,
+        ifUnmodifiedSinceMs: Long?,
+        ifHeader: String?,
+    ): PutResult = PutResult(
+        putReplaceConditional(remoteRelativePath, body, ifMatchEtag, ifUnmodifiedSinceMs, ifHeader),
+    )
+
+    /**
+     * Optional fresh quota PROPFIND (DAV-08). Null means unsupported/not
+     * implemented by the remote; [WebDavClient] returns a structured result.
+     */
+    fun fetchQuota(): QuotaResult? = null
+
     /**
      * Optional capability probe (DAV-01). Default null keeps existing remote
      * fakes/implementations compiling; [WebDavClient] returns a full report.

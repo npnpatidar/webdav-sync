@@ -58,6 +58,18 @@ object NotificationContentBuilder {
     private const val REMEDIATION_HINT =
         "Check the app Logs for details, then retry. Verify network and server settings."
 
+    /**
+     * Dedicated, path/name-free quota remediation wording shared by result
+     * notifications and background worker logs. Null when no uploads were
+     * quota-blocked.
+     */
+    fun quotaRemediationHint(summary: RunSummary): String? {
+        if (summary.quotaBlockedUploads <= 0) return null
+        val count = summary.quotaBlockedUploads
+        return "Server quota blocked $count upload${if (count == 1) "" else "s"}. " +
+            "Free space on the server or exclude some files, then retry."
+    }
+
     fun progressGroupKey(ruleId: String?): String =
         if (ruleId.isNullOrBlank()) "$GROUP_PREFIX.progress"
         else "$GROUP_PREFIX.progress.${stableHash(ruleId)}"
@@ -201,6 +213,9 @@ object NotificationContentBuilder {
             }
             if (summary.conflicts > 0) append(", conflicts ${summary.conflicts}")
             if (summary.errors > 0) append(", errors ${summary.errors}")
+            if (summary.quotaBlockedUploads > 0) {
+                append(", quota-blocked uploads ${summary.quotaBlockedUploads}")
+            }
             if (summary.deletedExpired > 0) append(", expired-deleted ${summary.deletedExpired}")
         }
         val hint = when {
@@ -213,6 +228,14 @@ object NotificationContentBuilder {
                     "Open the app to review the blocked rule. This rule's files were not deleted; " +
                         "confirm the one-shot approval or change the rule if intended. " +
                         "Earlier rules in the same run may have completed."
+                }
+            }
+            summary.quotaBlockedUploads > 0 -> {
+                val quotaHint = quotaRemediationHint(summary).orEmpty()
+                if (summary.errors > summary.quotaBlockedUploads) {
+                    "$quotaHint Check Logs for other errors."
+                } else {
+                    quotaHint
                 }
             }
             summary.errors > 0 -> REMEDIATION_HINT

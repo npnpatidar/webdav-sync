@@ -172,6 +172,7 @@ class ServerSettingsUiHelpersTest {
         assertTrue(share.contains("WebDAV methods"))
         assertTrue(share.contains("Recommended actions"))
         assertTrue(share.contains("Partial PUT: Unknown"))
+        assertTrue(share.contains("reported at last connection test"))
         // Raw server-controlled headers are reduced to a safe presence flag.
         assertTrue(share.contains("Server header: Advertised"))
         assertFalse(share.contains("SabreDAV"))
@@ -684,5 +685,28 @@ class ServerSettingsUiHelpersTest {
         assertNotNull(ServerSettingsUi.parseProxy("HTTP", "host", "0", "").error)
         assertNotNull(ServerSettingsUi.parseProxy("HTTP", "host", "65536", "").error)
         assertNotNull(ServerSettingsUi.parseProxy(null, "stale", "", "").error)
+    }
+
+    @Test
+    fun quotaPresentationLabelsLastConnectionTestAndFormatsIec() {
+        val caps = ServerCapabilities(
+            quotaSupported = true,
+            quotaAvailableBytes = 2L * 1024L * 1024L,
+            quotaUsedBytes = 2L * 1024L * 1024L,
+        )
+        val quota = ServerSettingsUi.quotaPresentation(caps)!!
+        assertEquals("2.0 MiB", quota.availableText)
+        assertEquals("2.0 MiB", quota.usedText)
+        assertEquals("50.0%", quota.percentText)
+        assertTrue(quota.summary.contains("2.0 MiB available"))
+        assertTrue(quota.summary.contains("2.0 MiB used"))
+        assertTrue(quota.summary.contains("50.0% used"))
+        assertTrue(quota.labeledSummary.startsWith("reported at last connection test: "))
+        assertNull(ServerSettingsUi.quotaPresentation(ServerCapabilities(quotaSupported = false)))
+        val lines = ServerSettingsUi.quotaLines(caps)
+        assertTrue(lines.contains("Available: 2.0 MiB"))
+        assertTrue(lines.contains("Used: 2.0 MiB"))
+        assertTrue(lines.contains("Used percent: 50.0%"))
+        assertTrue(lines.contains(ServerSettingsUi.QUOTA_REPORTED_LABEL))
     }
 }

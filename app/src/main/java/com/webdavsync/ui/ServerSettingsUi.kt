@@ -7,7 +7,11 @@ import com.webdavsync.sync.EtagStrength
 import com.webdavsync.sync.LogRedaction
 import com.webdavsync.sync.LogRedactionLevel
 import com.webdavsync.sync.ProxyConfig
+import com.webdavsync.sync.Quota
+import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.ServerCapabilities
+import com.webdavsync.sync.ServerPreset
+import com.webdavsync.sync.ServerPresets
 import com.webdavsync.sync.TlsCertificates
 import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavClientConfig
@@ -27,7 +31,21 @@ data class CapabilitySection(val title: String, val lines: List<String>)
 data class CapabilitySummary(
     val sections: List<CapabilitySection>,
     val recommendations: List<String>,
+    /** DAV-13 suggested presets (never auto-applied; require confirmation). */
+    val presetRecommendations: List<String> = emptyList(),
 )
+
+/** Formatted persisted quota metadata for server cards/settings (DAV-08). */
+data class QuotaPresentation(
+    val availableText: String?,
+    val usedText: String?,
+    val percentText: String?,
+    /** Compact card/form line (without the "reported at last connection test" prefix). */
+    val summary: String,
+    val reportedLabel: String = ServerSettingsUi.QUOTA_REPORTED_LABEL,
+) {
+    val labeledSummary: String get() = "$reportedLabel: $summary"
+}
 
 /** Pure labels/availability for the capability report copy/share actions. */
 data class CapabilityReportActionUi(
@@ -175,6 +193,7 @@ object ServerSettingsUi {
     const val MAX_REPORT_LINE_CHARS = 400
     const val MAX_REPORT_TOTAL_CHARS = 4096
     const val MAX_SHARE_SERVER_NAME_CHARS = 160
+    const val QUOTA_REPORTED_LABEL = "reported at last connection test"
 
     /** Raw server-controlled input is bounded before redaction to avoid huge intermediates. */
     private const val MAX_SHARE_SOURCE_CHARS = 8192
@@ -315,10 +334,13 @@ object ServerSettingsUi {
         if (caps.quotaSupported || caps.quotaAvailableBytes != null || caps.quotaUsedBytes != null) {
             sections += CapabilitySection(
                 "Quota",
-                listOf(
-                    "Available: ${caps.quotaAvailableBytes?.let(::formatBytes) ?: "Not reported"}",
-                    "Used: ${caps.quotaUsedBytes?.let(::formatBytes) ?: "Not reported"}",
-                ),
+                quotaLines(caps).ifEmpty {
+                    listOf(
+                        "Available: Not reported",
+                        "Used: Not reported",
+                        QUOTA_REPORTED_LABEL,
+                    )
+                },
             )
         }
 
@@ -338,8 +360,79 @@ object ServerSettingsUi {
         return CapabilitySummary(
             sections = sanitizedSections,
             recommendations = recommendedActions(caps),
+            presetRecommendations = presetRecommendationLines(caps),
         )
     }
+
+    /**
+     * Pure quota lines shared by the capability report/share text and settings
+     * UI. Returns empty when the capability report has no quota metadata.
+     */
+    fun quotaLines(caps: ServerCapabilities?): List<String> {
+        val quota = QuotaResult.fromCapabilities(caps) ?: return emptyList()
+        return buildList {
+            add("Available: ${quota.availableBytes?.let(Quota::formatBytes) ?: "Not reported"}")
+            add("Used: ${quota.usedBytes?.let(Quota::formatBytes) ?: "Not reported"}")
+            quota.usedPercent?.let { add("Used percent: ${Quota.formatPercent(it)}") }
+            add(QUOTA_REPORTED_LABEL)
+        }
+    }
+
+    /**
+     * Compact quota presentation for server cards/forms. Includes the explicit
+     * "reported at last connection test" label via [QuotaPresentation.labeledSummary];
+     * values are formatted as IEC bytes. Null when no persisted quota metadata.
+     */
+    fun quotaPresentation(caps: ServerCapabilities?): QuotaPresentation? {
+        val quota = QuotaResult.fromCapabilities(caps) ?: return null
+        val availableText = quota.availableBytes?.let(Quota::formatBytes)
+        val usedText = quota.usedBytes?.let(Quota::formatBytes)
+        val percentText = quota.usedPercent?.let(Quota::formatPercent)
+        val parts = buildList {
+            if (availableText != null) add("$availableText available")
+            if (usedText != null) add("$usedText used")
+            if (percentText != null) add("$percentText used")
+            if (isEmpty()) add("quota reported, values unavailable")
+        }
+        return QuotaPresentation(
+            availableText = availableText,
+            usedText = usedText,
+            percentText = percentText,
+            summary = parts.joinToString(" · "),
+        )
+    }
+
+    /** DAV-13 pure preset helpers for the server settings UI/dialogs. */
+    fun activePresetSummary(profile: ServerProfile): String = ServerPresets.activeSummary(profile)
+
+    fun presetState(profile: ServerProfile) = ServerPresets.detect(profile)
+
+    fun presetChanges(profile: ServerProfile, preset: ServerPreset): List<String> =
+        ServerPresets.changeDescriptions(profile, preset)
+
+    fun presetConfirmationText(profile: ServerProfile, preset: ServerPreset): String =
+        ServerPresets.confirmationText(profile, preset)
+
+    /** Exact active limits that would remain after applying [preset] to [profile]. */
+    fun presetResultingLimits(profile: ServerProfile, preset: ServerPreset): List<String> =
+        ServerPresets.resultingActiveLimits(profile, preset)
+
+    /** Resulting detected preset state after applying [preset] to [profile]. */
+    fun presetResultingState(profile: ServerProfile, preset: ServerPreset) =
+        ServerPresets.resultingState(profile, preset)
+
+    fun presetRecommendationLines(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<String> = ServerPresets.recommendations(caps, profile).map { recommendation ->
+        "${recommendation.title}: ${recommendation.reason}"
+    }
+
+    fun recommendedPresets(
+        caps: ServerCapabilities,
+        profile: ServerProfile? = null,
+    ): List<ServerPreset> =
+        ServerPresets.recommendations(caps, profile).mapNotNull { ServerPresets.byId(it.presetId) }
 
     fun recommendedActions(caps: ServerCapabilities): List<String> = buildList {
         // Only recommend weak-ETag compatibility when an ETag was actually
@@ -603,18 +696,7 @@ object ServerSettingsUi {
 
     fun yesNo(value: Boolean): String = if (value) "Supported" else "Not advertised"
 
-    fun formatBytes(bytes: Long): String {
-        if (bytes < 0) return "Unknown"
-        if (bytes < 1024) return "$bytes B"
-        val units = arrayOf("KiB", "MiB", "GiB", "TiB")
-        var value = bytes.toDouble()
-        var unitIndex = -1
-        while (value >= 1024.0 && unitIndex < units.lastIndex) {
-            value /= 1024.0
-            unitIndex++
-        }
-        return String.format(Locale.US, "%.1f %s", value, units[unitIndex])
-    }
+    fun formatBytes(bytes: Long): String = Quota.formatBytes(bytes)
 
     fun formatEpoch(epochMs: Long): String =
         SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(epochMs))

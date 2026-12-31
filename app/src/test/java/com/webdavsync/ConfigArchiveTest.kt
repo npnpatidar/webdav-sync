@@ -96,6 +96,8 @@ class ConfigArchiveTest {
             notes = listOf("note ✓"),
         ),
         lastCapabilitiesAtEpochMs = 1_700_000_000_123L,
+        allowWeakServerEtags = true,
+        disableDepth0Stat = true,
     )
 
     private fun rule(
@@ -305,6 +307,18 @@ class ConfigArchiveTest {
         assertEquals("सर्वर ✓", result.state.profiles.single().name)
         assertEquals("ドキュメント/résumé.txt", result.state.syncedFiles.first().relativePath)
         assertTrue(result.state.syncedFiles[1].tombstone)
+    }
+
+    @Test
+    fun roundTripPreservesIntegrityMismatchMarker() {
+        val state = fullState().copy(
+            syncedFiles = listOf(
+                record(relativePath = "corrupt.bin").copy(integrityMismatch = true),
+            ),
+        )
+        val result = ConfigArchive.importArchive(export(state), passphrase)
+        assertEquals(stripped(state), result.state)
+        assertTrue(result.state.syncedFiles.single().integrityMismatch)
     }
 
     @Test

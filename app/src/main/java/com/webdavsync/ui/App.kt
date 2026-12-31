@@ -188,6 +188,8 @@ import com.webdavsync.sync.ExtensionFilter
 import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.ImportMode
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.ServerPreset
+import com.webdavsync.sync.ServerPresets
 import com.webdavsync.sync.MediaStorePermissions
 import com.webdavsync.sync.MediaStoreWritePolicy
 import com.webdavsync.sync.MergeConflictPolicy
@@ -2639,6 +2641,16 @@ private fun ServerCard(
     val colors = MaterialTheme.colorScheme
     var menuExpanded by remember(profile.id) { mutableStateOf(false) }
     val isHttps = profile.baseUrl.startsWith("https://", ignoreCase = true)
+    val quota = remember(
+        profile.lastCapabilities?.quotaSupported,
+        profile.lastCapabilities?.quotaAvailableBytes,
+        profile.lastCapabilities?.quotaUsedBytes,
+    ) { ServerSettingsUi.quotaPresentation(profile.lastCapabilities) }
+    val presetState = remember(
+        profile.allowWeakServerEtags,
+        profile.http2Enabled,
+        profile.disableDepth0Stat,
+    ) { ServerSettingsUi.presetState(profile) }
     var customCaExpiryWarning by remember(profile.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(profile.id, profile.customCaPem) {
         val pem = profile.customCaPem
@@ -2742,6 +2754,22 @@ private fun ServerCard(
                         "Used by $ruleCount folder${if (ruleCount == 1) "" else "s"}",
                         colors.surfaceContainerHighest,
                         colors.onSurfaceVariant,
+                    )
+                }
+                quota?.let { q ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Storage · ${q.labeledSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                if (!presetState.isExactMatch || presetState.presetId != ServerPresets.STANDARD_ID) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Compatibility · ${ServerPresets.activeSummary(profile)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
                     )
                 }
                 customCaExpiryWarning?.let { warning ->
@@ -3058,6 +3086,9 @@ private fun ServerForm(
     var expectContinue by rememberSaveable { mutableStateOf(existing?.expectContinue ?: false) }
     var http2Enabled by rememberSaveable { mutableStateOf(existing?.http2Enabled ?: true) }
     var requireHttps by rememberSaveable { mutableStateOf(existing?.requireHttps ?: false) }
+    var allowWeakServerEtags by rememberSaveable { mutableStateOf(existing?.allowWeakServerEtags ?: false) }
+    var disableDepth0Stat by rememberSaveable { mutableStateOf(existing?.disableDepth0Stat ?: false) }
+    var pendingPreset by remember { mutableStateOf<ServerPreset?>(null) }
     var transportError by remember { mutableStateOf<String?>(null) }
 
     // Custom CA (public certificate material, canonical PEM).
@@ -3399,6 +3430,8 @@ private fun ServerForm(
                         encryptedProxyPassword = encryptedProxyPassword,
                         lastCapabilities = resolvedCaps.caps,
                         lastCapabilitiesAtEpochMs = resolvedCaps.atEpochMs,
+                        allowWeakServerEtags = allowWeakServerEtags,
+                        disableDepth0Stat = disableDepth0Stat,
                     )
                     val accountChanged = existingAtStart != null &&
                         (normalizedBaseForCompare(existingAtStart.baseUrl) != profile.baseUrl ||
@@ -3432,6 +3465,20 @@ private fun ServerForm(
         ?: existing?.lastCapabilities?.takeIf { pendingReportForCurrentConfig == null && existingReportMatchesConfig }
     val lastCapsAtForDisplay = pendingReportForCurrentConfig?.probedAt
         ?: existing?.lastCapabilitiesAtEpochMs?.takeIf { pendingReportForCurrentConfig == null && existingReportMatchesConfig }
+
+    fun currentPresetProfile(): ServerProfile {
+        val base = existing ?: ServerProfile(
+            id = "draft",
+            name = name.trim().ifBlank { "Server" },
+            baseUrl = url.trim().ifBlank { "https://example.invalid" },
+            username = username.trim(),
+        )
+        return base.copy(
+            allowWeakServerEtags = allowWeakServerEtags,
+            http2Enabled = http2Enabled,
+            disableDepth0Stat = disableDepth0Stat,
+        )
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -3798,6 +3845,76 @@ private fun ServerForm(
                 onCheckedChange = { requireHttps = it },
             )
 
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Compatibility preset",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.semantics { heading() },
+            )
+            val presetProfile = currentPresetProfile()
+            val presetState = ServerSettingsUi.presetState(presetProfile)
+            Text(
+                ServerSettingsUi.activePresetSummary(presetProfile),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "Active limits: ${presetState.activeLimits.joinToString("; ")}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!presetState.isExactMatch) {
+                presetState.riskNote?.let { risk ->
+                    Spacer(Modifier.height(4.dp))
+                    WarningCard(risk)
+                }
+            } else if (presetState.presetId != ServerPresets.STANDARD_ID) {
+                presetState.riskNote?.let { risk ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Risk / limits: $risk",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Text(
+                "Presets are never applied automatically. Applying one shows the exact fields changed " +
+                    "and requires confirmation; other server, TLS, proxy and rule settings are preserved.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ServerPresets.all.forEach { preset ->
+                    OutlinedButton(
+                        enabled = !busy && secretsReady,
+                        onClick = { pendingPreset = preset },
+                    ) { Text(preset.title) }
+                }
+            }
+            val recommendedPresets = lastCapsForDisplay
+                ?.let { ServerSettingsUi.recommendedPresets(it, presetProfile) }
+                .orEmpty()
+            if (recommendedPresets.isNotEmpty() && lastCapsForDisplay != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Suggested by the last capability report (requires confirmation):",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                ServerSettingsUi.presetRecommendationLines(lastCapsForDisplay, presetProfile).forEach { hint ->
+                    Text("• $hint", style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedButton(
+                    enabled = !busy && secretsReady,
+                    onClick = { pendingPreset = recommendedPresets.first() },
+                ) { Text("Apply recommended: ${recommendedPresets.first().title}…") }
+            }
+
             Spacer(Modifier.height(12.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3985,6 +4102,13 @@ private fun ServerForm(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                ServerSettingsUi.quotaPresentation(lastCapsForDisplay)?.let { quota ->
+                    Text(
+                        "Storage · ${quota.labeledSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 OutlinedButton(
                     enabled = !busy && secretsReady,
                     onClick = {
@@ -4023,6 +4147,86 @@ private fun ServerForm(
             cancelEnabled = !busy,
             onCancel = onDone,
             onSave = { save() },
+        )
+    }
+
+    pendingPreset?.let { preset ->
+        val current = currentPresetProfile()
+        val changes = ServerSettingsUi.presetChanges(current, preset)
+        AlertDialog(
+            onDismissRequest = { pendingPreset = null },
+            icon = {
+                Icon(Icons.Filled.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            title = { Text("Apply preset: ${preset.title}?") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "This changes only these server settings (all other profile, TLS, proxy and rule " +
+                            "settings are preserved):",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (changes.isEmpty()) {
+                        Text(
+                            "No field values change — this preset already matches the server settings.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    } else {
+                        changes.forEach { change ->
+                            Text("• $change", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    val resultingLimits = ServerSettingsUi.presetResultingLimits(current, preset)
+                    val resultingState = ServerSettingsUi.presetResultingState(current, preset)
+                    Text(
+                        "Resulting active preset: ${resultingState.title}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Resulting active limits: ${resultingLimits.joinToString("; ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Preset risk / limits: ${preset.riskNote}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    if (resultingLimits.any { it.contains("Weak", ignoreCase = true) || it.contains("Depth-0", ignoreCase = true) }) {
+                        Text(
+                            "Other retained compatibility fields also remain active; review the resulting " +
+                                "active limits above before confirming.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Text(
+                        "Nothing is applied until you confirm; unlisted sync safety defaults remain fail-closed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val updated = preset.apply(current)
+                    allowWeakServerEtags = updated.allowWeakServerEtags
+                    if (http2Enabled != updated.http2Enabled) testedKey = null
+                    http2Enabled = updated.http2Enabled
+                    disableDepth0Stat = updated.disableDepth0Stat
+                    pendingPreset = null
+                    setStatus("Preset '${preset.title}' applied — review and test connection before saving.")
+                }) { Text("Apply preset") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPreset = null }) { Text("Cancel") }
+            },
         )
     }
 
@@ -4261,6 +4465,17 @@ private fun CapabilityReportDialog(report: CapabilityReportUi, onDismiss: () -> 
                         )
                         summary.recommendations.forEach { action ->
                             Text("• $action", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    if (summary.presetRecommendations.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text(
+                            "Suggested compatibility presets (requires confirmation in server settings)",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        summary.presetRecommendations.forEach { hint ->
+                            Text("• $hint", style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }

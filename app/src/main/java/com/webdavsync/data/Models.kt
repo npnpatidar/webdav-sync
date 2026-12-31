@@ -169,6 +169,23 @@ data class ServerProfile(
     val lastCapabilities: com.webdavsync.sync.ServerCapabilities? = null,
     /** Epoch millis when [lastCapabilities] was captured. */
     val lastCapabilitiesAtEpochMs: Long? = null,
+    /**
+     * DAV-13 explicit profile preset field: allow rules using this profile to
+     * proceed with weak/missing/unusable server ETags (trash-backed fallbacks,
+     * fail-closed otherwise). Default false preserves per-rule behavior; this
+     * is never enabled automatically. Rules with their own
+     * [FolderRule.allowWeakServerEtags] enabled remain enabled.
+     */
+    val allowWeakServerEtags: Boolean = false,
+    /**
+     * DAV-13 explicit profile preset field: skip Depth-0 per-file stat probes.
+     * Post-upload records have no ETag/mtime baseline until the next listing
+     * refreshes them, so a same-size remote edit made between an upload and
+     * that next listing may go undetected; replace/delete pre-mutation checks
+     * fail closed unless weak ETag compatibility is also enabled. Default
+     * false preserves standard behavior.
+     */
+    val disableDepth0Stat: Boolean = false,
 )
 
 @Serializable
@@ -451,6 +468,18 @@ data class SyncedFileRecord(
      * same-size/same-mtime local edits before destructive replacements.
      */
     val localHash: String? = null,
+    /**
+     * DAV-09 persistent integrity-failure marker. True when an upload/checksum
+     * verification failed after the server may have stored a mismatched
+     * remote object for this path. Such a path is never baselined or treated as
+     * synced on later runs: both-sides presence is reported as a conflict so
+     * the user can resolve it explicitly (KEEP_LOCAL trashes the corrupt
+     * remote and re-uploads on the next run; KEEP_REMOTE trashes the local
+     * copy and re-downloads with checksum verification). A successful
+     * verified upload/download creates a fresh record with this false. Legacy
+     * records without the field default false.
+     */
+    val integrityMismatch: Boolean = false,
 )
 
 /** Log outcome values (kept as strings for forward-compatible serialization). */
