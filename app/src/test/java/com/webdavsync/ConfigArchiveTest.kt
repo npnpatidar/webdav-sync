@@ -2449,4 +2449,30 @@ class ConfigArchiveTest {
         )
         assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(malformedSentinel).error)
     }
+    @Test
+    fun encryptedUnknownSizeFallbackRemoteSizeRecordValidatesAndRoundTrips() {
+        val state = fullState().copy(
+            syncedFiles = listOf(
+                record(relativePath = "vault/secret.txt.enc", direction = "DOWNLOAD").copy(
+                    localSize = 5L,
+                    remoteSize = 5L,
+                    remoteEtag = null,
+                    localHash = null,
+                ),
+            ),
+        )
+        val archive = export(state)
+        val imported = ConfigArchive.importArchive(archive, passphrase)
+        assertEquals(stripped(state), imported.state)
+        assertTrue(imported.state.syncedFiles.single().remoteSize >= 0L)
+        assertEquals(5L, imported.state.syncedFiles.single().remoteSize)
+        // Negative remoteSize remains rejected by archive validation.
+        expectError {
+            export(
+                state.copy(
+                    syncedFiles = listOf(record().copy(remoteSize = -1L)),
+                ),
+            )
+        }
+    }
 }

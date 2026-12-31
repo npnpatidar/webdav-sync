@@ -597,9 +597,12 @@ data class TransferDiagnosticEntry(
  * bundle. Counts/bytes are non-negative and saturating when aggregated;
  * unknown/corrupt [outcome]/[deferredReason] values normalize to `UNKNOWN`.
  * [diagnosticsOmitted] counts both per-run evictions and global-cap evictions
- * attributed to the newest run metric in the recording batch. Repeated
- * identical per-rule `DEFERRED` entries (same ruleId/reason) are coalesced
- * into the newest row so worker gate retries do not crowd the 50-run history.
+ * attributed to the newest run metric in the recording batch; a batch with
+ * diagnostics but no history metric has no row to carry global evictions, so
+ * those eviction counts are not persisted. Repeated identical per-rule
+ * `DEFERRED` entries (same ruleId/reason) are coalesced into one row moved to
+ * the newest/end position so worker gate retries stay monotonic and do not
+ * crowd the 50-run history.
  */
 @Serializable
 data class SyncRunMetric(

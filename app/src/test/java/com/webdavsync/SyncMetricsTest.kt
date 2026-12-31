@@ -7,6 +7,8 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncRunMetric
 import com.webdavsync.data.TransferDiagnosticEntry
 import com.webdavsync.sync.ChecksumAlgorithm
+import com.webdavsync.sync.ConfigState
+import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.HttpStatusException
 import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.RangeGetResult
@@ -952,6 +954,26 @@ class SyncMetricsTest {
         assertFalse(cleaned.relativePath.contains('\n'))
         assertFalse(cleaned.relativePath.contains('\t'))
 
+        // Surrogate boundary: truncation must not split an emoji surrogate pair.
+        val marker = "…[truncated]"
+        val prefixLen = SyncMetrics.MAX_RELATIVE_PATH_CHARS - marker.length - 1
+        val boundary = "a".repeat(prefixLen) + "😀" + "z".repeat(100)
+        val bounded = SyncMetrics.sanitizeField(boundary, SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(bounded != null)
+        assertTrue(bounded!!.length <= SyncMetrics.MAX_RELATIVE_PATH_CHARS)
+        assertTrue(bounded.endsWith(marker))
+        var i = 0
+        while (i < bounded.length) {
+            val c = bounded[i]
+            if (Character.isHighSurrogate(c)) {
+                assertTrue(i + 1 < bounded.length && Character.isLowSurrogate(bounded[i + 1]))
+                i += 2
+            } else {
+                assertFalse(Character.isLowSurrogate(c))
+                i++
+            }
+        }
+
         val metric = SyncMetrics.normalizeMetric(
             SyncRunMetric(
                 timestampEpochMs = 1L,
@@ -1013,6 +1035,38 @@ class SyncMetricsTest {
         val afterSuccess = SyncMetrics.mergeHistory(mergedFour, listOf(success))
         val deferredAgain = SyncMetrics.deferredMetric("r1", 60L, "NETWORK")
         assertEquals(5, SyncMetrics.mergeHistory(afterSuccess, listOf(deferredAgain)).size)
+
+        // Coalescing moves the refreshed deferral to the newest/end position
+        // so ordering/timestamps stay monotonic.
+        val ordered = SyncMetrics.mergeHistory(
+            listOf(
+                SyncMetrics.deferredMetric("r1", 10L, "NETWORK"),
+                metric(timestamp = 20L, ruleId = "r2"),
+                metric(timestamp = 30L, ruleId = "r3"),
+            ),
+            listOf(SyncMetrics.deferredMetric("r1", 40L, "NETWORK")),
+        )
+        assertEquals(listOf("r2", "r3", "r1"), ordered.map { it.ruleId })
+        assertEquals(40L, ordered.last().timestampEpochMs)
+        assertTrue(ordered.zipWithNext().all { (a, b) -> a.timestampEpochMs <= b.timestampEpochMs })
+
+        // Under the 50-entry cap the refreshed deferral is kept and the
+        // oldest row is evicted instead of the refreshed deferral.
+        val fullHistory = buildList {
+            add(SyncMetrics.deferredMetric("r1", 1L, "NETWORK"))
+            for (i in 1 until SyncMetrics.MAX_HISTORY_ENTRIES) {
+                add(metric(timestamp = (i + 1).toLong(), ruleId = "r${i + 2}"))
+            }
+        }
+        val coalescedFull = SyncMetrics.mergeHistory(
+            fullHistory,
+            listOf(SyncMetrics.deferredMetric("r1", 100L, "NETWORK")),
+        )
+        assertEquals(SyncMetrics.MAX_HISTORY_ENTRIES, coalescedFull.size)
+        assertEquals("r1", coalescedFull.last().ruleId)
+        assertEquals(100L, coalescedFull.last().timestampEpochMs)
+        assertEquals(1, coalescedFull.count { it.ruleId == "r1" })
+        assertTrue(coalescedFull.none { it.ruleId == "r2" })
     }
 
     @Test
@@ -1199,7 +1253,28 @@ class SyncMetricsTest {
         val run = f.store.state.runMetrics.last()
         assertEquals(5L, run.bytesDownloaded)
         assertEquals(0L, run.wireBytesDownloaded)
-        assertEquals(-1L, f.store.state.syncedFiles.last().remoteSize)
+        val record = f.store.state.syncedFiles.last()
+        assertTrue("record remoteSize must stay non-negative", record.remoteSize >= 0L)
+        assertEquals(5L, record.remoteSize)
+
+        // Resulting record must satisfy ConfigArchive validation/export/import.
+        val config = ConfigState(
+            profiles = f.store.state.profiles,
+            rules = f.store.state.rules,
+            syncedFiles = f.store.state.syncedFiles,
+        )
+        val archive = ConfigArchive.export(config, "correct horse battery staple")
+        val imported = ConfigArchive.importArchive(archive, "correct horse battery staple")
+        assertEquals(5L, imported.state.syncedFiles.single().remoteSize)
+
+        // Once the listing reports the known ciphertext size the next planner
+        // pass treats the path as already synced (no churn/download).
+        val remoteKey2 = f.remote.files.keys.single()
+        f.remote.listedSizes[remoteKey2] = f.remote.files[remoteKey2]!!.size.toLong()
+        val second = sync(f.engine)
+        assertEquals(0, second.downloaded)
+        assertEquals(0, second.errors)
+        assertEquals(0, second.conflicts)
 
         // Plain unencrypted unknown listing size may use known plaintext bytes.
         val g = EngineFixture()
@@ -1217,6 +1292,77 @@ class SyncMetricsTest {
         assertEquals(3L, plainRun.bytesDownloaded)
         assertEquals(3L, plainRun.wireBytesDownloaded)
         assertEquals(3L, g.store.state.syncedFiles.single().remoteSize)
+    }
+
+    @Test
+    fun cancellationAndExceptionPreserveNonZeroDeletedExpiredAndQuotaBlockedCounts() {
+        for (cancel in listOf(false, true)) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.UPLOAD_ONLY,
+                remotePath = "sync",
+                deleteAfterDays = 1,
+                allowMassDeletes = true,
+            )
+            val expiredBytes = "old".toByteArray()
+            val expiredLocal = f.fs.addFile(root, "old.txt", expiredBytes, modified = 400L)
+            f.remote.addFile("sync/old.txt", expiredBytes, modified = 400L)
+            f.remote.etags["sync/old.txt"] = "\"etag-old\""
+            val oldRecord = f.record(
+                rule,
+                expiredLocal,
+                relativePath = "old.txt",
+                syncedAt = f.now - 5L * 24L * 60L * 60L * 1000L,
+                remoteSize = 3L,
+                localSize = 3L,
+                localModified = 400L,
+                remoteModified = 400L,
+                remoteEtag = "\"etag-old\"",
+            )
+            f.fs.addFile(root, "new.txt", "new".toByteArray(), modified = 500L)
+            f.setState(listOf(rule), listOf(oldRecord))
+            f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 1L, usedBytes = 100L)
+            f.store.updateSyncedIfRuleError = if (cancel) {
+                CancellationException("cancelled during merge")
+            } else {
+                java.io.IOException("merge failed")
+            }
+            val summary = if (cancel) {
+                var thrown = false
+                try {
+                    sync(f.engine)
+                } catch (_: CancellationException) {
+                    thrown = true
+                }
+                assertTrue("cancellation must propagate", thrown)
+                null
+            } else {
+                sync(f.engine)
+            }
+            val metric = f.store.state.runMetrics.single()
+            assertEquals(1, metric.deletedExpired)
+            assertEquals(1, metric.quotaBlocked)
+            assertEquals(0, metric.uploaded)
+            assertEquals(0, metric.downloaded)
+            assertEquals(1, f.store.state.transferDiagnostics.size)
+            assertEquals(
+                TransferErrorClass.QUOTA_BLOCKED,
+                f.store.state.transferDiagnostics.single().errorClass,
+            )
+            if (cancel) {
+                assertEquals(SyncMetrics.Outcome.CANCELLED, metric.outcome)
+                assertTrue(metric.cancelled)
+                assertEquals(1, metric.errors)
+            } else {
+                assertEquals(SyncMetrics.Outcome.ERROR, metric.outcome)
+                assertFalse(metric.cancelled)
+                assertEquals(2, metric.errors)
+                assertEquals(2, summary!!.errors)
+                assertEquals(1, summary.deletedExpired)
+                assertEquals(1, summary.quotaBlockedUploads)
+            }
+        }
     }
 
     @Test

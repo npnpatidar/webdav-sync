@@ -1856,7 +1856,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = result.remoteSize,
+                        wireBytes = result.wireBytes,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
                         checksumVerified = result.checksumVerified,
@@ -1871,7 +1871,7 @@ class SyncEngine(
                     direction = "DOWNLOAD",
                     localSize = result.localSize,
                     localModified = result.localModified,
-                    remoteSize = result.remoteSize,
+                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
                     tombstone = false,
                     remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
@@ -2052,7 +2052,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = result.remoteSize,
+                        wireBytes = result.wireBytes,
                         startedMs = transferStartedMs,
                         retries = transferRetriesSince(client, retriesBefore) + replaceDownloadRetries,
                         checksumVerified = result.checksumVerified,
@@ -2063,7 +2063,7 @@ class SyncEngine(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
                     localSize = result.localSize, localModified = result.localModified,
-                    remoteSize = result.remoteSize,
+                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
                     localHash = result.localHash,
@@ -2503,7 +2503,7 @@ class SyncEngine(
                         relativePath = relativePath,
                         direction = TransferDirection.DOWNLOAD,
                         localBytes = result.localSize,
-                        wireBytes = result.remoteSize,
+                        wireBytes = result.wireBytes,
                         startedMs = restoreStartedMs,
                         retries = transferRetriesSince(client, restoreRetriesBefore) +
                             restoreDownloadRetries,
@@ -2515,7 +2515,7 @@ class SyncEngine(
                     localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
                     syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
                     localSize = result.localSize, localModified = result.localModified,
-                    remoteSize = result.remoteSize,
+                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
                     tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
                     remoteEtag = remoteEtagByPath[relativePath],
                     localHash = result.localHash,
@@ -3584,17 +3584,38 @@ class SyncEngine(
         val uri: String,
         val localSize: Long,
         val localModified: Long,
-        /** Known remote/wire bytes, or -1 when genuinely unknown (encrypted). */
+        /**
+         * Synced-record remote size baseline: known listing/wire size, or the
+         * local size fallback when the server omitted the size. Always
+         * non-negative to preserve the [SyncedFileRecord] invariant
+         * (ConfigArchive validation, Planner/expiry/resume semantics).
+         */
         val remoteSize: Long,
+        /** Diagnostics/metrics wire bytes; -1 only when genuinely unknown. */
+        val wireBytes: Long = -1L,
         val localHash: String? = null,
         val checksumVerified: Boolean = false,
         val resumeUsed: Boolean = false,
     )
 
     /**
-     * Known remote wire size for a completed download. Plain unencrypted files
-     * may use the known local plaintext size; encrypted downloads never report
-     * plaintext bytes as wire bytes (unknown stays -1).
+     * Record baseline size for a downloaded file. Treats missing/negative
+     * listing sizes as unknown and keeps the historical local-size fallback so
+     * records remain non-negative and archive/Planner behavior stays
+     * backwards-compatible.
+     */
+    private fun effectiveRecordRemoteSize(
+        expectedRemoteSize: Long?,
+        localSize: Long,
+    ): Long {
+        val expected = expectedRemoteSize?.takeIf { it >= 0L }
+        return expected ?: localSize
+    }
+
+    /**
+     * Known remote wire size for diagnostics/metrics on a completed download.
+     * Plain unencrypted files may use the known local plaintext size; encrypted
+     * downloads never report plaintext bytes as wire bytes (unknown stays -1).
      */
     private fun effectiveDownloadWireBytes(
         rule: FolderRule,
@@ -4848,7 +4869,8 @@ class SyncEngine(
                         uri = replaced.uri,
                         localSize = localSize,
                         localModified = replaced.lastModified,
-                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
+                        remoteSize = effectiveRecordRemoteSize(expectedRemoteSize, localSize),
+                        wireBytes = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4892,7 +4914,8 @@ class SyncEngine(
                     uri = copied.uri,
                     localSize = localSize,
                     localModified = copied.lastModified,
-                    remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
+                    remoteSize = effectiveRecordRemoteSize(expectedRemoteSize, localSize),
+                    wireBytes = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                     localHash = localHash,
                     checksumVerified = checksumVerified,
                     resumeUsed = resumeUsed,
@@ -4908,7 +4931,8 @@ class SyncEngine(
                         uri = moved.uri,
                         localSize = localSize,
                         localModified = moved.lastModified,
-                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
+                        remoteSize = effectiveRecordRemoteSize(expectedRemoteSize, localSize),
+                        wireBytes = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4928,7 +4952,8 @@ class SyncEngine(
                         uri = node.uri,
                         localSize = localSize,
                         localModified = node.lastModified,
-                        remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
+                        remoteSize = effectiveRecordRemoteSize(expectedRemoteSize, localSize),
+                        wireBytes = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                         localHash = localHash,
                         checksumVerified = checksumVerified,
                         resumeUsed = resumeUsed,
@@ -4974,7 +4999,8 @@ class SyncEngine(
                 uri = target.uri,
                 localSize = localSize,
                 localModified = target.lastModified,
-                remoteSize = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
+                remoteSize = effectiveRecordRemoteSize(expectedRemoteSize, localSize),
+                wireBytes = effectiveDownloadWireBytes(rule, expectedRemoteSize, localSize),
                 localHash = localHash,
                 checksumVerified = checksumVerified,
                 resumeUsed = resumeUsed,

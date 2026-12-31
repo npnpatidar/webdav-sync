@@ -20,9 +20,11 @@ import java.util.Locale
  * [TransferErrorClass.UNKNOWN]/[DeferredReason.UNKNOWN]) so corrupt state can
  * never persist arbitrary prose or oversized strings. Global diagnostic-cap
  * evictions are counted in [diagnosticsOmitted] on the newest run metric of
- * the recording batch without double-counting per-run evictions. Repeated
- * identical per-rule deferred rows are coalesced by [mergeHistory] to one
- * newest row per rule/reason.
+ * the recording batch without double-counting per-run evictions; a diagnostics
+ * batch recorded with no history metric has no row to carry that count, so
+ * its global-eviction count is dropped (callers normally pass a run metric).
+ * Repeated identical per-rule deferred rows are coalesced by [mergeHistory]
+ * to one newest row per rule/reason moved to the end of history.
  */
 object SyncMetrics {
 
@@ -197,7 +199,13 @@ object SyncMetrics {
         return evicted.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 
-    /** Adds global diagnostic evictions to the newest incoming run metric. */
+    /**
+     * Adds global diagnostic evictions to the newest incoming run metric.
+     * Limitation: when [history] is empty there is no run metric to carry the
+     * count, so it is dropped (the diagnostics themselves are still merged);
+     * batches recorded without a history metric therefore lose only the
+     * global-eviction accounting, never diagnostics or per-run omitted counts.
+     */
     fun addDiagnosticsOmitted(
         history: List<SyncRunMetric>,
         omitted: Int,
@@ -234,7 +242,11 @@ object SyncMetrics {
                 if (previous.outcome == Outcome.DEFERRED &&
                     previous.deferredReason == entry.deferredReason
                 ) {
-                    result[lastForRule] = entry
+                    // Move the refreshed deferral to the newest/end position so
+                    // timestamps stay monotonic and the refreshed row is not
+                    // evicted ahead of older entries at the history cap.
+                    result.removeAt(lastForRule)
+                    result.add(entry)
                     continue
                 }
             }
