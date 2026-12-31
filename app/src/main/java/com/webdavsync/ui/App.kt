@@ -169,6 +169,7 @@ import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.ServerProfile
@@ -185,6 +186,8 @@ import com.webdavsync.sync.ExtensionFilter
 import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.ImportMode
 import com.webdavsync.sync.LogRedactionLevel
+import com.webdavsync.sync.MediaStorePermissions
+import com.webdavsync.sync.MediaStoreWritePolicy
 import com.webdavsync.sync.MergeConflictPolicy
 import com.webdavsync.sync.PropfindEntry
 import com.webdavsync.sync.RuleIdentity
@@ -2401,7 +2404,7 @@ private fun FolderCard(
             Spacer(Modifier.height(12.dp))
             CardFieldLabel("Local Folder")
             Text(
-                rule.localLabel.ifBlank { "(folder name unavailable)" },
+                localSourceLabel(rule).ifBlank { "(folder name unavailable)" },
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurface,
                 maxLines = 2,
@@ -4810,7 +4813,7 @@ private fun InspectorOverview(
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Mapping", style = MaterialTheme.typography.titleSmall)
-            InspectorMappingRow("Local folder", rule.localLabel, FolderIcon)
+            InspectorMappingRow("Local folder", localSourceLabel(rule), FolderIcon)
             InspectorMappingRow("Remote folder", "$profileName:/${WebDavPaths.normalizeRemotePath(rule.remotePath)}", Icons.Filled.AccountCircle)
             Text(
                 when (rule.mode) {
@@ -4929,7 +4932,7 @@ private fun InspectorRules(rule: FolderRule, profileName: String, settings: AppS
     val rows = buildList {
         add("Direction" to modeLabel(rule.mode))
         add("Server" to profileName)
-        add("Local folder" to rule.localLabel)
+        add("Local folder" to localSourceLabel(rule))
         add("Remote directory" to "/${WebDavPaths.normalizeRemotePath(rule.remotePath)}")
         add("File types" to typesSummary(rule.includeExtensions, rule.excludeExtensions))
         add("Advanced filters" to (FilterFormUi.summary(FileFilter.fromRule(rule)) ?: "None"))
@@ -4945,6 +4948,10 @@ private fun InspectorRules(rule: FolderRule, profileName: String, settings: AppS
         }
         add("Device & network conditions" to ConditionFormUi.effectiveSummary(rule, settings))
         add("Subfolders" to if (rule.recursive) "Included" else "Not included")
+        rule.mediaStoreSource?.let { source ->
+            add("Media source" to source.displayLabel)
+            add("Duplicate media" to if (rule.mediaStoreDedupeByHash) "Skipped by content hash" else "Not skipped")
+        }
         if (rule.propagateEdits && rule.verifyContents) {
             add("Content verification" to "On (hashes visible local files each sync)")
         }
@@ -5004,8 +5011,13 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-/** Releases a persisted SAF tree grant; safe to call when none exists. */
+/** User-visible local source summary (MediaStore label for media rules, otherwise SAF label). */
+private fun localSourceLabel(rule: FolderRule): String =
+    rule.mediaStoreSource?.displayLabel ?: rule.localLabel
+
+/** Releases a persisted SAF tree grant; safe to call when none exists (MediaStore sentinels are not SAF grants). */
 private fun releasePersistedGrant(context: android.content.Context, treeUri: String) {
+    if (MediaStoreSource.fromTreeUri(treeUri) != null) return
     runCatching {
         context.contentResolver.releasePersistableUriPermission(
             treeUri.toUri(),
@@ -5340,6 +5352,8 @@ private data class FolderFormSnapshot(
     val profileId: String,
     val localTreeUri: String,
     val localLabel: String,
+    val mediaStoreSource: MediaStoreSource?,
+    val mediaStoreDedupeByHash: Boolean,
     val remotePath: String,
     val mode: SyncMode,
     val includeText: String,
@@ -5398,6 +5412,12 @@ private fun FolderForm(
     }
     var localTreeUri by rememberSaveable { mutableStateOf(existing?.localTreeUri ?: "") }
     var localLabel by rememberSaveable { mutableStateOf(existing?.localLabel ?: "") }
+    var mediaStoreSource by rememberSaveable { mutableStateOf(existing?.mediaStoreSource) }
+    var mediaStoreDedupeByHash by rememberSaveable {
+        mutableStateOf(existing?.mediaStoreDedupeByHash ?: true)
+    }
+    var mediaPermissionRefresh by remember { mutableIntStateOf(0) }
+    var mediaPermissionRequested by rememberSaveable { mutableStateOf(false) }
     var remotePath by rememberSaveable { mutableStateOf(existing?.remotePath ?: "") }
     var mode by rememberSaveable { mutableStateOf(existing?.mode ?: SyncMode.TWO_WAY) }
     var includeText by rememberSaveable { mutableStateOf(existing?.includeExtensions?.joinToString(",") ?: "") }
@@ -5561,6 +5581,88 @@ private fun FolderForm(
         }
     }
 
+    // AUTO-09 runtime permission flow for MediaStore photo/video rules.
+    val formLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(formLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) mediaPermissionRefresh++
+        }
+        formLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { formLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    fun isMediaPermissionPermanentlyDenied(source: MediaStoreSource): Boolean {
+        if (!mediaPermissionRequested) return false
+        val activity = context.findActivity() ?: return false
+        val required = MediaStorePermissions.required(Build.VERSION.SDK_INT, source)
+        return required.isNotEmpty() && required.none { permission ->
+            runCatching { activity.shouldShowRequestPermissionRationale(permission) }.getOrDefault(false)
+        }
+    }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        mediaPermissionRefresh++
+        val source = mediaStoreSource
+        if (source != null) {
+            val state = MediaStorePermissions.accessState(context, source)
+            MediaStorePermissions.deniedResultMessage(
+                state,
+                isMediaPermissionPermanentlyDenied(source),
+            )?.let { setStatus(it) }
+        }
+    }
+    val permissionSource = mediaStoreSource
+    val mediaPermissionState = remember(permissionSource, mediaPermissionRefresh) {
+        permissionSource?.let { MediaStorePermissions.accessState(context, it) }
+            ?: MediaStorePermissions.Access.FULL
+    }
+    val mediaPermissionsGranted = mediaPermissionState == MediaStorePermissions.Access.FULL
+    val mediaPermissionPermanentlyDenied = remember(
+        permissionSource, mediaPermissionRefresh, mediaPermissionRequested,
+    ) {
+        permissionSource?.let { source ->
+            mediaPermissionState != MediaStorePermissions.Access.FULL &&
+                isMediaPermissionPermanentlyDenied(source)
+        } ?: false
+    }
+    fun openAppSettings() {
+        runCatching {
+            context.startActivity(
+                Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(MediaStorePermissions.appSettingsDataUri(context.packageName).toUri())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure {
+            setStatus("Could not open app settings — open App info manually.")
+        }
+    }
+    fun requestMediaPermissions(source: MediaStoreSource) {
+        if (MediaStorePermissions.hasFullAccess(context, source)) return
+        mediaPermissionRequested = true
+        val requested = MediaStorePermissions.requestPermissions(Build.VERSION.SDK_INT, source)
+        if (requested.isNotEmpty()) {
+            runCatching { mediaPermissionLauncher.launch(requested.toTypedArray()) }
+        }
+    }
+    fun selectLocalSource(source: MediaStoreSource?) {
+        if (source == null) {
+            if (MediaStoreSource.fromTreeUri(localTreeUri) != null) {
+                localTreeUri = ""
+                localLabel = ""
+            }
+            mediaStoreSource = null
+            folderAccessWarning = null
+        } else {
+            mediaStoreSource = source
+            localTreeUri = source.treeUri
+            localLabel = source.displayLabel
+            folderAccessWarning = null
+            requestMediaPermissions(source)
+        }
+        lastTemplateId = null
+        testResult = null
+    }
+
     val pickFolder = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri: Uri? ->
@@ -5596,6 +5698,9 @@ private fun FolderForm(
             localTreeUri = newUri
             localLabel = DocumentFile.fromTreeUri(context, uri)?.name
                 ?: uri.lastPathSegment ?: "folder"
+            mediaStoreSource = null
+            lastTemplateId = null
+            testResult = null
         }
     }
 
@@ -5696,6 +5801,8 @@ private fun FolderForm(
             profileId = existing?.profileId ?: state.profiles.firstOrNull()?.id ?: "",
             localTreeUri = existing?.localTreeUri ?: "",
             localLabel = existing?.localLabel ?: "",
+            mediaStoreSource = existing?.mediaStoreSource,
+            mediaStoreDedupeByHash = existing?.mediaStoreDedupeByHash ?: true,
             remotePath = existing?.remotePath ?: "",
             mode = existing?.mode ?: SyncMode.TWO_WAY,
             includeText = existing?.includeExtensions?.joinToString(",") ?: "",
@@ -5738,6 +5845,8 @@ private fun FolderForm(
         profileId = profileId,
         localTreeUri = localTreeUri,
         localLabel = localLabel,
+        mediaStoreSource = mediaStoreSource,
+        mediaStoreDedupeByHash = mediaStoreDedupeByHash,
         remotePath = remotePath,
         mode = mode,
         includeText = includeText,
@@ -5792,6 +5901,15 @@ private fun FolderForm(
         remotePath = remotePath,
         encryptionEnabled = encryption,
         scheduleHours = ruleScheduleHours,
+        mediaStoreSource = mediaStoreSource,
+        localTreeUri = localTreeUri,
+        localLabel = localLabel,
+        mediaStoreDedupeByHash = mediaStoreDedupeByHash,
+        deleteDaysText = deleteDaysText,
+        propagateEdits = propagateEdits,
+        verifyContents = verifyContents && propagateEdits,
+        propagateDeletions = propagateDeletions,
+        keepBothConflictCopies = keepBothConflictCopies && mode == SyncMode.TWO_WAY,
     )
 
     fun clearTemplateSelection() {
@@ -5816,6 +5934,18 @@ private fun FolderForm(
         maxSizeUnit = applied.filterDraft.maxSizeUnit
         modifiedAfterText = applied.filterDraft.modifiedAfterText
         modifiedBeforeText = applied.filterDraft.modifiedBeforeText
+        mediaStoreSource = applied.mediaStoreSource
+        localTreeUri = applied.localTreeUri
+        localLabel = applied.localLabel
+        mediaStoreDedupeByHash = applied.mediaStoreDedupeByHash
+        deleteDaysText = applied.deleteDaysText
+        propagateEdits = applied.propagateEdits
+        verifyContents = applied.verifyContents && applied.propagateEdits
+        propagateDeletions = applied.propagateDeletions
+        keepBothConflictCopies = applied.keepBothConflictCopies && applied.mode == SyncMode.TWO_WAY
+        if (applied.mediaStoreSource != null) {
+            requestMediaPermissions(applied.mediaStoreSource)
+        }
         testResult = null
         lastTemplateId = template.id
     }
@@ -5823,6 +5953,15 @@ private fun FolderForm(
     fun validateSourceStep(): Boolean {
         if (name.isBlank() || profileId.isBlank() || localTreeUri.isBlank()) {
             setStatus("Give the rule a name, pick a server and a local folder.")
+            return false
+        }
+        val source = mediaStoreSource
+        if (source != null && localTreeUri != source.treeUri) {
+            setStatus("Local source mismatch — reselect the photo/video source.")
+            return false
+        }
+        if (source == null && MediaStoreSource.fromTreeUri(localTreeUri) != null) {
+            setStatus("Pick a SAF folder or choose a photo/video source.")
             return false
         }
         return true
@@ -5884,7 +6023,9 @@ private fun FolderForm(
         val nameV = name.trim()
         val profileV = profileId
         val treeV = localTreeUri
-        val labelV = localLabel
+        val sourceV = mediaStoreSource
+        val dedupeV = mediaStoreDedupeByHash
+        val labelV = sourceV?.displayLabel ?: localLabel
         val remoteV = WebDavPaths.normalizeRemotePath(remotePath)
         val modeV = mode
         val incV = parsedInclude
@@ -5954,6 +6095,14 @@ private fun FolderForm(
         val storedPassV = storedPassphrase
         if (nameV.isBlank() || profileV.isBlank() || treeV.isBlank()) {
             setStatus("Give the rule a name, pick a server and a local folder.")
+            return
+        }
+        if (sourceV != null && treeV != sourceV.treeUri) {
+            setStatus("Local source mismatch — reselect the photo/video source.")
+            return
+        }
+        if (sourceV == null && MediaStoreSource.fromTreeUri(treeV) != null) {
+            setStatus("Pick a SAF folder or choose a photo/video source.")
             return
         }
         if (daysV == null || daysV < 0) {
@@ -6056,6 +6205,8 @@ private fun FolderForm(
             pauseInPowerSave = pausePowerSaveV,
             pauseOnThermalStress = pauseThermalV,
             minNetworkSpeedKbps = minSpeedV,
+            mediaStoreSource = sourceV,
+            mediaStoreDedupeByHash = dedupeV,
         ).let { FormPreservation.preserveRuleSchedulingFields(it, existing, updateSchedulingFields = true) }
         val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
         if (clashesUi.isNotEmpty()) {
@@ -6178,6 +6329,10 @@ private fun FolderForm(
         if (massDeleteValidation.maxCount != null) append(" · max ${massDeleteValidation.maxCount} deletes")
         if (allowWeakServerEtags) append(" · weak ETag compatibility on")
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
+        if (mediaStoreSource != null) {
+            append(" · ")
+            append(if (mediaStoreDedupeByHash) "duplicate media skipped by hash" else "duplicate media kept")
+        }
         append(" · ")
         append(if (deleteDays != null && deleteDays > 0) "delete local after ${deleteDays}d" else "never delete local")
         append(" · ")
@@ -6306,51 +6461,206 @@ private fun FolderForm(
 
             Spacer(Modifier.height(8.dp))
             Text(
-                "Local Folder",
+                "Local source",
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.semantics { heading() },
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            FolderIcon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    localLabel.ifBlank { "No folder picked yet" },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = if (localLabel.isBlank()) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                OutlinedButton(enabled = !busy && !saving, onClick = { pickFolder.launch(null) }) {
-                    Text(if (localLabel.isBlank()) "Pick folder" else "Change")
-                }
-            }
             Text(
-                "Use a subfolder (not the storage root or Download itself) — Android's picker blocks those. " +
-                    "Hidden files (starting with '.') are skipped unless you enable them under Sync conditions.",
+                "Back up a SAF folder you pick, or the device photo/video library (MediaStore).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            folderAccessWarning?.let { warning ->
-                Spacer(Modifier.height(8.dp))
-                WarningCard("Folder access problem: $warning")
+            Spacer(Modifier.height(4.dp))
+            val sourceChoices: List<Pair<MediaStoreSource?, String>> = listOf(
+                null to "SAF folder",
+                MediaStoreSource.IMAGES to "Photos",
+                MediaStoreSource.VIDEOS to "Videos",
+                MediaStoreSource.IMAGES_AND_VIDEOS to "Photos & videos",
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                sourceChoices.forEach { (sourceChoice, label) ->
+                    val selected = mediaStoreSource == sourceChoice
+                    FilterChip(
+                        selected = selected,
+                        onClick = { selectLocalSource(sourceChoice) },
+                        enabled = !busy && !saving,
+                        label = { Text(label) },
+                        leadingIcon = if (selected) {
+                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            if (mediaStoreSource == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                FolderIcon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        localLabel.ifBlank { "No folder picked yet" },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (localLabel.isBlank()) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(enabled = !busy && !saving, onClick = { pickFolder.launch(null) }) {
+                        Text(if (localLabel.isBlank()) "Pick folder" else "Change")
+                    }
+                }
+                Text(
+                    "Use a subfolder (not the storage root or Download itself) — Android's picker blocks those. " +
+                        "Hidden files (starting with '.') are skipped unless you enable them under Sync conditions.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                folderAccessWarning?.let { warning ->
+                    Spacer(Modifier.height(8.dp))
+                    WarningCard("Folder access problem: $warning")
+                }
+            } else {
+                val source = mediaStoreSource!!
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        source.displayLabel,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Uses Android's media library instead of a picked folder. The Camera backup template uses " +
+                        "upload-only with duplicate skipping so device photos and videos are not deleted or replaced. " +
+                        "If you enable two-way/download, edit/deletion propagation or delete-after-sync, this rule " +
+                        "can modify or delete device media (subject to the safety brake).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!MediaStoreWritePolicy.supportsWrites(Build.VERSION.SDK_INT)) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR + ". " +
+                            "On this Android version use upload-only or pick a SAF folder for two-way/download.",
+                    )
+                }
+                if (!mediaPermissionsGranted) {
+                    Spacer(Modifier.height(8.dp))
+                    val stateLabel = if (mediaPermissionState == MediaStorePermissions.Access.PARTIAL) {
+                        MediaStorePermissions.PARTIAL_PERMISSION_ERROR
+                    } else {
+                        MediaStorePermissions.FULL_ACCESS_GUIDANCE
+                    }
+                    WarningCard(
+                        "$stateLabel You can save the rule, but sync fails with a permission error until " +
+                            "full photo/video library access is granted.",
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = !busy && !saving,
+                            onClick = { requestMediaPermissions(source) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Grant full photo/video access")
+                        }
+                        if (mediaPermissionPermanentlyDenied || mediaPermissionRequested) {
+                            OutlinedButton(
+                                enabled = !busy && !saving,
+                                onClick = { openAppSettings() },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(MediaStorePermissions.SETTINGS_BUTTON_LABEL)
+                            }
+                        }
+                    }
+                    if (mediaPermissionPermanentlyDenied) {
+                        Text(
+                            "Permission is permanently denied — Android will not show the prompt again. " +
+                                "Open App info / settings and allow Photos and videos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Full photo/video access granted.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Text(
+                    "Android 14+ selected/partial photo access is not supported for sync: partial selection " +
+                        "is rejected fail-closed to avoid propagating deletions for unseen media. Grant full " +
+                        "library access or use a SAF folder.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Cross-rule note: a SAF folder rule covering the same device folders is not detected as " +
+                        "overlapping a MediaStore rule. MediaStore delete-after-sync is skipped while any other " +
+                        "enabled rule exists.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                SwitchRow(
+                    title = "Skip duplicate photos/videos by content hash",
+                    subtitle = "Reads selected media once per sync and keeps only the lexicographically first " +
+                        "path for identical content.",
+                    checked = mediaStoreDedupeByHash,
+                    enabled = !busy && !saving,
+                    onCheckedChange = {
+                        mediaStoreDedupeByHash = it
+                        lastTemplateId = null
+                        testResult = null
+                    },
+                )
             }
 
             Spacer(Modifier.height(8.dp))
@@ -6942,6 +7252,32 @@ private fun FolderForm(
                     "unless the server copy changes.",
                 isError = false,
             )
+            if (mediaStoreSource != null) {
+                val destructiveMediaSettings = mode != SyncMode.UPLOAD_ONLY ||
+                    (deleteDays ?: 0) > 0 || propagateDeletions || propagateEdits ||
+                    (keepBothConflictCopies && mode == SyncMode.TWO_WAY)
+                if (destructiveMediaSettings) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        "MediaStore rule with non-upload-only or destructive settings: sync can download into, " +
+                            "replace, trash or expiry-delete device media (subject to the safety brake and " +
+                            "Android 10+ write support). The Camera backup template keeps these disabled.",
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                WarningCard(
+                    "MediaStore delete-after-sync is conservatively skipped while any other enabled rule exists " +
+                        "because cross-rule SAF/MediaStore overlap cannot be verified safely.",
+                    isError = false,
+                )
+                if (!MediaStoreWritePolicy.supportsWrites(Build.VERSION.SDK_INT)) {
+                    Spacer(Modifier.height(6.dp))
+                    WarningCard(
+                        MediaStoreWritePolicy.WRITE_UNSUPPORTED_ERROR +
+                            " on this Android version — enable only upload or pick a SAF folder.",
+                    )
+                }
+            }
 
             Spacer(Modifier.height(12.dp))
             Text("Trash retention", style = MaterialTheme.typography.labelLarge)
@@ -7334,7 +7670,10 @@ private fun FolderForm(
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SettingsSummaryRow("Rule name", name.ifBlank { "(none)" })
                     SettingsSummaryRow("Server", selectedProfile?.name ?: "(none)")
-                    SettingsSummaryRow("Local Folder", localLabel.ifBlank { "(not picked)" })
+                    SettingsSummaryRow(
+                        "Local Folder",
+                        (mediaStoreSource?.displayLabel ?: localLabel).ifBlank { "(not picked)" },
+                    )
                     SettingsSummaryRow("Remote Folder", remoteSummary)
                     SettingsSummaryRow("Direction", modeLabel(mode))
                     SettingsSummaryRow("Sync conditions", conditionsSummary)
@@ -7351,7 +7690,7 @@ private fun FolderForm(
             if (existing != null) {
                 Spacer(Modifier.height(8.dp))
                 WarningCard(
-                    "Changing the folder, remote directory, filters, hidden-file option, encryption, " +
+                    "Changing the local source/folder, remote directory, filters, hidden-file option, encryption, " +
                         "size padding or folder-name hiding resets this rule's sync records and delete-after timers.",
                     isError = false,
                 )
@@ -7444,8 +7783,9 @@ private fun FolderForm(
             text = {
                 Text(
                     "${template.description}\n\nThis replaces the sync direction, file types, subfolder/hidden " +
-                        "options and advanced include/exclude filters (including regex, size and date limits) " +
-                        "with the template defaults. Folders, encryption, schedule and notifications are unchanged.",
+                        "options, advanced include/exclude filters (including regex, size and date limits) and " +
+                        "local source choice (SAF folder vs device media) with the template defaults. " +
+                        "Encryption, schedule and notifications are unchanged.",
                 )
             },
             confirmButton = {

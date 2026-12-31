@@ -8,6 +8,7 @@ import com.webdavsync.data.AppState
 import com.webdavsync.data.ConflictInfo
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
 import com.webdavsync.data.SyncLogEntry
@@ -140,7 +141,7 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
     }
     return EngineDeps(
         store = store,
-        fs = SafLocalFs(context.applicationContext),
+        fs = AndroidLocalFs(context.applicationContext),
         remotes = { profile, password ->
             val extra = ServerSecretResolver.resolve(profile) { encoded, context ->
                 secretCrypto.decrypt(encoded, context)
@@ -798,6 +799,12 @@ class SyncEngine(
         state: AppState,
         safetyApproval: SafetyApproval? = null,
     ): RunSummary {
+        val sourceError = MediaStoreRuleConfig.validate(rule)
+        if (sourceError != null) {
+            val msg = "${rule.name}: $sourceError — edit the rule"
+            logError("Sync failed: ${rule.name}", msg, rule.id)
+            return RunSummary(errors = 1, messages = listOf(msg))
+        }
         val profile = state.profiles.firstOrNull { it.id == rule.profileId }
         if (profile == null) {
             val msg = "${rule.name}: server profile is missing — recreate the server or fix the rule"
@@ -852,12 +859,20 @@ class SyncEngine(
         // the run (a blocked run leaves every record/baseline untouched).
         val root = deps.fs.tree(rule.localTreeUri)
         if (root == null || !root.exists()) {
-            val msg = "${rule.name}: local folder is unavailable — re-pick it in the rule"
+            val msg = if (rule.mediaStoreSource != null) {
+                "${rule.name}: MediaStore media library is unavailable — edit the rule"
+            } else {
+                "${rule.name}: local folder is unavailable — re-pick it in the rule"
+            }
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
         if (!deps.fs.canRead(root)) {
-            val msg = "${rule.name}: local folder is not readable (permission revoked?) — re-pick it"
+            val msg = if (rule.mediaStoreSource != null) {
+                "${rule.name}: ${deps.fs.accessHint(rule.localTreeUri) ?: "MediaStore permission required for photos/videos — grant full photo/video library access in the rule"}"
+            } else {
+                "${rule.name}: local folder is not readable (permission revoked?) — re-pick it"
+            }
             logError("Sync failed: ${rule.name}", msg, rule.id)
             return RunSummary(errors = 1, messages = listOf(msg))
         }
@@ -875,7 +890,7 @@ class SyncEngine(
         // planning or destructive work starts.
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         val deferredLocalCleanup = mutableListOf<FsNode>()
-        val locals = try {
+        val collectedLocals = try {
             collectLocalFiles(
                 root, rule.recursive, rule.includeHidden, messages,
                 deferredCleanup = deferredLocalCleanup,
@@ -909,7 +924,7 @@ class SyncEngine(
         // migration, hashing/reads, or expiry deletion): filtering a path out
         // never deletes local/remote files, it only makes the path invisible.
         val filteredOutPaths: Set<String> = buildSet {
-            val localByPath = locals.associateBy { it.relativePath }
+            val localByPath = collectedLocals.associateBy { it.relativePath }
             val remoteByPath = remotes.associateBy { it.relativePath }
             for (path in localByPath.keys + remoteByPath.keys) {
                 val local = localByPath[path]
@@ -948,23 +963,77 @@ class SyncEngine(
         // this pass entirely unless both options are on (no dead-flag hashing).
         // Unreadable files get null and fall back to metadata comparison
         // without a false overwrite.
-        val localContentHashes: Map<String, String?> =
-            if (rule.verifyContents && rule.propagateEdits) {
-                val hashes = mutableMapOf<String, String?>()
-                for (local in locals) {
-                    if (local.relativePath in filteredOutPaths) continue
-                    currentCoroutineContext().ensureActive()
-                    if (shouldStopAtBoundary()) {
-                        return earlyStoppedRuleSummary(rule, stopReason!!, messages)
-                    }
-                    hashes[local.relativePath] = hashNode(local.node)
+        val verifyHashes = mutableMapOf<String, String?>()
+        if (rule.verifyContents && rule.propagateEdits) {
+            for (local in collectedLocals) {
+                if (local.relativePath in filteredOutPaths) continue
+                currentCoroutineContext().ensureActive()
+                if (shouldStopAtBoundary()) {
+                    return earlyStoppedRuleSummary(rule, stopReason!!, messages)
                 }
-                hashes
-            } else {
-                emptyMap()
+                verifyHashes[local.relativePath] = hashNode(local.node)
             }
+        }
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
-        val plan = Planner.plan(
+
+        // AUTO-09 MediaStore content-hash dedupe: stream each visible selected
+        // local media item once and skip duplicate content deterministically
+        // (keep lexicographically smallest relative path). Only MediaStore
+        // rules with mediaStoreDedupeByHash enabled pay this read cost; listing
+        // is capped per collection (fails loudly above the cap) and hashing
+        // streams (no whole-file buffering).
+        //
+        // Hash reuse: when an existing synced record for the same path still
+        // matches the node's size and mtime, its persisted localHash is reused
+        // instead of re-reading the file. Semantics match localHash baseline
+        // semantics (only metadata-identical files reuse; changed/unknown
+        // metadata or missing hash is re-read). First run / changed files pay
+        // the full read; subsequent unchanged runs avoid rehashing known media.
+        // Cross-run remote dedupe is not attempted.
+        val mediaDedupeHashes = mutableMapOf<String, String?>()
+        var mediaDuplicateToKept: Map<String, String> = emptyMap()
+        if (rule.mediaStoreSource != null && rule.mediaStoreDedupeByHash) {
+            val hashed = mutableListOf<MediaDedupe.HashedFile>()
+            for (local in collectedLocals) {
+                if (local.relativePath in filteredOutPaths) continue
+                currentCoroutineContext().ensureActive()
+                if (shouldStopAtBoundary()) {
+                    return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+                }
+                val existing = recordByPath[local.relativePath]
+                val reusableRecordHash = existing?.localHash?.takeIf { hash ->
+                    hash.isNotBlank() && SyncConstraints.isUnchanged(
+                        existing.localSize, local.size, existing.localModified, local.lastModified,
+                    )
+                }
+                val hash = when {
+                    verifyHashes.containsKey(local.relativePath) -> verifyHashes[local.relativePath]
+                    reusableRecordHash != null -> reusableRecordHash
+                    else -> hashNode(local.node)
+                } ?: continue
+                mediaDedupeHashes[local.relativePath] = hash
+                hashed += MediaDedupe.HashedFile(local.relativePath, hash)
+            }
+            val selection = MediaDedupe.selectUnique(hashed)
+            mediaDuplicateToKept = selection.duplicateToKept
+            if (mediaDuplicateToKept.isNotEmpty()) {
+                val example = mediaDuplicateToKept.entries.sortedBy { it.key }.first()
+                messages += "${rule.name}: skipped ${mediaDuplicateToKept.size} duplicate media " +
+                    "file${if (mediaDuplicateToKept.size == 1) "" else "s"} by content hash " +
+                    "(kept ${example.value}; skipped ${example.key})"
+            }
+        }
+        val dedupeSkippedPaths: Set<String> = mediaDuplicateToKept.keys
+        val localContentHashes: Map<String, String?> =
+            if (mediaDedupeHashes.isEmpty()) verifyHashes else verifyHashes + mediaDedupeHashes
+        if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+        // Dedupe-skipped locals stay in the local presence maps (so the remote
+        // side/records are never mistaken for one-sided misses) but ALL planned
+        // actions for those paths are suppressed below: no upload, download,
+        // replace, delete propagation, conflict copy or expiry. Both sides and
+        // existing records for skipped duplicates stay untouched.
+        val locals = collectedLocals
+        val rawPlan = Planner.plan(
             mode = rule.mode,
             locals = locals.map {
                 LocalEntry(it.relativePath, it.size, it.lastModified, localContentHashes[it.relativePath])
@@ -991,6 +1060,22 @@ class SyncEngine(
             verifyContents = rule.verifyContents,
             fileFilter = filter,
         )
+        val plan = if (dedupeSkippedPaths.isEmpty()) {
+            rawPlan
+        } else {
+            rawPlan.copy(
+                uploads = rawPlan.uploads.filter { it !in dedupeSkippedPaths },
+                downloads = rawPlan.downloads.filter { it !in dedupeSkippedPaths },
+                conflicts = rawPlan.conflicts.filter { it !in dedupeSkippedPaths },
+                replaceUploads = rawPlan.replaceUploads.filter { it !in dedupeSkippedPaths },
+                replaceDownloads = rawPlan.replaceDownloads.filter { it !in dedupeSkippedPaths },
+                deleteLocals = rawPlan.deleteLocals.filter { it !in dedupeSkippedPaths },
+                deleteRemotes = rawPlan.deleteRemotes.filter { it !in dedupeSkippedPaths },
+            )
+        }
+        // Filtered-out and dedupe-skipped paths are inert: no expiry, baseline
+        // refresh, hash migration, recording or tombstoning.
+        val inactivePaths: Set<String> = filteredOutPaths + dedupeSkippedPaths
 
         val localByPath = locals.associateBy { it.relativePath }
         // SYNC-11/SYNC-15 safety brake: evaluate BEFORE any transfer, trash
@@ -1006,21 +1091,28 @@ class SyncEngine(
         val remoteVisibleCount = safetyVisible(remotes.map { it.relativePath })
         val trackedVisibleCount = safetyVisible(recordByPath.keys)
         val localSizesByPath = locals.associate { it.relativePath to (it.size to it.lastModified) }
+        val mediaStoreExpiryBlockedByOtherEnabledRule = rule.mediaStoreSource != null &&
+            safetySnapshot.rules.any { it.enabled && it.id != rule.id }
+        if (mediaStoreExpiryBlockedByOtherEnabledRule && rule.deleteAfterDays > 0) {
+            messages += "${rule.name}: delete-after-sync for MediaStore is skipped while other enabled rules exist " +
+                "(cross-rule SAF/MediaStore overlap cannot be verified safely)"
+        }
         val plannedExpiryTargets = SafetyBrake.plannedExpiryTargets(
             rule = rule,
             records = recordSynced,
             localSizesByPath = localSizesByPath,
             remoteSizesByPath = remoteByPath,
-            filteredOutPaths = filteredOutPaths,
+            filteredOutPaths = inactivePaths,
             protectedPaths = plan.conflicts.toSet(),
             otherRuleBlocked = { rec ->
-                EngineRules.otherRuleNeedsDocument(
-                    record = rec,
-                    ruleId = rule.id,
-                    synced = safetySnapshot.syncedFiles,
-                    allRules = safetySnapshot.rules,
-                    nowMs = safetyNowMs,
-                )
+                mediaStoreExpiryBlockedByOtherEnabledRule ||
+                    EngineRules.otherRuleNeedsDocument(
+                        record = rec,
+                        ruleId = rule.id,
+                        synced = safetySnapshot.syncedFiles,
+                        allRules = safetySnapshot.rules,
+                        nowMs = safetyNowMs,
+                    )
             },
             nowMs = safetyNowMs,
         )
@@ -1107,8 +1199,8 @@ class SyncEngine(
         val migratedLocalHashes = mutableMapOf<String, String>()
         for (record in recordSynced) {
             if (record.tombstone || record.localHash != null) continue
-            // Filtered-out records are inert: never read/hash/update them.
-            if (record.relativePath in filteredOutPaths) continue
+            // Filtered-out/dedupe-skipped records are inert: never read/hash/update them.
+            if (record.relativePath in inactivePaths) continue
             val local = localByPath[record.relativePath] ?: continue
             if (!SyncConstraints.isUnchanged(
                     record.localSize, local.size, record.localModified, local.lastModified,
@@ -1127,6 +1219,8 @@ class SyncEngine(
         }
         val protectedPaths = mutableSetOf<String>()
         protectedPaths += plan.conflicts
+        // Dedupe-skipped paths stay untouched even if they have existing records.
+        protectedPaths += dedupeSkippedPaths
         val lateConflicts = mutableListOf<String>()
         val removedRelativePaths = mutableSetOf<String>()
         val newRecords = mutableListOf<SyncedFileRecord>()
@@ -1151,7 +1245,7 @@ class SyncEngine(
         }
         for (local in locals) {
             val path = local.relativePath
-            if (path in filteredOutPaths) continue
+            if (path in inactivePaths) continue
             val remote = remoteByPathEntry[path] ?: continue
             if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
             val localHash = if (localContentHashes.containsKey(path)) {
@@ -1670,7 +1764,7 @@ class SyncEngine(
                     removedRelativePaths = removedRelativePaths,
                     protectedPaths = protectedPaths,
                     migratedLocalHashes = migratedLocalHashes,
-                    filteredOutPaths = filteredOutPaths,
+                    filteredOutPaths = inactivePaths,
                 )
             }
             throw e
@@ -1690,9 +1784,14 @@ class SyncEngine(
         }
 
         // Tombstones whose remote file is gone in this full listing no longer
-        // suppress anything and can be pruned.
+        // suppress anything and can be pruned. Dedupe-skipped paths are left
+        // untouched (records preserved).
         val pruneKeys = recordSynced
-            .filter { it.tombstone && it.relativePath !in remoteByPath.keys }
+            .filter {
+                it.tombstone &&
+                    it.relativePath !in remoteByPath.keys &&
+                    it.relativePath !in dedupeSkippedPaths
+            }
             .map { recordKey(it) }
             .toSet()
 
@@ -1702,12 +1801,12 @@ class SyncEngine(
         // skipped replace/delete cannot look already-reconciled next run.
         if (stopped) protectedPaths += plannedPaths
         val expiry = if (stopped) {
-            ExpiryOutcome(0, emptySet(), emptySet())
+            ExpiryOutcome(0, emptySet(), emptySet(), 0)
         } else {
             applyExpiry(
                 rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
                 removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
-                filteredOutPaths,
+                inactivePaths,
                 shouldStop = { shouldStopAtBoundary() },
                 root = root,
                 localByPath = localByPath,
@@ -1716,6 +1815,7 @@ class SyncEngine(
                 plannedExpiryPaths = plannedExpiryTargets.mapTo(mutableSetOf()) { it.relativePath },
             )
         }
+        errors += expiry.failed
         if (stopReason != null) {
             stopped = true
             protectedPaths += plannedPaths
@@ -1729,7 +1829,7 @@ class SyncEngine(
                 expiry.removedKeys, expiry.tombstoneKeys,
                 remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
                 protectedPaths, migratedLocalHashes,
-                filteredOutPaths = filteredOutPaths,
+                filteredOutPaths = inactivePaths,
             )
         }
 
@@ -2849,8 +2949,27 @@ class SyncEngine(
                 "remote file $baseName is larger than the ${MAX_REMOTE_DOWNLOAD_BYTES / (1024 * 1024 * 1024)} GiB download limit",
             )
         }
+        // MediaStore downloads resolve the exact final MIME type from the target
+        // extension (PNG stays image/png, MP4 stays video/mp4; unknown types are
+        // rejected, never coerced). Temp/sidecar names carry the same extension
+        // and MIME hint so they are inserted into the matching images/videos
+        // collection and promotion never crosses collections.
+        val mediaStoreRule = rule.mediaStoreSource != null
+        val mime = if (mediaStoreRule) {
+            MediaStoreWritePolicy.resolveForWrite(
+                rule.mediaStoreSource!!, baseName, MimeTypes.of(baseName),
+            ).mime
+        } else {
+            MimeTypes.of(baseName)
+        }
+        val mediaExtensionSuffix = if (mediaStoreRule) {
+            val dot = baseName.lastIndexOf('.')
+            if (dot > 0 && dot < baseName.length - 1) baseName.substring(dot) else ""
+        } else {
+            ""
+        }
+        fun mimeForTemp(name: String): String = if (mediaStoreRule) mime else MimeTypes.of(name)
         val parent = ensureLocalDir(root, dirPart, dirCache)
-        val mime = MimeTypes.of(baseName)
 
         val knownExpected = expectedRemoteSize != null && expectedRemoteSize >= 0
         val capTotal = if (knownExpected) {
@@ -2877,8 +2996,8 @@ class SyncEngine(
         } else {
             null
         }
-        val resumeTempName = resumeKey?.let { TEMP_PREFIX + it }
-        val resumeSidecarName = resumeKey?.let { RESUME_PREFIX + it }
+        val resumeTempName = resumeKey?.let { TEMP_PREFIX + it + mediaExtensionSuffix }
+        val resumeSidecarName = resumeKey?.let { RESUME_PREFIX + it + mediaExtensionSuffix }
         val resumeEncrypted = rule.encryptionEnabled
 
         var promotedNode: FsNode? = null
@@ -2912,7 +3031,7 @@ class SyncEngine(
             deleteNamed(name)
             var created: FsNode? = null
             return try {
-                val node = deps.fs.createFile(parent, MimeTypes.of(name), name)
+                val node = deps.fs.createFile(parent, mimeForTemp(name), name)
                     ?: return null
                 created = node
                 if (node.name != name) {
@@ -2941,8 +3060,8 @@ class SyncEngine(
             tempNames += name
         }
         fun newTemp(): FsNode {
-            val name = TEMP_PREFIX + randomHex(8)
-            val node = deps.fs.createFile(parent, MimeTypes.of(name), name)
+            val name = TEMP_PREFIX + randomHex(8) + mediaExtensionSuffix
+            val node = deps.fs.createFile(parent, mimeForTemp(name), name)
                 ?: throw IOException("Cannot create temp file for $baseName")
             registerTemp(node, name)
             return node
@@ -2950,7 +3069,7 @@ class SyncEngine(
         fun createStableTemp(): FsNode? {
             val name = resumeTempName ?: return null
             val node = try {
-                deps.fs.createFile(parent, MimeTypes.of(name), name)
+                deps.fs.createFile(parent, mimeForTemp(name), name)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -4244,6 +4363,8 @@ class SyncEngine(
         val deleted: Int,
         val removedKeys: Set<String>,
         val tombstoneKeys: Set<String>,
+        /** Per-item expiry delete failures (logged, record kept untouched, run continues). */
+        val failed: Int = 0,
     )
 
     /**
@@ -4355,7 +4476,7 @@ class SyncEngine(
         expiryState: AppState,
         plannedExpiryPaths: Set<String>,
     ): ExpiryOutcome {
-        if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet())
+        if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet(), 0)
 
         suspend fun freshStateIfRuleStillValid(): AppState? {
             val state = deps.store.load()
@@ -4369,6 +4490,7 @@ class SyncEngine(
         }
 
         var deleted = 0
+        var failed = 0
         val removedKeys = mutableSetOf<String>()
         val tombstoneKeys = mutableSetOf<String>()
         val now = expiryNowMs
@@ -4431,19 +4553,27 @@ class SyncEngine(
             // disabling/removing another rule mid-run cannot unprotect a
             // document that was excluded from the approved plan, while newly
             // added protection also stays conservative.
-            val blockedByOtherRule = EngineRules.otherRuleNeedsDocument(
-                record = record,
-                ruleId = rule.id,
-                synced = snapshotState.syncedFiles,
-                allRules = snapshotState.rules,
-                nowMs = now,
-            ) || EngineRules.otherRuleNeedsDocument(
-                record = record,
-                ruleId = rule.id,
-                synced = freshState.syncedFiles,
-                allRules = freshState.rules,
-                nowMs = now,
-            )
+            val blockedByOtherRule = (
+                // Conservative MediaStore protection: a SAF rule can cover the
+                // same physical device folders but cross-rule overlap with
+                // MediaStore is not detectable here, so any other enabled rule
+                // blocks MediaStore expiry deletion while it exists.
+                (rule.mediaStoreSource != null &&
+                    freshState.rules.any { it.enabled && it.id != rule.id }) ||
+                    EngineRules.otherRuleNeedsDocument(
+                        record = record,
+                        ruleId = rule.id,
+                        synced = snapshotState.syncedFiles,
+                        allRules = snapshotState.rules,
+                        nowMs = now,
+                    ) || EngineRules.otherRuleNeedsDocument(
+                        record = record,
+                        ruleId = rule.id,
+                        synced = freshState.syncedFiles,
+                        allRules = freshState.rules,
+                        nowMs = now,
+                    )
+                )
             val decision = SyncConstraints.expiryDecision(
                 remoteListingSize = remoteByPath[record.relativePath],
                 recordedRemoteSize = record.remoteSize,
@@ -4482,9 +4612,28 @@ class SyncEngine(
                         // Keep the record untouched (no tombstone/removal).
                     } else if (shouldStop()) {
                         break
-                    } else if (deps.fs.delete(doc)) {
-                        deleted++
-                        tombstoneKeys += recordKey(record)
+                    } else {
+                        // One per-item delete failure must never abort the
+                        // rule or lose completed transfer records: log it,
+                        // keep this record untouched for retry, and continue.
+                        val deleteResult: Boolean? = try {
+                            deps.fs.delete(doc)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failed++
+                            messages += "${rule.name}: delete expired ${record.relativePath} failed: " +
+                                (e.message ?: e.javaClass.simpleName)
+                            null
+                        }
+                        if (deleteResult == true) {
+                            deleted++
+                            tombstoneKeys += recordKey(record)
+                        } else if (deleteResult == false) {
+                            failed++
+                            messages += "${rule.name}: delete expired ${record.relativePath} failed " +
+                                "(provider refused delete)"
+                        }
                     }
                     // On delete failure keep the record untouched; next run retries.
                 }
@@ -4504,7 +4653,7 @@ class SyncEngine(
             }
             throw e
         }
-        return ExpiryOutcome(deleted, removedKeys, tombstoneKeys)
+        return ExpiryOutcome(deleted, removedKeys, tombstoneKeys, failed)
     }
 
     companion object {

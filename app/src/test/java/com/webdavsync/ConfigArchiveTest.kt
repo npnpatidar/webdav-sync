@@ -3,6 +3,7 @@ package com.webdavsync
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.ServerProfile
@@ -2229,5 +2230,58 @@ class ConfigArchiveTest {
                 assertFalse(logText.contains(secret))
             }
         }
+    }
+    @Test
+    fun mediaStoreRuleRoundTripsAndInvalidSourceCombinationsAreRejected() {
+        val profile = cleanProfile(id = "p-1")
+        val mediaRule = cleanRule(id = "r-media", profileId = "p-1").copy(
+            localTreeUri = MediaStoreSource.IMAGES_AND_VIDEOS.treeUri,
+            localLabel = MediaStoreSource.IMAGES_AND_VIDEOS.displayLabel,
+            remotePath = "camera",
+            mode = SyncMode.UPLOAD_ONLY,
+            includeExtensions = listOf("jpg", "mp4"),
+            mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+            mediaStoreDedupeByHash = false,
+            enabled = true,
+        )
+        val state = ConfigState(profiles = listOf(profile), rules = listOf(mediaRule))
+        val imported = ConfigArchive.importArchive(export(state), passphrase)
+        assertEquals(mediaRule, imported.state.rules.single())
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, imported.state.rules.single().mediaStoreSource)
+        assertFalse(imported.state.rules.single().mediaStoreDedupeByHash)
+
+        fun forged(rule: FolderRule): ConfigArchiveException = expectError {
+            ConfigArchive.importArchive(
+                ConfigArchive.sealPayload(
+                    ConfigPayload(profiles = listOf(profile), rules = listOf(rule)),
+                    passphrase,
+                    created,
+                    version,
+                ),
+                passphrase,
+            )
+        }
+        val mismatch = mediaRule.copy(
+            localTreeUri = MediaStoreSource.IMAGES.treeUri,
+            mediaStoreSource = MediaStoreSource.VIDEOS,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(mismatch).error)
+        val sentinelWithoutSource = mediaRule.copy(mediaStoreSource = null)
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(sentinelWithoutSource).error)
+        val sourceOnSaf = mediaRule.copy(
+            localTreeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM",
+            mediaStoreSource = MediaStoreSource.IMAGES,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(sourceOnSaf).error)
+        val unknownSentinel = mediaRule.copy(
+            localTreeUri = "mediastore://bogus",
+            mediaStoreSource = null,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(unknownSentinel).error)
+        val malformedSentinel = mediaRule.copy(
+            localTreeUri = "mediastore://images/extra",
+            mediaStoreSource = MediaStoreSource.IMAGES,
+        )
+        assertEquals(ConfigArchiveError.INVALID_CONFIG, forged(malformedSentinel).error)
     }
 }

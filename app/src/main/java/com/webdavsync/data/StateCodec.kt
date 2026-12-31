@@ -74,8 +74,105 @@ object StateCodec {
         return JsonObject(copy)
     }
 
-    fun decodeRules(raw: String?): Decoded<List<FolderRule>> =
-        decode(raw, kotlinx.serialization.builtins.ListSerializer(FolderRule.serializer()), emptyList())
+    /**
+     * Decodes folder rules, tolerating/normalizing corrupt or inconsistent
+     * AUTO-09 MediaStore source fields without failing the whole rule list:
+     * - unknown/non-string `mediaStoreSource` values are dropped (safe SAF
+     *   fallback, preserving the rest of the rule);
+     * - non-boolean `mediaStoreDedupeByHash` values become the safe default
+     *   true (so a corrupt value cannot silently disable dedupe);
+     * - a valid MediaStore source with a missing/other MediaStore sentinel is
+     *   made consistent using the source sentinel; a source paired with a real
+     *   SAF tree URI drops the stray source so the SAF folder wins;
+     * - a legacy `mediastore://...` tree URI without a source infers the
+     *   matching source;
+     * - any remaining invalid/unknown MediaStore sentinel or malformed combo is
+     *   rejected fail-closed (`ok=false`, empty list) via
+     *   [com.webdavsync.sync.MediaStoreRuleConfig.validate].
+     */
+    fun decodeRules(raw: String?): Decoded<List<FolderRule>> {
+        if (raw == null) return Decoded(emptyList(), ok = true)
+        return try {
+            val element = json.parseToJsonElement(raw)
+            val normalized = when (element) {
+                is JsonArray -> JsonArray(element.map(::normalizeRuleElement))
+                else -> element
+            }
+            val value = json.decodeFromJsonElement(
+                ListSerializer(FolderRule.serializer()),
+                normalized,
+            )
+            // Final fail-closed validation: unknown/malformed MediaStore
+            // sentinels (including `mediastore://bogus` with no source) are
+            // rejected instead of being loaded as nonsense local trees.
+            if (value.any { com.webdavsync.sync.MediaStoreRuleConfig.validate(it) != null }) {
+                return Decoded(emptyList(), ok = false)
+            }
+            Decoded(value, ok = true)
+        } catch (_: Exception) {
+            Decoded(emptyList(), ok = false)
+        }
+    }
+
+    private fun normalizeRuleElement(element: JsonElement): JsonElement {
+        if (element !is JsonObject) return element
+        val copy = element.toMutableMap()
+        var changed = false
+        fun set(key: String, value: JsonElement) {
+            copy[key] = value
+            changed = true
+        }
+        fun remove(key: String) {
+            if (copy.remove(key) != null) changed = true
+        }
+
+        val rawSource = copy["mediaStoreSource"]
+        var source: MediaStoreSource? = null
+        if (rawSource != null) {
+            val name = (rawSource as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+                ?.trim()
+                ?.uppercase(java.util.Locale.ROOT)
+            source = MediaStoreSource.entries.firstOrNull { it.name == name }
+            if (source == null) {
+                remove("mediaStoreSource")
+            } else if ((rawSource as? JsonPrimitive)?.content != source.name) {
+                set("mediaStoreSource", JsonPrimitive(source.name))
+            }
+        }
+
+        val rawTree = copy["localTreeUri"]
+        val treeUri = (rawTree as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (source != null) {
+            if (treeUri != source.treeUri) {
+                val treeIsMediaSentinel = treeUri != null && MediaStoreSource.fromTreeUri(treeUri) != null
+                if (treeUri.isNullOrBlank() || treeIsMediaSentinel) {
+                    set("localTreeUri", JsonPrimitive(source.treeUri))
+                } else {
+                    // A real SAF folder URI conflicts with a stray source: SAF wins.
+                    remove("mediaStoreSource")
+                    source = null
+                }
+            }
+        } else if (treeUri != null) {
+            MediaStoreSource.fromTreeUri(treeUri)?.let { inferred ->
+                set("mediaStoreSource", JsonPrimitive(inferred.name))
+                if (treeUri != inferred.treeUri) set("localTreeUri", JsonPrimitive(inferred.treeUri))
+                source = inferred
+            }
+        }
+
+        val dedupe = copy["mediaStoreDedupeByHash"]
+        if (dedupe != null) {
+            val primitive = dedupe as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) set("mediaStoreDedupeByHash", JsonPrimitive(true))
+        }
+
+        return if (changed) JsonObject(copy) else element
+    }
 
     /**
      * Decodes settings, tolerating and normalizing the SEC-04 String

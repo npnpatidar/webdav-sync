@@ -4,6 +4,7 @@ import com.webdavsync.data.AppSettings
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.NetworkMode
 import com.webdavsync.data.ScheduleSpec
 import com.webdavsync.data.ServerProfile
@@ -912,5 +913,111 @@ class WebDavUrlAndCodecTest {
             RetryAfterTracker.DEFAULT_MAX_BACKOFF_SECONDS,
             WebDavClientConfig.fromProfile(profile, "pw").globalBackoffMaxSeconds,
         )
+    }
+    @Test
+    fun mediaStoreSourceAndDedupeRoundTripWithSafeLegacyDefaults() {
+        val mediaRule = FolderRule(
+            id = "r-media", profileId = "p1", name = "Camera backup",
+            localTreeUri = MediaStoreSource.IMAGES_AND_VIDEOS.treeUri,
+            localLabel = MediaStoreSource.IMAGES_AND_VIDEOS.displayLabel,
+            remotePath = "camera", mode = SyncMode.UPLOAD_ONLY,
+            includeExtensions = listOf("jpg", "mp4"),
+            mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+            mediaStoreDedupeByHash = false,
+        )
+        val decoded = StateCodec.decodeRules(StateCodec.encodeRules(listOf(mediaRule)))
+        assertTrue(decoded.ok)
+        assertEquals(mediaRule, decoded.value.single())
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, decoded.value.single().mediaStoreSource)
+        assertFalse(decoded.value.single().mediaStoreDedupeByHash)
+
+        val legacy = StateCodec.decodeRules(
+            """[{"id":"r1","profileId":"p1","name":"Old","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"sync"}]""",
+        )
+        assertTrue(legacy.ok)
+        assertNull(legacy.value.single().mediaStoreSource)
+        assertTrue(legacy.value.single().mediaStoreDedupeByHash)
+    }
+
+    @Test
+    fun corruptMediaStoreFieldsAreNormalizedWithoutFailingTheRuleList() {
+        val decoded = StateCodec.decodeRules(
+            """[
+              {"id":"r1","profileId":"p1","name":"Bad source","localTreeUri":"content://tree/x","localLabel":"X","remotePath":"a","mediaStoreSource":"BOGUS","mediaStoreDedupeByHash":"yes"},
+              {"id":"r2","profileId":"p1","name":"SAF wins","localTreeUri":"content://tree/y","localLabel":"Y","remotePath":"b","mediaStoreSource":"IMAGES"},
+              {"id":"r3","profileId":"p1","name":"Source wins","localTreeUri":"mediastore://images","localLabel":"Z","remotePath":"c","mediaStoreSource":"VIDEOS"},
+              {"id":"r4","profileId":"p1","name":"Legacy sentinel","localTreeUri":"mediaSTORE://images-videos/","localLabel":"L","remotePath":"d"}
+            ]""",
+        )
+        assertTrue(decoded.ok)
+        assertEquals(4, decoded.value.size)
+        val bad = decoded.value[0]
+        assertNull(bad.mediaStoreSource)
+        assertTrue(bad.mediaStoreDedupeByHash)
+        assertEquals("content://tree/x", bad.localTreeUri)
+
+        val safWins = decoded.value[1]
+        assertNull(safWins.mediaStoreSource)
+        assertEquals("content://tree/y", safWins.localTreeUri)
+
+        val sourceWins = decoded.value[2]
+        assertEquals(MediaStoreSource.VIDEOS, sourceWins.mediaStoreSource)
+        assertEquals(MediaStoreSource.VIDEOS.treeUri, sourceWins.localTreeUri)
+
+        val legacySentinel = decoded.value[3]
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS, legacySentinel.mediaStoreSource)
+        assertEquals(MediaStoreSource.IMAGES_AND_VIDEOS.treeUri, legacySentinel.localTreeUri)
+    }
+
+    @Test
+    fun ruleIdentityIncludesMediaStoreSourceButNotDedupeFlag() {
+        val saf = FolderRule(
+            id = "r1", profileId = "p1", name = "R",
+            localTreeUri = "content://tree/x", localLabel = "X", remotePath = "sync",
+        )
+        val images = saf.copy(
+            localTreeUri = MediaStoreSource.IMAGES.treeUri,
+            mediaStoreSource = MediaStoreSource.IMAGES,
+        )
+        val videos = images.copy(mediaStoreSource = MediaStoreSource.VIDEOS)
+        assertFalse(RuleIdentity.sameIdentity(saf, images))
+        assertFalse(RuleIdentity.sameIdentity(images, videos))
+        // Same source + sentinel, toggling dedupe keeps records.
+        assertTrue(RuleIdentity.sameIdentity(images, images.copy(mediaStoreDedupeByHash = false)))
+    }
+
+    @Test
+    fun unknownMediaStoreSentinelsAreRejectedByCodecEvenWithoutSource() {
+        val decoded = StateCodec.decodeRules(
+            """[
+              {"id":"r1","profileId":"p1","name":"Bogus","localTreeUri":"mediastore://bogus","localLabel":"X","remotePath":"a"}
+            ]""",
+        )
+        assertFalse(decoded.ok)
+        assertTrue(decoded.value.isEmpty())
+
+        val bogusWithSource = StateCodec.decodeRules(
+            """[
+              {"id":"r2","profileId":"p1","name":"Bogus source","localTreeUri":"mediastore://bogus","localLabel":"X","remotePath":"b","mediaStoreSource":"IMAGES"}
+            ]""",
+        )
+        assertFalse(bogusWithSource.ok)
+        assertTrue(bogusWithSource.value.isEmpty())
+
+        val malformed = StateCodec.decodeRules(
+            """[
+              {"id":"r3","profileId":"p1","name":"Extra","localTreeUri":"mediastore://images/extra","localLabel":"X","remotePath":"c","mediaStoreSource":null}
+            ]""",
+        )
+        assertFalse(malformed.ok)
+        // Valid legacy sentinel without source still normalizes to a valid rule.
+        val legacy = StateCodec.decodeRules(
+            """[
+              {"id":"r4","profileId":"p1","name":"Legacy","localTreeUri":"mediaSTORE://images/","localLabel":"X","remotePath":"d"}
+            ]""",
+        )
+        assertTrue(legacy.ok)
+        assertEquals(MediaStoreSource.IMAGES, legacy.value.single().mediaStoreSource)
+        assertEquals(MediaStoreSource.IMAGES.treeUri, legacy.value.single().localTreeUri)
     }
 }

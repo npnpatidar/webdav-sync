@@ -56,6 +56,13 @@ interface LocalFs {
 
     /** App-private temp file used to spool encrypted/unknown-size uploads. */
     fun spoolFile(prefix: String, suffix: String): File
+
+    /**
+     * Optional user-facing guidance when [treeUri] is known but the local
+     * filesystem cannot access it (for example Android 14+ partial MediaStore
+     * selection). Null falls back to the caller's generic message.
+     */
+    fun accessHint(treeUri: String): String? = null
 }
 
 /** Real SAF implementation backed by [DocumentFile] + ContentResolver. */
@@ -134,7 +141,11 @@ object MimeTypes {
         "png" -> "image/png"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
-        "heic" -> "image/heic"
+        "heic", "heif" -> "image/heic"
+        "avif" -> "image/avif"
+        "bmp" -> "image/bmp"
+        "tif", "tiff" -> "image/tiff"
+        "svg" -> "image/svg+xml"
         "pdf" -> "application/pdf"
         "txt", "log", "md" -> "text/plain"
         "json" -> "application/json"
@@ -142,8 +153,13 @@ object MimeTypes {
         "zip" -> "application/zip"
         "mp3" -> "audio/mpeg"
         "m4a" -> "audio/mp4"
-        "mp4" -> "video/mp4"
+        "mp4", "m4v" -> "video/mp4"
+        "mov" -> "video/quicktime"
         "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "3gp" -> "video/3gpp"
+        "3g2" -> "video/3gpp2"
+        "mts", "m2ts" -> "video/mp2t"
         "csv" -> "text/csv"
         else -> "application/octet-stream"
     }

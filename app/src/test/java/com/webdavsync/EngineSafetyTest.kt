@@ -2,6 +2,7 @@ package com.webdavsync
 
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.LogOutcome
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.SafetyApproval
 import com.webdavsync.sync.SafetyBrake
@@ -990,5 +991,475 @@ class EngineSafetyTest {
         assertTrue(log.message.contains("already used"))
         assertTrue(log.message.contains("No synced or user files were deleted"))
         assertEquals(WorkerDecision.Outcome.SUCCESS, WorkerDecision.decide(replay, 0))
+    }
+    // ---- AUTO-09 MediaStore rules / dedupe integration ---------------------
+
+    private fun addMediaTree(
+        f: EngineFixture,
+        source: MediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+    ): FakeLocalFs.Node {
+        val root = f.fs.addTree("primary:Media")
+        f.fs.roots[source.treeUri] = root
+        return root
+    }
+
+    @Test
+    fun mediaStoreRuleSkipsDuplicateContentByHashBeforeUpload() {
+        val f = EngineFixture()
+        val root = addMediaTree(f)
+        f.fs.addFile(root, "b.jpg", "same".toByteArray(), modified = 100L)
+        f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 100L)
+        f.fs.addFile(root, "c.jpg", "other".toByteArray(), modified = 100L)
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = MediaStoreSource.IMAGES_AND_VIDEOS.treeUri,
+        ).copy(
+            mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+            mediaStoreDedupeByHash = true,
+        )
+        f.setState(listOf(rule))
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(2, s.uploaded)
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertTrue(f.remote.files.containsKey("camera/c.jpg"))
+        assertFalse(f.remote.files.containsKey("camera/b.jpg"))
+        assertTrue(s.messages.any { it.contains("skipped 1 duplicate media file by content hash") })
+        assertEquals(setOf("a.jpg", "c.jpg"), f.store.state.syncedFiles.map { it.relativePath }.toSet())
+    }
+
+    @Test
+    fun mediaStoreDedupeCanBeDisabledAndSafRulesNeverDedupe() {
+        val f = EngineFixture()
+        val root = addMediaTree(f, MediaStoreSource.IMAGES)
+        f.fs.addFile(root, "b.jpg", "same".toByteArray())
+        f.fs.addFile(root, "a.jpg", "same".toByteArray())
+        val mediaRule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = MediaStoreSource.IMAGES.treeUri,
+        ).copy(
+            mediaStoreSource = MediaStoreSource.IMAGES,
+            mediaStoreDedupeByHash = false,
+        )
+        f.setState(listOf(mediaRule))
+        val s = sync(f)
+        assertEquals(2, s.uploaded)
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertTrue(f.remote.files.containsKey("camera/b.jpg"))
+        assertTrue(s.messages.none { it.contains("duplicate media") })
+
+        // Non-MediaStore rules keep uploading both identical files even with
+        // the default dedupe flag true.
+        val g = EngineFixture()
+        val safRoot = g.tree()
+        g.fs.addFile(safRoot, "b.jpg", "same".toByteArray())
+        g.fs.addFile(safRoot, "a.jpg", "same".toByteArray())
+        val safRule = g.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "camera", include = listOf("jpg"))
+        g.setState(listOf(safRule))
+        val safSummary = sync(g)
+        assertEquals(2, safSummary.uploaded)
+        assertTrue(g.remote.files.containsKey("camera/a.jpg"))
+        assertTrue(g.remote.files.containsKey("camera/b.jpg"))
+    }
+
+    @Test
+    fun mediaStoreRuleFailsClearlyOnMissingPermissionAndSourceMismatch() {
+        val f = EngineFixture()
+        val root = addMediaTree(f)
+        f.fs.addFile(root, "a.jpg", "x".toByteArray())
+        f.fs.canReadTrees = false
+        val deniedRule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            treeUri = MediaStoreSource.IMAGES_AND_VIDEOS.treeUri,
+        ).copy(mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS)
+        f.setState(listOf(deniedRule))
+        val denied = sync(f)
+        assertEquals(1, denied.errors)
+        assertEquals(0, denied.uploaded)
+        assertTrue(denied.messages.single().contains("MediaStore permission required"))
+
+        val g = EngineFixture()
+        g.fs.canReadTrees = true
+        val mismatch = g.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            treeUri = MediaStoreSource.IMAGES.treeUri,
+        ).copy(mediaStoreSource = MediaStoreSource.VIDEOS)
+        g.setState(listOf(mismatch))
+        val bad = sync(g)
+        assertEquals(1, bad.errors)
+        assertTrue(bad.messages.single().contains("does not match"))
+        assertTrue(g.remote.files.isEmpty())
+    }
+
+    @Test
+    fun mediaStoreTwoWayDeletionHonorsMassDeleteBrake() {
+        val f = EngineFixture()
+        val root = addMediaTree(f)
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            propagateDeletions = true,
+            treeUri = MediaStoreSource.IMAGES_AND_VIDEOS.treeUri,
+        ).copy(
+            mediaStoreSource = MediaStoreSource.IMAGES_AND_VIDEOS,
+            mediaStoreDedupeByHash = false,
+        )
+        seedTracked(f, rule, root, count = 10, deleteLocalIndexes = (1..6).toSet())
+        val s = sync(f)
+        assertTrue(s.safetyBlocked)
+        assertEquals(SafetyReason.MASS_DELETE_PERCENT.name, s.safetyReason)
+        assertEquals(6, s.safetyDeleteCount)
+        assertTrue(s.uploaded == 0)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.deleteConditionalCalls.isEmpty())
+        assertEquals(10, f.store.state.syncedFiles.size)
+    }
+
+    private fun sha256Hex(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun dedupeSkippedLocalPreservesTwoWayAndPropagateDeletionState() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES_AND_VIDEOS
+        val root = addMediaTree(f, source)
+        val localA = f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 100L)
+        val localB = f.fs.addFile(root, "b.jpg", "same".toByteArray(), modified = 100L)
+        f.remote.addFile("camera/a.jpg", "same".toByteArray())
+        f.remote.addFile("camera/b.jpg", "DIFFERENT".toByteArray())
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            propagateDeletions = true,
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        val recordB = f.record(
+            rule = rule,
+            node = localB,
+            relativePath = "b.jpg",
+            syncedAt = f.now - day,
+            remoteSize = 9,
+            localSize = 4,
+            localModified = 100L,
+            localHash = sha256Hex("same"),
+        )
+        f.setState(listOf(rule), listOf(recordB))
+
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.uploaded)
+        assertEquals(0, s.downloaded)
+        assertEquals(0, s.conflicts)
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.deleteConditionalCalls.isEmpty())
+        assertFalse(f.remote.files.containsKey("camera/0.jpg"))
+        assertArrayEquals("DIFFERENT".toByteArray(), f.remote.files["camera/b.jpg"])
+        assertArrayEquals("same".toByteArray(), localB.content)
+        assertTrue(localB.exists())
+        assertTrue(localA.exists())
+        assertTrue("skipped duplicate must not be downloaded/replaced", f.fs.createdTempNames.isEmpty())
+        val keptRecordB = f.store.state.syncedFiles.single { it.relativePath == "b.jpg" }
+        assertEquals(recordB, keptRecordB)
+        assertFalse(keptRecordB.tombstone)
+    }
+
+    @Test
+    fun dedupeSkippedLocalIsNotUploadedOrConflictedInUploadOnly() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES
+        val root = addMediaTree(f, source)
+        val localA = f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 100L)
+        val localB = f.fs.addFile(root, "b.jpg", "same".toByteArray(), modified = 100L)
+        f.remote.addFile("camera/b.jpg", "REMOTE-DIFF".toByteArray())
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        val recordB = f.record(
+            rule = rule,
+            node = localB,
+            relativePath = "b.jpg",
+            syncedAt = f.now - day,
+            remoteSize = 11,
+            localSize = 4,
+            localModified = 100L,
+            localHash = sha256Hex("same"),
+        )
+        f.setState(listOf(rule), listOf(recordB))
+
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.conflicts)
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertArrayEquals("REMOTE-DIFF".toByteArray(), f.remote.files["camera/b.jpg"])
+        assertTrue(localA.exists())
+        assertTrue(localB.exists())
+        assertTrue(f.fs.createdTempNames.isEmpty())
+        assertEquals(recordB, f.store.state.syncedFiles.single { it.relativePath == "b.jpg" })
+    }
+
+    @Test
+    fun smallerDuplicateAppearingWithDedupeToggledOnLeavesExistingSkippedRecordsUntouched() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES_AND_VIDEOS
+        val root = addMediaTree(f, source)
+        val localA = f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 1000L)
+        val localB = f.fs.addFile(root, "b.jpg", "same".toByteArray(), modified = 1000L)
+        var rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            propagateDeletions = true,
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = false)
+        f.setState(listOf(rule))
+        val first = sync(f)
+        assertEquals(0, first.errors)
+        assertEquals(2, first.uploaded)
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertTrue(f.remote.files.containsKey("camera/b.jpg"))
+        val recordA = f.store.state.syncedFiles.single { it.relativePath == "a.jpg" }
+        val recordB = f.store.state.syncedFiles.single { it.relativePath == "b.jpg" }
+
+        // A lexicographically smaller duplicate appears and dedupe is toggled on.
+        val localZero = f.fs.addFile(root, "0.jpg", "same".toByteArray(), modified = 1000L)
+        rule = rule.copy(mediaStoreDedupeByHash = true)
+        f.setState(listOf(rule), f.store.state.syncedFiles)
+        val second = sync(f)
+        assertEquals(0, second.errors)
+        assertEquals(0, second.downloaded)
+        assertEquals(0, second.conflicts)
+        assertEquals(1, second.uploaded)
+        assertTrue(f.remote.files.containsKey("camera/0.jpg"))
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertTrue(f.remote.files.containsKey("camera/b.jpg"))
+        assertTrue(f.remote.moveCalls.isEmpty())
+        assertTrue(f.remote.deleteConditionalCalls.isEmpty())
+        assertTrue(localA.exists())
+        assertTrue(localB.exists())
+        assertTrue(localZero.exists())
+        assertEquals(recordA, f.store.state.syncedFiles.single { it.relativePath == "a.jpg" })
+        assertEquals(recordB, f.store.state.syncedFiles.single { it.relativePath == "b.jpg" })
+    }
+
+    @Test
+    fun expiryDeleteFailureLogsErrorProtectsRecordAndKeepsCompletedTransfers() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7)
+        val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+        for (i in 1..2) {
+            val name = "f$i.txt"
+            val bytes = "v$i".toByteArray()
+            val local = f.fs.addFile(root, name, bytes, modified = 500L + i)
+            f.remote.addFile("sync/$name", bytes)
+            records += f.record(
+                rule,
+                local,
+                relativePath = name,
+                syncedAt = f.now - 10 * day,
+                remoteSize = bytes.size.toLong(),
+                localSize = bytes.size.toLong(),
+                localModified = 500L + i,
+                localHash = sha256Hex("v$i"),
+            )
+        }
+        f.fs.addFile(root, "new.txt", "new".toByteArray(), modified = 777L)
+        f.setState(listOf(rule), records)
+        f.fs.beforeDelete = { node ->
+            if (node.name == "f2.txt") throw SecurityException("ownership/consent denied")
+        }
+        val before = f.store.state.syncedFiles.associateBy { it.relativePath }
+
+        val s = sync(f)
+        assertEquals(1, s.uploaded)
+        assertEquals(1, s.deletedExpired)
+        assertEquals(1, s.errors)
+        assertTrue(f.remote.files.containsKey("sync/new.txt"))
+        assertTrue(s.messages.any {
+            it.contains("delete expired f2.txt failed") && it.contains("ownership/consent denied")
+        })
+        val byPath = f.store.state.syncedFiles.associateBy { it.relativePath }
+        // Completed upload record persisted despite the expiry failure.
+        assertTrue(byPath.containsKey("new.txt"))
+        assertFalse(byPath.getValue("new.txt").tombstone)
+        // Successful expiry tombstoned; failed one stays untouched and retryable.
+        assertTrue(byPath.getValue("f1.txt").tombstone)
+        assertEquals(before.getValue("f2.txt"), byPath.getValue("f2.txt"))
+        assertFalse(byPath.getValue("f2.txt").tombstone)
+        assertTrue(f.fs.find(before.getValue("f2.txt").localUri)!!.exists())
+        val log = f.store.state.logs.last()
+        assertEquals(LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("delete expired f2.txt failed"))
+    }
+
+    @Test
+    fun dedupeReusesRecordHashWhenMetadataMatchesAndRepersistsComputedHashes() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES
+        val root = addMediaTree(f, source)
+        val local = f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 1000L)
+        f.remote.addFile("camera/a.jpg", "same".toByteArray())
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        val rec = f.record(
+            rule = rule,
+            node = local,
+            relativePath = "a.jpg",
+            syncedAt = f.now - day,
+            remoteSize = 4,
+            localSize = 4,
+            localModified = 1000L,
+            localHash = sha256Hex("same"),
+        )
+        f.setState(listOf(rule), listOf(rec))
+        val first = sync(f)
+        assertEquals(0, first.errors)
+        assertNull(f.fs.openInputAttemptsByName["a.jpg"])
+        assertEquals(rec, f.store.state.syncedFiles.single { it.relativePath == "a.jpg" })
+
+        // Metadata changed -> content hash must be recomputed (one read).
+        local.modified = 2000L
+        val second = sync(f)
+        assertEquals(0, second.errors)
+        assertEquals(1, f.fs.openInputAttemptsByName["a.jpg"])
+
+        // Computed hash is persisted into a matching legacy record without one.
+        val g = EngineFixture()
+        val gRoot = addMediaTree(g, source)
+        val gLocal = g.fs.addFile(gRoot, "a.jpg", "same".toByteArray(), modified = 1000L)
+        g.remote.addFile("camera/a.jpg", "same".toByteArray())
+        val gRule = g.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        val legacyRec = g.record(
+            rule = gRule,
+            node = gLocal,
+            relativePath = "a.jpg",
+            syncedAt = g.now - day,
+            remoteSize = 4,
+            localSize = 4,
+            localModified = 1000L,
+            localHash = null,
+        )
+        g.setState(listOf(gRule), listOf(legacyRec))
+        val migrated = sync(g)
+        assertEquals(0, migrated.errors)
+        assertEquals(sha256Hex("same"), g.store.state.syncedFiles.single { it.relativePath == "a.jpg" }.localHash)
+    }
+
+    @Test
+    fun mediaStoreExpirySkippedWhileAnyOtherEnabledRuleExists() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES_AND_VIDEOS
+        val root = addMediaTree(f, source)
+        val mediaRule = f.rule(
+            id = "media",
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "sync",
+            deleteAfterDays = 7,
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = false)
+        seedTracked(f, mediaRule, root, count = 1, expired = true)
+        val records = f.store.state.syncedFiles
+        val otherRoot = f.tree("primary:Other")
+        f.fs.addFile(otherRoot, "doc.txt", "doc".toByteArray(), modified = 500L)
+        val otherRule = f.rule(
+            id = "other",
+            treeId = "primary:Other",
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "docs",
+        )
+        f.setState(listOf(mediaRule, otherRule), records)
+        val mediaLocal = f.fs.children(root).single { it.isFile }
+
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(0, s.deletedExpired)
+        assertFalse(s.safetyBlocked)
+        assertTrue(mediaLocal.exists())
+        assertTrue(s.messages.any { it.contains("delete-after-sync for MediaStore is skipped") })
+        assertFalse(f.store.state.syncedFiles.any { it.tombstone })
+
+        // Disabling the other rule allows conservative expiry again.
+        f.setState(listOf(mediaRule, otherRule.copy(enabled = false)), f.store.state.syncedFiles)
+        val again = sync(f)
+        assertEquals(0, again.errors)
+        assertEquals(1, again.deletedExpired)
+        assertFalse(mediaLocal.exists())
+        assertTrue(f.store.state.syncedFiles.single { it.ruleId == "media" }.tombstone)
+    }
+
+    @Test
+    fun mediaStoreDownloadUsesFinalExtensionAndMimeForMediaTempsAndRejectsUnknown() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES_AND_VIDEOS
+        val root = addMediaTree(f, source)
+        f.remote.addFile("sync/photo.png", "PNGDATA".toByteArray())
+        f.remote.addFile("sync/clip.mp4", "MP4DATA".toByteArray())
+        val rule = f.rule(
+            mode = SyncMode.DOWNLOAD_ONLY,
+            remotePath = "sync",
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = false)
+        f.setState(listOf(rule))
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(2, s.downloaded)
+        val created = f.fs.createdFileMimes
+        assertEquals(2, created.size)
+        assertTrue(created.any { (name, mime) ->
+            name.startsWith(".wds-part-") && name.endsWith(".png") && mime == "image/png"
+        })
+        assertTrue(created.any { (name, mime) ->
+            name.startsWith(".wds-part-") && name.endsWith(".mp4") && mime == "video/mp4"
+        })
+        assertTrue(created.none { it.second == "image/jpeg" || it.second == "application/octet-stream" })
+        assertArrayEquals(
+            "PNGDATA".toByteArray(),
+            (f.fs.children(root).single { it.name == "photo.png" } as FakeLocalFs.Node).content,
+        )
+        assertArrayEquals(
+            "MP4DATA".toByteArray(),
+            (f.fs.children(root).single { it.name == "clip.mp4" } as FakeLocalFs.Node).content,
+        )
+        assertTrue(f.fs.createdTempNames.all { it.endsWith(".png") || it.endsWith(".mp4") })
+
+        // Unknown/unsupported media type is rejected clearly before any write.
+        val g = EngineFixture()
+        val gRoot = addMediaTree(g, source)
+        g.remote.addFile("sync/mystery.bin", "???".toByteArray())
+        val gRule = g.rule(
+            mode = SyncMode.DOWNLOAD_ONLY,
+            remotePath = "sync",
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = false)
+        g.setState(listOf(gRule))
+        val bad = sync(g)
+        assertEquals(1, bad.errors)
+        assertEquals(0, bad.downloaded)
+        assertTrue(bad.messages.any { it.contains("Unsupported media type") })
+        assertTrue(g.fs.children(gRoot).none { it.name == "mystery.bin" })
+        assertTrue(g.fs.createdFileMimes.isEmpty())
+        assertTrue(g.fs.createdTempNames.isEmpty())
     }
 }
