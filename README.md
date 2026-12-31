@@ -5,7 +5,21 @@ Selectively sync folders on a phone ↔ a private/self-hosted WebDAV server
 filter, remote directory, expiry and encryption settings — the same local
 folder can feed several rules, e.g. `*.jpg → /photos` and `*.pdf → /docs`.
 
-**Current version:** **0.7.0 (versionCode 10)** — **v0.7.0 released
+**Current development:** **v0.8 Phase 1 merged locally at `c88a7b9`** (branch
+`feature/v1-webdav-sync`, 4 ahead of `origin/main` `7017f67`; docs pending
+commit/push/CI; **unreleased**, version remains `0.7.0`/10; `v0.8.0` release
+pending owner) — quota preflight (DAV-08), checksum verification (DAV-09),
+server presets/fallbacks (DAV-13), deterministic performance harness (ARCH-07)
+and seeded fuzz/property tests (QA-04). **Live-rclone verification on
+`c88a7b9` passed** (`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): **1347
+total = 1346 passed + 1 rclone skip, 0 failures/errors, 68 suites**; lint
+clean (6 hints), debug+androidTest APKs built; +68 tests/+4 suites vs v0.7.0
+baseline 1279/64. Worktree equivalents: `/tmp/opencode/wt/v08-perf-fuzz`
+1295 total (1290 passed + 5 skipped, 66 suites), `/tmp/opencode/wt/v08-dav-fix`
+1331 total (1326 passed + 5 skipped, 66 suites). Reviews complete no P0/P1
+(`REVIEW.md` §§30–31).
+
+**Current release: 0.7.0 (versionCode 10)** — **v0.7.0 released
 2026-12-31 at `fb1a215`** (annotated tag `v0.7.0`; GitHub Release
 published/verified non-draft/non-prerelease). Assets: `webdav-sync-v0.7.0.apk`
 (2,565,681 B) + `SHA256SUMS`; published APK SHA-256
@@ -13,16 +27,97 @@ published/verified non-draft/non-prerelease). Assets: `webdav-sync-v0.7.0.apk`
 DN `CN=WebDAV Sync, OU=Release, O=npnpatidar, L=India, ST=India, C=IN`, cert
 SHA-256 `b56f9df1b3e937f40c8194752ef3f06732666c7a6bb9a43b85595a5ad3aa948d`;
 release workflow `52925532793` success; main CI on `fb1a215` green
-(`52923520195` build + live-webdav). Current mainline HEAD is `81ccd57`
-(post-release QA-07 release-check V3 parser hotfix, CI green `52927249026`;
-post-release docs follow-up pending commit; tag `v0.7.0` remains at `fb1a215`).
+(`52923520195` build + live-webdav). Pre-v0.8 mainline HEAD was `81ccd57`
+(post-release QA-07 release-check V3 parser hotfix, CI green `52927249026`),
+then post-release docs `7017f67` on `origin/main`; tag `v0.7.0` remains at
+`fb1a215`.
 Prior `v0.6.0` was **released**
 2026-12-29 at `f4ce09a` (tag `v0.6.0`; changelog `[0.6.0] - 2026-12-29`).
 `v0.5.1` was released 2026-12-28 at `727cb39` (tag `v0.5.1`; PR #1
 setup-gradle SHA bump merged as `f3502ad` with CI green; PR #3 Gradle wrapper
 + 10 deps deferred).
 
-**v0.7 "Everyday power & server compatibility" — Phase 8 polish (certificate expiry warnings + capability report copy/share UI) is released in v0.7.0 (`fb1a215`, tag `v0.7.0`)**
+**v0.8 "Protocol depth & performance" — Phase 1 merged locally at `c88a7b9` (unreleased; pending docs commit/push/CI; version remains `0.7.0`/10, v0.8.0 pending owner)**
+on branch `feature/v1-webdav-sync` (4 ahead of `origin/main` `7017f67`; no local `main`).
+Commits: `73097dc` ARCH-07/QA-04 tests/scripts (`feat/v08-perf-fuzz`), `1515a11`
+DAV-08/09/13 feature (`feat/v08-dav`), `56aae78` DAV review fixes
+(`feat/v08-dav-fix`), merge `c88a7b9`. **Main combined live-rclone verification
+on `c88a7b9` passed** (`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): **1347
+total = 1346 passed + 1 rclone skip, 0 failures/errors, 68 suites**; lint clean
+(6 hints), debug+androidTest APKs built. +68 tests/+4 suites vs v0.7.0 baseline
+1279/64: new `PerformanceHarnessTest` 9, `FuzzPropertyTest` 7,
+`QuotaAndChecksumTest` 33, `ServerPresetsTest` 11; changed
+`ConfigArchiveTest` 42→43, `PropfindParserTest` 19→20,
+`ServerSettingsUiHelpersTest` 13→14, `WebDavClientTest` 72→74,
+`WebDavUrlAndCodecTest` 27→30. Worktree equivalents: `/tmp/opencode/wt/v08-perf-fuzz`
+1295/66 (1290 passed + 5 skipped), `/tmp/opencode/wt/v08-dav-fix` 1331/66
+(1326 passed + 5 skipped). Reviews complete no P0/P1 (`REVIEW.md` §§30–31).
+Phase 1 delivers:
+- **Quota preflight (DAV-08 done-with-limits/partial)**: non-mutating Depth-0
+  root quota-only PROPFIND via `WebDavClient.fetchQuota` with structured
+  unsupported/malformed/HTTP/network results, cancellation and redirect
+  diagnostics; `Quota.kt` formatting/IEC/used%/validation/overflow and
+  `uploadWireBytes` matching WDS3/WDS4 padded encrypted sizes; engine
+  preflights once per rule when uploads/replace/conflict copies are planned,
+  blocks all planned uploads before MKCOL/transfer when remaining < planned
+  wire bytes (downloads/deletes continue), protects records/paths, counts
+  actual `quotaBlockedUploads`, decrements budget by actual remote size, fails
+  open with note for unknown/unsupported/fetch error/unknown size (known
+  lower-bound overflow blocks), late-conflict lazy budget/fail-open note;
+  worker quota-only immediate FAILURE vs mixed bounded retry + privacy-safe
+  remediation hint; UI quota IEC/% lines/cards/form/report/share labeled
+  `reported at last connection test`. Limits: no Depth-1 fallback, no
+  cross-rule cache, no periodic refresh (stale race), 206 Digest ignored, no
+  corrupt-remote rollback.
+- **Checksum verification (DAV-09 done-with-limits/partial)**: strict
+  `getcontentmd5` + RFC 3230 `Digest` parsing/selection (SHA-512 > SHA-256 >
+  MD5, constant-time compare, cached/reset `DigestSet` for replays);
+  `Want-Digest: sha-256,md5` on GET/PUT/HEAD; PROPFIND checksum properties;
+  client checksum-aware hooks preserving legacy APIs; engine verifies
+  downloads from listing + Full GET response Digest over raw wire bytes before
+  decrypt/promote (ciphertext for encrypted), mismatch discards temp/protects
+  record/old local untouched/no record; persists
+  `SyncedFileRecord.integrityMismatch=true` marker so next run never silently
+  BASELINE-accepts corrupt remote (Planner conflicts both/remote-only,
+  local-only re-upload when allowed/no local deletion; no conflict-copy/restore
+  of corrupt remote; explicit KEEP_LOCAL/KEEP_REMOTE resolution; verified
+  transfer clears marker); upload verifies PUT response over actual wire bytes
+  incl encrypted/spooled/replayed digest-auth/417, ambiguous recovery HEAD
+  checksum when present, mismatch fails safe/no record; 206 Digest ignored
+  (range-only) while listing checksum still applies. Limits: no vendor
+  Nextcloud/OC props, capability fields still unknown, legacy APIs unchanged,
+  corrupt remote not auto-deleted, streaming verify cancellation limit, marker
+  needs explicit resolution/transfer.
+- **Server presets and fallbacks (DAV-13 partial/done-with-limits)**: presets
+  `STANDARD`/`LEGACY_WEAK_ETAG`/`HTTP1_CONSERVATIVE`/`LEGACY_COMPAT`/
+  `NO_DEPTH0_STAT` apply only explicit fields, exact changes/risk/resulting
+  active limits/retained-risk notes, exact/custom mismatch detection, filtered
+  recommendations never auto-applied; profile `allowWeakServerEtags=false` and
+  `disableDepth0Stat=false` (StateCodec/ConfigArchive legacy defaults, corrupt
+  non-boolean fails profile decode); engine effective weak = rule OR profile,
+  `disableDepth0Stat` skips post-upload stat and fails closed pre-mutation
+  stat replace/delete/conflict unless weak compat on; same-size remote edit
+  risk window documented/tested; UI preset selector scrollable confirmation
+  dialog showing exact changes/active limits/risk, apply recommended only when
+  report suggests + confirming next applicable preset, active preset/limits on
+  form/cards/report hints. Limits: no silent fallback, no rule rewriting, no
+  Compose instrumentation tests.
+- **Performance harness + fuzz tests (ARCH-07 / QA-04 done-with-limits/partial)**:
+  `PerformanceHarnessTest` 9 deterministic benchmarks (10k/100k planner,
+  encrypted conflict-heavy, 50k filters, 10k-entry XML, 16 MiB streaming hash,
+  10k Unicode URLs/paths, 5k URL normalization, 10k StateCodec) with generous
+  ~6 s thresholds/`PERF` markers (~3.1 s suite in main XML; report 2.525 s);
+  executable `scripts/perf-harness.sh` (`--quick`, `--report`, `--root`,
+  `--ambient-env`/`--no-project-env`, `--help`) extracts timings/report without
+  secrets; `FuzzPropertyTest` 7 deterministic seeded tests (filter, Planner
+  invariants, hostile XML caps, URL/path roundtrip/no-double-encoding,
+  StateCodec corrupt JSON, pre-KDF ConfigArchive headers, LogRedaction secret
+  leak, ~1.9 s). Limits: formatter-sensitive XML parsing, non-atomic report,
+  no self-tests for some script flags, no PBKDF2 benchmark/fuzz, wall-clock
+  fuzz assertion, reference oracle shares filter methods, remaining fuzz
+  surfaces not covered.
+
+**Historical v0.7 "Everyday power & server compatibility" — Phase 8 polish (certificate expiry warnings + capability report copy/share UI) was released in v0.7.0 (`fb1a215`, tag `v0.7.0`)**
 at **`b6c80b1`** (feature `20d9ed6` `feat/v07-polish`, merge `b6c80b1` onto
 Phase 7 docs `255d73f`).
 **Worktree polish `/tmp/opencode/wt/v07-polish` XML: 1279 total = 1274 passed
@@ -177,13 +272,17 @@ export. **Historical Phase 3** (`4f91d4c`, docs `e23e95e`; 892/46;
 reliability, pure security/privacy helpers, schedule/conditions UI.
 Historical Phase 2 (`64d5a2e`; 709/37; §15) and Phase 1 (`95416d5`; 631/34;
 §14). See [CHANGELOG.md](CHANGELOG.md) `[0.7.0] - 2026-12-31` for v0.7
-phases 1–8 (Phase 8 current/released in v0.7.0; Phases 7/6/5/4b/4/3c/3/2/1
+phases 1–8 (Phase 8 historical/released in v0.7.0; Phases 7/6/5/4b/4/3c/3/2/1
 historical), `[0.6.0] - 2026-12-29` for released v0.6.0, and `[0.5.1] -
 2026-12-28` for prior history.
 
 ## Features
 
-- **Certificate expiry warnings & capability report copy/share (v0.7.0, Phase 8)**: Server settings TLS section shows informational expiry warnings for custom CA bundles and client certificate chains (parsed off-main from PEM/DER/Base64/PKCS#12 via existing TLS helpers with injected clock, 30-day default threshold, statuses OK/EXPIRING_SOON/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains, earliest expiry for CA bundles, malformed/blank never throws; pinned SHA-256 fingerprint only is UNKNOWN/no warning); server cards also show an async off-main custom CA expiry warning. Warnings never block saving and rotation stays manual via existing import/replace/remove; informational only (no push/automated rotation). The capability report dialog has **Copy** and **Share** actions using the sanitized allowlisted report builders (no URLs/credentials/server free text, Unicode/surrogate/caps), hidden when no report exists, with clipboard/`ACTION_SEND` chooser `runCatching`, share-failure clipboard fallback, accessible `liveRegion` feedback and FlowRow layout. Limits: EXPIRING_SOON red error styling, stale CA warning brief linger on same-profile CA change, direct huge-input `CertExpiryUi` cap after trim/isBlank, share-failure fallback error color, no Compose instrumentation tests.
+- **Quota preflight and storage display (v0.8 Phase 1, DAV-08, done-with-limits/partial)**: tests/queries server quota via a read-only Depth-0 root PROPFIND and shows IEC/% quota lines on server cards/form/capability report/share (`reported at last connection test`). Sync preflights once per rule before planned uploads/replace/conflict-copy uploads when quota is supported, blocks uploads before MKCOL/transfer if remaining space is below planned wire bytes (using exact WDS3/WDS4 padded encrypted sizes), while downloads/deletes still run. Unknown/unsupported/fetch error/unknown size fail open with a note; known lower-bound overflow blocks. Limits: no Depth-1 fallback, no cross-rule cache, no periodic refresh, 206 Digest ignored, no corrupt-remote rollback.
+- **Server checksum verification (v0.8 Phase 1, DAV-09, done-with-limits/partial)**: requests and parses `getcontentmd5`, RFC 3230 `Digest`, and generic `checksum` properties; sends `Want-Digest: sha-256,md5` on GET/PUT/HEAD. Verifies download listing + GET response Digest over raw wire bytes before decrypt/promote (ciphertext for encrypted) and upload PUT response checksum over actual wire bytes (incl. encrypted/spooled/replayed digest-auth/417 and HEAD recovery). A mismatch fails safe, cleans temp/protects records, and persists an `integrityMismatch` marker so the next run never silently accepts/baselines corrupt remote data; explicit KEEP_LOCAL/KEEP_REMOTE resolution or a verified transfer clears it. Limits: no vendor Nextcloud/OC properties, capability fields stay unknown, legacy APIs unchanged, corrupt remote not auto-deleted, 206 partial response Digest ignored (range-only), streaming verify cancellation limit.
+- **Server compatibility presets & fallbacks (v0.8 Phase 1, DAV-13, partial/done-with-limits)**: presets `STANDARD`, `LEGACY_WEAK_ETAG`, `HTTP1_CONSERVATIVE`, `LEGACY_COMPAT`, `NO_DEPTH0_STAT` apply only explicit profile fields, show exact changes/risk/active limits/retained risks, detect custom/mismatched profiles, and are never auto-applied. Profile `allowWeakServerEtags` and `disableDepth0Stat` default false with strict state/config decoding; engine effective weak compat is rule OR profile, and stat-disabled paths fail closed unless weak compat is on (same-size remote edit risk window before next listing documented/tested). Limits: no silent fallback, no rule rewriting, no Compose instrumentation tests.
+- **Performance harness & fuzz/property tests (v0.8 Phase 1, ARCH-07/QA-04, done-with-limits/partial)**: 9 deterministic JVM benchmarks with generous ~6 s thresholds/`PERF` markers and executable `scripts/perf-harness.sh` (`--quick`, `--report`, `--root`, `--ambient-env`, `--help`); 7 seeded fuzz/property tests for filters, Planner invariants, hostile XML caps, URL/path roundtrip, StateCodec corrupt JSON, pre-KDF ConfigArchive headers, and log redaction. Limits: formatter-sensitive XML parsing, non-atomic report, no self-tests for some script flags, no PBKDF2 benchmark/fuzz, wall-clock fuzz assertion, shared filter reference oracle, remaining fuzz surfaces.
+- **Certificate expiry warnings & capability report copy/share (v0.7.0 released, Phase 8)**: Server settings TLS section shows informational expiry warnings for custom CA bundles and client certificate chains (parsed off-main from PEM/DER/Base64/PKCS#12 via existing TLS helpers with injected clock, 30-day default threshold, statuses OK/EXPIRING_SOON/EXPIRED/UNPARSEABLE/UNKNOWN, leaf selection for chains, earliest expiry for CA bundles, malformed/blank never throws; pinned SHA-256 fingerprint only is UNKNOWN/no warning); server cards also show an async off-main custom CA expiry warning. Warnings never block saving and rotation stays manual via existing import/replace/remove; informational only (no push/automated rotation). The capability report dialog has **Copy** and **Share** actions using the sanitized allowlisted report builders (no URLs/credentials/server free text, Unicode/surrogate/caps), hidden when no report exists, with clipboard/`ACTION_SEND` chooser `runCatching`, share-failure clipboard fallback, accessible `liveRegion` feedback and FlowRow layout. Limits: EXPIRING_SOON red error styling, stale CA warning brief linger on same-profile CA change, direct huge-input `CertExpiryUi` cap after trim/isBlank, share-failure fallback error color, no Compose instrumentation tests.
 - **Multiple WebDAV accounts** — add as many server profiles as you need
   (home NAS, office Nextcloud, …). Every folder rule chooses its own
   account, and one sync run covers enabled rules across *all* accounts.
@@ -851,6 +950,8 @@ Accounts with 2FA need a Nextcloud **app password**, not the login password.
 
 ## Known limitations (by design)
 
+- **Quota/checksum/presets (v0.8 Phase 1)**: quota has no Depth-1 fallback, cross-rule cache, periodic refresh/stale-race protection, or corrupt-remote rollback; 206 partial response `Digest` is ignored (range-only; listing checksum still applies); checksum verification supports standard `getcontentmd5`/`Digest`/`checksum` properties only (no vendor Nextcloud/ownCloud props; capability fields stay unknown; legacy APIs unchanged; corrupt remote not auto-deleted; marker resolution requires explicit conflict resolution/transfer; streaming verify cancellation limit); presets never auto-apply, never rewrite rules, have no Compose instrumentation tests, and disabling Depth-0 stat retains a documented same-size remote edit window before next listing (fail-closed pre-mutation unless weak compat on).
+- **Performance/fuzz harness (v0.8 Phase 1)**: perf report parsing is formatter-sensitive and report writing non-atomic; some `perf-harness.sh` flags have no self-tests; no PBKDF2 benchmark/fuzz; fuzz tests use a wall-clock assertion, share filter reference methods, and do not yet cover sidecar/chunk manifests, conflict policy matrix, version rotation, or KeyStore crypto.
 - **ETag propagation safety**: edit/delete propagation uses `If-Match`
   ETags (and changed-ETag detection against the recorded baseline); a
   transport 412 always stops without overwriting. With **Propagate edits**
@@ -1233,6 +1334,10 @@ export ANDROID_HOME=/path/to/android-sdk   # platforms android-37.0, build-tools
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
   :app:assembleDebugAndroidTest
 # APK: app/build/outputs/apk/debug/app-debug.apk
+
+# ARCH-07 deterministic performance harness (full or --quick; optional report)
+scripts/perf-harness.sh --quick
+scripts/perf-harness.sh --report /tmp/perf-report.txt
 ```
 
 Release checklist (read-only; manual owner gate for commit/tag/push/sign/
@@ -1271,7 +1376,33 @@ Check** workflow (`workflow_dispatch`) runs with `--ambient-env --skip-live
 
 ## Testing status
 
-**1279 tests on the v0.7.0 release (Phase 8 code at `b6c80b1`; released at `fb1a215`; 64 suites)** —
+**1347 tests on v0.8 Phase 1 current development (merged locally at `c88a7b9`; unreleased, version still `0.7.0`/10; 68 suites)** —
+**Main combined live-rclone verification on `c88a7b9` passed
+(`/tmp/opencode/v08-phase1-live.log`, `EXIT:0`): 1347 total = 1346 passed + 1
+rclone skip, 0 failures/errors, 68 suites**; lint clean (6 hints); debug +
+androidTest APKs built. Worktree equivalents: `/tmp/opencode/wt/v08-perf-fuzz`
+**1295 total = 1290 passed + 5 `LiveWebDavTest` skipped, 66 suites**;
+`/tmp/opencode/wt/v08-dav-fix` **1331 total = 1326 passed + 5 skipped, 66
+suites**. +68 tests/+4 suites vs v0.7.0 baseline 1279/64: new
+`PerformanceHarnessTest` 9 (~3.1 s main XML), `FuzzPropertyTest` 7 (~1.9 s),
+`QuotaAndChecksumTest` 33, `ServerPresetsTest` 11; changed `ConfigArchiveTest`
+42→43, `PropfindParserTest` 19→20, `ServerSettingsUiHelpersTest` 13→14,
+`WebDavClientTest` 72→74, `WebDavUrlAndCodecTest` 27→30. Commits: `73097dc`
+(perf/fuzz), `1515a11` (DAV), `56aae78` (review fixes), merge `c88a7b9` on
+post-release docs `7017f67`; branch `feature/v1-webdav-sync` 4 ahead of
+`origin/main`; docs pending commit/push/CI. Reviews: perf/fuzz 1 review no
+P0/P1; DAV 3 specialist reviews no P0, P1s (upload checksum mismatch lost
+next-run BASELINE silent acceptance; encrypted/padded quota undercount) + P2s
+fixed `56aae78`; delta no P0/P1 (P2 note double late-quota skip note;
+`REVIEW.md` §§30–31). P2/test gaps: quota no Depth-1 fallback/cache/periodic
+refresh/stale race, 206 Digest ignored, no corrupt-remote rollback; checksum
+no vendor props/capability unknown/legacy APIs/corrupt remote not auto-deleted/
+marker explicit resolution/streaming cancellation limit; presets no silent
+fallback/rule rewrite/Compose tests; perf report non-atomic/formatter-sensitive
+XML parsing/no script self-tests for some flags/no PBKDF2 benchmark/fuzz;
+fuzz wall-clock assertion/shared filter oracle/remaining fuzz surfaces.
+
+**Historical v0.7.0 release: 1279 tests (Phase 8 code at `b6c80b1`; released at `fb1a215`; 64 suites)** —
 `/tmp/opencode/wt/v07-polish` XML: **1279 total = 1274 passed + 5 opt-in
 `LiveWebDavTest` skipped, 0 failures/errors, 64 suites**. **Main combined
 live-rclone verification on `b6c80b1` passed (`/tmp/opencode/v07-phase8-live.log`, `EXIT:0`)** (1279 total = 1278 passed + 1 rclone skip, 0 failures/errors, 64 suites). +7 tests/+1 suite vs Phase 7 baseline
@@ -1285,9 +1416,10 @@ verified; artifacts copied to `~/Download/webdav-sync-v0.7.0.apk` +
 green). Local signed release build on `fb1a215` passed full unit/lint/debug/
 androidTest/assembleRelease (1279 tests, 0 failures; local APK SHA differs
 from published CI asset due non-reproducible build, cert SHA matches).
-Current mainline HEAD `81ccd57` (post-release QA-07 release-check V3 parser
-hotfix, CI green `52927249026`; post-release docs follow-up pending commit;
-tag `v0.7.0` remains at `fb1a215`). Version is **`0.7.0`/10**; prior
+Pre-v0.8 mainline HEAD `81ccd57` (post-release QA-07 release-check V3 parser
+hotfix, CI green `52927249026`), then post-release docs `7017f67` on
+`origin/main`; tag `v0.7.0` remains at `fb1a215`. Version remains
+**`0.7.0`/10** during unreleased v0.8 Phase 1 development at `c88a7b9`; prior
 `v0.6.0` released 2026-12-29 at `f4ce09a`. Reviews: 2 specialist reviews found no P0/P1 (P2
 notes: EXPIRING_SOON warning uses error red styling; stale CA warning lingers
 briefly when same profile CA changes; `CertExpiryUi` huge-input size cap
@@ -1344,8 +1476,11 @@ skipped, lint clean. Historical `8b8c050` (`feat/verify-contents`): 500 tests
 = 499 passed + 1 skipped with live rclone, 26 suites. Historical v0.5.1 at
 `af0315e`: 468 tests = 467 passed + 1 skipped with live rclone, 25 suites;
 `v0.5.0` at `a9e9a61`: 419 tests = 418 passed + 1 skipped with live rclone.
-Coverage includes pure-JVM logic, MockWebServer WebDAV client tests (72),
-config archive engine/UI (42+22), transfer progress/control/UI (15+8+14),
+Coverage includes pure-JVM logic, MockWebServer WebDAV client tests (74),
+config archive engine/UI (43+22), v0.8 quota/checksum/preset tests
+(`QuotaAndChecksumTest` 33, `ServerPresetsTest` 11), performance harness
+(`PerformanceHarnessTest` 9) and fuzz/property tests (`FuzzPropertyTest` 7),
+transfer progress/control/UI (15+8+14),
 automation contract/link/plugin/runtime (18+14+25), Phase 5 safety/engine/UI (21+33+9),
 DAV conditionals/backoff (5+7), notification/worker helpers,
 capability probe/UI helpers, TLS/CA/client-cert/proxy tests,
@@ -1364,7 +1499,7 @@ release-check shell script self-tests (220 assertions after `81ccd57`),
 Keystore blob framing, trash/retention (40), Range resume (40), download caps
 (4), encrypted folders/padding (29), final review fixes (43), planner (30),
 hash hardening (25), content hash (3), verify contents (30), cross-run resume
-(30), replace fallback (9), weak ETag compatibility (17), URL/codec (27),
+(30), replace fallback (9), weak ETag compatibility (17), URL/codec (30),
 paths (9), and end-to-end `SyncEngine` tests (87) against in-memory
 SAF/WebDAV fakes. Lint debug + release (`abortOnError`,
 `warningsAsErrors`), R8 release builds and `:app:assembleDebugAndroidTest`
