@@ -109,6 +109,14 @@ object TransferJournal {
     const val DEFAULT_RUN_TTL_MS = 7L * 24L * 60L * 60L * 1000L
     const val DEFAULT_RUN_STALE_MS = 15L * 60L * 1000L
 
+    /**
+     * Fail-closed sentinel returned by `SyncStore.currentJournalGeneration()`
+     * when the generation cannot be read. Never a valid persisted generation
+     * (valid counters are >= 0); callers must treat < 0 as stale/read error and
+     * must not use it to authorize journal completion merges.
+     */
+    const val CONFIG_GENERATION_UNAVAILABLE = -1L
+
     /** Domain-separated SHA-256 helpers (length-prefixed fields like ResumeSidecar). */
     private const val ENTRY_KEY_DOMAIN = "wds-transfer-journal-entry-key-v1"
     private const val BINDING_HASH_DOMAIN = "wds-transfer-journal-binding-v1"
@@ -504,8 +512,15 @@ object TransferJournal {
         return if (safe >= Long.MAX_VALUE - 1L) Long.MAX_VALUE else safe + 1L
     }
 
-    fun isCurrentGeneration(state: JournalState, expectedGeneration: Long): Boolean =
-        state.configGeneration == normalizeConfigGeneration(expectedGeneration)
+    /**
+     * True only when [expectedGeneration] is a valid non-negative generation
+     * equal to the state's generation. Negative sentinels (e.g.
+     * [CONFIG_GENERATION_UNAVAILABLE]) never match any valid state.
+     */
+    fun isCurrentGeneration(state: JournalState, expectedGeneration: Long): Boolean {
+        if (expectedGeneration < 0L) return false
+        return state.configGeneration == normalizeConfigGeneration(expectedGeneration)
+    }
 
     /**
      * Explicit generation-invalidation helper used by recovery: a matching
@@ -1677,10 +1692,10 @@ class JournalState(
         return result
     }
 
-    /** Redacted: counts only; never paths/refs/secrets. */
+    /** Redacted: counts only; never paths/refs/secrets or raw generation counter. */
     override fun toString(): String =
         "JournalState(schemaVersion=$schemaVersion, " +
-            "configGeneration=$configGeneration, updatedAtEpochMs=$updatedAtEpochMs, " +
+            "configGeneration=<redacted>, updatedAtEpochMs=$updatedAtEpochMs, " +
             "entries=${entries.size}, runs=${runs.size})"
 
 }

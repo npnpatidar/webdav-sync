@@ -73,12 +73,25 @@ data class AppState(
 /** Storage surface used by SyncEngine (implemented by [Store], faked in tests). */
 interface SyncStore {
     suspend fun load(): AppState
+
+    /**
+     * Atomically read-modify-writes synced records (used by the engine).
+     * XFER-07 S2 generation decision: removals performed here intentionally do
+     * NOT bump the journal/config generation because the engine mutates
+     * records (prunes/tombstones/removes) on every normal sync run under the
+     * same journal generation (journal completions commit through the merge
+     * path). Explicit configuration/record resets through [Store]'s
+     * `saveSyncedFiles`/`updateRulesAndSynced`/profile-clear/import paths do
+     * bump.
+     */
     suspend fun updateSynced(transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>): List<SyncedFileRecord>
 
     /**
      * Atomically checks the freshest persisted rule before mutating synced
      * records. Returns false (and writes nothing) when the rule no longer
-     * exists or [ruleMatches] is false.
+     * exists or [ruleMatches] is false. Like [updateSynced], ordinary engine
+     * record removals here intentionally do not bump the journal generation;
+     * explicit record/rule resets through Store's configuration paths do.
      */
     suspend fun updateSyncedIfRule(
         ruleId: String,
@@ -214,6 +227,12 @@ interface SyncStore {
      * XFER-07 S2: current main-Store journal/config generation counter
      * (persisted outside [AppState]/ConfigArchive; default 0 for minimal
      * fakes). Incremented atomically by config-affecting Store edits.
+     *
+     * Implementations that can fail to read storage must return a negative
+     * sentinel ([TransferJournal.CONFIG_GENERATION_UNAVAILABLE], -1) rather
+     * than 0 (which is a valid generation). Callers must treat any value < 0
+     * as stale/read error and must not call [applyJournalCompletions] with it;
+     * apply rejects negative expected generations fail-closed.
      */
     suspend fun currentJournalGeneration(): Long = 0L
 
@@ -222,9 +241,20 @@ interface SyncStore {
      * [ruleId] into synced records in ONE Store edit after validating fresh
      * rule enabled/identity and optional [expectedBinding]/[expectedGeneration]
      * (stale generation/rule mismatch rejects with no record writes). The
-     * default fails safe as [JournalMergeStatus.UNSUPPORTED] so existing
-     * fakes compile unchanged; [Store] and the engine test fake implement
-     * parity. Never writes the separate journal store.
+     * production-safe contract requires BOTH a non-null fresh
+     * [expectedBinding] and a non-null non-negative [expectedGeneration];
+     * callers without them are rejected fail-closed as
+     * [JournalMergeStatus.INVALID_REQUEST] (negative generation as
+     * [JournalMergeStatus.STALE_GENERATION]). S3/S4 engine wiring must pass
+     * the fresh rule binding and main-Store generation to every call.
+     * Validation/merge is rechecked inside the DataStore transaction against
+     * the freshest persisted rules/profiles/generation/records. Corrupt raw
+     * config/records are backed up fill-only-if-absent and left untouched
+     * (CORRUPT_CONFIG/CORRUPT_SYNCED); a failed backup/edit write aborts
+     * fail-closed without overwriting raw state. The default fails safe as
+     * [JournalMergeStatus.UNSUPPORTED] so existing fakes compile unchanged;
+     * [Store] and the engine test fake implement parity. Never writes the
+     * separate journal store.
      */
     suspend fun applyJournalCompletions(
         ruleId: String,
@@ -507,7 +537,9 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 }.mapTo(HashSet()) { it.id }
                 removeListingStatesForRules(prefs, affected)
             }
-            if (!current.ok || !rules.ok || profilesJournalAffected(current.value, profiles)) {
+            if (!current.ok || !rules.ok ||
+                profilesJournalAffected(current.value, profiles, rules.value)
+            ) {
                 bumpJournalGeneration(prefs)
             }
         }
@@ -814,19 +846,47 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             TransferJournal.formatConfigGeneration(TransferJournal.nextConfigGeneration(current))
     }
 
-    private fun profileAccountChangedForJournal(a: ServerProfile, b: ServerProfile): Boolean =
-        !sameProfileAccount(a, b) || !SyncListingBinding.sameListingAccount(a, b)
+    /**
+     * Journal profile account key. Uses the canonical WebDAV URL (path-case
+     * sensitive) when valid, otherwise falls back to a normalized raw string so
+     * an unchanged profile with an invalid/blank URL never causes spurious
+     * generation bumps. Includes the auth scheme because journal rule bindings
+     * hash it (Basic <-> Digest switches change what a journal entry means).
+     */
+    private fun journalProfileUrl(profile: ServerProfile): String =
+        WebDavUrl.validateAndNormalize(profile.baseUrl).normalized
+            ?: profile.baseUrl.trim().trimEnd('/').lowercase(java.util.Locale.ROOT)
 
-    /** Profile delete or account (URL/username) change invalidates journal entries. */
+    private fun journalProfileAuth(profile: ServerProfile): String =
+        profile.auth.name.trim().uppercase(java.util.Locale.ROOT)
+
+    private fun profileAccountChangedForJournal(a: ServerProfile, b: ServerProfile): Boolean =
+        journalProfileUrl(a) != journalProfileUrl(b) ||
+            a.username.trim() != b.username.trim() ||
+            journalProfileAuth(a) != journalProfileAuth(b)
+
+    /**
+     * Existing-profile delete/account/auth change invalidates journal entries.
+     * Adding a profile that fills a previously orphan rule's `profileId` also
+     * changes that rule's binding/scope (missing profile -> concrete profile)
+     * and bumps when the prior state was clean.
+     */
     private fun profilesJournalAffected(
         oldProfiles: List<ServerProfile>,
         newProfiles: List<ServerProfile>,
+        rules: List<FolderRule>,
     ): Boolean {
+        val oldById = oldProfiles.associateBy { it.id }
         val newById = newProfiles.associateBy { it.id }
-        return oldProfiles.any { old ->
-            val new = newById[old.id] ?: return@any true
-            profileAccountChangedForJournal(old, new)
+        if (oldProfiles.any { old ->
+                val new = newById[old.id] ?: return@any true
+                profileAccountChangedForJournal(old, new)
+            }
+        ) {
+            return true
         }
+        val addedIds = newProfiles.filter { it.id !in oldById }.mapTo(HashSet()) { it.id }
+        return addedIds.isNotEmpty() && rules.any { it.profileId in addedIds }
     }
 
     /**
@@ -1039,6 +1099,23 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         dataStore.edit { prefs -> clearAllListingStates(prefs) }
     }
 
+    /**
+     * Copies [key]'s corrupt raw value into its `_corrupt_backup` slot only
+     * when no backup is already present, preserving the first/oldest corrupt
+     * evidence like [preserveCorruptBackups]. Called inside the same atomic
+     * edit that reports CORRUPT_CONFIG/CORRUPT_SYNCED without touching the raw
+     * key; if the edit/backup write fails the transaction aborts fail-closed
+     * and the raw value stays untouched.
+     */
+    private fun backupCorruptRawIfAbsent(
+        prefs: MutablePreferences,
+        key: Preferences.Key<String>,
+    ) {
+        val raw = prefs[key] ?: return
+        val backupKey = Keys.backupKeyOf(key)
+        if (prefs[backupKey] == null) prefs[backupKey] = raw
+    }
+
     // -- XFER-07 S2 journal generation/merge APIs ----------------------------
 
     override suspend fun currentJournalGeneration(): Long = try {
@@ -1048,7 +1125,9 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
-        0L
+        // Fail closed: -1 never matches a valid persisted generation (>= 0) so
+        // callers cannot mistake a read failure for generation 0.
+        TransferJournal.CONFIG_GENERATION_UNAVAILABLE
     }
 
     override suspend fun applyJournalCompletions(
@@ -1062,9 +1141,19 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         var result = JournalCompletionResult(JournalMergeStatus.UNSUPPORTED)
         dataStore.edit { prefs ->
             val generation = journalGeneration(prefs)
-            if (expectedGeneration != null &&
-                generation != TransferJournal.normalizeConfigGeneration(expectedGeneration)
-            ) {
+            // Production-safe contract: never merge without both a fresh
+            // expected binding and a valid non-negative expected generation
+            // (S3/S4 must always pass both). Validation rechecks inside this
+            // transaction against the freshest persisted state.
+            if (expectedBinding == null || expectedGeneration == null) {
+                result = JournalCompletionResult(
+                    status = JournalMergeStatus.INVALID_REQUEST,
+                    generation = generation,
+                    rejected = completions.size,
+                )
+                return@edit
+            }
+            if (expectedGeneration < 0L || generation != expectedGeneration) {
                 result = JournalCompletionResult(
                     status = JournalMergeStatus.STALE_GENERATION,
                     generation = generation,
@@ -1075,6 +1164,11 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             val rules = StateCodec.decodeRules(prefs[Keys.rules])
             val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
             if (!rules.ok || !profiles.ok) {
+                // Corrupt raw config blobs are backed up fill-only-if-absent
+                // and left untouched; backup happens in this same edit so a
+                // backup write failure aborts fail-closed.
+                if (!rules.ok) backupCorruptRawIfAbsent(prefs, Keys.rules)
+                if (!profiles.ok) backupCorruptRawIfAbsent(prefs, Keys.profiles)
                 result = JournalCompletionResult(
                     status = JournalMergeStatus.CORRUPT_CONFIG,
                     generation = generation,
@@ -1101,9 +1195,8 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             }
             val freshProfile = profiles.value.firstOrNull { it.id == freshRule.profileId }
             if (freshProfile == null ||
-                (expectedBinding != null &&
-                    (expectedBinding.ruleId != ruleId ||
-                        !expectedBinding.matches(freshRule, freshProfile)))
+                expectedBinding.ruleId != ruleId ||
+                !expectedBinding.matches(freshRule, freshProfile)
             ) {
                 result = JournalCompletionResult(
                     status = JournalMergeStatus.IDENTITY_MISMATCH,
@@ -1130,7 +1223,10 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             }
             val synced = StateCodec.decodeSynced(prefs[Keys.synced])
             if (!synced.ok) {
-                prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+                // Preserve any pre-existing corrupt backup (fill only when
+                // absent like preserveCorruptBackups) and never overwrite the
+                // corrupt raw synced blob; same-edit failure aborts fail-closed.
+                backupCorruptRawIfAbsent(prefs, Keys.synced)
                 result = JournalCompletionResult(
                     status = JournalMergeStatus.CORRUPT_SYNCED,
                     generation = generation,
@@ -1165,7 +1261,10 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
 
     /**
      * Atomically read-modify-writes the synced-file records (used by the
-     * engine). Returns the resulting list.
+     * engine). Returns the resulting list. XFER-07 S2 decision: ordinary
+     * engine-driven removals here intentionally do not bump the journal
+     * generation (the engine runs under one generation; explicit resets use
+     * saveSyncedFiles/updateRulesAndSynced/profile-clear/import paths).
      */
     override suspend fun updateSynced(
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
@@ -1319,6 +1418,11 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         }
     }
 
+    /**
+     * Engine-path conditional record update; maintains the same documented
+     * decision as [updateSynced]: ordinary record removals under the current
+     * generation do not bump (explicit configuration/record resets do).
+     */
     override suspend fun updateSyncedIfRule(
         ruleId: String,
         ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
@@ -1381,9 +1485,14 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             } else if (clearRecordsForProfile || listingAccountChanged) {
                 removeListingStatesForRules(prefs, affected)
             }
-            // XFER-07 S2: profile account change, profile-driven record clear
-            // or untrusted prior state invalidates journal entries atomically.
+            // XFER-07 S2: profile account/auth change, profile-driven record
+            // clear, adding a profile that fills an orphan rule's profileId
+            // (changes its binding/scope) or untrusted prior state invalidates
+            // journal entries atomically.
+            val fillsOrphanRuleProfile = oldProfile == null &&
+                rules.any { it.profileId == profile.id }
             if (!current.ok || !rulesResult.ok || clearRecordsForProfile ||
+                fillsOrphanRuleProfile ||
                 (oldProfile != null && profileAccountChangedForJournal(oldProfile, profile))
             ) {
                 bumpJournalGeneration(prefs)
@@ -1426,10 +1535,11 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             } else {
                 removeListingStatesForRules(prefs, affectedListing)
             }
-            // XFER-07 S2: profile deletion/account changes invalidate journal
-            // entries atomically; profile additions/renames do not.
+            // XFER-07 S2: profile deletion/account/auth changes and adding a
+            // profile that fills an existing orphan rule's profileId invalidate
+            // journal entries atomically; unrelated additions/renames do not.
             if (!current.ok || !rulesResult.ok ||
-                profilesJournalAffected(oldProfiles, updatedProfiles)
+                profilesJournalAffected(oldProfiles, updatedProfiles, rules)
             ) {
                 bumpJournalGeneration(prefs)
             }

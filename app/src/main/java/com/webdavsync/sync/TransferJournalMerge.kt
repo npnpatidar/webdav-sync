@@ -26,12 +26,30 @@ import com.webdavsync.data.SyncedFileRecord
  * - [JournalCompletion.removed]: removes only records matching the exact
  *   `(ruleId, relativePath)` key;
  * - [JournalCompletion.tombstone]: marks an existing matching record as a
- *   tombstone (preserving its baseline/local URI); no-op when absent;
+ *   tombstone (preserving its baseline/local URI); no-op when absent; newer
+ *   tombstone completions advance the stored timestamp so older upserts cannot
+ *   clear the protection later;
  * - [JournalCompletion.integrityMismatch]: writes/updates an integrity marker
- *   preserving the old baseline where present (mirrors engine marker semantics);
+ *   matching engine marker semantics (direction `"UPLOAD"`, 0/null remote
+ *   baseline on insert; existing markers preserve remote baseline and only
+ *   update local fields when known); no-op when an existing record is newer and
+ *   absent local URI never inserts;
  * - otherwise: inserts or replaces the record for `(ruleId, relativePath)`,
  *   using [JournalCompletion.localUri] when supplied or preserving the existing
- *   local URI on update; never inserts a new record without a local URI.
+ *   local URI on update; nullable sizes/mtimes preserve the existing baseline
+ *   when unknown while legitimate zero sizes are applied; never inserts a new
+ *   record without a local URI.
+ *
+ * Existing-record safety guard (matching engine DAV-09/verified transfer
+ * semantics): a completion strictly older than the existing record is a no-op
+ * and an equal-timestamp completion never clears existing protection or
+ * replaces a clean baseline. Only a strictly newer clean transfer completion
+ * (non-tombstone upsert) may replace a record and clear `integrityMismatch`
+ * or `tombstone`, exactly like a fresh verified transfer/re-upload/re-download
+ * record; protection-increasing completions (marker/tombstone) never clear the
+ * other protection flag, and equal-timestamp markers preserve an existing
+ * tombstone. Newer removals delete the matching record. [apply] itself enforces
+ * [JournalMerge.MAX_COMPLETIONS], rejecting oversized batches unchanged.
  *
  * Duplicate completions for the same `(ruleId, relativePath)` are resolved
  * deterministically independent of input order: newest [JournalCompletion.syncedAtEpochMs]
@@ -73,7 +91,11 @@ data class JournalRuleBinding(
 /**
  * Validated synced-record completion. `direction` uses the existing
  * [SyncedFileRecord.direction] strings (`UPLOAD`, `DOWNLOAD`, `BASELINE`).
- * At most one of [removed], [tombstone] and [integrityMismatch] may be true.
+ * Numeric metadata is nullable: `null` means unknown/absent (preserve the
+ * existing baseline on update), while `0` is a legitimate explicit value
+ * (including zero-byte sizes; for modified timestamps 0 remains the existing
+ * "unknown" convention on marker updates). At most one of [removed],
+ * [tombstone] and [integrityMismatch] may be true.
  */
 data class JournalCompletion(
     val ruleId: String,
@@ -81,10 +103,10 @@ data class JournalCompletion(
     val syncedAtEpochMs: Long,
     val direction: String = "UPLOAD",
     val localUri: String? = null,
-    val localSize: Long = 0L,
-    val localModified: Long = 0L,
-    val remoteSize: Long = 0L,
-    val remoteModified: Long = 0L,
+    val localSize: Long? = null,
+    val localModified: Long? = null,
+    val remoteSize: Long? = null,
+    val remoteModified: Long? = null,
     val remoteEtag: String? = null,
     val localHash: String? = null,
     val tombstone: Boolean = false,
@@ -101,7 +123,8 @@ data class JournalCompletion(
             tombstone -> "TOMBSTONE"
             integrityMismatch -> "INTEGRITY_MARKER"
             else -> "UPSERT"
-        }}, direction=$direction, localSize=$localSize, remoteSize=$remoteSize, " +
+        }}, direction=$direction, localSize=${localSize ?: "unknown"}, " +
+            "remoteSize=${remoteSize ?: "unknown"}, " +
             "hasLocalUri=${localUri != null}, hasRemoteEtag=${remoteEtag != null}, " +
             "hasLocalHash=${localHash != null})"
 }
@@ -115,6 +138,9 @@ enum class JournalMergeStatus {
     CORRUPT_SYNCED,
     CORRUPT_CONFIG,
     INVALID_COMPLETIONS,
+
+    /** Unsafe/incomplete request (e.g. missing expected binding or generation). */
+    INVALID_REQUEST,
     UNSUPPORTED,
 }
 
@@ -135,8 +161,9 @@ data class JournalCompletionResult(
 ) {
     val isApplied: Boolean get() = status == JournalMergeStatus.APPLIED
 
+    /** Redacted: the generation counter is never rendered into logs. */
     override fun toString(): String =
-        "JournalCompletionResult(status=$status, generation=$generation, " +
+        "JournalCompletionResult(status=$status, generation=<redacted>, " +
             "applied=$applied, changed=$changed, inserted=$inserted, " +
             "updated=$updated, removed=$removed, rejected=$rejected)"
 
@@ -166,14 +193,11 @@ object JournalMerge {
         if (!TransferJournal.isValidRuleId(completion.ruleId)) return false
         if (!TransferJournal.isValidRelativePath(completion.relativePath)) return false
         if (completion.direction !in ALLOWED_DIRECTIONS) return false
-        if (completion.syncedAtEpochMs < 0L ||
-            completion.localSize < 0L ||
-            completion.localModified < 0L ||
-            completion.remoteSize < 0L ||
-            completion.remoteModified < 0L
-        ) {
-            return false
-        }
+        if (completion.syncedAtEpochMs < 0L) return false
+        completion.localSize?.let { if (it < 0L) return false }
+        completion.localModified?.let { if (it < 0L) return false }
+        completion.remoteSize?.let { if (it < 0L) return false }
+        completion.remoteModified?.let { if (it < 0L) return false }
         val flags = listOf(completion.removed, completion.tombstone, completion.integrityMismatch)
         if (flags.count { it } > 1) return false
         completion.localUri?.let { uri ->
@@ -321,6 +345,9 @@ object JournalMerge {
         completions: List<JournalCompletion>,
         protectedPaths: Set<String> = emptySet(),
     ): Outcome {
+        if (completions.size > MAX_COMPLETIONS) {
+            return Outcome(records = records, rejected = completions.size)
+        }
         val winnersByPath = LinkedHashMap<String, JournalCompletion>()
         var rejected = 0
         for (completion in completions) {
@@ -355,15 +382,33 @@ object JournalMerge {
             when {
                 completion.removed -> {
                     if (indices.isNotEmpty()) {
-                        for (index in indices.asReversed()) next.removeAt(index)
-                        removed += indices.size
-                        changed += indices.size
+                        for (index in indices.asReversed()) {
+                            val old = next[index]
+                            // Older removals never delete a newer baseline; equal
+                            // timestamp removals never clear existing protection.
+                            if (completion.syncedAtEpochMs < old.syncedAtEpochMs) continue
+                            if (completion.syncedAtEpochMs == old.syncedAtEpochMs &&
+                                (old.integrityMismatch || old.tombstone)
+                            ) {
+                                continue
+                            }
+                            next.removeAt(index)
+                            removed++
+                            changed++
+                        }
                     }
                 }
                 completion.tombstone -> {
                     for (index in indices) {
                         val old = next[index]
-                        val new = old.copy(tombstone = true)
+                        if (completion.syncedAtEpochMs < old.syncedAtEpochMs) continue
+                        // Tombstones add protection and never clear an existing
+                        // integrity marker; advance the timestamp so a later
+                        // older upsert cannot clear the tombstone either.
+                        val new = old.copy(
+                            syncedAtEpochMs = maxOf(old.syncedAtEpochMs, completion.syncedAtEpochMs),
+                            tombstone = true,
+                        )
                         if (new != old) {
                             next[index] = new
                             updated++
@@ -375,20 +420,28 @@ object JournalMerge {
                     if (indices.isNotEmpty()) {
                         for (index in indices) {
                             val old = next[index]
+                            if (completion.syncedAtEpochMs < old.syncedAtEpochMs) continue
+                            val equalTimestamp = completion.syncedAtEpochMs == old.syncedAtEpochMs
                             val new = old.copy(
                                 ruleId = completion.ruleId,
                                 relativePath = completion.relativePath,
                                 syncedAtEpochMs = completion.syncedAtEpochMs,
                                 direction = old.direction,
                                 localUri = completion.localUri ?: old.localUri,
-                                localSize = completion.localSize,
-                                localModified = completion.localModified,
-                                remoteSize = if (completion.remoteSize > 0L) {
-                                    completion.remoteSize
-                                } else {
-                                    old.remoteSize
-                                },
-                                tombstone = false,
+                                localSize = completion.localSize ?: old.localSize,
+                                // 0 = unknown modified time in SyncedFileRecord;
+                                // preserve the old baseline unless a real mtime
+                                // was supplied (null and 0 both mean unknown).
+                                localModified = completion.localModified?.takeIf { it > 0L }
+                                    ?: old.localModified,
+                                // Nullable: null preserves old; explicit 0 is a
+                                // legitimate zero-byte remote size.
+                                remoteSize = completion.remoteSize ?: old.remoteSize,
+                                tombstone = if (equalTimestamp) old.tombstone else false,
+                                // Engine marker semantics preserve remote baseline.
+                                remoteModified = old.remoteModified,
+                                remoteEtag = old.remoteEtag,
+                                localHash = old.localHash,
                                 integrityMismatch = true,
                             )
                             if (new != old) {
@@ -405,18 +458,18 @@ object JournalMerge {
                                 ruleId = completion.ruleId,
                                 relativePath = completion.relativePath,
                                 syncedAtEpochMs = completion.syncedAtEpochMs,
-                                direction = completion.direction,
-                                localSize = completion.localSize,
-                                localModified = completion.localModified,
-                                remoteSize = if (completion.remoteSize > 0L) {
-                                    completion.remoteSize
-                                } else {
-                                    completion.localSize
-                                },
+                                // Engine marker insertion always creates an
+                                // UPLOAD marker with empty remote baseline.
+                                direction = "UPLOAD",
+                                localSize = completion.localSize ?: 0L,
+                                localModified = completion.localModified ?: 0L,
+                                remoteSize = completion.remoteSize
+                                    ?: completion.localSize
+                                    ?: 0L,
                                 tombstone = false,
-                                remoteModified = completion.remoteModified,
-                                remoteEtag = completion.remoteEtag,
-                                localHash = completion.localHash,
+                                remoteModified = 0L,
+                                remoteEtag = null,
+                                localHash = null,
                                 integrityMismatch = true,
                             )
                             inserted++
@@ -431,25 +484,32 @@ object JournalMerge {
                         // rule/path in persisted state.)
                         val index = indices.first()
                         val old = next[index]
-                        val new = old.copy(
-                            localUri = completion.localUri ?: old.localUri,
-                            ruleId = completion.ruleId,
-                            relativePath = completion.relativePath,
-                            syncedAtEpochMs = completion.syncedAtEpochMs,
-                            direction = completion.direction,
-                            localSize = completion.localSize,
-                            localModified = completion.localModified,
-                            remoteSize = completion.remoteSize,
-                            tombstone = false,
-                            remoteModified = completion.remoteModified,
-                            remoteEtag = completion.remoteEtag,
-                            localHash = completion.localHash,
-                            integrityMismatch = false,
-                        )
-                        if (new != old) {
-                            next[index] = new
-                            updated++
-                            changed++
+                        // Existing-record safety guard: older/equal clean
+                        // completions never replace baseline metadata or clear
+                        // protection; only a strictly newer clean transfer
+                        // completion (verified re-upload/download) may replace
+                        // the record and clear tombstone/integrityMismatch.
+                        if (completion.syncedAtEpochMs > old.syncedAtEpochMs) {
+                            val new = old.copy(
+                                localUri = completion.localUri ?: old.localUri,
+                                ruleId = completion.ruleId,
+                                relativePath = completion.relativePath,
+                                syncedAtEpochMs = completion.syncedAtEpochMs,
+                                direction = completion.direction,
+                                localSize = completion.localSize ?: old.localSize,
+                                localModified = completion.localModified ?: old.localModified,
+                                remoteSize = completion.remoteSize ?: old.remoteSize,
+                                tombstone = false,
+                                remoteModified = completion.remoteModified ?: old.remoteModified,
+                                remoteEtag = completion.remoteEtag,
+                                localHash = completion.localHash,
+                                integrityMismatch = false,
+                            )
+                            if (new != old) {
+                                next[index] = new
+                                updated++
+                                changed++
+                            }
                         }
                     } else {
                         val uri = completion.localUri
@@ -460,11 +520,11 @@ object JournalMerge {
                                 relativePath = completion.relativePath,
                                 syncedAtEpochMs = completion.syncedAtEpochMs,
                                 direction = completion.direction,
-                                localSize = completion.localSize,
-                                localModified = completion.localModified,
-                                remoteSize = completion.remoteSize,
+                                localSize = completion.localSize ?: 0L,
+                                localModified = completion.localModified ?: 0L,
+                                remoteSize = completion.remoteSize ?: 0L,
                                 tombstone = false,
-                                remoteModified = completion.remoteModified,
+                                remoteModified = completion.remoteModified ?: 0L,
                                 remoteEtag = completion.remoteEtag,
                                 localHash = completion.localHash,
                                 integrityMismatch = false,
@@ -501,13 +561,13 @@ object JournalMerge {
         if (result != 0) return result
         result = a.direction.compareTo(b.direction)
         if (result != 0) return result
-        result = a.localSize.compareTo(b.localSize)
+        result = compareNullable(a.localSize, b.localSize)
         if (result != 0) return result
-        result = a.localModified.compareTo(b.localModified)
+        result = compareNullable(a.localModified, b.localModified)
         if (result != 0) return result
-        result = a.remoteSize.compareTo(b.remoteSize)
+        result = compareNullable(a.remoteSize, b.remoteSize)
         if (result != 0) return result
-        result = a.remoteModified.compareTo(b.remoteModified)
+        result = compareNullable(a.remoteModified, b.remoteModified)
         if (result != 0) return result
         result = compareNullable(a.remoteEtag, b.remoteEtag)
         if (result != 0) return result
@@ -526,6 +586,13 @@ object JournalMerge {
     }
 
     private fun compareNullable(a: String?, b: String?): Int = when {
+        a == null && b == null -> 0
+        a == null -> -1
+        b == null -> 1
+        else -> a.compareTo(b)
+    }
+
+    private fun compareNullable(a: Long?, b: Long?): Int = when {
         a == null && b == null -> 0
         a == null -> -1
         b == null -> 1

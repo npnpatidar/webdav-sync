@@ -18,6 +18,7 @@ import com.webdavsync.data.SyncRunMetric
 import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.TransferDiagnosticEntry
+import com.webdavsync.data.WebDavAuth
 import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.ConfigArchiveException
 import com.webdavsync.sync.ConfigArchiveError
@@ -42,7 +43,10 @@ import com.webdavsync.sync.JournalRunSource
 import com.webdavsync.sync.JournalRunStatus
 import com.webdavsync.sync.JournalStage
 import com.webdavsync.sync.JournalState
+import com.webdavsync.sync.LocalEntry
 import com.webdavsync.sync.MergeConflictPolicy
+import com.webdavsync.sync.Planner
+import com.webdavsync.sync.RemoteEntry
 import com.webdavsync.sync.TransferJournal
 import com.webdavsync.sync.TransferJournalCodec
 import com.webdavsync.sync.toConfigState
@@ -53,13 +57,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 
 /**
@@ -83,6 +92,10 @@ class TransferJournalStoreIntegrationTest {
         val generationKey = stringPreferencesKey("journal_generation")
         val syncedKey = stringPreferencesKey("synced_json")
         val rulesKey = stringPreferencesKey("rules_json")
+        val profilesKey = stringPreferencesKey("profiles_json")
+        val syncedBackupKey = stringPreferencesKey("synced_json_corrupt_backup")
+        val rulesBackupKey = stringPreferencesKey("rules_json_corrupt_backup")
+        val profilesBackupKey = stringPreferencesKey("profiles_json_corrupt_backup")
 
         override fun close() {
             scope.cancel()
@@ -167,10 +180,10 @@ class TransferJournalStoreIntegrationTest {
         syncedAtEpochMs: Long = now,
         direction: String = "UPLOAD",
         localUri: String? = "content://doc/$ruleId/$path",
-        localSize: Long = 11L,
-        localModified: Long = 700L,
-        remoteSize: Long = 21L,
-        remoteModified: Long = 800L,
+        localSize: Long? = 11L,
+        localModified: Long? = 700L,
+        remoteSize: Long? = 21L,
+        remoteModified: Long? = 800L,
         remoteEtag: String? = "\"new-$path\"",
         localHash: String? = hashA,
         tombstone: Boolean = false,
@@ -824,6 +837,7 @@ class TransferJournalStoreIntegrationTest {
                         path = "a.txt",
                         localUri = "content://doc/r1/a-new",
                         localSize = 100L,
+                        syncedAtEpochMs = now + 1_000L,
                     ),
                 ),
             )
@@ -892,6 +906,7 @@ class TransferJournalStoreIntegrationTest {
                         integrityMismatch = true,
                         remoteEtag = "\"ignored\"",
                         localHash = null,
+                        syncedAtEpochMs = now + 2_000L,
                     ),
                 ),
             )
@@ -929,12 +944,26 @@ class TransferJournalStoreIntegrationTest {
             records = f.store.load().syncedFiles
             val newMarker = records.single { it.ruleId == "r1" && it.relativePath == "marker-new.txt" }
             assertTrue(newMarker.integrityMismatch)
-            assertEquals(12L, newMarker.remoteSize)
+            // Explicit zero remote size is legitimate and stays 0 (not replaced
+            // by localSize) matching engine marker insertion zero semantics.
+            assertEquals(0L, newMarker.remoteSize)
+            assertEquals("UPLOAD", newMarker.direction)
+            assertEquals(0L, newMarker.remoteModified)
+            assertEquals(null, newMarker.remoteEtag)
+            assertEquals(null, newMarker.localHash)
 
             // Remove touches only the exact (rule, path) record.
             result = f.store.applyJournalCompletions(
                 "r1", b1, 0L,
-                listOf(completion(ruleId = "r1", path = "marker-new.txt", removed = true, localUri = null)),
+                listOf(
+                    completion(
+                        ruleId = "r1",
+                        path = "marker-new.txt",
+                        removed = true,
+                        localUri = null,
+                        syncedAtEpochMs = now + 1_000L,
+                    ),
+                ),
             )
             assertTrue(result.isApplied)
             assertEquals(1, result.removed)
@@ -950,7 +979,13 @@ class TransferJournalStoreIntegrationTest {
             // Idempotent repeated batch yields identical records and no changes.
             val batch = listOf(
                 completion(ruleId = "r1", path = "idem-insert.txt", localUri = "content://doc/r1/idem"),
-                completion(ruleId = "r1", path = "a.txt", localUri = "content://doc/r1/a-idem", localSize = 77L),
+                completion(
+                    ruleId = "r1",
+                    path = "a.txt",
+                    localUri = "content://doc/r1/a-idem",
+                    localSize = 77L,
+                    syncedAtEpochMs = now + 3_000L,
+                ),
                 completion(ruleId = "r1", path = "b.txt", tombstone = true, localUri = null),
             )
             val first = f.store.applyJournalCompletions("r1", b1, 0L, batch)
@@ -1185,8 +1220,9 @@ class TransferJournalStoreIntegrationTest {
             assertEquals(1, result.rejected)
             assertEquals(baseRecords, f.store.load().syncedFiles)
 
-            // Missing rule.
-            result = f.store.applyJournalCompletions("missing", null, 0L, listOf(c))
+            // Missing rule (fresh binding + generation required).
+            val missingBinding = binding(rule("missing"), p1)
+            result = f.store.applyJournalCompletions("missing", missingBinding, 0L, listOf(c))
             assertEquals(JournalMergeStatus.RULE_MISSING, result.status)
             assertEquals(baseRecords, f.store.load().syncedFiles)
 
@@ -1246,9 +1282,20 @@ class TransferJournalStoreIntegrationTest {
             )
             assertEquals(JournalMergeStatus.STALE_GENERATION, result.status)
             assertEquals(genAfterAccount, result.generation)
-            // No expected generation still rejects the old identity binding.
+            // Null expected generation is rejected fail-closed (S3/S4 must
+            // always pass both fresh binding AND generation).
             result = f.store.applyJournalCompletions("r1", enabledBinding, null, listOf(c))
-            assertEquals(JournalMergeStatus.IDENTITY_MISMATCH, result.status)
+            assertEquals(JournalMergeStatus.INVALID_REQUEST, result.status)
+            // Null expected binding is likewise rejected even with matching gene.
+            result = f.store.applyJournalCompletions(
+                "r1", null, genAfterAccount, listOf(c),
+            )
+            assertEquals(JournalMergeStatus.INVALID_REQUEST, result.status)
+            // Negative sentinel is treated as stale/error and never matches 0.
+            result = f.store.applyJournalCompletions(
+                "r1", enabledBinding, TransferJournal.CONFIG_GENERATION_UNAVAILABLE, listOf(c),
+            )
+            assertEquals(JournalMergeStatus.STALE_GENERATION, result.status)
             assertEquals(baseRecords, f.store.load().syncedFiles)
 
             // Corrupt synced raw is backed up fail-closed and never overwritten.
@@ -1374,7 +1421,23 @@ class TransferJournalStoreIntegrationTest {
             )
             assertEquals(
                 JournalMergeStatus.RULE_MISSING,
-                fake.applyJournalCompletions("missing", null, 0L, batch).status,
+                fake.applyJournalCompletions(
+                    "missing", binding(rule("missing"), p1), 0L, batch,
+                ).status,
+            )
+            assertEquals(
+                JournalMergeStatus.INVALID_REQUEST,
+                fake.applyJournalCompletions("r1", null, 0L, batch).status,
+            )
+            assertEquals(
+                JournalMergeStatus.INVALID_REQUEST,
+                fake.applyJournalCompletions("r1", b1, null, batch).status,
+            )
+            assertEquals(
+                JournalMergeStatus.STALE_GENERATION,
+                fake.applyJournalCompletions(
+                    "r1", b1, TransferJournal.CONFIG_GENERATION_UNAVAILABLE, batch,
+                ).status,
             )
             assertEquals(
                 JournalMergeStatus.IDENTITY_MISMATCH,
@@ -1420,4 +1483,1000 @@ class TransferJournalStoreIntegrationTest {
         assertFalse(result.isApplied)
         assertEquals(0, result.inserted)
     }
+
+    @Test
+    fun staleOlderEqualAndNewerUpsertsPreserveOrClearProtectionSafely() {
+        val markerBaseline = record(
+            "r1", "marker.txt",
+            localUri = "content://doc/r1/marker-old",
+            localSize = 10L,
+            remoteSize = 20L,
+            remoteEtag = "\"old-marker\"",
+            localHash = hashB,
+            integrityMismatch = true,
+            syncedAtEpochMs = now,
+        )
+        val older = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now - 1L,
+            localUri = "content://doc/r1/stale",
+            localSize = 99L,
+            remoteSize = 101L,
+            remoteEtag = "\"stale\"",
+            localHash = hashA,
+        )
+        val equal = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now,
+            localUri = "content://doc/r1/tie",
+            localSize = 98L,
+            remoteSize = 100L,
+            remoteEtag = "\"tie\"",
+            localHash = hashA,
+        )
+        val newer = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now + 1L,
+            localUri = "content://doc/r1/newer",
+            localSize = 30L,
+            localModified = 700L,
+            remoteSize = 40L,
+            remoteModified = 800L,
+            remoteEtag = "\"newer\"",
+            localHash = hashA,
+        )
+
+        // Older completion over integrity marker: no mutation at all.
+        val staleMarker = JournalMerge.apply(listOf(markerBaseline), "r1", listOf(older))
+        assertEquals(1, staleMarker.applied)
+        assertEquals(0, staleMarker.changed)
+        assertEquals(0, staleMarker.updated)
+        assertEquals(0, staleMarker.rejected)
+        assertEquals(markerBaseline, staleMarker.records.single())
+
+        // Equal timestamp tie fail-safe preserves protection AND baseline.
+        val tieMarker = JournalMerge.apply(listOf(markerBaseline), "r1", listOf(equal))
+        assertEquals(1, tieMarker.applied)
+        assertEquals(0, tieMarker.changed)
+        assertEquals(markerBaseline, tieMarker.records.single())
+
+        // Planner safety implication: protected marker still forces conflict,
+        // never a silent baseline/upload/download.
+        val protectedRecord = staleMarker.records.single()
+        val plan = Planner.plan(
+            mode = SyncMode.TWO_WAY,
+            locals = listOf(LocalEntry("marker.txt", 10L, 500L)),
+            remotes = listOf(RemoteEntry("marker.txt", 20L, 600L, etag = "\"old-marker\"")),
+            includeExtensions = emptyList(),
+            excludeExtensions = emptyList(),
+            syncedRecords = mapOf("marker.txt" to protectedRecord),
+            propagateEdits = true,
+            propagateDeletions = true,
+        )
+        assertTrue("marker path must remain a conflict", "marker.txt" in plan.conflicts)
+        assertTrue(plan.uploads.isEmpty() && plan.downloads.isEmpty() && plan.deleteLocals.isEmpty())
+
+        // Strictly newer clean transfer completion replaces and clears marker.
+        val refreshed = JournalMerge.apply(listOf(markerBaseline), "r1", listOf(newer))
+        assertEquals(1, refreshed.changed)
+        assertEquals(1, refreshed.updated)
+        val clean = refreshed.records.single()
+        assertFalse(clean.integrityMismatch)
+        assertFalse(clean.tombstone)
+        assertEquals("content://doc/r1/newer", clean.localUri)
+        assertEquals(now + 1L, clean.syncedAtEpochMs)
+        assertEquals(30L, clean.localSize)
+        assertEquals(700L, clean.localModified)
+        assertEquals(40L, clean.remoteSize)
+        assertEquals(800L, clean.remoteModified)
+        assertEquals("\"newer\"", clean.remoteEtag)
+        assertEquals(hashA, clean.localHash)
+        // Idempotent re-apply of the same newer completion is a no-op.
+        val reapply = JournalMerge.apply(refreshed.records, "r1", listOf(newer))
+        assertEquals(0, reapply.changed)
+        assertEquals(refreshed.records, reapply.records)
+
+        // Tombstone protection: older/equal upserts preserve tombstone;
+        // tombstone timestamp advances so a timestamp between old baseline and
+        // tombstone event cannot clear it either.
+        val tombOld = record(
+            "r1", "tomb.txt",
+            localUri = "content://doc/r1/tomb",
+            integrityMismatch = false,
+            tombstone = false,
+            syncedAtEpochMs = now,
+        )
+        val tombEvent = completion(
+            "r1", "tomb.txt",
+            syncedAtEpochMs = now + 100L,
+            localUri = null,
+            tombstone = true,
+        )
+        val tombstoned = JournalMerge.apply(listOf(tombOld), "r1", listOf(tombEvent))
+        assertTrue(tombstoned.records.single().tombstone)
+        assertEquals(now + 100L, tombstoned.records.single().syncedAtEpochMs)
+        val between = completion(
+            "r1", "tomb.txt",
+            syncedAtEpochMs = now + 50L,
+            localUri = "content://doc/r1/tomb-between",
+            localSize = 1L,
+        )
+        val afterBetween = JournalMerge.apply(tombstoned.records, "r1", listOf(between))
+        assertEquals(0, afterBetween.changed)
+        assertTrue(afterBetween.records.single().tombstone)
+        assertEquals(tombstoned.records.single(), afterBetween.records.single())
+        val tieTomb = completion(
+            "r1", "tomb.txt",
+            syncedAtEpochMs = now + 100L,
+            localUri = "content://doc/r1/tomb-tie",
+            localSize = 2L,
+        )
+        val afterTie = JournalMerge.apply(tombstoned.records, "r1", listOf(tieTomb))
+        assertEquals(0, afterTie.changed)
+        assertTrue(afterTie.records.single().tombstone)
+        val clearTomb = completion(
+            "r1", "tomb.txt",
+            syncedAtEpochMs = now + 300L,
+            localUri = "content://doc/r1/tomb-new",
+            localSize = 3L,
+            remoteSize = 4L,
+        )
+        val cleared = JournalMerge.apply(tombstoned.records, "r1", listOf(clearTomb))
+        assertFalse(cleared.records.single().tombstone)
+        assertEquals("content://doc/r1/tomb-new", cleared.records.single().localUri)
+
+        // Newer baseline record: older/equal upserts never overwrite metadata.
+        val newerRecord = record(
+            "r1", "newer.txt",
+            localUri = "content://doc/r1/newer-rec",
+            localSize = 42L,
+            remoteSize = 43L,
+            remoteEtag = "\"newer-rec\"",
+            localHash = hashB,
+            syncedAtEpochMs = now + 100L,
+        )
+        val olderUpsert = completion(
+            "r1", "newer.txt",
+            syncedAtEpochMs = now + 50L,
+            localUri = "content://doc/r1/old",
+            localSize = 1L,
+            remoteSize = 2L,
+            remoteEtag = "\"old\"",
+            localHash = hashA,
+        )
+        val equalUpsert = completion(
+            "r1", "newer.txt",
+            syncedAtEpochMs = now + 100L,
+            localUri = "content://doc/r1/equal",
+            localSize = 7L,
+            remoteSize = 8L,
+            remoteEtag = "\"equal\"",
+            localHash = hashA,
+        )
+        val olderResult = JournalMerge.apply(listOf(newerRecord), "r1", listOf(olderUpsert))
+        assertEquals(0, olderResult.changed)
+        assertEquals(newerRecord, olderResult.records.single())
+        val equalResult = JournalMerge.apply(listOf(newerRecord), "r1", listOf(equalUpsert))
+        assertEquals(0, equalResult.changed)
+        assertEquals(newerRecord, equalResult.records.single())
+
+        // Removal guard: older/equal removal never clears marker/tombstone.
+        val removalOlder = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now - 1L,
+            localUri = null,
+            removed = true,
+        )
+        val removalTie = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now,
+            localUri = null,
+            removed = true,
+        )
+        assertEquals(markerBaseline, JournalMerge.apply(listOf(markerBaseline), "r1", listOf(removalOlder)).records.single())
+        assertEquals(markerBaseline, JournalMerge.apply(listOf(markerBaseline), "r1", listOf(removalTie)).records.single())
+        val removalTieTomb = completion(
+            "r1", "tomb.txt",
+            syncedAtEpochMs = now + 100L,
+            localUri = null,
+            removed = true,
+        )
+        assertEquals(
+            tombstoned.records.single(),
+            JournalMerge.apply(tombstoned.records, "r1", listOf(removalTieTomb)).records.single(),
+        )
+        val removalNewer = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now + 1L,
+            localUri = null,
+            removed = true,
+        )
+        val removed = JournalMerge.apply(listOf(markerBaseline), "r1", listOf(removalNewer))
+        assertEquals(1, removed.removed)
+        assertEquals(1, removed.changed)
+        assertTrue(removed.records.isEmpty())
+    }
+
+    @Test
+    fun integrityMarkerMatchesEngineFieldSemanticsAndZeroSize() {
+        val existing = SyncedFileRecord(
+            localUri = "content://doc/r1/old",
+            ruleId = "r1",
+            relativePath = "marker.txt",
+            syncedAtEpochMs = now,
+            direction = "DOWNLOAD",
+            localSize = 10L,
+            localModified = 500L,
+            remoteSize = 20L,
+            tombstone = false,
+            remoteModified = 600L,
+            remoteEtag = "\"old\"",
+            localHash = hashB,
+            integrityMismatch = false,
+        )
+        // Null/unknown local metadata and all remote baseline fields preserved;
+        // remote fields supplied by marker are ignored like engine marker.
+        val markerUnknown = JournalCompletion(
+            ruleId = "r1",
+            relativePath = "marker.txt",
+            syncedAtEpochMs = now + 1L,
+            direction = "UPLOAD",
+            localUri = "content://doc/r1/fresh",
+            localSize = null,
+            localModified = null,
+            remoteSize = null,
+            remoteModified = 999L,
+            remoteEtag = "\"ignored\"",
+            localHash = hashA,
+            integrityMismatch = true,
+        )
+        val updatedUnknown = JournalMerge.apply(listOf(existing), "r1", listOf(markerUnknown))
+        val marker = updatedUnknown.records.single()
+        assertTrue(marker.integrityMismatch)
+        assertFalse(marker.tombstone)
+        assertEquals("DOWNLOAD", marker.direction)
+        assertEquals("content://doc/r1/fresh", marker.localUri)
+        assertEquals(10L, marker.localSize)
+        assertEquals(500L, marker.localModified)
+        assertEquals(20L, marker.remoteSize)
+        assertEquals(600L, marker.remoteModified)
+        assertEquals("\"old\"", marker.remoteEtag)
+        assertEquals(hashB, marker.localHash)
+        assertEquals(now + 1L, marker.syncedAtEpochMs)
+
+        // Zero-byte local and remote sizes are legitimate; modified timestamp
+        // 0 is the existing "unknown" convention and preserves the old value.
+        val markerZero = markerUnknown.copy(
+            syncedAtEpochMs = now + 2L,
+            localSize = 0L,
+            localModified = 0L,
+            remoteSize = 0L,
+        )
+        val zero = JournalMerge.apply(listOf(existing), "r1", listOf(markerZero)).records.single()
+        assertEquals(0L, zero.localSize)
+        assertEquals(500L, zero.localModified)
+        assertEquals(0L, zero.remoteSize)
+        assertEquals(600L, zero.remoteModified)
+        assertEquals("\"old\"", zero.remoteEtag)
+        assertEquals(hashB, zero.localHash)
+        assertTrue(zero.integrityMismatch)
+
+        // New marker insertion mirrors engine: UPLOAD, 0/null remote baseline,
+        // explicit zero remote size stays 0, null remote falls back to local.
+        val insertZeroRemote = JournalCompletion(
+            ruleId = "r1",
+            relativePath = "zero-remote.txt",
+            syncedAtEpochMs = now,
+            direction = "DOWNLOAD",
+            localUri = "content://doc/r1/zero-remote",
+            localSize = 7L,
+            localModified = 321L,
+            remoteSize = 0L,
+            remoteModified = 999L,
+            remoteEtag = "\"ignored\"",
+            localHash = hashA,
+            integrityMismatch = true,
+        )
+        val inserted = JournalMerge.apply(emptyList(), "r1", listOf(insertZeroRemote)).records.single()
+        assertEquals("UPLOAD", inserted.direction)
+        assertEquals(7L, inserted.localSize)
+        assertEquals(321L, inserted.localModified)
+        assertEquals(0L, inserted.remoteSize)
+        assertEquals(0L, inserted.remoteModified)
+        assertEquals(null, inserted.remoteEtag)
+        assertEquals(null, inserted.localHash)
+        assertTrue(inserted.integrityMismatch)
+        assertFalse(inserted.tombstone)
+
+        val insertZeroLocal = insertZeroRemote.copy(
+            relativePath = "zero-local.txt",
+            localSize = 0L,
+            remoteSize = null,
+        )
+        val zeroLocal = JournalMerge.apply(emptyList(), "r1", listOf(insertZeroLocal)).records.single()
+        assertEquals(0L, zeroLocal.localSize)
+        assertEquals(0L, zeroLocal.remoteSize)
+        assertEquals("UPLOAD", zeroLocal.direction)
+        assertEquals(0L, zeroLocal.remoteModified)
+        assertEquals(null, zeroLocal.remoteEtag)
+        assertEquals(null, zeroLocal.localHash)
+
+        val insertFallback = insertZeroRemote.copy(
+            relativePath = "fallback.txt",
+            localSize = 9L,
+            remoteSize = null,
+        )
+        val fallback = JournalMerge.apply(emptyList(), "r1", listOf(insertFallback)).records.single()
+        assertEquals(9L, fallback.remoteSize)
+
+        // Marker newer than a tombstone replaces protection with marker
+        // (tombstone false); equal timestamp preserves tombstone too.
+        val tombRecord = existing.copy(tombstone = true, syncedAtEpochMs = now)
+        val newerMarker = markerZero.copy(syncedAtEpochMs = now + 5L)
+        val replaced = JournalMerge.apply(listOf(tombRecord), "r1", listOf(newerMarker)).records.single()
+        assertFalse(replaced.tombstone)
+        assertTrue(replaced.integrityMismatch)
+        val tieMarkerCompletion = markerZero.copy(syncedAtEpochMs = now)
+        val tie = JournalMerge.apply(listOf(tombRecord), "r1", listOf(tieMarkerCompletion)).records.single()
+        assertTrue(tie.tombstone)
+        assertTrue(tie.integrityMismatch)
+    }
+
+    @Test
+    fun completionValidationBoundariesAndApplyBatchCap() = runBlocking {
+        val base = completion("r1", "ok.txt", syncedAtEpochMs = 100L)
+        assertTrue(JournalMerge.isValidCompletion(base))
+        assertTrue(
+            JournalMerge.isValidCompletion(
+                base.copy(
+                    ruleId = "r".repeat(128),
+                    relativePath = "a".repeat(512),
+                    localUri = "content://doc/boundary",
+                    remoteEtag = null,
+                ),
+            ),
+        )
+        assertTrue(JournalMerge.isValidCompletion(base.copy(direction = "DOWNLOAD")))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(direction = "BASELINE")))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(localUri = "u".repeat(4096))))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(remoteEtag = "e".repeat(512))))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(localHash = hashB)))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(localSize = 0L, remoteSize = 0L)))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(localSize = null, remoteSize = null)))
+        assertTrue(JournalMerge.isValidCompletion(base.copy(removed = true, localUri = null)))
+
+        val invalid = listOf(
+            base.copy(ruleId = ""),
+            base.copy(ruleId = "bad id"),
+            base.copy(ruleId = "r".repeat(129)),
+            base.copy(ruleId = "bad\u0001id"),
+            base.copy(relativePath = ""),
+            base.copy(relativePath = "/absolute.txt"),
+            base.copy(relativePath = "../escape.txt"),
+            base.copy(relativePath = "a//b.txt"),
+            base.copy(relativePath = "bad\u0001path"),
+            base.copy(relativePath = "a".repeat(513)),
+            base.copy(direction = "DELETE"),
+            base.copy(syncedAtEpochMs = -1L),
+            base.copy(localSize = -1L),
+            base.copy(localModified = -1L),
+            base.copy(remoteSize = -1L),
+            base.copy(remoteModified = -1L),
+            base.copy(removed = true, tombstone = true),
+            base.copy(tombstone = true, integrityMismatch = true),
+            base.copy(removed = true, tombstone = true, integrityMismatch = true),
+            base.copy(localUri = " "),
+            base.copy(localUri = "bad\u0001uri"),
+            base.copy(localUri = "u".repeat(4097)),
+            base.copy(localUri = "bad\uD800uri"),
+            base.copy(remoteEtag = " "),
+            base.copy(remoteEtag = "bad\u0001etag"),
+            base.copy(remoteEtag = "e".repeat(513)),
+            base.copy(remoteEtag = "https://evil.example/file"),
+            base.copy(localHash = "A".repeat(64)),
+            base.copy(localHash = "a".repeat(63)),
+            base.copy(localHash = "a".repeat(65)),
+            base.copy(localHash = "g".repeat(64)),
+        )
+        invalid.forEachIndexed { index, value ->
+            assertFalse("invalid case $index must be rejected: $value", JournalMerge.isValidCompletion(value))
+        }
+
+        val maxValid = (0 until JournalMerge.MAX_COMPLETIONS).map { i ->
+            completion("r1", "cap-$i.txt", syncedAtEpochMs = 1_000L + i)
+        }
+        assertEquals(256, JournalMerge.MAX_COMPLETIONS)
+        assertTrue(JournalMerge.areValidForRule("r1", maxValid))
+        val accepted = JournalMerge.apply(emptyList(), "r1", maxValid)
+        assertEquals(256, accepted.applied)
+        assertEquals(256, accepted.inserted)
+        assertEquals(256, accepted.changed)
+        assertEquals(0, accepted.rejected)
+        assertEquals(256, accepted.records.size)
+
+        val tooMany = maxValid + completion("r1", "cap-extra.txt", syncedAtEpochMs = 2_000L)
+        assertEquals(257, tooMany.size)
+        assertFalse(JournalMerge.areValidForRule("r1", tooMany))
+        val recordsBefore = listOf(record("r1", "keep.txt"))
+        val rejected = JournalMerge.apply(recordsBefore, "r1", tooMany)
+        assertEquals(0, rejected.applied)
+        assertEquals(0, rejected.changed)
+        assertEquals(0, rejected.inserted)
+        assertEquals(257, rejected.rejected)
+        assertEquals(recordsBefore, rejected.records)
+
+        // Store-level oversized batch rejects the whole call without writes.
+        StoreFixture().use { f ->
+            val p1 = profile()
+            val r1 = rule("r1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+            val result = f.store.applyJournalCompletions(
+                "r1", binding(r1, p1), 0L, tooMany,
+            )
+            assertEquals(JournalMergeStatus.INVALID_COMPLETIONS, result.status)
+            assertEquals(257, result.rejected)
+            assertEquals(listOf(record("r1", "keep.txt")), f.store.load().syncedFiles)
+        }
+    }
+
+    @Test
+    fun bindingFromRunConflictCopyMappingAndEntryCoverage() {
+        val p1 = profile()
+        val r1 = rule("r1")
+        val expected = binding(r1, p1)
+        val run = mkRun(bindingHash = expected.bindingHash)
+            .copy(ruleIdentityScope = expected.identityScope)
+        val fromRun = JournalRuleBinding.fromRun(run)
+        assertEquals(expected, fromRun)
+        assertTrue(fromRun.matches(r1, p1))
+        assertFalse(fromRun.matches(r1, p1.copy(auth = WebDavAuth.DIGEST)))
+        assertFalse(fromRun.matches(r1.copy(remotePath = "changed"), p1))
+
+        val conflictEntry = mkEntry(
+            relativePath = "docs/canonical.txt",
+            action = JournalAction.CONFLICT_RESTORE,
+            stage = JournalStage.VERIFIED_DONE,
+            conflictStage = JournalConflictStage.DONE,
+            conflictCopyRel = "docs/copy.txt",
+            outcome = JournalOutcome(
+                direction = JournalOutcomeDirection.DOWNLOAD,
+                localSize = 11L,
+                remoteSize = 22L,
+            ),
+            conflictCopyOutcome = JournalOutcome(
+                direction = JournalOutcomeDirection.UPLOAD,
+                localSize = 33L,
+                remoteSize = 44L,
+            ),
+        )
+        // Missing local URIs still map both paths but never insert new records.
+        val noUris = JournalMerge.completionsFromEntry(
+            conflictEntry,
+            localUri = null,
+            conflictCopyLocalUri = null,
+        )
+        assertEquals(listOf("docs/copy.txt", "docs/canonical.txt"), noUris.map { it.relativePath })
+        assertTrue(noUris.all { it.localUri == null })
+        val noUriInsert = JournalMerge.apply(emptyList(), "r1", noUris)
+        assertEquals(0, noUriInsert.changed)
+        assertTrue(noUriInsert.records.isEmpty())
+        // Existing records can still be updated without changing local URIs.
+        val existingCanonical = record("r1", "docs/canonical.txt", localUri = "content://doc/canonical")
+        val existingCopy = record("r1", "docs/copy.txt", localUri = "content://doc/copy")
+        val noUriUpdate = JournalMerge.apply(
+            listOf(existingCanonical, existingCopy), "r1", noUris,
+        )
+        assertEquals(2, noUriUpdate.updated)
+        assertEquals(
+            "content://doc/canonical",
+            noUriUpdate.records.single { it.relativePath == "docs/canonical.txt" }.localUri,
+        )
+        assertEquals(
+            "content://doc/copy",
+            noUriUpdate.records.single { it.relativePath == "docs/copy.txt" }.localUri,
+        )
+
+        // Missing conflict-copy outcome maps only the canonical completion.
+        val missingCopyOutcome = conflictEntry.copy(conflictCopyOutcome = null)
+        assertEquals(
+            listOf("docs/canonical.txt"),
+            JournalMerge.completionsFromEntry(missingCopyOutcome, localUri = "content://doc/c")
+                .map { it.relativePath },
+        )
+
+        // VERIFIED_DONE download mapping and missing localUri update-only.
+        val downloadEntry = mkEntry(
+            relativePath = "down.txt",
+            action = JournalAction.DOWNLOAD,
+            stage = JournalStage.VERIFIED_DONE,
+            outcome = JournalOutcome(
+                direction = JournalOutcomeDirection.DOWNLOAD,
+                localSize = 5L,
+                localModified = 50L,
+                remoteSize = 6L,
+                remoteModified = 60L,
+                remoteEtag = "\"d\"",
+                localHash = hashA,
+                checksumVerified = true,
+            ),
+        )
+        val download = JournalMerge.completionsFromEntry(downloadEntry, localUri = null).single()
+        assertEquals("DOWNLOAD", download.direction)
+        assertEquals(null, download.localUri)
+        assertEquals(5L, download.localSize)
+        assertEquals(6L, download.remoteSize)
+        assertEquals("\"d\"", download.remoteEtag)
+        assertEquals(hashA, download.localHash)
+        assertTrue(download.checksumVerified)
+        assertTrue(JournalMerge.apply(emptyList(), "r1", listOf(download)).records.isEmpty())
+        val existingDownload = record("r1", "down.txt", localUri = "content://doc/existing-download")
+        val updatedDownload = JournalMerge.apply(
+            listOf(existingDownload), "r1",
+            JournalMerge.completionsFromEntry(downloadEntry, localUri = null),
+        ).records.single()
+        assertEquals("content://doc/existing-download", updatedDownload.localUri)
+        assertEquals(5L, updatedDownload.localSize)
+
+        // Delete-remote maps removedRelativePath; integrity marker overrides
+        // tombstone/removal flags and exposes integrity marker completion.
+        val deleteEntry = mkEntry(
+            relativePath = "orig.txt",
+            action = JournalAction.DELETE_REMOTE,
+            stage = JournalStage.VERIFIED_DONE,
+            outcome = JournalOutcome(
+                direction = JournalOutcomeDirection.UPLOAD,
+                removedRelativePath = "deleted.txt",
+            ),
+        )
+        val removed = JournalMerge.completionsFromEntry(deleteEntry).single()
+        assertTrue(removed.removed)
+        assertEquals("deleted.txt", removed.relativePath)
+
+        val integrityEntry = mkEntry(
+            relativePath = "mark.txt",
+            stage = JournalStage.INTEGRITY_MARKER,
+            outcome = JournalOutcome(
+                direction = JournalOutcomeDirection.UPLOAD,
+                tombstone = true,
+                removedRelativePath = "other.txt",
+                integrityMismatch = true,
+            ),
+            integrity = true,
+            errorClass = JournalErrorClass.INTEGRITY_MISMATCH,
+        )
+        val marker = JournalMerge.completionsFromEntry(
+            integrityEntry, localUri = "content://doc/mark",
+        ).single()
+        assertTrue(marker.integrityMismatch)
+        assertFalse(marker.tombstone)
+        assertFalse(marker.removed)
+        assertEquals("mark.txt", marker.relativePath)
+
+        // Non-terminal/no-outcome/invalid mappings produce nothing.
+        assertTrue(JournalMerge.completionsFromEntry(mkEntry(outcome = null)).isEmpty())
+        assertTrue(
+            JournalMerge.completionsFromEntry(
+                mkEntry(stage = JournalStage.FAILED, errorClass = JournalErrorClass.IO),
+            ).isEmpty(),
+        )
+        val invalidPathEntry = mkEntry(
+            relativePath = "ok.txt",
+            stage = JournalStage.VERIFIED_DONE,
+            outcome = JournalOutcome(direction = JournalOutcomeDirection.UPLOAD),
+        ).copy(relativePath = "/absolute.txt")
+        assertTrue(JournalMerge.completionsFromEntry(invalidPathEntry).isEmpty())
+    }
+
+    @Test
+    fun corruptConfigAndSyncedApplyBackupsAreFillOnlyAndRawPreserved() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile()
+            val r1 = rule("r1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+            val recordsBefore = f.store.load().syncedFiles
+            val b1 = binding(r1, p1)
+            f.dataStore.edit { prefs ->
+                prefs[f.rulesKey] = "{corrupt-rules"
+                prefs[f.profilesKey] = "{corrupt-profiles"
+                prefs[f.profilesBackupKey] = "pre-existing-profile-backup"
+            }
+            val result = f.store.applyJournalCompletions(
+                "r1", b1, 0L, listOf(completion("r1", "never.txt")),
+            )
+            assertEquals(JournalMergeStatus.CORRUPT_CONFIG, result.status)
+            assertEquals(1, result.rejected)
+            val prefs = f.dataStore.data.first()
+            // Raw corrupt values untouched, first corrupt backup filled only
+            // when absent and pre-existing backup never overwritten.
+            assertEquals("{corrupt-rules", prefs[f.rulesKey])
+            assertEquals("{corrupt-profiles", prefs[f.profilesKey])
+            assertEquals("{corrupt-rules", prefs[f.rulesBackupKey])
+            assertEquals("pre-existing-profile-backup", prefs[f.profilesBackupKey])
+            assertEquals("{corrupt-rules", f.store.corruptBackup("folder rules"))
+            assertEquals("pre-existing-profile-backup", f.store.corruptBackup("servers"))
+            assertEquals(recordsBefore, f.store.load().syncedFiles)
+            assertEquals(0L, f.store.currentJournalGeneration())
+        }
+
+        // CORRUPT_SYNCED preserves a pre-existing backup and raw blob.
+        StoreFixture().use { f ->
+            val p1 = profile()
+            val r1 = rule("r1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+            val b1 = binding(r1, p1)
+            f.dataStore.edit { prefs ->
+                prefs[f.syncedKey] = "{corrupt-synced"
+                prefs[f.syncedBackupKey] = "pre-existing-synced-backup"
+            }
+            val result = f.store.applyJournalCompletions(
+                "r1", b1, 0L, listOf(completion("r1", "never.txt")),
+            )
+            assertEquals(JournalMergeStatus.CORRUPT_SYNCED, result.status)
+            assertEquals(1, result.rejected)
+            val prefs = f.dataStore.data.first()
+            assertEquals("{corrupt-synced", prefs[f.syncedKey])
+            assertEquals("pre-existing-synced-backup", prefs[f.syncedBackupKey])
+            assertEquals("pre-existing-synced-backup", f.store.corruptBackup("sync records"))
+            assertTrue("sync records" in f.store.load().corruptKeys)
+            assertEquals(0L, f.store.currentJournalGeneration())
+        }
+
+        // CORRUPT_SYNCED fills backup when absent (like preserveCorruptBackups).
+        StoreFixture().use { f ->
+            val p1 = profile()
+            val r1 = rule("r1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            val b1 = binding(r1, p1)
+            f.dataStore.edit { prefs -> prefs[f.syncedKey] = "{corrupt-synced-new" }
+            val result = f.store.applyJournalCompletions(
+                "r1", b1, 0L, listOf(completion("r1", "never.txt")),
+            )
+            assertEquals(JournalMergeStatus.CORRUPT_SYNCED, result.status)
+            val prefs = f.dataStore.data.first()
+            assertEquals("{corrupt-synced-new", prefs[f.syncedKey])
+            assertEquals("{corrupt-synced-new", prefs[f.syncedBackupKey])
+            assertEquals("{corrupt-synced-new", f.store.corruptBackup("sync records"))
+        }
+    }
+
+    @Test
+    fun profileAuthChangesAndOrphanProfileAdditionsBumpGeneration() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val p2 = profile("p2", baseUrl = "https://two.example.com/dav", username = "me2")
+            val p3 = profile("p3", baseUrl = "https://three.example.com/dav", username = "me3")
+            val p4 = profile("p4", baseUrl = "https://four.example.com/dav", username = "me4")
+            val p5 = profile("p5", baseUrl = "https://five.example.com/dav", username = "me5")
+            val r1 = rule("r1", "p1")
+            val r2 = rule("r2", "p2", tree = "content://tree/primary%3ATwo", remotePath = "sync2")
+            val r3 = rule("r3", "p3", tree = "content://tree/primary%3AThree", remotePath = "sync3")
+            val r4 = rule("r4", "p4", tree = "content://tree/primary%3AFour", remotePath = "sync4")
+            f.store.saveProfiles(listOf(p1))
+            // Rules reference missing/orphan profiles p2, p3, p4 while clean.
+            f.store.saveRules(listOf(r1, r2, r3, r4))
+            assertEquals(0L, f.store.currentJournalGeneration())
+
+            suspend fun expectBump(label: String, action: suspend () -> Unit) {
+                val before = f.store.currentJournalGeneration()
+                action()
+                assertEquals("$label should bump exactly once", before + 1, f.store.currentJournalGeneration())
+            }
+            suspend fun expectNoBump(label: String, action: suspend () -> Unit) {
+                val before = f.store.currentJournalGeneration()
+                action()
+                assertEquals("$label should not bump", before, f.store.currentJournalGeneration())
+            }
+
+            // Adding a profile matching an existing orphan rule changes its
+            // binding/scope and bumps through every profile-save API.
+            expectBump("saveProfiles orphan p2") {
+                f.store.saveProfiles(listOf(p1, p2))
+            }
+            expectBump("updateProfiles orphan p3") {
+                f.store.updateProfiles { it + p3 }
+            }
+            expectBump("saveProfile orphan p4") {
+                f.store.saveProfile(p4, clearRecordsForProfile = false)
+            }
+            expectNoBump("saveProfile unrelated p5") {
+                f.store.saveProfile(p5, clearRecordsForProfile = false)
+            }
+
+            // Basic <-> Digest auth switches bump (binding includes auth).
+            var currentP1 = p1
+            expectNoBump("saveProfile name-only keeps auth") {
+                val renamed = currentP1.copy(name = "P1 renamed")
+                f.store.saveProfile(renamed, clearRecordsForProfile = false)
+                currentP1 = renamed
+            }
+            expectBump("saveProfile auth BASIC->DIGEST") {
+                currentP1 = currentP1.copy(auth = WebDavAuth.DIGEST)
+                f.store.saveProfile(currentP1, clearRecordsForProfile = false)
+            }
+            expectBump("saveProfile auth DIGEST->BASIC") {
+                currentP1 = currentP1.copy(auth = WebDavAuth.BASIC)
+                f.store.saveProfile(currentP1, clearRecordsForProfile = false)
+            }
+            expectNoBump("saveProfile unchanged after auth restore") {
+                f.store.saveProfile(currentP1, clearRecordsForProfile = false)
+            }
+            expectBump("saveProfiles auth change") {
+                f.store.saveProfiles(
+                    listOf(currentP1, p2, p3, p4, p5.copy(auth = WebDavAuth.DIGEST)),
+                )
+            }
+            expectBump("updateProfiles auth change") {
+                f.store.updateProfiles { profiles ->
+                    profiles.map {
+                        if (it.id == "p5") it.copy(auth = WebDavAuth.BASIC) else it
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unchangedInvalidOrBlankUrlProfilesDoNotBumpAndCorruptOldStateBumps() = runBlocking {
+        StoreFixture().use { f ->
+            val blank = profile("p1").copy(baseUrl = "")
+            val invalid = profile("p2", baseUrl = "not a valid url", username = "me2")
+            val r1 = rule("r1", "p1")
+            val r2 = rule("r2", "p2", tree = "content://tree/primary%3ATwo", remotePath = "sync2")
+            f.store.saveProfiles(listOf(blank, invalid))
+            f.store.saveRules(listOf(r1, r2))
+            assertEquals(0L, f.store.currentJournalGeneration())
+
+            suspend fun expectNoBump(label: String, action: suspend () -> Unit) {
+                val before = f.store.currentJournalGeneration()
+                action()
+                assertEquals("$label should not bump", before, f.store.currentJournalGeneration())
+            }
+            suspend fun expectBump(label: String, action: suspend () -> Unit) {
+                val before = f.store.currentJournalGeneration()
+                action()
+                assertEquals("$label should bump exactly once", before + 1, f.store.currentJournalGeneration())
+            }
+
+            expectNoBump("saveProfile renamed blank URL") {
+                f.store.saveProfile(blank.copy(name = "Blank renamed"), clearRecordsForProfile = false)
+            }
+            expectNoBump("saveProfiles renamed invalid URL") {
+                f.store.saveProfiles(listOf(blank, invalid.copy(name = "Invalid renamed")))
+            }
+            expectNoBump("updateProfiles renamed invalid URL") {
+                f.store.updateProfiles { profiles ->
+                    profiles.map { if (it.id == "p1") it.copy(name = "Blank renamed 2") else it }
+                }
+            }
+            expectBump("saveProfile invalid URL changes to valid") {
+                f.store.saveProfile(
+                    blank.copy(baseUrl = "https://valid.example.com/dav"),
+                    clearRecordsForProfile = false,
+                )
+            }
+
+            // Corrupt old raw collections bump and back up raw values on save.
+            f.dataStore.edit { prefs ->
+                prefs[f.profilesKey] = "{corrupt-profiles-old"
+            }
+            expectBump("saveProfiles corrupt old profiles") {
+                f.store.saveProfiles(listOf(blank, invalid))
+            }
+            assertEquals("{corrupt-profiles-old", f.store.corruptBackup("servers"))
+
+            f.dataStore.edit { prefs ->
+                prefs[f.rulesKey] = "{corrupt-rules-old"
+            }
+            expectBump("saveRules corrupt old rules") {
+                f.store.saveRules(listOf(r1, r2))
+            }
+            assertEquals("{corrupt-rules-old", f.store.corruptBackup("folder rules"))
+
+            f.dataStore.edit { prefs ->
+                prefs[f.syncedKey] = "{corrupt-synced-old"
+            }
+            expectBump("saveSyncedFiles corrupt old synced") {
+                f.store.saveSyncedFiles(listOf(record("r1", "a.txt")))
+            }
+            assertEquals("{corrupt-synced-old", f.store.corruptBackup("sync records"))
+
+            f.dataStore.edit { prefs ->
+                prefs[f.profilesKey] = "{corrupt-profiles-update"
+            }
+            expectBump("updateProfiles corrupt old profiles") {
+                f.store.updateProfiles { it }
+            }
+            assertEquals("{corrupt-profiles-update", f.store.corruptBackup("servers"))
+
+            f.dataStore.edit { prefs ->
+                prefs[f.rulesKey] = "{corrupt-rules-update"
+            }
+            expectBump("updateRulesAndSynced corrupt old rules") {
+                f.store.updateRulesAndSynced { rules, synced, _ -> rules to synced }
+            }
+            assertEquals("{corrupt-rules-update", f.store.corruptBackup("folder rules"))
+        }
+    }
+
+    @Test
+    fun updateSyncedRemovalsDoNotBumpDocumentedDecisionAndSeparateJournalUntouched() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile()
+            val r1 = rule("r1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSyncedFiles(
+                listOf(record("r1", "a.txt"), record("r1", "b.txt"), record("r1", "c.txt")),
+            )
+            assertEquals(0L, f.store.currentJournalGeneration())
+            // Documented decision: engine-path updateSynced/updateSyncedIfRule
+            // removals under the same generation do not bump.
+            f.store.updateSynced { records ->
+                records.filterNot { it.relativePath == "a.txt" }
+            }
+            assertEquals(0L, f.store.currentJournalGeneration())
+            val applied = f.store.updateSyncedIfRule(
+                ruleId = "r1",
+                ruleMatches = { fresh, _ -> fresh?.id == "r1" },
+                transform = { records -> records.filterNot { it.relativePath == "b.txt" } },
+            )
+            assertTrue(applied)
+            assertEquals(0L, f.store.currentJournalGeneration())
+            // Explicit configuration/record reset through saveSyncedFiles bumps.
+            f.store.saveSyncedFiles(emptyList())
+            assertEquals(1L, f.store.currentJournalGeneration())
+        }
+
+        // applyJournalCompletions leaves a separate journal DataStore untouched.
+        StoreFixture().use { f ->
+            JournalFixture().use { jf ->
+                val p1 = profile()
+                val r1 = rule("r1")
+                f.store.saveProfiles(listOf(p1))
+                f.store.saveRules(listOf(r1))
+                f.store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+                val b1 = binding(r1, p1)
+                val seeded = journalStateWithEntry(configGeneration = 0L)
+                assertTrue(jf.store.tryUpdate { seeded } is JournalUpdateResult.Committed)
+                val journalBefore = jf.store.load()
+                val backupBefore = jf.backupFile.exists()
+                val result = f.store.applyJournalCompletions(
+                    "r1", b1, 0L,
+                    listOf(completion("r1", "new.txt", localUri = "content://doc/r1/new")),
+                )
+                assertEquals(JournalMergeStatus.APPLIED, result.status)
+                assertEquals(1, result.inserted)
+                assertEquals(1, f.store.load().syncedFiles.count { it.relativePath == "new.txt" })
+                assertEquals(journalBefore, jf.store.load())
+                assertEquals(backupBefore, jf.backupFile.exists())
+                // Even a corrupt-synced rejection leaves journal storage alone.
+                f.dataStore.edit { prefs -> prefs[f.syncedKey] = "{corrupt-synced" }
+                val failed = f.store.applyJournalCompletions(
+                    "r1", b1, 0L, listOf(completion("r1", "never.txt")),
+                )
+                assertEquals(JournalMergeStatus.CORRUPT_SYNCED, failed.status)
+                assertEquals(journalBefore, jf.store.load())
+                assertEquals(backupBefore, jf.backupFile.exists())
+            }
+        }
+    }
+
+    @Test
+    fun currentJournalGenerationReadFailureSentinelAndInMemoryNormalization() = runBlocking {
+        val dir = Files.createTempDirectory("wds-store-journal-flaky").toFile()
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val delegate = PreferenceDataStoreFactory.create(
+                scope = scope,
+                produceFile = { File(dir, "webdav_sync_flaky.preferences_pb") },
+            )
+            val flaky = FailingReadDataStore(delegate)
+            val store = Store(flaky, true)
+            val p1 = profile()
+            val r1 = rule("r1")
+            store.saveProfiles(listOf(p1))
+            store.saveRules(listOf(r1))
+            store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+            assertEquals(0L, store.currentJournalGeneration())
+            flaky.failReads = true
+            val unavailable = store.currentJournalGeneration()
+            assertEquals(TransferJournal.CONFIG_GENERATION_UNAVAILABLE, unavailable)
+            assertTrue(unavailable < 0L)
+            val rejected = store.applyJournalCompletions(
+                "r1", binding(r1, p1), unavailable,
+                listOf(completion("r1", "never.txt")),
+            )
+            assertEquals(JournalMergeStatus.STALE_GENERATION, rejected.status)
+            flaky.failReads = false
+            assertEquals(listOf(record("r1", "keep.txt")), store.load().syncedFiles)
+            assertEquals(0L, store.currentJournalGeneration())
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+
+        val fake = InMemorySyncStore(AppState(profiles = listOf(profile()), rules = listOf(rule("r1"))))
+        fake.journalGeneration = -5L
+        assertEquals(
+            "InMemory normalizes persisted negative/corrupt generation like Store",
+            0L,
+            fake.currentJournalGeneration(),
+        )
+        fake.journalGenerationReadFailure = true
+        assertEquals(
+            TransferJournal.CONFIG_GENERATION_UNAVAILABLE,
+            fake.currentJournalGeneration(),
+        )
+        fake.journalGenerationReadFailure = false
+        fake.journalGeneration = 0L
+        assertEquals(0L, fake.currentJournalGeneration())
+        // InMemory apply follows the same negative-sentinel fail-closed rule.
+        fake.state = fake.state.copy(syncedFiles = listOf(record("r1", "keep.txt")))
+        val result = fake.applyJournalCompletions(
+            "r1", binding(rule("r1"), profile()), TransferJournal.CONFIG_GENERATION_UNAVAILABLE,
+            listOf(completion("r1", "never.txt")),
+        )
+        assertEquals(JournalMergeStatus.STALE_GENERATION, result.status)
+        assertEquals(listOf(record("r1", "keep.txt")), fake.state.syncedFiles)
+    }
+
+    @Test
+    fun generationToStringRedactionAndNegativeHelperFailClosed() {
+        val state = JournalState(
+            configGeneration = 987654321L,
+            updatedAtEpochMs = 42L,
+        )
+        val stateText = state.toString()
+        assertTrue(stateText.contains("<redacted>"))
+        assertFalse(stateText.contains("987654321"))
+        assertTrue(stateText.contains("updatedAtEpochMs=42"))
+        val result = JournalCompletionResult(
+            status = JournalMergeStatus.APPLIED,
+            generation = 987654321L,
+            applied = 1,
+            changed = 2,
+            inserted = 3,
+            updated = 4,
+            removed = 5,
+            rejected = 6,
+        )
+        val resultText = result.toString()
+        assertTrue(resultText.contains("<redacted>"))
+        assertFalse(resultText.contains("987654321"))
+        assertTrue(resultText.contains("applied=1"))
+        assertNotEquals("", JournalState(configGeneration = 7L).toString())
+        assertFalse(JournalState(configGeneration = 0L).toString().isBlank())
+
+        assertFalse(
+            TransferJournal.isCurrentGeneration(
+                state,
+                TransferJournal.CONFIG_GENERATION_UNAVAILABLE,
+            ),
+        )
+        assertFalse(TransferJournal.isCurrentGeneration(JournalState(configGeneration = 0L), -1L))
+        assertFalse(TransferJournal.isCurrentGeneration(state, -2L))
+    }
+}
+
+private class FailingReadDataStore(
+    private val delegate: DataStore<Preferences>,
+) : DataStore<Preferences> {
+    @Volatile
+    var failReads: Boolean = false
+
+    override val data: Flow<Preferences> = flow {
+        if (failReads) throw IOException("simulated journal generation read failure")
+        emitAll(delegate.data)
+    }
+
+    override suspend fun updateData(
+        transform: suspend (t: Preferences) -> Preferences,
+    ): Preferences = delegate.updateData(transform)
 }

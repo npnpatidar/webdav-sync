@@ -28,8 +28,11 @@ import javax.security.auth.Destroyable
  * diagnostics, DAV-02 per-rule sync-listing snapshots/tokens
  * (`AppState.syncListingStates`) and the XFER-07 transfer journal plus its
  * main-Store journal/config generation counter — is never part of [ConfigState]
- * and never exported; imports clear/invalidate it atomically (via the
- * generation counter) so no stale token or journal entry crosses configs.
+ * and never exported; raw corrupt collection backups (`*_corrupt_backup`) are
+ * device-local diagnostics and also excluded. Imports clear/invalidate derived
+ * state atomically (via the generation counter) so no stale token or journal
+ * entry crosses configs; the Store's journal-generation read-failure sentinel
+ * is never exported or treated as a valid generation.
  */
 data class ConfigState(
     val profiles: List<ServerProfile> = emptyList(),
@@ -49,7 +52,8 @@ data class ConfigState(
  * corruption markers, derived local hash cache, observability collections,
  * DAV-02 device-local sync listing states/tokens and the separate XFER-07
  * transfer journal (with its main-Store generation counter) are deliberately
- * excluded.
+ * excluded. Corrupt raw collection backups are diagnostic-only and never part
+ * of an export.
  * Device-bound Keystore ciphertext fields are left in place here and stripped
  * by [ConfigArchive.export] unless plaintext secrets are explicitly included.
  */

@@ -886,9 +886,25 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
 
     // XFER-07 S2 parity with Store: generation outside AppState + atomic
     // journal completion merge using the same pure validation/merge rules.
+    //
+    // InMemory parity limitations (documented): this fake is not durable or
+    // transactional, has no corrupt raw DataStore config/synced blobs/backups
+    // (so CORRUPT_CONFIG/CORRUPT_SYNCED cannot be exercised here), does not
+    // model a separate journal DataStore (callers assert Store behavior), and
+    // generation is maintained manually. Persisted negative/corrupt generation
+    // values normalize to 0 exactly like Store's parseConfigGeneration, and
+    // [journalGenerationReadFailure] simulates Store's read-failure negative
+    // sentinel. Apply re-validates the same binding/generation contract and
+    // completion guard as Store, but without a real transaction/backup write.
     var journalGeneration: Long = 0L
+    var journalGenerationReadFailure: Boolean = false
 
-    override suspend fun currentJournalGeneration(): Long = journalGeneration
+    override suspend fun currentJournalGeneration(): Long =
+        if (journalGenerationReadFailure) {
+            TransferJournal.CONFIG_GENERATION_UNAVAILABLE
+        } else {
+            TransferJournal.normalizeConfigGeneration(journalGeneration)
+        }
 
     override suspend fun applyJournalCompletions(
         ruleId: String,
@@ -898,10 +914,22 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         protectedPaths: Set<String>,
         ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
     ): JournalCompletionResult {
+        if (journalGenerationReadFailure) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.STALE_GENERATION,
+                generation = TransferJournal.CONFIG_GENERATION_UNAVAILABLE,
+                rejected = completions.size,
+            )
+        }
         val generation = TransferJournal.normalizeConfigGeneration(journalGeneration)
-        if (expectedGeneration != null &&
-            generation != TransferJournal.normalizeConfigGeneration(expectedGeneration)
-        ) {
+        if (expectedBinding == null || expectedGeneration == null) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.INVALID_REQUEST,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        if (expectedGeneration < 0L || generation != expectedGeneration) {
             return JournalCompletionResult(
                 status = JournalMergeStatus.STALE_GENERATION,
                 generation = generation,
@@ -923,9 +951,8 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         }
         val freshProfile = state.profiles.firstOrNull { it.id == freshRule.profileId }
         if (freshProfile == null ||
-            (expectedBinding != null &&
-                (expectedBinding.ruleId != ruleId ||
-                    !expectedBinding.matches(freshRule, freshProfile)))
+            expectedBinding.ruleId != ruleId ||
+            !expectedBinding.matches(freshRule, freshProfile)
         ) {
             return JournalCompletionResult(
                 status = JournalMergeStatus.IDENTITY_MISMATCH,
