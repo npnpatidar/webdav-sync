@@ -1,9 +1,11 @@
 package com.webdavsync
 
 import com.webdavsync.sync.ChecksumAlgorithm
+import com.webdavsync.sync.PropfindParser
 import com.webdavsync.sync.RemoteEntry
 import com.webdavsync.sync.ServerChecksum
 import com.webdavsync.sync.SyncCollectionEntry
+import com.webdavsync.sync.SyncCollection
 import com.webdavsync.sync.SyncCollectionError
 import com.webdavsync.sync.SyncCollectionErrorCode
 import com.webdavsync.sync.SyncCollectionHttpErrorKind
@@ -240,10 +242,19 @@ class SyncListingStateTest {
     fun codecAcceptsUnknownFutureFieldsButRejectsUnsupportedOrMissingFields() {
         val state = baseline()
         val encoded = requireNotNull(SyncListingCodec.encode(state))
-        val withUnknown = encoded.dropLast(1) + ",\"futureField\":{\"a\":[1,2,3]}}"
+        val withUnknown = encoded.dropLast(1) +
+            ",\"futureField\":{\"nested\":{\"a\":[1,2,{\"b\":null}]}}}"
         val decoded = SyncListingCodec.decode(withUnknown)
         assertTrue(decoded is SyncListingDecodeResult.Ok)
         assertEquals(state, (decoded as SyncListingDecodeResult.Ok).state)
+        // Unknown nested fields inside an entry are also ignored.
+        val withEntryUnknown = encoded.replace(
+            "\"relativePath\":\"sub/a.txt\"",
+            "\"unknownInsideEntry\":{\"deep\":{\"x\":[1,2]}},\"relativePath\":\"sub/a.txt\"",
+        )
+        val decodedEntry = SyncListingCodec.decode(withEntryUnknown)
+        assertTrue(decodedEntry is SyncListingDecodeResult.Ok)
+        assertEquals(state, (decodedEntry as SyncListingDecodeResult.Ok).state)
 
         val futureVersion = encoded.replace("\"stateVersion\":1", "\"stateVersion\":2")
         assertEquals(
@@ -345,7 +356,7 @@ class SyncListingStateTest {
             SyncListingErrorCode.INVALID_ENTRY,
         )
         assertInvalid(
-            good.copy(entries = listOf(file("a", modified = -5L))),
+            good.copy(entries = listOf(file("a", modified = null, raw = ""))),
             SyncListingErrorCode.INVALID_ENTRY,
         )
         assertInvalid(
@@ -414,9 +425,12 @@ class SyncListingStateTest {
                 SyncListingLimits(maxFiles = 1),
             )?.code,
         )
+        val tooDeep = good.copy(
+            entries = listOf(dir("d"), dir("d/e"), file("d/e/f.txt")),
+        )
         assertEquals(
             SyncListingErrorCode.INVALID_PATH,
-            validateSyncListingState(good, SyncListingLimits(maxDepth = 1))?.code,
+            validateSyncListingState(tooDeep, SyncListingLimits(maxDepth = 1))?.code,
         )
     }
 
@@ -1578,6 +1592,84 @@ class SyncListingStateTest {
                     assertNotNull(decision.fallbackReason)
                     assertTrue(decision.requiresFullReconcile)
                 }
+                SyncListingPolicy.responseFallbackReason(
+                    resp,
+                    SyncListingLimits(maxEntries = 16, maxTokenChars = 20),
+                )
+
+                // Paging edge fuzz: repeated/cyclic/invalid/empty tokens and mixed pages.
+                val pagingPages = List(random.nextInt(6)) {
+                    val tokenChoice = when (random.nextInt(6)) {
+                        0 -> token0
+                        1 -> token1
+                        2 -> token2
+                        3 -> "https://dav.example.test/sync/$iteration-${random.nextInt(4)}"
+                        4 -> null
+                        else -> randomString(12)
+                    }
+                    SyncCollectionResponse(
+                        syncToken = tokenChoice,
+                        syncTokenPresent = tokenChoice != null && random.nextBoolean(),
+                        changed = List(random.nextInt(3)) {
+                            SyncCollectionEntry(
+                                href = if (random.nextInt(6) == 0) "bad\u0000href" else "$requestPath/x",
+                                relativePath = when (random.nextInt(5)) {
+                                    0 -> ""
+                                    1 -> "sub/a.txt"
+                                    2 -> "a b/é😀"
+                                    else -> randomString(10)
+                                },
+                                size = random.nextLong(),
+                                isCollection = random.nextBoolean(),
+                                etag = if (random.nextBoolean()) randomString(8) else null,
+                                lastModifiedEpochMs = random.nextLong(),
+                                propsUnavailable = random.nextInt(8) == 0,
+                            )
+                        },
+                        removed = List(random.nextInt(2)) {
+                            SyncCollectionRemoved(
+                                "$requestPath/r",
+                                if (random.nextBoolean()) "sub/a.txt" else randomString(8),
+                            )
+                        },
+                        truncated = random.nextBoolean(),
+                        error = if (random.nextInt(12) == 0) {
+                            SyncCollectionError(SyncCollectionErrorCode.MALFORMED_XML, "fuzz")
+                        } else null,
+                    )
+                }
+                val pagingResult = applyIncrementalPages(
+                    validState,
+                    pagingPages,
+                    SyncListingMergeContext(
+                        nowMs = t0 + random.nextInt(100_000),
+                        requestPath = requestPath,
+                        limits = SyncListingLimits(
+                            maxEntries = 16,
+                            maxPathChars = 32,
+                            maxHrefChars = 64,
+                            maxPages = 4,
+                        ),
+                    ),
+                )
+                if (pagingResult.ok) {
+                    assertTrue(pagingResult.commitAllowed)
+                    assertNotNull(pagingResult.state)
+                    assertNull(validateSyncListingState(pagingResult.state!!))
+                } else {
+                    assertFalse(pagingResult.commitAllowed)
+                    assertNull(pagingResult.state)
+                }
+
+                // Identity edge atoms and clearing never throw.
+                val randomId = validState.identity.copy(
+                    ruleId = randomString(5),
+                    profileId = randomString(5),
+                    remoteRoot = randomString(5),
+                    accountBindingHash = if (random.nextBoolean()) "0".repeat(64) else randomString(10),
+                )
+                val cleared = clearIfIdentityChanged(validState, randomId)
+                if (cleared != null) assertEquals(validState, cleared)
             } catch (e: Throwable) {
                 fail("fuzz iteration $iteration threw ${e.javaClass.simpleName}: ${e.message}")
             }
@@ -1603,9 +1695,11 @@ class SyncListingStateTest {
             limits = SyncListingLimits(maxFiles = 2),
         )
         assertFallback(tooManyFiles, SyncListingErrorCode.TOO_MANY_ENTRIES)
+        // maxDepth=2 allows directories through depth 2 and a file at depth 3,
+        // but rejects a directory at depth 3 / file at depth 4.
         val tooDeep = baselineFromFullListing(
             identity(),
-            listOf(dir("a"), dir("a/b"), file("a/b/c")),
+            listOf(dir("a"), dir("a/b"), dir("a/b/c")),
             token0,
             t0,
             limits = SyncListingLimits(maxDepth = 2),
@@ -1643,5 +1737,685 @@ class SyncListingStateTest {
         assertEquals(SyncListingErrorCode.INVALID_SYNC_TOKEN, tokenResult.error?.code)
         val error = SyncListingError(SyncListingErrorCode.REMOVAL_CONFIRMATION_REQUIRED)
         assertEquals(SyncListingErrorCode.REMOVAL_CONFIRMATION_REQUIRED.defaultMessage, error.message)
+    }
+
+    // ---------------------------------------------------------------------
+    // P2 consolidation: projection parity, policy, clocks, paging, depth/date
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun malformedChecksumFilesCountsNonCollectionFilesOnlyForProjectionParity() {
+        val dirMalformed = SyncListingEntry(
+            relativePath = "dir",
+            isCollection = true,
+            size = -1L,
+            checksumMalformed = true,
+        )
+        val dirOnly = baseline(entries = listOf(dirMalformed))
+        assertEquals(0, dirOnly.toRemoteListingView().malformedChecksumFiles)
+
+        val fileOnly = baseline(entries = listOf(file("a.bin", malformed = true)))
+        assertEquals(1, fileOnly.toRemoteListingView().malformedChecksumFiles)
+
+        val mixed = baseline(
+            entries = listOf(
+                dirMalformed,
+                file("dir/a.bin", malformed = true),
+                file("dir/b.bin", malformed = false),
+                file("c.bin", malformed = true),
+            ),
+        )
+        val view = mixed.toRemoteListingView()
+        assertEquals(2, view.malformedChecksumFiles)
+        assertEquals(3, view.files.size)
+        assertEquals(mapOf("" to "", "dir" to "dir"), view.remoteDirs)
+
+        // Incremental directory checksumMalformed does not inflate the file notice count.
+        val incremental = apply(
+            baseline(entries = listOf(dir("d"))),
+            response(
+                token = token1,
+                changed = listOf(
+                    changed("d", isCollection = true, size = -1L, etag = null, modified = null, raw = null, malformed = true),
+                    changed("d/f.bin", size = 3L, malformed = true),
+                ),
+            ),
+        )
+        assertTrue(incremental.ok)
+        assertEquals(1, requireNotNull(incremental.state).toRemoteListingView().malformedChecksumFiles)
+    }
+
+    @Test
+    fun responseFallbackReasonMapsMissingInvalidTokenPropsAndEntryCaps() {
+        val ok = response()
+        assertNull(SyncListingPolicy.responseFallbackReason(ok))
+
+        val missingAbsent = response(token = null, tokenPresent = false)
+        assertEquals(
+            SyncListingFallbackReason.MISSING_TOKEN,
+            SyncListingPolicy.responseFallbackReason(missingAbsent),
+        )
+        assertEquals(
+            SyncListingFallbackReason.MISSING_TOKEN,
+            SyncListingPolicy.responseFallbackReason(response(token = null, tokenPresent = true)),
+        )
+        assertEquals(
+            SyncListingFallbackReason.MISSING_TOKEN,
+            SyncListingPolicy.responseFallbackReason(response(token = "", tokenPresent = true)),
+        )
+        assertEquals(
+            SyncListingFallbackReason.MISSING_TOKEN,
+            SyncListingPolicy.responseFallbackReason(response(token = token1, tokenPresent = false)),
+        )
+
+        val invalid = response(token = "not a valid token", tokenPresent = true)
+        assertEquals(
+            SyncListingFallbackReason.INVALID_TOKEN,
+            SyncListingPolicy.responseFallbackReason(invalid),
+        )
+        assertEquals(
+            SyncListingFallbackReason.INVALID_TOKEN,
+            SyncListingPolicy.responseFallbackReason(response(token = token1 + "#frag")),
+        )
+        assertEquals(
+            SyncListingFallbackReason.INVALID_TOKEN,
+            SyncListingPolicy.responseFallbackReason(response(token = "   ", tokenPresent = true)),
+        )
+        assertEquals(
+            SyncListingFallbackReason.INVALID_TOKEN,
+            SyncListingPolicy.responseFallbackReason(
+                response(token = token1),
+                SyncListingLimits(maxTokenChars = 5),
+            ),
+        )
+
+        val propsUnavailable = response(
+            changed = listOf(
+                changed("sub/a.txt", propsUnavailable = true, size = -1L, etag = null, modified = null, raw = null),
+            ),
+        )
+        assertEquals(
+            SyncListingFallbackReason.PROPS_UNAVAILABLE,
+            SyncListingPolicy.responseFallbackReason(propsUnavailable),
+        )
+        // Truncation is classified before token/entry validation, matching prepareResponse.
+        assertEquals(
+            SyncListingFallbackReason.TRUNCATED,
+            SyncListingPolicy.responseFallbackReason(response(token = null, tokenPresent = false, truncated = true)),
+        )
+        assertEquals(
+            SyncListingFallbackReason.TRUNCATED,
+            SyncListingPolicy.responseFallbackReason(propsUnavailable.copy(truncated = true)),
+        )
+        assertEquals(
+            SyncListingFallbackReason.LIMIT_EXCEEDED,
+            SyncListingPolicy.responseFallbackReason(
+                response(changed = listOf(changed("a.txt"), changed("b.txt"))),
+                SyncListingLimits(maxEntries = 1),
+            ),
+        )
+
+        // Parity with applyIncremental errors for the same classified conditions.
+        val start = baseline()
+        assertFallback(apply(start, missingAbsent), SyncListingErrorCode.MISSING_SYNC_TOKEN)
+        assertFallback(apply(start, invalid), SyncListingErrorCode.INVALID_SYNC_TOKEN)
+        assertFallback(apply(start, propsUnavailable), SyncListingErrorCode.PROPS_UNAVAILABLE)
+        assertFallback(
+            apply(
+                start,
+                response(changed = listOf(changed("a.txt"), changed("b.txt"))),
+                limits = SyncListingLimits(maxEntries = 1),
+            ),
+            SyncListingErrorCode.TOO_MANY_ENTRIES,
+        )
+    }
+
+    @Test
+    fun fullReconcileAndRemovalConfirmationRejectClockRollbackAndIdentityMismatch() {
+        val previous = baseline(entries = listOf(file("keep.txt"))).copy(
+            incrementalReportsSinceFull = 3,
+            tokenUpdatedAtMs = t0 + 10_000L,
+        )
+        val listing = listOf(file("keep.txt"), file("new.txt"))
+
+        // nowMs before tokenUpdatedAtMs fails closed.
+        val rollbackToken = finishFullReconcile(
+            previous = previous,
+            fullListing = listing,
+            syncToken = token2,
+            nowMs = t0 + 5_000L,
+            expectedIdentity = identity(),
+        )
+        assertFallback(rollbackToken, SyncListingErrorCode.CLOCK_ROLLBACK)
+
+        // nowMs before lastFullReconcileAtMs also fails closed.
+        val lastFullAhead = previous.copy(
+            lastFullReconcileAtMs = t0 + 20_000L,
+            tokenUpdatedAtMs = t0,
+        )
+        val rollbackFull = finishFullReconcile(
+            previous = lastFullAhead,
+            fullListing = listing,
+            syncToken = token2,
+            nowMs = t0 + 10_000L,
+        )
+        assertFallback(rollbackFull, SyncListingErrorCode.CLOCK_ROLLBACK)
+
+        val negative = finishFullReconcile(previous, listing, token2, -1L)
+        assertFallback(negative, SyncListingErrorCode.INVALID_TIMESTAMP)
+
+        val mismatch = finishFullReconcile(
+            previous = previous,
+            fullListing = listing,
+            syncToken = token2,
+            nowMs = t0 + 10_000L,
+            expectedIdentity = identity(profileId = "profile-2"),
+        )
+        assertFallback(mismatch, SyncListingErrorCode.IDENTITY_MISMATCH)
+
+        val exactBoundary = finishFullReconcile(
+            previous = previous,
+            fullListing = listing,
+            syncToken = token2,
+            nowMs = t0 + 10_000L,
+            expectedIdentity = identity(),
+        )
+        assertTrue(exactBoundary.ok)
+
+        val confirmRollback = confirmRemovalsWithFullListing(
+            previous = previous,
+            fullListing = emptyList(),
+            syncToken = token2,
+            nowMs = t0 + 5_000L,
+        )
+        assertFallback(confirmRollback, SyncListingErrorCode.CLOCK_ROLLBACK)
+        val confirmMismatch = confirmRemovalsWithFullListing(
+            previous = previous,
+            fullListing = emptyList(),
+            syncToken = token2,
+            nowMs = t0 + 10_000L,
+            expectedIdentity = identity(profileId = "profile-2"),
+        )
+        assertFallback(confirmMismatch, SyncListingErrorCode.IDENTITY_MISMATCH)
+        val confirmOk = confirmRemovalsWithFullListing(
+            previous = previous,
+            fullListing = listOf(file("keep.txt")),
+            syncToken = token2,
+            nowMs = t0 + 10_000L,
+            expectedIdentity = identity(),
+        )
+        assertTrue(confirmOk.ok)
+        assertEquals(0, requireNotNull(confirmOk.state).incrementalReportsSinceFull)
+    }
+
+    @Test
+    fun pagerDetectsAllTokenCyclesAndAlignsCompleteEqualTokenNoOp() {
+        val start = baseline()
+        fun newPager() = (
+            beginIncrementalPaging(
+                start,
+                SyncListingMergeContext(nowMs = t0 + 1_000L, requestPath = requestPath),
+            ) as SyncListingPagingStart.Ready
+            ).pager
+
+        // Complete single-page equal-token empty replay is NO_OP, like applyIncremental.
+        val emptyNoOp = newPager().addPage(response(token = token0)) as SyncListingPagingStep.Completed
+        assertTrue(emptyNoOp.result.ok)
+        assertEquals(SyncListingOutcome.NO_OP, emptyNoOp.result.outcome)
+        assertTrue(emptyNoOp.result.idempotentNoOp)
+        assertTrue(emptyNoOp.result.commitAllowed)
+        assertEquals(start, emptyNoOp.result.state)
+
+        val unchangedEntry = changed(
+            "sub/a.txt",
+            size = 5L,
+            etag = "\"etag-1\"",
+            modified = t0 - 10_000L,
+            raw = "Mon, 01 Jan 2024 00:00:00 GMT",
+        )
+        val unchangedNoOp = newPager()
+            .addPage(response(token = token0, changed = listOf(unchangedEntry))) as SyncListingPagingStep.Completed
+        assertEquals(SyncListingOutcome.NO_OP, unchangedNoOp.result.outcome)
+        assertEquals(start, unchangedNoOp.result.state)
+
+        // Complete equal-token differing entries/removals are TOKEN_NOT_ADVANCED.
+        val differing = newPager().addPage(
+            response(token = token0, changed = listOf(changed("sub/a.txt", size = 99L))),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(differing.result, SyncListingErrorCode.TOKEN_NOT_ADVANCED)
+        val equalRemoved = newPager().addPage(
+            response(token = token0, removed = listOf(removed("sub/a.txt"))),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(equalRemoved.result, SyncListingErrorCode.TOKEN_NOT_ADVANCED)
+
+        // Truncated first page repeating the base token is partial no-progress.
+        val baseTruncated = newPager().addPage(
+            response(token = token0, changed = listOf(changed("p1.txt")), truncated = true),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(baseTruncated.result, SyncListingErrorCode.PAGING_NO_PROGRESS)
+
+        // Non-consecutive cycle t1 -> t2 -> t1 fails fast (not MAX_PAGES/LIMIT_EXCEEDED).
+        val p1 = newPager().addPage(
+            response(token = token1, changed = listOf(changed("p1.txt")), truncated = true),
+        ) as SyncListingPagingStep.NeedMore
+        assertEquals(setOf(token0, token1), p1.pager.visitedTokens)
+        val p2 = p1.pager.addPage(
+            response(token = token2, changed = listOf(changed("p2.txt")), truncated = true),
+        ) as SyncListingPagingStep.NeedMore
+        assertEquals(setOf(token0, token1, token2), p2.pager.visitedTokens)
+        val cycle = p2.pager.addPage(
+            response(token = token1, changed = listOf(changed("p3.txt")), truncated = true),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(cycle.result, SyncListingErrorCode.PAGING_NO_PROGRESS)
+
+        // Returning to the base token on a trailing complete page is a cycle too.
+        val backToBase = p2.pager.addPage(
+            response(token = token0, changed = listOf(changed("p3.txt"))),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(backToBase.result, SyncListingErrorCode.PAGING_NO_PROGRESS)
+
+        // Trailing pages after a complete page are ignored by the list driver.
+        val p1b = response(token = token1, changed = listOf(changed("p1.txt")), truncated = true)
+        val p2b = response(token = token2, changed = listOf(changed("p2.txt")))
+        val p3b = response(token = token3, changed = listOf(changed("p3.txt")))
+        val trailing = applyIncrementalPages(
+            start,
+            listOf(p1b, p2b, p3b),
+            requestPath = requestPath,
+            nowMs = t0 + 1_000L,
+        )
+        assertTrue(trailing.ok)
+        val trailingState = requireNotNull(trailing.state)
+        assertEquals(token2, trailingState.syncToken)
+        assertEquals(
+            listOf("p1.txt", "p2.txt", "sub", "sub/a.txt"),
+            trailingState.entries.map { it.relativePath },
+        )
+        assertFalse(trailingState.entries.any { it.relativePath == "p3.txt" })
+
+        // List driver also fails fast on cycles.
+        val cycleViaList = applyIncrementalPages(
+            start,
+            listOf(
+                response(token = token1, changed = listOf(changed("a.txt")), truncated = true),
+                response(token = token2, changed = listOf(changed("b.txt")), truncated = true),
+                response(token = token1, changed = listOf(changed("c.txt")), truncated = true),
+            ),
+            requestPath = requestPath,
+            nowMs = t0 + 1_000L,
+        )
+        assertFallback(cycleViaList, SyncListingErrorCode.PAGING_NO_PROGRESS)
+    }
+
+    @Test
+    fun defaultMaxPagesIsHundredAndVisitedTokensStayBounded() {
+        assertEquals(100, SyncListingLimits.MAX_PAGES)
+        val limits = SyncListingLimits()
+        assertEquals(100, limits.maxPages)
+        val start = baseline()
+        var pager = (
+            beginIncrementalPaging(
+                start,
+                SyncListingMergeContext(nowMs = t0 + 1_000L, requestPath = requestPath),
+            ) as SyncListingPagingStart.Ready
+            ).pager
+        for (i in 1..100) {
+            val step = pager.addPage(
+                response(
+                    token = "https://dav.example.test/sync/page-$i",
+                    changed = emptyList(),
+                    truncated = true,
+                ),
+            )
+            assertTrue("page $i: $step", step is SyncListingPagingStep.NeedMore)
+            pager = (step as SyncListingPagingStep.NeedMore).pager
+            assertEquals(i + 1, pager.visitedTokens.size)
+        }
+        assertEquals(100, pager.pageCount)
+        assertEquals(101, pager.visitedTokens.size)
+        assertEquals(setOf(token0), pager.visitedTokens.intersect(setOf(token0)))
+        val overCap = pager.addPage(
+            response(token = "https://dav.example.test/sync/page-101", truncated = true),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(overCap.result, SyncListingErrorCode.LIMIT_EXCEEDED)
+    }
+
+    @Test
+    fun limitsClampedTightensNegativeAndOversizeValues() {
+        val tightened = SyncListingLimits(
+            maxEntries = -5,
+            maxFiles = 0,
+            maxPathChars = -1,
+            maxHrefChars = -2,
+            maxEtagChars = 0,
+            maxLastModifiedRawChars = -3,
+            maxTokenChars = 0,
+            maxEncodedBytes = -1,
+            maxDepth = 0,
+            maxPages = -1,
+            maxJsonDepth = 0,
+        ).clamped()
+        assertEquals(1, tightened.maxEntries)
+        assertEquals(1, tightened.maxFiles)
+        assertEquals(1, tightened.maxPathChars)
+        assertEquals(1, tightened.maxHrefChars)
+        assertEquals(1, tightened.maxEtagChars)
+        assertEquals(1, tightened.maxLastModifiedRawChars)
+        assertEquals(1, tightened.maxTokenChars)
+        assertEquals(1, tightened.maxEncodedBytes)
+        assertEquals(1, tightened.maxDepth)
+        assertEquals(1, tightened.maxPages)
+        assertEquals(1, tightened.maxJsonDepth)
+
+        val capped = SyncListingLimits(
+            maxEntries = Int.MAX_VALUE,
+            maxFiles = Int.MAX_VALUE,
+            maxPathChars = Int.MAX_VALUE,
+            maxHrefChars = Int.MAX_VALUE,
+            maxEtagChars = Int.MAX_VALUE,
+            maxLastModifiedRawChars = Int.MAX_VALUE,
+            maxTokenChars = Int.MAX_VALUE,
+            maxEncodedBytes = Int.MAX_VALUE,
+            maxDepth = Int.MAX_VALUE,
+            maxPages = Int.MAX_VALUE,
+            maxJsonDepth = Int.MAX_VALUE,
+        ).clamped()
+        assertEquals(SyncListingLimits.MAX_ENTRIES, capped.maxEntries)
+        assertEquals(SyncListingLimits.MAX_FILES, capped.maxFiles)
+        assertEquals(SyncListingLimits.MAX_PATH_CHARS, capped.maxPathChars)
+        assertEquals(SyncListingLimits.MAX_HREF_CHARS, capped.maxHrefChars)
+        assertEquals(SyncListingLimits.MAX_ETAG_CHARS, capped.maxEtagChars)
+        assertEquals(SyncListingLimits.MAX_LAST_MODIFIED_RAW_CHARS, capped.maxLastModifiedRawChars)
+        assertEquals(SyncCollection.MAX_SYNC_TOKEN_CHARS, capped.maxTokenChars)
+        assertEquals(SyncListingLimits.MAX_ENCODED_BYTES, capped.maxEncodedBytes)
+        assertEquals(SyncListingLimits.MAX_DEPTH, capped.maxDepth)
+        assertEquals(SyncListingLimits.MAX_PAGES, capped.maxPages)
+        assertEquals(SyncListingLimits.MAX_JSON_DEPTH, capped.maxJsonDepth)
+
+        // Negative limits clamp up to 1 instead of crashing or silently disabling caps.
+        val start = baseline()
+        val capStart = beginIncrementalPaging(
+            start,
+            SyncListingMergeContext(
+                nowMs = t0 + 1_000L,
+                requestPath = requestPath,
+                limits = SyncListingLimits(maxPages = -5),
+            ),
+        ) as SyncListingPagingStart.Ready
+        val first = capStart.pager.addPage(
+            response(token = token1, changed = listOf(changed("a.txt")), truncated = true),
+        )
+        assertTrue(first is SyncListingPagingStep.NeedMore)
+        val second = (first as SyncListingPagingStep.NeedMore).pager.addPage(
+            response(token = token2, changed = listOf(changed("b.txt"))),
+        ) as SyncListingPagingStep.Completed
+        assertFallback(second.result, SyncListingErrorCode.LIMIT_EXCEEDED)
+
+        val twoEntries = listOf(dir("d"), file("d/a.txt"))
+        assertFallback(
+            baselineFromFullListing(
+                identity(),
+                twoEntries,
+                token0,
+                t0,
+                limits = SyncListingLimits(maxEntries = -1, maxFiles = -1),
+            ),
+            SyncListingErrorCode.TOO_MANY_ENTRIES,
+        )
+    }
+
+    @Test
+    fun entryCapBoundaryMatchesEngineLimits() {
+        assertEquals(100_000, SyncListingLimits.MAX_ENTRIES)
+        assertEquals(100_000, SyncListingLimits.MAX_FILES)
+        val one = dir("d")
+        val tooMany = List(SyncListingLimits.MAX_ENTRIES + 1) { one }
+        val state = baseline().copy(entries = tooMany)
+        assertEquals(
+            SyncListingErrorCode.TOO_MANY_ENTRIES,
+            validateSyncListingState(state)?.code,
+        )
+        assertFallback(
+            baselineFromFullListing(identity(), tooMany, token0, t0),
+            SyncListingErrorCode.TOO_MANY_ENTRIES,
+        )
+    }
+
+    @Test
+    fun depthBoundaryMatchesEngineDirectoryAndFileRules() {
+        // Engine allows directories through depth 32 and a file one level deeper (33).
+        val dirs = (1..32).map { depth ->
+            (1..depth).joinToString("/") { "d$it" }
+        }
+        val dirs32 = dirs.map { dir(it) }
+        val dir32 = dirs.last()
+        val file33 = "$dir32/f.txt"
+        val state = baseline(entries = dirs32 + file(file33))
+        assertTrue(state.entries.any { it.relativePath == file33 })
+        assertTrue(validateSyncListingState(state) == null)
+        val decoded = SyncListingCodec.decode(requireNotNull(SyncListingCodec.encode(state)))
+        assertTrue(decoded is SyncListingDecodeResult.Ok)
+        assertEquals(state, (decoded as SyncListingDecodeResult.Ok).state)
+
+        val dir33 = "$dir32/d33"
+        assertFallback(
+            baselineFromFullListing(identity(), dirs32 + dir(dir33), token0, t0),
+            SyncListingErrorCode.INVALID_PATH,
+        )
+        val file34 = "$dir33/f.txt"
+        assertFallback(
+            baselineFromFullListing(identity(), dirs32 + file(file34), token0, t0),
+            SyncListingErrorCode.INVALID_PATH,
+        )
+
+        // Incremental parity at the same boundaries.
+        val fileUpdate = apply(
+            state,
+            response(token = token1, changed = listOf(changed(file33, size = 9L))),
+            nowMs = t0 + 1_000L,
+        )
+        assertTrue(fileUpdate.ok)
+
+        val dirTooDeep = apply(
+            state,
+            response(
+                token = token1,
+                changed = listOf(
+                    changed(
+                        dir33,
+                        isCollection = true,
+                        size = -1L,
+                        etag = null,
+                        modified = null,
+                        raw = null,
+                    ),
+                ),
+            ),
+            nowMs = t0 + 1_000L,
+        )
+        assertFallback(dirTooDeep, SyncListingErrorCode.INVALID_PATH)
+        val fileTooDeep = apply(
+            state,
+            response(token = token1, changed = listOf(changed(file34, size = 1L))),
+            nowMs = t0 + 1_000L,
+        )
+        assertFallback(fileTooDeep, SyncListingErrorCode.INVALID_PATH)
+
+        // Tightened maxDepth=2 still allows dirs<=2 and a file at depth 3.
+        val shallow = baselineFromFullListing(
+            identity(),
+            listOf(dir("a"), dir("a/b"), file("a/b/c")),
+            token0,
+            t0,
+            limits = SyncListingLimits(maxDepth = 2),
+        )
+        assertTrue(shallow.ok)
+        assertFallback(
+            baselineFromFullListing(
+                identity(),
+                listOf(dir("a"), dir("a/b"), dir("a/b/c")),
+                token0,
+                t0,
+                limits = SyncListingLimits(maxDepth = 2),
+            ),
+            SyncListingErrorCode.INVALID_PATH,
+        )
+        assertFallback(
+            baselineFromFullListing(
+                identity(),
+                listOf(dir("a"), dir("a/b"), file("a/b/c/d")),
+                token0,
+                t0,
+                limits = SyncListingLimits(maxDepth = 2),
+            ),
+            SyncListingErrorCode.INVALID_PATH,
+        )
+    }
+
+    @Test
+    fun pre1970HttpDatesAreAcceptedConsistentWithParseHttpDate() {
+        val raw = "Wed, 31 Dec 1969 23:59:59 GMT"
+        val parsed = PropfindParser.parseHttpDate(raw)
+        assertEquals(-1000L, parsed)
+        val state = baseline(entries = listOf(file("old.txt", modified = parsed, raw = raw)))
+        assertEquals(-1000L, state.entries.single().lastModifiedEpochMs)
+        assertEquals(raw, state.entries.single().lastModifiedRaw)
+        val decoded = SyncListingCodec.decode(requireNotNull(SyncListingCodec.encode(state)))
+        assertTrue(decoded is SyncListingDecodeResult.Ok)
+        assertEquals(state, (decoded as SyncListingDecodeResult.Ok).state)
+        assertEquals(-1000L, state.toRemoteListingView().files.single().lastModifiedMs)
+
+        val incremental = apply(
+            baseline(),
+            response(
+                token = token1,
+                changed = listOf(
+                    changed(
+                        "old.txt",
+                        modified = parsed,
+                        raw = raw,
+                    ),
+                ),
+            ),
+        )
+        assertTrue(incremental.ok)
+        val updated = requireNotNull(incremental.state)
+        assertEquals(-1000L, updated.entries.first { it.relativePath == "old.txt" }.lastModifiedEpochMs)
+
+        // Negative epoch without a raw date is accepted as parser output can omit raw only when null;
+        // malformed raw remains rejected.
+        assertTrue(validateSyncListingState(baseline(entries = listOf(file("neg.txt", modified = -5L, raw = null)))) == null)
+        assertFalse(
+            validateSyncListingState(baseline().copy(entries = listOf(file("bad.txt", modified = -5L, raw = "bad\u0000raw")))) == null,
+        )
+    }
+
+    @Test
+    fun codecRoundTripsUnicodeQuotedAndEscapedPathsAndRejectsControlsAndSurrogates() {
+        val unicodeEntries = listOf(
+            dir("café"),
+            dir("café/東京"),
+            file("café/東京/emoji-😀.txt", etag = "\"étag-✓\""),
+            file("quote \"double\" 'single' #%.txt"),
+        )
+        val state = baseline(entries = unicodeEntries)
+        val encoded = requireNotNull(SyncListingCodec.encode(state))
+        assertTrue(encoded.contains("\\\""))
+        val decoded = SyncListingCodec.decode(encoded)
+        assertTrue(decoded is SyncListingDecodeResult.Ok)
+        assertEquals(state, (decoded as SyncListingDecodeResult.Ok).state)
+
+        // Fully escaped Unicode/surrogate JSON decodes to the same state.
+        val escaped = encoded
+            .replace("café", "caf\\u00e9")
+            .replace("東京", "\\u6771\\u4eac")
+            .replace("😀", "\\uD83D\\uDE00")
+            .replace("✓", "\\u2713")
+        val decodedEscaped = SyncListingCodec.decode(escaped)
+        assertTrue(decodedEscaped is SyncListingDecodeResult.Ok)
+        assertEquals(state, (decodedEscaped as SyncListingDecodeResult.Ok).state)
+
+        val simple = baseline(entries = listOf(file("a.txt")))
+        val simpleJson = requireNotNull(SyncListingCodec.encode(simple))
+        fun withPathJson(jsonQuotedPath: String): SyncListingDecodeResult =
+            SyncListingCodec.decode(simpleJson.replace("\"a.txt\"", jsonQuotedPath))
+
+        val nul = withPathJson("\"bad\\u0000name\"") as SyncListingDecodeResult.Failure
+        assertEquals(SyncListingErrorCode.INVALID_PATH, nul.error.code)
+        val newline = withPathJson("\"bad\\nname\"") as SyncListingDecodeResult.Failure
+        assertEquals(SyncListingErrorCode.INVALID_PATH, newline.error.code)
+        val loneHigh = withPathJson("\"bad\\uD800name\"") as SyncListingDecodeResult.Failure
+        assertEquals(SyncListingErrorCode.INVALID_JSON, loneHigh.error.code)
+        val loneLow = withPathJson("\"bad\\uDC00name\"") as SyncListingDecodeResult.Failure
+        assertEquals(SyncListingErrorCode.INVALID_JSON, loneLow.error.code)
+        val paired = withPathJson("\"bad\\uD83D\\uDE00name\"")
+        assertTrue(paired is SyncListingDecodeResult.Ok)
+        assertEquals("bad😀name", (paired as SyncListingDecodeResult.Ok).state.entries.single().relativePath)
+
+        // Programmatic unpaired surrogate paths/etags/raw dates are rejected too.
+        assertFalse(
+            validateSyncListingState(state.copy(entries = state.entries + file("bad\uD800name"))) == null,
+        )
+        assertFalse(
+            validateSyncListingState(state.copy(entries = state.entries + file("x", etag = "bad\uDC00"))) == null,
+        )
+        assertFalse(
+            validateSyncListingState(state.copy(entries = state.entries + file("x", raw = "bad\uD800"))) == null,
+        )
+    }
+
+    @Test
+    fun mergeContextOptionalGuardsAndTrustBoundariesAreExplicit() {
+        val alice = baseline(id = identity(accountBinding = "alice"))
+        assertSame(alice, clearIfIdentityChanged(alice, identity(accountBinding = "alice")))
+        assertNull(clearIfIdentityChanged(alice, identity(accountBinding = "bob")))
+
+        val start = baseline()
+        val good = response(token = token1, changed = listOf(changed("x.txt", size = 1L)))
+        // Optional guards omitted => checks skip; S5 adapter must always pass them.
+        assertTrue(apply(start, good).ok)
+        // Explicit wrong optional guards fail closed.
+        assertFallback(
+            apply(start, good, expectedIdentity = identity(accountBinding = "alice")),
+            SyncListingErrorCode.IDENTITY_MISMATCH,
+        )
+        assertFallback(
+            apply(start, good, originValue = "https://other.test:8443"),
+            SyncListingErrorCode.ORIGIN_MISMATCH,
+        )
+        assertFallback(apply(start, good, syncLevel = SyncLevel.ONE), SyncListingErrorCode.SYNC_LEVEL_MISMATCH)
+        // expectedRequestToken is compared to the stored state token, not the response token.
+        assertFallback(
+            apply(start, good, expectedRequestToken = token1),
+            SyncListingErrorCode.TOKEN_MISMATCH,
+        )
+        assertTrue(apply(start, good, expectedRequestToken = token0).ok)
+
+        // requestPath is syntax-only (not root-bound) and response href is not
+        // cross-checked against requestPath/relativePath; S1 parser owns that.
+        val differentHref = changed(
+            "sub/a.txt",
+            size = 5L,
+            etag = "\"etag-1\"",
+            modified = t0 - 10_000L,
+            raw = "Mon, 01 Jan 2024 00:00:00 GMT",
+        ).copy(href = "/unrelated/name")
+        assertTrue(
+            apply(
+                start,
+                response(token = token1, changed = listOf(differentHref)),
+                path = "/other/root",
+            ).ok,
+        )
+
+        // Empty-token initial REPORT still requires initialSync=true and is never a baseline.
+        assertFallback(
+            apply(
+                start,
+                response(token = null, tokenPresent = false, changed = listOf(changed("z.txt"))),
+                initialSync = true,
+            ),
+            SyncListingErrorCode.MISSING_SYNC_TOKEN,
+        )
     }
 }

@@ -63,6 +63,32 @@ import java.util.TreeMap
  *   collections and dir->file transitions with existing descendants fail
  *   closed; all untrusted input yields structured results and never throws.
  *
+ * ## Trust boundaries (S5 adapter responsibilities)
+ * - **Parsed responses**: [SyncListingMergeContext] / [applyIncremental] trust
+ *   that [SyncCollectionResponse] was produced by the S1 parser
+ *   ([SyncCollection]). Entry `href` values are only checked for length and
+ *   control characters; they are NOT cross-checked against `requestPath`,
+ *   the expected origin or `relativePath` (the merge uses `relativePath`
+ *   only). S5 MUST NOT pass hand-built responses that bypass S1 href/root
+ *   validation.
+ * - **Request path**: `requestPath` is syntax-validated only; it is not bound
+ *   to the rule root or the identity's `remoteRoot`. S5 must pass the
+ *   decoded, rule-root-bound path validated against the request target.
+ * - **Optional guards**: `origin`, `expectedIdentity`, `syncLevel`,
+ *   `expectedRequestToken` (and the `accountBinding` input used to build the
+ *   identity) are opt-in context checks. Omitting one disables that check;
+ *   the S5 adapter MUST pass all of them (including `expectedRequestToken`
+ *   compared against the stored state token, not the token sent in the
+ *   request, and `initialSync = true` for an empty-token initial REPORT).
+ *   Explicit incorrect values fail closed as documented on
+ *   [SyncListingMergeContext].
+ * - **Token-first full listings**: [baselineFromFullListing],
+ *   [finishFullReconcile] and [confirmRemovalsWithFullListing] trust the
+ *   caller-supplied token and complete listing. S5 must fetch the sync token
+ *   BEFORE the full PROPFIND and pass an authoritative, complete listing
+ *   captured for that token; this module cannot prove token-first ordering,
+ *   listing completeness or that the listing matches the token.
+ *
  * ## Limits / follow-ups for S3/S5
  * - S3 must store the encoded state outside ConfigArchive (no tokens/snapshots
  *   in backups/imports), clear it on rule deletion/profile account change/
@@ -106,6 +132,11 @@ data class SyncListingChecksum(
  * One snapshot entry relative to the rule root (never the root itself).
  * [size] is `-1` when unknown, matching [RemoteEntry]/[PropfindEntry];
  * negative values below `-1` are rejected.
+ *
+ * [lastModifiedEpochMs] may be negative for valid pre-1970 HTTP dates
+ * (matching [PropfindParser.parseHttpDate]); [lastModifiedRaw] is validated
+ * only for length/control characters and is not cross-checked against the
+ * parsed epoch.
  */
 @Serializable
 data class SyncListingEntry(
@@ -432,10 +463,25 @@ data class SyncListingResult(
     val complete: Boolean get() = ok && commitAllowed
 }
 
-/** Injectable per-merge context (no global wall clock). */
+/**
+ * Injectable per-merge context (no global wall clock).
+ *
+ * Optional guard fields (`origin`, `expectedIdentity`, `syncLevel`,
+ * `expectedRequestToken`) are fail-closed when supplied but are skipped when
+ * null; the S5 adapter MUST pass all of them. [expectedRequestToken] is the
+ * token the caller expected to be stored in [SyncListingState] (and actually
+ * sent in the REPORT request), compared against the stored state token, not
+ * against the response token. [initialSync] MUST be true for an empty-token
+ * initial REPORT; the merge still never accepts it as an authoritative
+ * baseline.
+ *
+ * [requestPath] is syntax-validated only (not bound to the rule root or
+ * identity remote root); the caller MUST pass the decoded rule-root-bound
+ * request path already validated against the rule target.
+ */
 data class SyncListingMergeContext(
     val nowMs: Long,
-    /** Decoded absolute REPORT request path (validated only; token binding is in state identity). */
+    /** Decoded absolute REPORT request path (syntax validated only; caller must root-bind it). */
     val requestPath: String,
     /** Expected normalized/raw origin; when present must match the identity's origin binding. */
     val origin: String? = null,
@@ -443,9 +489,9 @@ data class SyncListingMergeContext(
     val initialSync: Boolean = false,
     /** Current rule sync level; when present must match the stored level. */
     val syncLevel: SyncLevel? = null,
-    /** Caller's requested previous token; when present must equal the stored token. */
+    /** Caller's requested previous token (the token sent in the REPORT); when present must equal the stored state token. */
     val expectedRequestToken: String? = null,
-    /** Current expected identity; when present must equal the stored identity. */
+    /** Current expected identity; when present must equal the stored identity and account binding. */
     val expectedIdentity: SyncListingIdentity? = null,
     val limits: SyncListingLimits = SyncListingLimits(),
 )
@@ -492,7 +538,8 @@ fun SyncListingState.toRemoteListingView(): SyncListingView {
             )
             remotePaths[entry.relativePath] = entry.relativePath
         }
-        if (entry.checksumMalformed) malformed++
+        // Engine parity: malformed checksum notices count non-collection files only.
+        if (!entry.isCollection && entry.checksumMalformed) malformed++
     }
     return SyncListingView(files, remotePaths, remoteDirs, malformed)
 }
@@ -692,12 +739,36 @@ private class JsonDuplicateKeyScanner(private val s: String, private val maxDept
                                 if (digit < 0) fail(SyncListingErrorCode.INVALID_JSON)
                                 value = (value shl 4) or digit
                             }
-                            out.append(value.toChar())
+                            if (value in 0xD800..0xDBFF) {
+                                if (i + 6 > s.length || s[i] != '\\' || s[i + 1] != 'u') {
+                                    fail(SyncListingErrorCode.INVALID_JSON)
+                                }
+                                var low = 0
+                                i += 2
+                                repeat(4) {
+                                    val digit = hexDigit(s[i++])
+                                    if (digit < 0) fail(SyncListingErrorCode.INVALID_JSON)
+                                    low = (low shl 4) or digit
+                                }
+                                if (low !in 0xDC00..0xDFFF) fail(SyncListingErrorCode.INVALID_JSON)
+                                out.append(value.toChar())
+                                out.append(low.toChar())
+                            } else if (value in 0xDC00..0xDFFF) {
+                                fail(SyncListingErrorCode.INVALID_JSON)
+                            } else {
+                                out.append(value.toChar())
+                            }
                         }
                         else -> fail(SyncListingErrorCode.INVALID_JSON)
                     }
                 }
                 ch.code < 0x20 -> fail(SyncListingErrorCode.INVALID_JSON)
+                ch.isHighSurrogate() -> {
+                    if (i >= s.length || !s[i].isLowSurrogate()) fail(SyncListingErrorCode.INVALID_JSON)
+                    out.append(ch)
+                    out.append(s[i++])
+                }
+                ch.isLowSurrogate() -> fail(SyncListingErrorCode.INVALID_JSON)
                 else -> out.append(ch)
             }
         }
@@ -769,6 +840,11 @@ fun clearIfIdentityChanged(
  * listing plus a valid sync token. The rule-root self collection is omitted
  * from the snapshot (an empty-path collection entry is ignored; an
  * empty-path non-collection is rejected). Resets all staleness counters.
+ *
+ * Trust boundary: the caller-supplied token and listing are trusted to be a
+ * complete, consistent pair captured token-first (S5 must fetch the token
+ * before the full PROPFIND and pass the authoritative complete listing).
+ * This function cannot prove ordering or completeness.
  */
 fun baselineFromFullListing(
     identity: SyncListingIdentity,
@@ -843,7 +919,13 @@ fun beginFullReconcile(
 /**
  * Replaces the snapshot with a complete authoritative full-listing baseline
  * (periodic full reconcile or confirmed removals). Resets counters and
- * updates token/timestamps; requires valid previous state and token.
+ * updates token/timestamps; requires valid previous state and token. Fails
+ * closed on clock rollback (`nowMs` before either stored timestamp).
+ *
+ * Trust boundary: as with [baselineFromFullListing], the caller token and
+ * complete listing are trusted (S5 must capture them token-first and pass
+ * the authoritative complete listing); ordering/completeness is not
+ * provable here.
  */
 fun finishFullReconcile(
     previous: SyncListingState,
@@ -861,6 +943,12 @@ fun finishFullReconcile(
     if (expectedIdentity != null && previous.identity != expectedIdentity) {
         return failure(SyncListingErrorCode.IDENTITY_MISMATCH, fallback = true)
     }
+    if (nowMs < 0) {
+        return failure(SyncListingErrorCode.INVALID_TIMESTAMP, fallback = true)
+    }
+    if (nowMs < previous.lastFullReconcileAtMs || nowMs < previous.tokenUpdatedAtMs) {
+        return failure(SyncListingErrorCode.CLOCK_ROLLBACK, fallback = true)
+    }
     val level = syncLevel ?: SyncLevel.fromValue(previous.syncLevel) ?: SyncLevel.INFINITE
     return baselineFromFullListing(
         identity = previous.identity,
@@ -876,7 +964,13 @@ fun finishFullReconcile(
  * Authoritative removal confirmation: replaces the snapshot/token with a
  * complete full PROPFIND listing captured token-first. Entries absent from
  * [fullListing] (including descendants of a removed collection) are dropped
- * only here, never from an incremental 404 marker. Resets staleness counters.
+ * only here, never from an incremental 404 marker. Resets staleness counters
+ * and fails closed on identity mismatch or clock rollback like
+ * [finishFullReconcile].
+ *
+ * Trust boundary: the caller token and complete listing are trusted (S5
+ * must fetch the token before the full PROPFIND and pass the authoritative
+ * complete listing); this function cannot prove ordering/completeness.
  */
 fun confirmRemovalsWithFullListing(
     previous: SyncListingState,
@@ -967,6 +1061,17 @@ sealed interface SyncListingPagingStep {
  * Immutable truncation paging accumulator (RFC 6578 §3.6 / §3.10). State is
  * only finalized by a complete page; failed/truncated-incomplete paging
  * discards the accumulator and returns a full-reconcile failure.
+ *
+ * Token paging semantics: [visitedTokens] starts with the base state token
+ * and records every accepted page token (bounded by `maxPages`). Repeating
+ * any token (including a non-consecutive cycle `t1 -> t2 -> t1`) fails fast
+ * with [SyncListingErrorCode.PAGING_NO_PROGRESS] instead of exhausting
+ * `maxPages`. A single complete page whose token equals the stored base
+ * token is allowed to reach [applyPreparedDelta], which accepts an unchanged
+ * empty/replayed delta as [SyncListingOutcome.NO_OP] and rejects differing
+ * entries/removals as [SyncListingErrorCode.TOKEN_NOT_ADVANCED], matching
+ * [applyIncremental]. Truncated pages that repeat any seen token (including
+ * the base token on the first page) still fail [SyncListingErrorCode.PAGING_NO_PROGRESS].
  */
 class SyncListingPager internal constructor(
     val baseState: SyncListingState,
@@ -976,6 +1081,7 @@ class SyncListingPager internal constructor(
     val lastPageToken: String,
     val accumulatedChanged: List<SyncListingEntry>,
     val accumulatedRemoved: List<String>,
+    val visitedTokens: Set<String> = setOf(baseState.syncToken),
 ) {
     /** Applies one REPORT page; returns a new pager for truncated pages or a final result. */
     fun addPage(response: SyncCollectionResponse): SyncListingPagingStep {
@@ -989,14 +1095,9 @@ class SyncListingPager internal constructor(
             is ResponsePrep.Ok -> prep.delta
         }
         val pageToken = prepared.token
-        if (SyncCollection.syncTokensEqual(pageToken, lastPageToken)) {
-            return SyncListingPagingStep.Completed(
-                failure(SyncListingErrorCode.PAGING_NO_PROGRESS, fallback = true),
-            )
-        }
-        if (response.truncated && pageCount > 0 &&
-            SyncCollection.syncTokensEqual(pageToken, baseState.syncToken)
-        ) {
+        val sameAsBase = SyncCollection.syncTokensEqual(pageToken, baseState.syncToken)
+        val completeBaseTokenCandidate = pageCount == 0 && !response.truncated && sameAsBase
+        if (!completeBaseTokenCandidate && pageToken in visitedTokens) {
             return SyncListingPagingStep.Completed(
                 failure(SyncListingErrorCode.PAGING_NO_PROGRESS, fallback = true),
             )
@@ -1022,6 +1123,7 @@ class SyncListingPager internal constructor(
                 lastPageToken = pageToken,
                 accumulatedChanged = combinedChanged,
                 accumulatedRemoved = combinedRemoved,
+                visitedTokens = visitedTokens + pageToken,
             )
             return SyncListingPagingStep.NeedMore(next, pageToken)
         }
@@ -1058,6 +1160,7 @@ fun beginIncrementalPaging(
             lastPageToken = state.syncToken,
             accumulatedChanged = emptyList(),
             accumulatedRemoved = emptyList(),
+            visitedTokens = setOf(state.syncToken),
         ),
     )
 }
@@ -1144,6 +1247,7 @@ enum class SyncListingFallbackReason {
     ORIGIN_MISMATCH,
     SYNC_LEVEL_MISMATCH,
     MISSING_TOKEN,
+    INVALID_TOKEN,
     TOKEN_EXPIRED,
     TOKEN_AGE_EXCEEDED,
     FULL_RECONCILE_DUE,
@@ -1279,12 +1383,36 @@ object SyncListingPolicy {
         }
     }
 
-    /** Response-level fallback decision helper (malformed/fallback/truncation). */
-    fun responseFallbackReason(response: SyncCollectionResponse): SyncListingFallbackReason? = when {
-        response.requiresFallback -> SyncListingFallbackReason.RESPONSE_REQUIRES_FALLBACK
-        !response.ok -> SyncListingFallbackReason.RESPONSE_REQUIRES_FALLBACK
-        response.truncated -> SyncListingFallbackReason.TRUNCATED
-        else -> null
+    /**
+     * Response-level fallback decision helper mirroring [applyIncremental]
+     * preconditions (malformed/fallback, truncation, missing/invalid sync
+     * token, entry caps and `propsUnavailable` entries) so the S5 helper
+     * cannot miss a merge-time fallback. Returns null only when the response
+     * is a complete, token-valid, property-complete delta.
+     */
+    fun responseFallbackReason(
+        response: SyncCollectionResponse,
+        limits: SyncListingLimits = SyncListingLimits(),
+    ): SyncListingFallbackReason? {
+        if (response.requiresFallback || !response.ok) {
+            return SyncListingFallbackReason.RESPONSE_REQUIRES_FALLBACK
+        }
+        if (response.truncated) return SyncListingFallbackReason.TRUNCATED
+        if (!response.complete) return SyncListingFallbackReason.RESPONSE_REQUIRES_FALLBACK
+        if (!response.syncTokenPresent) return SyncListingFallbackReason.MISSING_TOKEN
+        val token = response.syncToken
+        if (token == null || token.isEmpty()) return SyncListingFallbackReason.MISSING_TOKEN
+        val eff = limits.clamped()
+        if (token.isBlank() || token.length > eff.maxTokenChars || !SyncCollection.isValidSyncToken(token)) {
+            return SyncListingFallbackReason.INVALID_TOKEN
+        }
+        if (response.changed.size.toLong() + response.removed.size.toLong() > eff.maxEntries.toLong()) {
+            return SyncListingFallbackReason.LIMIT_EXCEEDED
+        }
+        if (response.changed.any { it.propsUnavailable }) {
+            return SyncListingFallbackReason.PROPS_UNAVAILABLE
+        }
+        return null
     }
 
     /** True when the response reports any removed member requiring full-listing confirmation. */
@@ -1392,7 +1520,11 @@ private fun prepareResponse(
     }
     val changed = ArrayList<SyncListingEntry>(response.changed.size)
     for (entry in response.changed) {
-        SyncListingValidation.validatePath(entry.relativePath, limits)?.let {
+        SyncListingValidation.validatePath(
+            entry.relativePath,
+            limits,
+            SyncListingValidation.maxSegmentsFor(entry.isCollection, limits),
+        )?.let {
             return ResponsePrep.Failure(it)
         }
         if (entry.href.length > limits.maxHrefChars ||
@@ -1424,7 +1556,13 @@ private fun prepareResponse(
     }
     val removed = ArrayList<String>(response.removed.size)
     for (entry in response.removed) {
-        SyncListingValidation.validatePath(entry.relativePath, limits)?.let {
+        // Removal markers carry no collection flag; allow one segment deeper
+        // than a directory so a legal file at maxDepth+1 can be removed.
+        SyncListingValidation.validatePath(
+            entry.relativePath,
+            limits,
+            limits.maxDepth + 1,
+        )?.let {
             return ResponsePrep.Failure(it)
         }
         if (entry.href.length > limits.maxHrefChars ||
@@ -1559,9 +1697,26 @@ private fun failure(code: SyncListingErrorCode, fallback: Boolean): SyncListingR
 internal object SyncListingValidation {
     private val HEX64 = Regex("^[0-9a-f]{64}$")
 
+    private fun hasUnpairedSurrogate(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (ch.isHighSurrogate()) {
+                if (i + 1 >= value.length || !value[i + 1].isLowSurrogate()) return true
+                i += 2
+            } else if (ch.isLowSurrogate()) {
+                return true
+            } else {
+                i++
+            }
+        }
+        return false
+    }
+
     fun validateRuleIdPart(value: String, maxChars: Int): SyncListingErrorCode? {
         if (value.isEmpty() || value.isBlank() || value.length > maxChars) return SyncListingErrorCode.INVALID_IDENTITY
         if (value.any { it == '\u0000' || it.isISOControl() }) return SyncListingErrorCode.INVALID_IDENTITY
+        if (hasUnpairedSurrogate(value)) return SyncListingErrorCode.INVALID_IDENTITY
         return null
     }
 
@@ -1594,14 +1749,29 @@ internal object SyncListingValidation {
     fun originHash(canonicalOrigin: String?): String =
         SyncListingIdentity.hashBinding("origin", listOf(canonicalOrigin ?: ""))
 
-    fun validatePath(path: String, limits: SyncListingLimits): SyncListingErrorCode? {
+    /**
+     * Engine parity depth boundary: directories may be at most `maxDepth`
+     * segments; files may be one segment deeper (a file inside a directory at
+     * `maxDepth` is legal in `SyncEngine.listRemoteFiles`, while a directory
+     * at `maxDepth + 1` is rejected by the engine).
+     */
+    fun maxSegmentsFor(isCollection: Boolean, limits: SyncListingLimits): Int =
+        if (isCollection) limits.maxDepth else limits.maxDepth + 1
+
+    fun validatePath(
+        path: String,
+        limits: SyncListingLimits,
+        maxSegments: Int = limits.maxDepth,
+    ): SyncListingErrorCode? {
         if (path.isEmpty() || path.length > limits.maxPathChars) return SyncListingErrorCode.INVALID_PATH
-        if (path.any { it == '\u0000' || it.isISOControl() }) return SyncListingErrorCode.INVALID_PATH
+        if (path.any { it == '\u0000' || it.isISOControl() } || hasUnpairedSurrogate(path)) {
+            return SyncListingErrorCode.INVALID_PATH
+        }
         if (path.startsWith("/") || path.endsWith("/") || path.contains("//") || path.contains('\\')) {
             return SyncListingErrorCode.INVALID_PATH
         }
         val segments = path.split('/')
-        if (segments.size > limits.maxDepth) return SyncListingErrorCode.INVALID_PATH
+        if (segments.size > maxSegments) return SyncListingErrorCode.INVALID_PATH
         if (segments.any { !SafetyPaths.isSafeSegment(it) }) return SyncListingErrorCode.INVALID_PATH
         if (SafetyPaths.validateRelativePath(path) != null) return SyncListingErrorCode.INVALID_PATH
         return null
@@ -1627,23 +1797,21 @@ internal object SyncListingValidation {
     }
 
     fun validateEntry(entry: SyncListingEntry, limits: SyncListingLimits): SyncListingErrorCode? {
-        validatePath(entry.relativePath, limits)?.let { return it }
+        validatePath(entry.relativePath, limits, maxSegmentsFor(entry.isCollection, limits))?.let { return it }
         if (entry.size < -1L) return SyncListingErrorCode.INVALID_ENTRY
         if (entry.etag != null) {
             val etag = entry.etag
             if (etag.isEmpty() || etag.isBlank() || etag.length > limits.maxEtagChars ||
-                etag.any { it == '\u0000' || it.isISOControl() }
+                etag.any { it == '\u0000' || it.isISOControl() } || hasUnpairedSurrogate(etag)
             ) {
                 return SyncListingErrorCode.INVALID_ENTRY
             }
         }
-        if (entry.lastModifiedEpochMs != null && entry.lastModifiedEpochMs < 0) {
-            return SyncListingErrorCode.INVALID_ENTRY
-        }
+        // Negative epochs are valid for pre-1970 HTTP dates (parseHttpDate).
         if (entry.lastModifiedRaw != null) {
             val raw = entry.lastModifiedRaw
             if (raw.isEmpty() || raw.isBlank() || raw.length > limits.maxLastModifiedRawChars ||
-                raw.any { it == '\u0000' || it.isISOControl() }
+                raw.any { it == '\u0000' || it.isISOControl() } || hasUnpairedSurrogate(raw)
             ) {
                 return SyncListingErrorCode.INVALID_ENTRY
             }
@@ -1714,7 +1882,8 @@ internal object SyncListingValidation {
             }
         }
         for (path in removed) {
-            validatePath(path, limits)?.let { return it }
+            // Removal markers carry no collection flag; allow maxDepth+1 for files.
+            validatePath(path, limits, limits.maxDepth + 1)?.let { return it }
             if (byPath.put(path, ResponseMember(true, false)) != null) {
                 return SyncListingErrorCode.DUPLICATE_PATH
             }
