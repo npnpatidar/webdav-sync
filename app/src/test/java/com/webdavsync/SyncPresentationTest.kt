@@ -12,10 +12,12 @@ import com.webdavsync.data.TimeWindow
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.ui.ScheduleFormUi
 import com.webdavsync.ui.SecurityUi
+import com.webdavsync.ui.SyncCollectionUi
 import com.webdavsync.ui.SyncHealth
 import com.webdavsync.ui.SyncPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,6 +54,57 @@ class SyncPresentationTest {
         assertEquals(SyncHealth.DISABLED, SyncPresentation.health(r.copy(enabled = false), log("1", LogOutcome.ERROR), busy = true))
         // An enabled rule shows "Syncing" while a run may be touching it.
         assertEquals(SyncHealth.SYNCING, SyncPresentation.health(r, log("1", LogOutcome.ERROR), busy = true))
+    }
+
+    @Test
+    fun syncCollectionOptInLeavesHealthAndSummariesUnchangedButAddsChipAndInspectorOnlyWhenEnabled() {
+        val nowMs = 10_000_000L
+        val settings = AppSettings(scheduleHours = 1)
+        val logs = listOf(log("1", LogOutcome.SUCCESS, "r1", timestamp = nowMs - 60_000L))
+        val off = rule("r1")
+        val on = off.copy(useSyncCollection = true)
+
+        assertEquals(
+            SyncPresentation.health(off, logs.single(), busy = false),
+            SyncPresentation.health(on, logs.single(), busy = false),
+        )
+        assertEquals(
+            SyncPresentation.health(off, null, busy = true),
+            SyncPresentation.health(on, null, busy = true),
+        )
+        val offSummary = SyncPresentation.ruleHealthSummary(
+            rule = off,
+            logs = logs,
+            syncedFiles = emptyList(),
+            busy = false,
+            nowMs = nowMs,
+            settings = settings,
+        )
+        val onSummary = SyncPresentation.ruleHealthSummary(
+            rule = on,
+            logs = logs,
+            syncedFiles = emptyList(),
+            busy = false,
+            nowMs = nowMs,
+            settings = settings,
+        )
+        assertEquals(offSummary, onSummary)
+        assertEquals(
+            SyncPresentation.whyDidntRun(off, offSummary, logs.single()),
+            SyncPresentation.whyDidntRun(on, onSummary, logs.single()),
+        )
+        assertNull(SyncPresentation.whyDidntRun(on, onSummary, logs.single()))
+
+        // The general presentation helpers ignore the opt-in, but the rule
+        // card chip and inspector row are intentionally added only when on.
+        assertNull(SyncCollectionUi.chipLabel(off.useSyncCollection))
+        assertNotNull(SyncCollectionUi.chipLabel(on.useSyncCollection))
+        val offInspector = SyncCollectionUi.inspectorLabel(off.useSyncCollection)
+        val onInspector = SyncCollectionUi.inspectorLabel(on.useSyncCollection)
+        assertFalse(offInspector.contains("sync-collection"))
+        assertTrue(offInspector.contains("Off (full folder listings)"))
+        assertTrue(onInspector.contains("On (sync-collection"))
+        assertTrue(onInspector.contains("experimental"))
     }
 
     @Test

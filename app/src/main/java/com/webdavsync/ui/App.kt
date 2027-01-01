@@ -2636,6 +2636,13 @@ private fun FolderCard(
                         contentColor = colors.onSecondaryContainer,
                     )
                 }
+                SyncCollectionUi.chipLabel(rule.useSyncCollection)?.let { chip ->
+                    StatusChip(
+                        text = chip,
+                        containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer,
+                    )
+                }
                 if (rule.keepBothConflictCopies && rule.mode == SyncMode.TWO_WAY) {
                     StatusChip(
                         text = "Conflict copies",
@@ -5333,6 +5340,7 @@ private fun InspectorRules(rule: FolderRule, profileName: String, settings: AppS
         }
         add("Device & network conditions" to ConditionFormUi.effectiveSummary(rule, settings))
         add("Bandwidth limits" to BandwidthUi.inspectorSummary(rule, settings))
+        add("Remote listing" to SyncCollectionUi.inspectorLabel(rule.useSyncCollection))
         add("Subfolders" to if (rule.recursive) "Included" else "Not included")
         rule.mediaStoreSource?.let { source ->
             add("Media source" to source.displayLabel)
@@ -5706,17 +5714,27 @@ internal object FormPreservation {
      * [updateSchedulingFields] is false (legacy callers/tests) the existing
      * stored values win; the Phase 3b form edits all of them and passes true
      * so candidate values are kept (unknown fields still come from candidate).
+     *
+     * DAV-02 S6: [updateSyncCollection] is only true for the canonical rule
+     * form save (which now has a visible opt-in toggle); legacy callers
+     * and tests that never edit that field keep the stored opt-in so an
+     * unrelated save can never silently enable or disable sync-collection.
+     * New rules ([existing] == null) always keep the candidate value.
      */
     fun preserveRuleSchedulingFields(
         candidate: FolderRule,
         existing: FolderRule?,
         updateSchedulingFields: Boolean = false,
+        updateSyncCollection: Boolean = false,
     ): FolderRule {
         if (existing == null) return candidate
+        val syncCollection = if (updateSyncCollection) {
+            candidate.useSyncCollection
+        } else {
+            existing.useSyncCollection
+        }
         if (updateSchedulingFields) {
-            // DAV-02 S5 has no visible form toggle yet (S6): every save path
-            // preserves the stored opt-in instead of accepting candidate default.
-            return candidate.copy(useSyncCollection = existing.useSyncCollection)
+            return candidate.copy(useSyncCollection = syncCollection)
         }
         return candidate.copy(
             scheduleSpec = existing.scheduleSpec,
@@ -5734,10 +5752,7 @@ internal object FormPreservation {
             downloadLimitKiBps = existing.downloadLimitKiBps,
             meteredUploadLimitKiBps = existing.meteredUploadLimitKiBps,
             meteredDownloadLimitKiBps = existing.meteredDownloadLimitKiBps,
-            // DAV-02 S5 has no visible form toggle yet (S6): preserve the
-            // existing rule's opt-in across every legacy save path so it is
-            // never silently lost or enabled by an unrelated edit.
-            useSyncCollection = existing.useSyncCollection,
+            useSyncCollection = syncCollection,
         )
     }
 }
@@ -5792,6 +5807,7 @@ private data class FolderFormSnapshot(
     val verifyContents: Boolean,
     val propagateDeletions: Boolean,
     val allowWeakServerEtags: Boolean,
+    val useSyncCollection: Boolean,
     val keepBothConflictCopies: Boolean,
     val allowMassDeletes: Boolean,
     val massDeletePercentText: String,
@@ -5885,6 +5901,9 @@ private fun FolderForm(
     }
     var propagateDeletions by rememberSaveable { mutableStateOf(existing?.propagateDeletions ?: false) }
     var allowWeakServerEtags by rememberSaveable { mutableStateOf(existing?.allowWeakServerEtags ?: false) }
+    var useSyncCollection by rememberSaveable(existing?.id) {
+        mutableStateOf(SyncCollectionUi.initialEnabled(existing))
+    }
     var keepBothConflictCopies by rememberSaveable { mutableStateOf(existing?.keepBothConflictCopies ?: false) }
     var allowMassDeletes by rememberSaveable { mutableStateOf(existing?.allowMassDeletes ?: false) }
     var massDeletePercentText by rememberSaveable {
@@ -6266,6 +6285,7 @@ private fun FolderForm(
             verifyContents = existing?.let { it.propagateEdits && it.verifyContents } ?: false,
             propagateDeletions = existing?.propagateDeletions ?: false,
             allowWeakServerEtags = existing?.allowWeakServerEtags ?: false,
+            useSyncCollection = SyncCollectionUi.initialEnabled(existing),
             keepBothConflictCopies = existing?.keepBothConflictCopies ?: false,
             allowMassDeletes = existing?.allowMassDeletes ?: false,
             massDeletePercentText = existing?.massDeleteMaxPercent?.toString() ?: "",
@@ -6314,6 +6334,7 @@ private fun FolderForm(
         verifyContents = verifyContents,
         propagateDeletions = propagateDeletions,
         allowWeakServerEtags = allowWeakServerEtags,
+        useSyncCollection = useSyncCollection,
         keepBothConflictCopies = keepBothConflictCopies,
         allowMassDeletes = allowMassDeletes,
         massDeletePercentText = massDeletePercentText,
@@ -6371,7 +6392,7 @@ private fun FolderForm(
         verifyContents = verifyContents && propagateEdits,
         propagateDeletions = propagateDeletions,
         keepBothConflictCopies = keepBothConflictCopies && mode == SyncMode.TWO_WAY,
-        useSyncCollection = existing?.useSyncCollection ?: false,
+        useSyncCollection = useSyncCollection,
     )
 
     fun clearTemplateSelection() {
@@ -6404,6 +6425,7 @@ private fun FolderForm(
         propagateEdits = applied.propagateEdits
         verifyContents = applied.verifyContents && applied.propagateEdits
         propagateDeletions = applied.propagateDeletions
+        useSyncCollection = SyncCollectionUi.templateValue(applied.useSyncCollection)
         keepBothConflictCopies = applied.keepBothConflictCopies && applied.mode == SyncMode.TWO_WAY
         if (applied.mediaStoreSource != null) {
             requestMediaPermissions(applied.mediaStoreSource)
@@ -6504,6 +6526,7 @@ private fun FolderForm(
         val verifyContentsV = verifyContents && propagateEditsV
         val propagateDeletionsV = propagateDeletions
         val allowWeakV = allowWeakServerEtags
+        val useSyncCollectionV = useSyncCollection
         val keepBothV = keepBothConflictCopies && modeV == SyncMode.TWO_WAY
         val allowMassV = allowMassDeletes
         val massDeletePercentV = massDeleteValidation.maxPercent
@@ -6687,10 +6710,15 @@ private fun FolderForm(
             minNetworkSpeedKbps = minSpeedV,
             mediaStoreSource = sourceV,
             mediaStoreDedupeByHash = dedupeV,
-            // DAV-02 S5 has no visible toggle in this form yet (S6); preserve
-            // the stored opt-in so edits never lose or enable it implicitly.
-            useSyncCollection = existing?.useSyncCollection ?: false,
-        ).let { FormPreservation.preserveRuleSchedulingFields(it, existing, updateSchedulingFields = true) }
+            useSyncCollection = SyncCollectionUi.candidateValue(useSyncCollectionV),
+        ).let {
+            FormPreservation.preserveRuleSchedulingFields(
+                it,
+                existing,
+                updateSchedulingFields = true,
+                updateSyncCollection = true,
+            )
+        }
         val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
         if (clashesUi.isNotEmpty()) {
             setStatus(
@@ -6815,6 +6843,7 @@ private fun FolderForm(
             append(BandwidthUi.previewRuleSummary(state.settings, bandwidthOverrideValidation))
         }
         if (allowWeakServerEtags) append(" · weak ETag compatibility on")
+        SyncCollectionUi.conditionsSegment(useSyncCollection)?.let { append(" · "); append(it) }
         if (keepBothConflictCopies && mode == SyncMode.TWO_WAY) append(" · conflict copies on")
         if (mediaStoreSource != null) {
             append(" · ")
@@ -7610,6 +7639,33 @@ private fun FolderForm(
                 enabled = !busy && !saving,
                 onCheckedChange = { includeHidden = it; clearTemplateSelection() },
             )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                SyncCollectionUi.TITLE,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            SwitchRow(
+                title = SyncCollectionUi.TOGGLE_TITLE,
+                subtitle = SyncCollectionUi.TOGGLE_SUBTITLE,
+                checked = useSyncCollection,
+                enabled = !busy && !saving,
+                onCheckedChange = { useSyncCollection = it },
+            )
+            Text(
+                SyncCollectionUi.summary(useSyncCollection),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                SyncCollectionUi.HELP_TEXT,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (useSyncCollection) {
+                Spacer(Modifier.height(4.dp))
+                WarningCard(SyncCollectionUi.TRUST_WARNING, isError = false)
+            }
             SwitchRow(
                 title = "Propagate edits (opt-in)",
                 subtitle = "Apply a one-sided edit when the other side is unchanged since the last sync; two-sided edits stay conflicts",
@@ -8217,6 +8273,7 @@ private fun FolderForm(
                     SettingsSummaryRow("Remote Folder", remoteSummary)
                     SettingsSummaryRow("Direction", modeLabel(mode))
                     SettingsSummaryRow("Sync conditions", conditionsSummary)
+                    SettingsSummaryRow("Remote listing", SyncCollectionUi.reviewSummary(useSyncCollection))
                     SettingsSummaryRow(
                         "Bandwidth limits",
                         if (bandwidthOverrideValidation.valid) {

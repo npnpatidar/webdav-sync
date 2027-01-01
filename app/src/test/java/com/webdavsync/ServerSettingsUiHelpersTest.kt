@@ -61,7 +61,7 @@ class ServerSettingsUiHelpersTest {
         assertTrue(flat.any { it.contains("PROPFIND") })
         assertTrue(flat.any { it.contains("Depth 0") })
         assertTrue(flat.any { it.contains("Strong") })
-        assertTrue(flat.any { it.contains("sync-collection: Supported") })
+        assertTrue(flat.any { it.contains("sync-collection: Advertised (not verified)") })
         assertTrue(flat.any { it.contains("LOCK: Supported") })
         assertTrue(flat.any { it.contains("COPY: Supported") })
         assertTrue(flat.any { it.contains("MOVE: Supported") })
@@ -251,7 +251,7 @@ class ServerSettingsUiHelpersTest {
         )) {
             assertFalse("share leaked '$leak': $share", share.contains(leak))
         }
-        assertTrue(share.contains("sync-collection: Supported"))
+        assertTrue(share.contains("sync-collection: Advertised (not verified)"))
         assertTrue(share.contains("PROPFIND"))
         assertTrue(share.contains("1 probe error(s) omitted from share."))
         assertTrue(share.contains("observation(s) omitted from share."))
@@ -340,6 +340,104 @@ class ServerSettingsUiHelpersTest {
             assertFalse("lone low surrogate at $i", Character.isLowSurrogate(ch))
             i++
         }
+    }
+
+    @Test
+    fun capabilityReportSyncCollectionWordingIsHonestAndShareStaysSanitized() {
+        val advertised = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("PROPFIND", "PUT", "DELETE", "LOCK", "UNLOCK"),
+            serverHeader = "SabreDAV/4.7.0 https://alice:s3cret@dav.example.com/private?token=abc",
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            etagSupported = true,
+            etagStrength = EtagStrength.STRONG,
+            syncCollectionSupported = true,
+            lockSupported = true,
+            unlockSupported = true,
+            copySupported = true,
+            moveSupported = true,
+            quotaSupported = true,
+            quotaAvailableBytes = 1024L * 1024L,
+            quotaUsedBytes = 512L,
+            supportedReports = setOf("sync-collection", "custom/user/report"),
+            notes = listOf(
+                "sync-collection is advertised in supported-report-set; the probe does not issue a REPORT request.",
+                "redirect https://alice:s3cret@host.example/private?token=secret",
+            ),
+        )
+        val summary = ServerSettingsUi.capabilitySummary(advertised)
+        val flat = summary.sections.flatMap { it.lines }
+        val syncLine = flat.single { it.startsWith("sync-collection: ") }
+        assertTrue(syncLine.startsWith("sync-collection: Advertised (not verified) — "))
+        assertTrue(syncLine.contains("used when per-rule Incremental sync is enabled"))
+        assertTrue(syncLine.contains("protocol, token, response and 404 fallbacks use full listings"))
+        assertTrue(syncLine.contains("hard HTTP and network errors surface normally"))
+        assertFalse(syncLine.contains("Supported"))
+        assertFalse(syncLine.contains("advertised only"))
+        assertFalse(syncLine.contains("errors occur"))
+        // Existing quota/lock/checksum wording is preserved alongside it.
+        assertTrue(flat.any { it.contains("LOCK: Supported") })
+        assertTrue(flat.any { it.contains("UNLOCK: Supported") })
+        assertTrue(flat.any { it.contains("Digest/checksum: Unknown") })
+        assertTrue(flat.any { it.contains("Available: 1.0 MiB") })
+        assertTrue(flat.any { it.contains("Used: 512 B") })
+
+        val share = ServerSettingsUi.buildShareText(
+            advertised,
+            serverName = "NAS https://user:pass@nas.example.com/private",
+            probedAtEpochMs = 1_700_000_000_000L,
+        )
+        val shareSyncLine = share.lines().single { it.startsWith("sync-collection: ") }
+        assertEquals(syncLine, shareSyncLine)
+        assertTrue(share.contains("LOCK: Supported"))
+        assertTrue(share.contains("Available: 1.0 MiB"))
+        assertTrue(share.contains("Digest/checksum: Unknown"))
+        // Advertised-only wording must never claim verification or leak
+        // server-controlled URLs/tokens/paths in either dialog or share text.
+        for (leak in listOf(
+            "https://", "http://", "alice", "s3cret", "dav.example.com", "host.example",
+            "nas.example.com", "private", "token=abc", "token=secret",
+            "custom/user/report", "SabreDAV",
+        )) {
+            assertFalse("share leaked '$leak': $share", share.contains(leak))
+        }
+        for (leak in listOf(
+            "https://", "http://", "s3cret", "dav.example.com", "host.example",
+            "private", "token=abc", "token=secret",
+        )) {
+            assertFalse(
+                "summary leaked '$leak'",
+                flat.joinToString("\n").contains(leak),
+            )
+        }
+        assertFalse(share.contains("verified by the server"))
+        assertFalse(share.contains("REPORT tested"))
+
+        val minimal = ServerCapabilities(
+            propfindRootOk = true,
+            depth0Supported = true,
+            syncCollectionSupported = false,
+            supportedReports = emptySet(),
+        )
+        val minimalSummary = ServerSettingsUi.capabilitySummary(minimal)
+        val minimalLines = minimalSummary.sections.flatMap { it.lines }
+        val notAdvertisedLine = minimalLines.single { it.startsWith("sync-collection: ") }
+        assertTrue(notAdvertisedLine.startsWith("sync-collection: Not advertised — "))
+        assertTrue(notAdvertisedLine.contains("full folder listings are used"))
+        assertTrue(notAdvertisedLine.contains("per-rule Incremental sync skips token and REPORT requests"))
+        assertFalse(notAdvertisedLine.contains("Supported"))
+        assertFalse(notAdvertisedLine.contains("("))
+        assertTrue(minimalSummary.recommendations.any {
+            it.contains("sync-collection") &&
+                it.contains("full folder listings are used") &&
+                it.contains("per-rule Incremental sync skips token and REPORT requests")
+        })
+        val minimalShare = ServerSettingsUi.buildShareText(minimal)
+        assertTrue(minimalShare.contains(notAdvertisedLine))
+        assertTrue(minimalShare.contains("per-rule Incremental sync skips token and REPORT requests"))
+        assertTrue(minimalShare.contains("Recommended actions"))
     }
 
     @Test

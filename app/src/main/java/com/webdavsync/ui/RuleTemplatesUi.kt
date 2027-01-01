@@ -80,7 +80,7 @@ object RuleTemplatesUi {
         val keepBothConflictCopies: Boolean = false,
         /**
          * DAV-02 S5 opt-in carried through template application unchanged
-         * (no template manages it; no visible toggle until S6).
+         * (no template manages it; S6 exposes the per-rule toggle).
          */
         val useSyncCollection: Boolean = false,
     )

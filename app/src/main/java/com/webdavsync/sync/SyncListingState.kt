@@ -97,8 +97,10 @@ import java.util.TreeMap
  *   state on failure so the old token replays). Disabling/re-enabling a rule
  *   retains the bounded state (staleness policy still forces a full listing
  *   after 24h / 50 reports / 7d) while late writes are rejected as long as
- *   the rule is disabled; an explicit toggle-off state-clearing option is
- *   deferred to S5/S6.
+ *   the rule is disabled; DAV-02 S5/S6 implements explicit toggle-off
+ *   clearing: the Store clears device-local listing state on any toggle
+ *   while keeping synced records/baselines, and the S6 rule UI exposes the
+ *   per-rule opt-in (default off).
  * - S5 consumes [SyncListingPolicy.evaluateIncremental] before issuing an
  *   incremental REPORT, [SyncListingPolicy.httpFallbackReason] for HTTP
  *   errors (non-token 403/401/429/5xx must stay normal errors), the pager for

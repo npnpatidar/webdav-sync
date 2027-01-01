@@ -395,8 +395,10 @@ data class FolderRule(
      * so synced records/baselines are kept; the device-local listing state is
      * cleared on any toggle (Store save hooks) so re-enabling starts with a
      * fresh token-first baseline. The persisted listing state/tokens are
-     * device-local and never exported in configuration archives. No user
-     * visible toggle is exposed yet (DAV-02 S6).
+     * device-local and never exported in configuration archives. DAV-02 S6
+     * exposes a per-rule experimental toggle (default off) in the rule form;
+     * toggling it clears the listing state via Store save hooks while keeping
+     * synced records/baselines.
      */
     val useSyncCollection: Boolean = false,
 )
