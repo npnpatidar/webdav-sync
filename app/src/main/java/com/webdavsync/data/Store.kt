@@ -239,7 +239,7 @@ interface SyncStore {
     /**
      * XFER-07 S2: atomically merges verified journal [completions] for
      * [ruleId] into synced records in ONE Store edit after validating fresh
-     * rule enabled/identity and optional [expectedBinding]/[expectedGeneration]
+     * rule enabled/identity and the required [expectedBinding]/[expectedGeneration]
      * (stale generation/rule mismatch rejects with no record writes). The
      * production-safe contract requires BOTH a non-null fresh
      * [expectedBinding] and a non-null non-negative [expectedGeneration];

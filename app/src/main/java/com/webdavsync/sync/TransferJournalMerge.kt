@@ -47,8 +47,8 @@ import com.webdavsync.data.SyncedFileRecord
  * (non-tombstone upsert) may replace a record and clear `integrityMismatch`
  * or `tombstone`, exactly like a fresh verified transfer/re-upload/re-download
  * record; protection-increasing completions (marker/tombstone) never clear the
- * other protection flag, and equal-timestamp markers preserve an existing
- * tombstone. Newer removals delete the matching record. [apply] itself enforces
+ * other protection flag at equal or newer timestamps (an existing tombstone is
+ * preserved by markers). Newer removals delete the matching record. [apply] itself enforces
  * [JournalMerge.MAX_COMPLETIONS], rejecting oversized batches unchanged.
  *
  * Duplicate completions for the same `(ruleId, relativePath)` are resolved
@@ -421,7 +421,6 @@ object JournalMerge {
                         for (index in indices) {
                             val old = next[index]
                             if (completion.syncedAtEpochMs < old.syncedAtEpochMs) continue
-                            val equalTimestamp = completion.syncedAtEpochMs == old.syncedAtEpochMs
                             val new = old.copy(
                                 ruleId = completion.ruleId,
                                 relativePath = completion.relativePath,
@@ -437,7 +436,9 @@ object JournalMerge {
                                 // Nullable: null preserves old; explicit 0 is a
                                 // legitimate zero-byte remote size.
                                 remoteSize = completion.remoteSize ?: old.remoteSize,
-                                tombstone = if (equalTimestamp) old.tombstone else false,
+                                // Protection-increasing: markers never clear an
+                                // existing tombstone at equal or newer timestamps.
+                                tombstone = old.tombstone,
                                 // Engine marker semantics preserve remote baseline.
                                 remoteModified = old.remoteModified,
                                 remoteEtag = old.remoteEtag,

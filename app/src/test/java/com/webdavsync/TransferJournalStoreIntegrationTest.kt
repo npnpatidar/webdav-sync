@@ -1809,17 +1809,37 @@ class TransferJournalStoreIntegrationTest {
         val fallback = JournalMerge.apply(emptyList(), "r1", listOf(insertFallback)).records.single()
         assertEquals(9L, fallback.remoteSize)
 
-        // Marker newer than a tombstone replaces protection with marker
-        // (tombstone false); equal timestamp preserves tombstone too.
+        // Markers are protection-increasing: equal AND newer markers preserve
+        // an existing tombstone while setting integrityMismatch (no protection
+        // flag is ever cleared by a marker/tombstone completion).
         val tombRecord = existing.copy(tombstone = true, syncedAtEpochMs = now)
         val newerMarker = markerZero.copy(syncedAtEpochMs = now + 5L)
         val replaced = JournalMerge.apply(listOf(tombRecord), "r1", listOf(newerMarker)).records.single()
-        assertFalse(replaced.tombstone)
+        assertTrue(replaced.tombstone)
         assertTrue(replaced.integrityMismatch)
+        assertEquals(now + 5L, replaced.syncedAtEpochMs)
         val tieMarkerCompletion = markerZero.copy(syncedAtEpochMs = now)
         val tie = JournalMerge.apply(listOf(tombRecord), "r1", listOf(tieMarkerCompletion)).records.single()
         assertTrue(tie.tombstone)
         assertTrue(tie.integrityMismatch)
+        assertEquals(now, tie.syncedAtEpochMs)
+        // Repeated/older markers preserve tombstone and are idempotent.
+        val olderMarker = markerZero.copy(syncedAtEpochMs = now - 1L)
+        val older = JournalMerge.apply(listOf(tombRecord), "r1", listOf(olderMarker)).records.single()
+        assertEquals(tombRecord, older)
+        val reapply = JournalMerge.apply(listOf(replaced), "r1", listOf(newerMarker)).records.single()
+        assertEquals(replaced, reapply)
+        // A strictly newer clean transfer completion can still clear both.
+        val newerClean = completion(
+            "r1", "marker.txt",
+            syncedAtEpochMs = now + 10L,
+            localUri = "content://doc/r1/clean-after-tomb-marker",
+            localSize = 8L,
+            remoteSize = 9L,
+        )
+        val cleaned = JournalMerge.apply(listOf(replaced), "r1", listOf(newerClean)).records.single()
+        assertFalse(cleaned.tombstone)
+        assertFalse(cleaned.integrityMismatch)
     }
 
     @Test
@@ -2219,6 +2239,55 @@ class TransferJournalStoreIntegrationTest {
                     }
                 }
             }
+            // Valid URL path case is significant for journal binding/scope.
+            expectBump("saveProfile path-case URL /Dav change") {
+                currentP1 = currentP1.copy(baseUrl = "https://dav.example.com/Dav")
+                f.store.saveProfile(currentP1, clearRecordsForProfile = false)
+            }
+            expectBump("saveProfile path-case URL /dav restore") {
+                currentP1 = currentP1.copy(baseUrl = "https://dav.example.com/dav")
+                f.store.saveProfile(currentP1, clearRecordsForProfile = false)
+            }
+        }
+    }
+
+    @Test
+    fun corruptBackupWriteFailureRollsBackFailClosed() = runBlocking {
+        val dir = Files.createTempDirectory("wds-store-journal-backup-fail").toFile()
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val delegate = PreferenceDataStoreFactory.create(
+                scope = scope,
+                produceFile = { File(dir, "webdav_sync_backup_fail.preferences_pb") },
+            )
+            val flaky = FailingReadDataStore(delegate)
+            val store = Store(flaky, true)
+            val p1 = profile()
+            val r1 = rule("r1")
+            store.saveProfiles(listOf(p1))
+            store.saveRules(listOf(r1))
+            store.saveSyncedFiles(listOf(record("r1", "keep.txt")))
+            val syncedKey = stringPreferencesKey("synced_json")
+            val syncedBackupKey = stringPreferencesKey("synced_json_corrupt_backup")
+            delegate.edit { prefs -> prefs[syncedKey] = "{corrupt-synced-fail" }
+            flaky.failBackupKey = syncedBackupKey
+            var failed: Throwable? = null
+            try {
+                store.applyJournalCompletions(
+                    "r1", binding(r1, p1), 0L,
+                    listOf(completion("r1", "never.txt")),
+                )
+            } catch (e: IOException) {
+                failed = e
+            }
+            assertTrue("backup write failure must fail closed", failed is IOException)
+            val prefs = delegate.data.first()
+            assertEquals("{corrupt-synced-fail", prefs[syncedKey])
+            assertEquals(null, prefs[syncedBackupKey])
+            assertEquals(0L, store.currentJournalGeneration())
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
         }
     }
 
@@ -2471,6 +2540,10 @@ private class FailingReadDataStore(
     @Volatile
     var failReads: Boolean = false
 
+    /** When set, writing this preference key throws to simulate backup-write failure. */
+    @Volatile
+    var failBackupKey: Preferences.Key<String>? = null
+
     override val data: Flow<Preferences> = flow {
         if (failReads) throw IOException("simulated journal generation read failure")
         emitAll(delegate.data)
@@ -2478,5 +2551,12 @@ private class FailingReadDataStore(
 
     override suspend fun updateData(
         transform: suspend (t: Preferences) -> Preferences,
-    ): Preferences = delegate.updateData(transform)
+    ): Preferences = delegate.updateData { prefs ->
+        val next = transform(prefs)
+        val failKey = failBackupKey
+        if (failKey != null && next[failKey] != prefs[failKey]) {
+            throw IOException("simulated corrupt backup write failure")
+        }
+        next
+    }
 }
