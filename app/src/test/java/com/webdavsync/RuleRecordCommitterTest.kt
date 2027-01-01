@@ -645,6 +645,194 @@ class RuleRecordCommitterTest {
     }
 
     @Test
+    fun commitBatchFalseRejectsRecordsWithoutFlushingPendingHashQueue() {
+        var recordCalls = 0
+        val hashBatches = mutableListOf<List<String>>()
+        val committer = RuleRecordCommitter(
+            ruleId = "r1",
+            maxPendingRecords = 10,
+            maxPendingHashEntries = 10,
+            flushIntervalMs = 0L,
+            clockMs = { 0L },
+            commitRecords = { throw IllegalStateException("override expected") },
+            commitHashCache = { upserts, _ ->
+                hashBatches += upserts.map { it.relativePath }
+                true
+            },
+        )
+        runBlocking {
+            assertTrue(committer.recordHashUpsert(hashEntry("h.txt")))
+            assertFalse(committer.commitBatch(listOf(record("a.txt"))) { batch ->
+                recordCalls++
+                assertEquals(listOf("a.txt"), batch.map { it.relativePath })
+                false
+            })
+            assertTrue(committer.recordsRejected)
+            assertFalse(committer.hashCacheRejected)
+            assertEquals(
+                "pending hash queue is records-only untouched by commitBatch",
+                RuleRecordCommitter.PendingCounts(0, 1, 0),
+                committer.pendingCounts(),
+            )
+            // Rejected record queue ignores later commitBatch overrides.
+            assertFalse(committer.commitBatch(listOf(record("b.txt"))) {
+                recordCalls++
+                true
+            })
+            assertEquals(1, recordCalls)
+            assertTrue("hash queue remains independent", committer.flushHashOnly())
+            assertEquals(listOf(listOf("h.txt")), hashBatches)
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(0, 0, 0),
+                committer.pendingCounts(),
+            )
+        }
+    }
+
+    @Test
+    fun commitBatchExceptionRetainsPendingRecordsAndRetryCommitsAllWithoutDuplicate() {
+        var failOnce = true
+        val committed = mutableListOf<List<String>>()
+        val hashBatches = mutableListOf<List<String>>()
+        val committer = RuleRecordCommitter(
+            ruleId = "r1",
+            maxPendingRecords = 10,
+            maxPendingHashEntries = 10,
+            flushIntervalMs = 0L,
+            clockMs = { 0L },
+            commitRecords = { throw IllegalStateException("override expected") },
+            commitHashCache = { upserts, _ ->
+                hashBatches += upserts.map { it.relativePath }
+                true
+            },
+        )
+        runBlocking {
+            assertTrue(committer.recordHashUpsert(hashEntry("h.txt")))
+            try {
+                committer.commitBatch(listOf(record("a.txt"))) { batch ->
+                    if (failOnce) {
+                        failOnce = false
+                        throw IOException("store busy")
+                    }
+                    committed += batch.map { it.relativePath }
+                    true
+                }
+                fail("expected commitBatch failure")
+            } catch (_: IOException) {
+                // Expected: pending records retained for retry.
+            }
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(1, 1, 0),
+                committer.pendingCounts(),
+            )
+            // Retry appends new records to the retained batch in enqueue order.
+            assertTrue(committer.commitBatch(listOf(record("b.txt"))) { batch ->
+                committed += batch.map { it.relativePath }
+                true
+            })
+            assertEquals(listOf(listOf("a.txt", "b.txt")), committed)
+            assertEquals(
+                "hash queue still pending after records-only commits",
+                RuleRecordCommitter.PendingCounts(0, 1, 0),
+                committer.pendingCounts(),
+            )
+            assertTrue(committer.flushHashOnly())
+            assertEquals(listOf(listOf("h.txt")), hashBatches)
+        }
+    }
+
+    @Test
+    fun commitBatchCancellationRetainsPendingRecordsUntilNonCancellableFlush() {
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val committed = mutableListOf<String>()
+        var calls = 0
+        val committer = RuleRecordCommitter(
+            ruleId = "r1",
+            maxPendingRecords = 10,
+            maxPendingHashEntries = 10,
+            flushIntervalMs = 0L,
+            clockMs = { 0L },
+            commitRecords = { throw IllegalStateException("override expected") },
+            commitHashCache = { _, _ -> true },
+        )
+        runBlocking {
+            val job = launch(Dispatchers.Default) {
+                try {
+                    committer.commitBatch(listOf(record("a.txt"), record("b.txt"))) { batch ->
+                        calls++
+                        if (calls == 1) {
+                            entered.complete(Unit)
+                            gate.await()
+                        }
+                        committed += batch.map { it.relativePath }
+                        true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                }
+            }
+            entered.await()
+            job.cancel()
+            job.join()
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(2, 0, 0),
+                committer.pendingCounts(),
+            )
+            assertTrue(committer.commitBatch(emptyList()) { batch ->
+                committed += batch.map { it.relativePath }
+                true
+            })
+            assertEquals(listOf("a.txt", "b.txt"), committed)
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(0, 0, 0),
+                committer.pendingCounts(),
+            )
+        }
+    }
+
+    @Test
+    fun flushHashOnlyRejectionMarksHashRejectedWithoutTouchingPendingRecords() {
+        val recordBatches = mutableListOf<List<String>>()
+        var hashCalls = 0
+        val committer = RuleRecordCommitter(
+            ruleId = "r1",
+            maxPendingRecords = 10,
+            maxPendingHashEntries = 10,
+            flushIntervalMs = 0L,
+            clockMs = { 0L },
+            commitRecords = { batch ->
+                recordBatches += batch.map { it.relativePath }
+                true
+            },
+            commitHashCache = { _, _ ->
+                hashCalls++
+                false
+            },
+        )
+        runBlocking {
+            assertTrue(committer.record(record("r.txt")))
+            assertTrue(committer.recordHashUpsert(hashEntry("h.txt")))
+            assertFalse(committer.flushHashOnly())
+            assertTrue(committer.hashCacheRejected)
+            assertFalse(committer.recordsRejected)
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(1, 0, 0),
+                committer.pendingCounts(),
+            )
+            assertFalse(committer.recordHashUpsert(hashEntry("h2.txt")))
+            assertEquals(1, hashCalls)
+            // Records still commit independently; hash rejection keeps result false.
+            assertFalse(committer.flush())
+            assertEquals(listOf(listOf("r.txt")), recordBatches)
+            assertEquals(
+                RuleRecordCommitter.PendingCounts(0, 0, 0),
+                committer.pendingCounts(),
+            )
+        }
+    }
+
+    @Test
     fun defaultClockIsMonotonicNanoTimeBased() {
         val before = System.nanoTime() / 1_000_000L
         val value = RuleRecordCommitter.defaultMonotonicClockMs()
