@@ -196,8 +196,23 @@ class WebDavUrlAndCodecTest {
         val empty = AppState()
         assertTrue(empty.profiles.isEmpty() && empty.rules.isEmpty() && empty.logs.isEmpty())
         assertTrue(empty.transferDiagnostics.isEmpty() && empty.runMetrics.isEmpty())
+        assertTrue(empty.syncListingStates.isEmpty())
         assertTrue(empty.corruptKeys.isEmpty())
         assertFalse(empty.storeReset)
+    }
+
+    @Test
+    fun syncListingStatesCodecHasLegacyDefaultAndCorruptFailClosed() {
+        val empty = AppState()
+        assertTrue(empty.syncListingStates.isEmpty())
+        val legacy = StateCodec.decodeSyncListingStates(null)
+        assertTrue(legacy.ok && legacy.value.isEmpty())
+        val emptyObject = StateCodec.decodeSyncListingStates("{}")
+        assertTrue(emptyObject.ok && emptyObject.value.isEmpty())
+        val corrupt = StateCodec.decodeSyncListingStates("{not json")
+        assertFalse(corrupt.ok)
+        assertTrue(corrupt.value.isEmpty())
+        assertEquals("{}", StateCodec.encodeSyncListingStates(emptyMap()))
     }
 
     @Test

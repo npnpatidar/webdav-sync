@@ -16,6 +16,13 @@ import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.LocalHashCache
 import com.webdavsync.sync.RuleIdentity
+import com.webdavsync.sync.SyncListingBinding
+import com.webdavsync.sync.SyncListingCodec
+import com.webdavsync.sync.SyncListingDecodeResult
+import com.webdavsync.sync.SyncListingIdentity
+import com.webdavsync.sync.SyncListingState
+import com.webdavsync.sync.SyncListingStoreCodec
+import com.webdavsync.sync.SyncListingStoreLimits
 import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.WebDavUrl
 import kotlinx.coroutines.CancellationException
@@ -41,6 +48,14 @@ data class AppState(
     val runMetrics: List<SyncRunMetric> = emptyList(),
     /** SYNC-01/ARCH-04 device-local bounded local hash cache (derived; never exported). */
     val localHashCache: List<LocalHashCacheEntry> = emptyList(),
+    /**
+     * DAV-02 S3 device-local per-rule sync-listing snapshots/tokens (rule id
+     * -> canonical S2 JSON). Bounded by the codec and never exported in
+     * configuration archives, debug bundles or shares; cleared on rule/
+     * profile/config-import invalidation. Default empty preserves existing
+     * behavior (no engine wiring in S3).
+     */
+    val syncListingStates: Map<String, String> = emptyMap(),
     /** Id of the newest log entry the user has already opened in Logs. */
     val lastSeenLogId: String? = null,
     /** Collections whose stored JSON could not be read (raw value kept as backup). */
@@ -100,6 +115,90 @@ interface SyncStore {
 
     /** Removes cache entries for [relativePaths] of [ruleId] (e.g. local trash). */
     suspend fun removeLocalHashCachePaths(ruleId: String, relativePaths: Set<String>) {
+    }
+
+    /**
+     * DAV-02 S3: loads one device-local listing state from the freshest
+     * persisted data and returns it only when valid, structurally bound to
+     * [ruleId], and matching the current persisted rule/profile identity.
+     * Missing/corrupt/stale state returns null (fail closed to full listing).
+     * Default decodes [load] state; Store overrides with a direct fresh read.
+     */
+    suspend fun loadSyncListingState(ruleId: String): SyncListingState? {
+        val raw = load().syncListingStates[ruleId] ?: return null
+        val state = (SyncListingCodec.decode(raw) as? SyncListingDecodeResult.Ok)?.state
+            ?: return null
+        if (state.identity.ruleId != ruleId) return null
+        val app = load()
+        val rule = app.rules.firstOrNull { it.id == ruleId } ?: return null
+        val profile = app.profiles.firstOrNull { it.id == rule.profileId } ?: return null
+        val expected = SyncListingBinding.identityFor(rule, profile) ?: return null
+        return state.takeIf { it.identity == expected }
+    }
+
+    /**
+     * DAV-02 S3: all valid decoded listing states keyed by rule id that still
+     * match a current persisted rule/profile identity. Orphan/stale states
+     * may exist in raw storage only if injected/corrupt; they are omitted here
+     * and pruned on the next rule/state mutation.
+     */
+    suspend fun loadSyncListingStates(): Map<String, SyncListingState> {
+        val raw = load().syncListingStates
+        if (raw.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<String, SyncListingState>()
+        for ((ruleId, encoded) in raw) {
+            val state = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
+                ?: continue
+            if (state.identity.ruleId == ruleId) result[ruleId] = state
+        }
+        return result
+    }
+
+    /**
+     * DAV-02 S3: saves one canonical listing state after verifying fresh rule/
+     * profile identity (derived from the encoded state's identity) inside the
+     * atomic edit. Rejects deleted/disabled/changed-identity rules and
+     * corrupt/oversize state. Default false (unsupported fake) is fail-safe;
+     * Store and the test fake implement parity.
+     */
+    suspend fun saveSyncListingState(ruleId: String, encodedListingState: String): Boolean {
+        val state = (SyncListingCodec.decode(encodedListingState) as? SyncListingDecodeResult.Ok)?.state
+            ?: return false
+        if (state.identity.ruleId != ruleId) return false
+        return saveSyncListingState(ruleId, state.identity, encodedListingState)
+    }
+
+    /** Saves [encodedListingState] only when the fresh rule/profile binds to [expectedIdentity]. */
+    suspend fun saveSyncListingState(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String,
+    ): Boolean = false
+
+    /**
+     * DAV-02 S3 atomic commit: in ONE DataStore edit re-checks the freshest
+     * rule (exists, enabled, matching [expectedIdentity]/fresh profile binding,
+     * optional [ruleMatches]), applies [recordsTransform] (returning null or
+     * throwing rejects the whole commit, leaving old records + old token/state
+     * untouched) and writes the validated listing state (or removes it when
+     * [encodedListingState] is null) together with the new synced records.
+     * Token/state never advance unless the record transform succeeds.
+     * Default false/fail-safe; Store and the test fake implement parity.
+     */
+    suspend fun commitSyncListingAndSyncedIfRule(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String?,
+        recordsTransform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>?,
+        ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)? = null,
+    ): Boolean = false
+
+    /** DAV-02 S3: clears one rule's device-local listing state (backup-safe). */
+    suspend fun clearSyncListingState(ruleId: String) {
+    }
+
+    /** DAV-02 S3: clears every rule's device-local listing state (backup-safe). */
+    suspend fun clearAllSyncListingStates() {
     }
 }
 
@@ -188,6 +287,38 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         }
     }
 
+    // Single-entry parse cache for the bounded per-rule sync listing state
+    // map (DAV-02 S3). Like the hash cache, unchanged preference value
+    // references avoid re-validating up to 16 MiB on unrelated edits.
+    private val listingStatesCacheLock = Any()
+    private var cachedListingStatesRaw: String? = null
+    private var cachedListingStatesDecoded: Decoded<Map<String, String>>? = null
+
+    private fun decodeListingStates(raw: String?): Decoded<Map<String, String>> {
+        synchronized(listingStatesCacheLock) {
+            val decoded = cachedListingStatesDecoded
+            if (decoded != null &&
+                (raw === cachedListingStatesRaw ||
+                    (raw != null && cachedListingStatesRaw != null && raw == cachedListingStatesRaw))
+            ) {
+                return decoded
+            }
+        }
+        val decoded = StateCodec.decodeSyncListingStates(raw)
+        synchronized(listingStatesCacheLock) {
+            cachedListingStatesRaw = raw
+            cachedListingStatesDecoded = decoded
+        }
+        return decoded
+    }
+
+    private fun seedDecodedListingStates(raw: String?, decoded: Decoded<Map<String, String>>) {
+        synchronized(listingStatesCacheLock) {
+            cachedListingStatesRaw = raw
+            cachedListingStatesDecoded = decoded
+        }
+    }
+
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
         val rules = stringPreferencesKey("rules_json")
@@ -197,6 +328,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val transferDiagnostics = stringPreferencesKey("transfer_diagnostics_json")
         val runMetrics = stringPreferencesKey("run_metrics_json")
         val localHashCache = stringPreferencesKey("local_hash_cache_json")
+        val syncListingStates = stringPreferencesKey("sync_listing_states_json")
         val lastSeenLog = stringPreferencesKey("last_seen_log_id")
         val backup = stringPreferencesKey("corrupt_backup_json")
         val storeReset = STORE_RESET_KEY
@@ -272,6 +404,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val diagnostics = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
         val runMetrics = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
         val hashCache = decodeHashCache(prefs[Keys.localHashCache])
+        val listingStates = decodeListingStates(prefs[Keys.syncListingStates])
         val corrupt = buildList {
             if (!profiles.ok) add("servers")
             if (!rules.ok) add("folder rules")
@@ -281,6 +414,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             if (!diagnostics.ok) add("transfer diagnostics")
             if (!runMetrics.ok) add("sync history")
             if (!hashCache.ok) add("local hash cache")
+            if (!listingStates.ok) add("sync listing states")
         }
         return AppState(
             profiles = profiles.value,
@@ -291,6 +425,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             transferDiagnostics = diagnostics.value,
             runMetrics = runMetrics.value,
             localHashCache = hashCache.value,
+            syncListingStates = listingStates.value,
             lastSeenLogId = prefs[Keys.lastSeenLog],
             corruptKeys = corrupt,
             storeReset = prefs[Keys.storeReset] == "1",
@@ -299,11 +434,59 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
 
     // -- collection saves (with corruption backup) ---------------------------
 
-    suspend fun saveProfiles(profiles: List<ServerProfile>) =
-        editCollection(Keys.profiles, { StateCodec.decodeProfiles(it).ok }, StateCodec.encodeProfiles(profiles))
+    suspend fun saveProfiles(profiles: List<ServerProfile>) {
+        dataStore.edit { prefs ->
+            val current = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            prefs[Keys.profiles] = StateCodec.encodeProfiles(profiles)
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            if (!current.ok || !rules.ok) {
+                // Without a trustworthy old account binding, cached listing
+                // states cannot be proven valid -> fail closed (full listing).
+                clearAllListingStates(prefs)
+            } else {
+                val oldById = current.value.associateBy { it.id }
+                val newById = profiles.associateBy { it.id }
+                val affected = rules.value.filter { rule ->
+                    val old = oldById[rule.profileId] ?: return@filter false
+                    val new = newById[rule.profileId]
+                    new == null || !sameProfileAccount(old, new)
+                }.mapTo(HashSet()) { it.id }
+                removeListingStatesForRules(prefs, affected)
+            }
+        }
+    }
 
-    suspend fun saveRules(rules: List<FolderRule>) =
-        editCollection(Keys.rules, { StateCodec.decodeRules(it).ok }, StateCodec.encodeRules(rules))
+    suspend fun saveRules(rules: List<FolderRule>) {
+        dataStore.edit { prefs ->
+            val oldRules = StateCodec.decodeRules(prefs[Keys.rules])
+            if (!oldRules.ok) prefs[Keys.backupKeyOf(Keys.rules)] = prefs[Keys.rules] ?: ""
+            prefs[Keys.rules] = StateCodec.encodeRules(rules)
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!oldRules.ok || !profiles.ok) {
+                clearAllListingStates(prefs)
+            } else {
+                val profileMap = profiles.value.associateBy { it.id }
+                val oldById = oldRules.value.associateBy { it.id }
+                val newById = rules.associateBy { it.id }
+                val affected = oldRules.value.filter { old ->
+                    val new = newById[old.id]
+                    if (new == null) {
+                        true
+                    } else {
+                        val oldIdentity = SyncListingBinding.identityFor(old, profileMap[old.profileId])
+                        val newIdentity = SyncListingBinding.identityFor(new, profileMap[new.profileId])
+                        old.profileId != new.profileId ||
+                            oldIdentity == null || newIdentity == null || oldIdentity != newIdentity
+                    }
+                }.mapTo(HashSet()) { it.id }
+                val keep = oldRules.value.filter { old ->
+                    old.id in newById && old.id !in affected
+                }.mapTo(HashSet()) { it.id }
+                retainListingStatesForRules(prefs, keep)
+            }
+        }
+    }
 
     suspend fun saveSettings(settings: AppSettings) =
         editCollection(Keys.settings, { StateCodec.decodeSettings(it).ok }, StateCodec.encodeSettings(settings))
@@ -314,8 +497,23 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             StateCodec.encodeLogs(logs.takeLast(MAX_LOGS)),
         )
 
-    suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) =
-        editCollection(Keys.synced, { StateCodec.decodeSynced(it).ok }, StateCodec.encodeSynced(records))
+    suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) {
+        dataStore.edit { prefs ->
+            val old = prefs[Keys.synced]
+            if (old != null && !StateCodec.decodeSynced(old).ok) {
+                prefs[Keys.backupKeyOf(Keys.synced)] = old
+            }
+            prefs[Keys.synced] = StateCodec.encodeSynced(records)
+            // A rule whose synced records were cleared must not keep a stale
+            // listing token/snapshot (next run rebuilds from full listing).
+            val rulesWithRecords = records.mapTo(HashSet()) { it.ruleId }
+            val rawStates = prefs[Keys.syncListingStates] ?: return@edit
+            val current = decodeListingStates(rawStates)
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates
+            val next = current.value.filterKeys { it in rulesWithRecords }
+            applyListingStatesMap(prefs, next)
+        }
+    }
 
     suspend fun saveTransferDiagnostics(diagnostics: List<TransferDiagnosticEntry>) =
         editCollection(
@@ -448,6 +646,66 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         seedDecodedHashCache(encoded, Decoded(emptyList(), ok = true))
     }
 
+    // -- DAV-02 S3 listing-state helpers (backup-safe, bounded) --------------
+
+    /**
+     * Encodes/writes [states] under the listing-state key; returns false when
+     * [protectedRuleId] is non-null and could not be retained (e.g. oversize).
+     * An empty map removes the preference key (missing == empty legacy).
+     */
+    private fun applyListingStatesMap(
+        prefs: MutablePreferences,
+        states: Map<String, String>,
+        protectedRuleId: String? = null,
+    ): Boolean {
+        val encoded = StateCodec.encodeSyncListingStatesWithResult(
+            states,
+            SyncListingStoreLimits(),
+            protectedRuleId,
+        )
+        if (protectedRuleId != null && protectedRuleId !in encoded.states) return false
+        if (encoded.states.isEmpty()) {
+            prefs.remove(Keys.syncListingStates)
+            seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+        } else {
+            prefs[Keys.syncListingStates] = encoded.raw
+            seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
+        }
+        return true
+    }
+
+    private fun filterListingStates(
+        prefs: MutablePreferences,
+        keep: (String) -> Boolean,
+    ): Boolean {
+        val raw = prefs[Keys.syncListingStates] ?: return false
+        val current = decodeListingStates(raw)
+        if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = raw
+        val next = LinkedHashMap<String, String>()
+        for ((ruleId, encoded) in current.value) {
+            if (keep(ruleId)) next[ruleId] = encoded
+        }
+        applyListingStatesMap(prefs, next)
+        return true
+    }
+
+    private fun removeListingStatesForRules(prefs: MutablePreferences, ruleIds: Set<String>) {
+        if (ruleIds.isEmpty()) return
+        filterListingStates(prefs) { it !in ruleIds }
+    }
+
+    private fun retainListingStatesForRules(prefs: MutablePreferences, ruleIds: Set<String>) {
+        filterListingStates(prefs) { it in ruleIds }
+    }
+
+    private fun clearAllListingStates(prefs: MutablePreferences) {
+        val raw = prefs[Keys.syncListingStates] ?: return
+        val current = decodeListingStates(raw)
+        if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = raw
+        prefs.remove(Keys.syncListingStates)
+        seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+    }
+
     private fun sameProfileAccount(a: ServerProfile, b: ServerProfile): Boolean =
         a.baseUrl.trim().trimEnd('/').lowercase(java.util.Locale.ROOT) ==
             b.baseUrl.trim().trimEnd('/').lowercase(java.util.Locale.ROOT) &&
@@ -466,6 +724,174 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             }
             prefs[key] = encoded
         }
+    }
+
+    // -- DAV-02 S3 device-local listing state APIs ---------------------------
+
+    override suspend fun loadSyncListingState(ruleId: String): SyncListingState? =
+        withContext(Dispatchers.Default) {
+            val prefs = dataStore.data.first()
+            val decoded = decodeListingStates(prefs[Keys.syncListingStates])
+            val encoded = decoded.value[ruleId] ?: return@withContext null
+            val state = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
+                ?: return@withContext null
+            if (state.identity.ruleId != ruleId) return@withContext null
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!rules.ok || !profiles.ok) return@withContext null
+            val rule = rules.value.firstOrNull { it.id == ruleId } ?: return@withContext null
+            val profile = profiles.value.firstOrNull { it.id == rule.profileId }
+                ?: return@withContext null
+            val expected = SyncListingBinding.identityFor(rule, profile) ?: return@withContext null
+            state.takeIf { it.identity == expected }
+        }
+
+    override suspend fun loadSyncListingStates(): Map<String, SyncListingState> =
+        withContext(Dispatchers.Default) {
+            val prefs = dataStore.data.first()
+            val decoded = decodeListingStates(prefs[Keys.syncListingStates])
+            if (decoded.value.isEmpty()) return@withContext emptyMap()
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!rules.ok || !profiles.ok) return@withContext emptyMap()
+            val rulesById = rules.value.associateBy { it.id }
+            val profilesById = profiles.value.associateBy { it.id }
+            val result = LinkedHashMap<String, SyncListingState>()
+            for ((ruleId, encoded) in decoded.value) {
+                val state = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
+                    ?: continue
+                if (state.identity.ruleId != ruleId) continue
+                val rule = rulesById[ruleId] ?: continue
+                val profile = profilesById[rule.profileId] ?: continue
+                val expected = SyncListingBinding.identityFor(rule, profile) ?: continue
+                if (state.identity == expected) result[ruleId] = state
+            }
+            result
+        }
+
+    override suspend fun saveSyncListingState(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String,
+    ): Boolean {
+        val canonical = SyncListingStoreCodec.canonicalForRule(
+            ruleId,
+            expectedIdentity,
+            encodedListingState,
+            SyncListingStoreLimits(),
+        ) ?: return false
+        var applied = false
+        dataStore.edit { prefs ->
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!rules.ok || !profiles.ok) return@edit
+            val freshRule = rules.value.firstOrNull { it.id == ruleId } ?: return@edit
+            if (!freshRule.enabled) return@edit
+            val freshProfile = profiles.value.firstOrNull { it.id == freshRule.profileId }
+                ?: return@edit
+            if (SyncListingBinding.identityFor(freshRule, freshProfile) != expectedIdentity) {
+                return@edit
+            }
+            val rawStates = prefs[Keys.syncListingStates]
+            val current = decodeListingStates(rawStates)
+            val freshRuleIds = rules.value.mapTo(HashSet()) { it.id }
+            val next = LinkedHashMap<String, String>()
+            for ((id, encoded) in current.value) {
+                if (id in freshRuleIds) next[id] = encoded
+            }
+            next[ruleId] = canonical
+            val encoded = StateCodec.encodeSyncListingStatesWithResult(
+                next,
+                SyncListingStoreLimits(),
+                protectedRuleId = ruleId,
+            )
+            if (ruleId !in encoded.states) return@edit
+            if (!current.ok) {
+                prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates ?: ""
+            }
+            if (encoded.states.isEmpty()) {
+                prefs.remove(Keys.syncListingStates)
+                seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+            } else {
+                prefs[Keys.syncListingStates] = encoded.raw
+                seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
+            }
+            applied = true
+        }
+        return applied
+    }
+
+    override suspend fun commitSyncListingAndSyncedIfRule(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String?,
+        recordsTransform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>?,
+        ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
+    ): Boolean {
+        val canonical: String? = if (encodedListingState != null) {
+            SyncListingStoreCodec.canonicalForRule(
+                ruleId,
+                expectedIdentity,
+                encodedListingState,
+                SyncListingStoreLimits(),
+            ) ?: return false
+        } else {
+            null
+        }
+        var applied = false
+        dataStore.edit { prefs ->
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            if (!rules.ok || !profiles.ok) return@edit
+            val freshRule = rules.value.firstOrNull { it.id == ruleId } ?: return@edit
+            if (!freshRule.enabled) return@edit
+            val freshProfile = profiles.value.firstOrNull { it.id == freshRule.profileId }
+                ?: return@edit
+            if (SyncListingBinding.identityFor(freshRule, freshProfile) != expectedIdentity) {
+                return@edit
+            }
+            if (ruleMatches != null && !ruleMatches(freshRule, profiles.value)) return@edit
+            val synced = StateCodec.decodeSynced(prefs[Keys.synced])
+            val nextSynced = recordsTransform(synced.value) ?: return@edit
+            val rawStates = prefs[Keys.syncListingStates]
+            val current = decodeListingStates(rawStates)
+            val freshRuleIds = rules.value.mapTo(HashSet()) { it.id }
+            val nextStates = LinkedHashMap<String, String>()
+            for ((id, encoded) in current.value) {
+                if (id in freshRuleIds) nextStates[id] = encoded
+            }
+            if (canonical != null) nextStates[ruleId] = canonical else nextStates.remove(ruleId)
+            val encoded = StateCodec.encodeSyncListingStatesWithResult(
+                nextStates,
+                SyncListingStoreLimits(),
+                protectedRuleId = if (canonical != null) ruleId else null,
+            )
+            if (canonical != null && ruleId !in encoded.states) return@edit
+            // All validation/transforms succeeded: write records and listing
+            // state together (or neither if anything above aborted/throws).
+            if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
+            if (!current.ok) {
+                prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates ?: ""
+            }
+            prefs[Keys.synced] = StateCodec.encodeSynced(nextSynced)
+            if (encoded.states.isEmpty()) {
+                prefs.remove(Keys.syncListingStates)
+                seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+            } else {
+                prefs[Keys.syncListingStates] = encoded.raw
+                seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
+            }
+            applied = true
+        }
+        return applied
+    }
+
+    override suspend fun clearSyncListingState(ruleId: String) {
+        dataStore.edit { prefs -> removeListingStatesForRules(prefs, setOf(ruleId)) }
+    }
+
+    override suspend fun clearAllSyncListingStates() {
+        dataStore.edit { prefs -> clearAllListingStates(prefs) }
     }
 
     // -- atomic cross-collection operations ---------------------------------
@@ -528,6 +954,10 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             // hash entries are never carried by the archive and are cleared
             // atomically so no stale pre-import hash can be reused.
             clearAllHashCache(prefs)
+            // DAV-02 S3: device-local sync listing snapshots/tokens are never
+            // exported; clear them in the same transaction so imported config
+            // always starts from a full listing (failed import aborts intact).
+            clearAllListingStates(prefs)
             outcome = result
         }
         @Suppress("UNCHECKED_CAST")
@@ -575,6 +1005,34 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 }
             }.mapTo(mutableSetOf()) { it.id }
             clearHashCacheForRules(prefs, affectedCacheRules)
+            // DAV-02 S3: clear sync listing state for removed rules, identity/
+            // scope changes and record resets; a disabled-only change keeps
+            // the state (staleness policy forces a fresh baseline after a long
+            // gap; late writes are rejected while disabled).
+            if (!rules.ok || !profiles.ok || !synced.ok) {
+                clearAllListingStates(prefs)
+            } else {
+                val oldRecordRuleIds = synced.value.mapTo(HashSet()) { it.ruleId }
+                val newRecordRuleIds = newSynced.mapTo(HashSet()) { it.ruleId }
+                val affectedListingRules = oldRules.filter { old ->
+                    val new = newRulesById[old.id]
+                    if (new == null) {
+                        true
+                    } else {
+                        val oldIdentity = SyncListingBinding.identityFor(old, oldProfiles[old.profileId])
+                        val newProfile = profiles.value.firstOrNull { it.id == new.profileId }
+                            ?: oldProfiles[new.profileId]
+                        val newIdentity = SyncListingBinding.identityFor(new, newProfile)
+                        old.profileId != new.profileId ||
+                            oldIdentity == null || newIdentity == null || oldIdentity != newIdentity ||
+                            (old.id in oldRecordRuleIds && old.id !in newRecordRuleIds)
+                    }
+                }.mapTo(mutableSetOf()) { it.id }
+                val keepListingRules = oldRules.filter { old ->
+                    old.id in newRulesById && old.id !in affectedListingRules
+                }.mapTo(HashSet()) { it.id }
+                retainListingStatesForRules(prefs, keepListingRules)
+            }
         }
     }
 
@@ -614,7 +1072,8 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 current.value + profile
             }
             prefs[Keys.profiles] = StateCodec.encodeProfiles(updated)
-            val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
+            val rulesResult = StateCodec.decodeRules(prefs[Keys.rules])
+            val rules = rulesResult.value
             val affected = rules.filter { it.profileId == profile.id }.map { it.id }.toSet()
             if (clearRecordsForProfile) {
                 val synced = StateCodec.decodeSynced(prefs[Keys.synced])
@@ -627,6 +1086,13 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 // Profile account changes invalidate account-bound local hash
                 // reuse even when records are cleared separately/not at all.
                 clearHashCacheForRules(prefs, affected)
+            }
+            // DAV-02 S3: account changes, profile-driven record clears and
+            // untrustworthy reads clear account-bound listing state atomically.
+            if (!current.ok || !rulesResult.ok) {
+                clearAllListingStates(prefs)
+            } else if (clearRecordsForProfile || accountChanged) {
+                removeListingStatesForRules(prefs, affected)
             }
         }
     }
@@ -646,13 +1112,21 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             prefs[Keys.profiles] = StateCodec.encodeProfiles(updatedProfiles)
             val oldById = oldProfiles.associateBy { it.id }
             val newById = updatedProfiles.associateBy { it.id }
-            val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
+            val rulesResult = StateCodec.decodeRules(prefs[Keys.rules])
+            val rules = rulesResult.value
             val affected = rules.filter { rule ->
                 val old = oldById[rule.profileId]
                 val new = newById[rule.profileId]
                 old != null && (new == null || !sameProfileAccount(old, new))
             }.mapTo(mutableSetOf()) { it.id }
             clearHashCacheForRules(prefs, affected)
+            // DAV-02 S3: profile deletion/account changes clear account-bound
+            // listing state for affected rules atomically.
+            if (!current.ok || !rulesResult.ok) {
+                clearAllListingStates(prefs)
+            } else {
+                removeListingStatesForRules(prefs, affected)
+            }
         }
     }
 
@@ -712,6 +1186,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 Keys.transferDiagnostics,
                 Keys.runMetrics,
                 Keys.localHashCache,
+                Keys.syncListingStates,
             ).forEach { key ->
                 val old = prefs[key] ?: return@forEach
                 val ok = when (key) {
@@ -723,6 +1198,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                     Keys.transferDiagnostics -> StateCodec.decodeTransferDiagnostics(old).ok
                     Keys.runMetrics -> StateCodec.decodeRunMetrics(old).ok
                     Keys.localHashCache -> StateCodec.decodeLocalHashCache(old).ok
+                    Keys.syncListingStates -> StateCodec.decodeSyncListingStates(old).ok
                     else -> true
                 }
                 if (!ok && prefs[Keys.backupKeyOf(key)] == null) {
@@ -743,6 +1219,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             "transfer diagnostics" -> Keys.transferDiagnostics
             "sync history" -> Keys.runMetrics
             "local hash cache" -> Keys.localHashCache
+            "sync listing states" -> Keys.syncListingStates
             else -> null
         } ?: return null
         return dataStore.data.first()[Keys.backupKeyOf(key)]
