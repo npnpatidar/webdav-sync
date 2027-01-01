@@ -124,18 +124,27 @@ object StateCodec {
     fun encodeLocalHashCache(value: List<LocalHashCacheEntry>): String =
         encodeLocalHashCacheNormalized(LocalHashCache.normalize(value))
 
+    /** Encoded persisted blob plus the exact entries that survived byte trimming. */
+    internal data class EncodedLocalHashCache(
+        val raw: String,
+        val entries: List<LocalHashCacheEntry>,
+    )
+
     /**
      * Single-pass encoder for an already normalized (unique, valid, sorted
      * oldest-first, capped) list. Measures each entry's exact UTF-8 byte size
-     * and keeps the longest newest suffix that fits the byte budget.
+     * and keeps the longest newest suffix that fits the byte budget. Returns
+     * both the JSON blob and the exact kept entries so callers can seed an
+     * in-memory decoded cache that matches persisted bytes (no pre-trim leak).
      */
-    internal fun encodeLocalHashCacheNormalized(
+    internal fun encodeLocalHashCacheNormalizedWithEntries(
         normalized: List<LocalHashCacheEntry>,
-    ): String {
-        if (normalized.isEmpty()) return "[]"
+    ): EncodedLocalHashCache {
+        if (normalized.isEmpty()) return EncodedLocalHashCache("[]", emptyList())
         val entrySerializer = LocalHashCacheEntry.serializer()
         val kept = ArrayDeque<String>()
         var totalBytes = 2 // "[]"
+        var firstKeptIndex = normalized.size
         for (index in normalized.indices.reversed()) {
             val encodedEntry = json.encodeToString(entrySerializer, normalized[index])
             val entryBytes = ConfigArchive.utf8ByteLength(encodedEntry)
@@ -145,9 +154,10 @@ object StateCodec {
             }
             kept.addFirst(encodedEntry)
             totalBytes += separator + entryBytes
+            firstKeptIndex = index
         }
-        if (kept.isEmpty()) return "[]"
-        return buildString(totalBytes) {
+        if (kept.isEmpty()) return EncodedLocalHashCache("[]", emptyList())
+        val raw = buildString(totalBytes) {
             append('[')
             var first = true
             for (entry in kept) {
@@ -157,7 +167,13 @@ object StateCodec {
             }
             append(']')
         }
+        val entries = normalized.subList(firstKeptIndex, normalized.size).toList()
+        return EncodedLocalHashCache(raw, entries)
     }
+
+    internal fun encodeLocalHashCacheNormalized(
+        normalized: List<LocalHashCacheEntry>,
+    ): String = encodeLocalHashCacheNormalizedWithEntries(normalized).raw
 
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()), emptyList())

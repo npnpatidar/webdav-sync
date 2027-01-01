@@ -406,10 +406,10 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 prefs[Keys.backupKeyOf(Keys.localHashCache)] =
                     prefs[Keys.localHashCache] ?: ""
             }
-            val next = LocalHashCache.applyUpdate(current.value, ruleId, validEntries, removals)
-            val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
-            prefs[Keys.localHashCache] = encoded
-            seedDecodedHashCache(encoded, Decoded(next, ok = true))
+            val next = LocalHashCache.applyUpdate(current.value, ruleId, validEntries, removals, scope)
+            val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+            prefs[Keys.localHashCache] = encoded.raw
+            seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
             applied = true
         }
         return applied
@@ -422,9 +422,9 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             val current = decodeHashCache(raw)
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
             val next = LocalHashCache.remove(current.value, ruleId, relativePaths)
-            val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
-            prefs[Keys.localHashCache] = encoded
-            seedDecodedHashCache(encoded, Decoded(next, ok = true))
+            val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+            prefs[Keys.localHashCache] = encoded.raw
+            seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
         }
     }
 
@@ -434,9 +434,9 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val current = decodeHashCache(raw)
         if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
         val next = LocalHashCache.removeRules(current.value, ruleIds)
-        val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
-        prefs[Keys.localHashCache] = encoded
-        seedDecodedHashCache(encoded, Decoded(next, ok = true))
+        val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+        prefs[Keys.localHashCache] = encoded.raw
+        seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
     }
 
     private fun clearAllHashCache(prefs: MutablePreferences) {

@@ -756,7 +756,9 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         }
         onUpdateLocalHashCache?.invoke(validEntries, removals)
         state = state.copy(
-            localHashCache = LocalHashCache.applyUpdate(state.localHashCache, ruleId, validEntries, removals),
+            localHashCache = LocalHashCache.applyUpdate(
+                state.localHashCache, ruleId, validEntries, removals, scope,
+            ),
         )
         return true
     }

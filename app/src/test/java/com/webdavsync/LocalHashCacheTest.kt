@@ -11,8 +11,12 @@ import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.ConfigArchiveException
 import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.ContentHash
+import com.webdavsync.sync.ExtensionFilter
+import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.LocalHashCache
 import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.WebDavPaths
+import com.webdavsync.sync.WebDavUrl
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferProgressTracker
 import com.webdavsync.sync.toConfigState
@@ -32,6 +36,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.security.MessageDigest
+import java.util.Locale
 
 /** SYNC-01 / ARCH-04 pure local hash cache, codec, archive/UI/settings tests. */
 class LocalHashCacheTest {
@@ -78,6 +84,61 @@ class LocalHashCacheTest {
         baseUrl: String = "https://dav.example.com/dav",
         username: String = "me",
     ) = ServerProfile(id, "Home", baseUrl, username, "pw")
+
+    /** Exact legacy v1 scope digest (joined list delimiters) for regression tests. */
+    private fun legacyV1ScopeFor(rule: FolderRule, profile: ServerProfile?): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun update(value: String) {
+            val bytes = value.toByteArray(Charsets.UTF_8)
+            digest.update("${bytes.size}:".toByteArray(Charsets.US_ASCII))
+            digest.update(bytes)
+            digest.update('\n'.code.toByte())
+        }
+        fun updateBool(value: Boolean) = update(if (value) "1" else "0")
+        update("wds-local-hash-cache-scope-v1")
+        update(rule.id)
+        update(rule.profileId)
+        val canonicalBase = profile?.let { p ->
+            WebDavUrl.validateAndNormalize(p.baseUrl).normalized
+                ?: p.baseUrl.trim().trimEnd('/')
+        }.orEmpty()
+        update(canonicalBase.lowercase(Locale.ROOT))
+        update(profile?.username?.trim().orEmpty())
+        update(rule.localTreeUri.trim())
+        update(rule.mediaStoreSource?.name.orEmpty())
+        update(WebDavPaths.normalizeRemotePath(rule.remotePath))
+        update(rule.mode.name)
+        updateBool(rule.recursive)
+        updateBool(rule.includeHidden)
+        update(
+            rule.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }
+                .toSet().sorted().joinToString(","),
+        )
+        update(
+            rule.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }
+                .toSet().sorted().joinToString(","),
+        )
+        update(
+            rule.includePatterns.map { FileFilter.normalizePattern(it) ?: it }
+                .toSet().sorted().joinToString("\u0000"),
+        )
+        update(
+            rule.excludePatterns.map { FileFilter.normalizePattern(it) ?: it }
+                .toSet().sorted().joinToString("\u0000"),
+        )
+        update(rule.includeRegex.orEmpty())
+        update(rule.excludeRegex.orEmpty())
+        update(rule.minFileSizeBytes?.toString().orEmpty())
+        update(rule.maxFileSizeBytes?.toString().orEmpty())
+        update(rule.modifiedAfterEpochMs?.toString().orEmpty())
+        update(rule.modifiedBeforeEpochMs?.toString().orEmpty())
+        updateBool(rule.encryptionEnabled)
+        updateBool(rule.encryptFilenames)
+        updateBool(rule.padEncryptedSizes)
+        updateBool(rule.encryptFolderNames)
+        update(rule.encryptedPassphrase)
+        return ContentHash.hex(digest.digest())
+    }
 
     // ---- Pure scope / lookup / bounds ---------------------------------------
 
@@ -327,6 +388,44 @@ class LocalHashCacheTest {
         assertEquals(LocalHashCache.CHECKPOINT_MAX_ENTRY_INTERVAL,
             LocalHashCache.nextCheckpointEntryInterval(Int.MAX_VALUE))
         assertEquals(200, LocalHashCache.nextCheckpointEntryInterval(0))
+    }
+
+    @Test
+    fun legacyV1ScopeEntriesAreValidButNeverReusedAndPurgedOnScopedWrite() {
+        val r = rule()
+        val p = profile()
+        val oldScope = legacyV1ScopeFor(r, p)
+        val newScope = LocalHashCache.scopeFor(r, p)
+        assertTrue(LocalHashCache.isValidScope(oldScope))
+        assertNotEquals(oldScope, newScope)
+
+        val old = entry(scope = oldScope)
+        assertTrue("legacy v1 entries remain structurally valid", LocalHashCache.isValidEntry(old))
+        val roundTrip = StateCodec.decodeLocalHashCache(StateCodec.encodeLocalHashCache(listOf(old)))
+        assertTrue(roundTrip.ok)
+        assertEquals(oldScope, roundTrip.value.single().scope)
+        // Lookup/reuse fails closed on the current v2 scope.
+        assertNull(LocalHashCache.lookup(listOf(old), "r1", "a.txt", newScope, 3L, 500L))
+        assertFalse(LocalHashCache.isReusable(old, "r1", "a.txt", newScope, 3L, 500L))
+
+        // Scoped updates purge obsolete-scope entries for that rule only.
+        val otherRule = entry(ruleId = "r2", path = "b.txt", scope = scopeB)
+        val fresh = entry(path = "a.txt", scope = newScope, hash = sha("new"), updatedAt = 5L)
+        val updated = LocalHashCache.applyUpdate(
+            listOf(old, otherRule), "r1", listOf(fresh), emptySet(), newScope,
+        )
+        assertEquals(
+            listOf("r2" to "b.txt", "r1" to "a.txt"),
+            updated.map { it.ruleId to it.relativePath },
+        )
+        assertEquals(sha("new"), updated.single { it.ruleId == "r1" }.hash)
+        assertEquals(newScope, updated.single { it.ruleId == "r1" }.scope)
+        assertTrue(updated.any { it == otherRule })
+        // Mismatched-scope upserts passed with an explicit scope are ignored.
+        val ignored = LocalHashCache.applyUpdate(
+            emptyList(), "r1", listOf(old), emptySet(), newScope,
+        )
+        assertTrue(ignored.isEmpty())
     }
 
     @Test
@@ -763,6 +862,30 @@ class LocalHashCacheTest {
         assertEquals("Scanning files…", scanning.statusText)
         assertNull(scanning.hashingLabel)
 
+        // Defensive gating: stale/inconsistent hashing flag outside SCANNING must
+        // not leak hashing label/bar into transfer UI or notifications.
+        val mismatched = hashing.copy(
+            phase = SyncPhase.UPLOADING,
+            currentRelativePath = null,
+            filesCompleted = 1,
+            filesTotal = 4,
+            bytesTransferred = 50L,
+            bytesTotal = 100L,
+        )
+        val uploadModel = TransferUi.cardModel(
+            ActiveTransferSnapshot(progress = mismatched, source = TransferSource.MANUAL),
+        )
+        assertNull(uploadModel.hashingLabel)
+        assertEquals("Uploading files…", uploadModel.statusText)
+        assertTrue(uploadModel.progressBar.determinate)
+        assertEquals(50L, uploadModel.progressBar.current)
+        assertEquals(100L, uploadModel.progressBar.max)
+        val uploadNotif = NotificationContentBuilder.buildProgress(mismatched, hideContent = false)
+        assertFalse(uploadNotif.title.contains("Hashing"))
+        assertFalse(uploadNotif.text.contains("Hashing"))
+        assertEquals(50L, uploadNotif.progressCurrent)
+        assertEquals(100L, uploadNotif.progressMax)
+
         val visible = NotificationContentBuilder.buildProgress(hashing, hideContent = false)
         assertEquals("Hashing local files: Private Rule", visible.title)
         assertTrue(visible.text.contains("Hashing local files 2/5"))
@@ -780,6 +903,19 @@ class LocalHashCacheTest {
         assertTrue(hidden.text.contains("Hashing local files 2/5"))
         assertEquals(2L, hidden.progressCurrent)
         assertEquals(5L, hidden.progressMax)
+
+        // Hashing counts clamp to total in label/notification/bar like other views.
+        val overTotal = hashing.copy(hashFilesCompleted = 99, hashFilesTotal = 5)
+        assertEquals("Hashing local files 5/5…", SyncPresentation.hashingProgressLabel(overTotal))
+        val clampedNotif = NotificationContentBuilder.buildProgress(overTotal, hideContent = false)
+        assertTrue(clampedNotif.text.contains("Hashing local files 5/5"))
+        assertEquals(5L, clampedNotif.progressCurrent)
+        assertEquals(5L, clampedNotif.progressMax)
+        val clampedModel = TransferUi.cardModel(
+            ActiveTransferSnapshot(progress = overTotal, source = TransferSource.MANUAL),
+        )
+        assertEquals("Hashing local files 5/5…", clampedModel.hashingLabel)
+        assertEquals(5L, clampedModel.progressBar.current)
 
         // Existing SCANNING compatibility: non-hashing still says Scanning.
         val scanningNotif = NotificationContentBuilder.buildProgress(

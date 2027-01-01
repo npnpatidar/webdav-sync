@@ -145,10 +145,12 @@ object SyncPresentation {
      */
     fun hashingProgressLabel(snapshot: SyncProgressSnapshot): String? {
         if (!snapshot.hashing) return null
-        val done = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0)
-        val total = snapshot.hashFilesTotal
+        val total = snapshot.hashFilesTotal?.coerceAtLeast(0)
+        val done = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0).let { value ->
+            if (total != null) value.coerceIn(0, total) else value
+        }
         return if (total != null) {
-            "Hashing local files $done/${total.coerceAtLeast(0)}…"
+            "Hashing local files $done/$total…"
         } else {
             "Hashing local files…"
         }

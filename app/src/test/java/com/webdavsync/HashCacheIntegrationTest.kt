@@ -9,6 +9,7 @@ import com.webdavsync.data.AppSettings
 import com.webdavsync.data.LocalHashCacheEntry
 import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.ServerProfile
+import com.webdavsync.data.StateCodec
 import com.webdavsync.data.Store
 import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.ConfigState
@@ -29,6 +30,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1249,6 +1251,85 @@ class HashCacheIntegrationTest {
                     "r1", scope, listOf(entry("r1", "a.txt", scope)), emptySet(),
                 ),
             )
+
+            // Scope-bound write upgrades/purges legacy/mismatched-scope entries
+            // for that rule while preserving valid entries.
+            f.store.saveRules(listOf(r1))
+            val legacyScope = LocalHashCache.testScope("legacy-v1")
+            f.store.saveLocalHashCache(
+                listOf(
+                    entry("r1", "legacy.txt", legacyScope),
+                    entry("r1", "keep.txt", scope),
+                ),
+            )
+            assertTrue(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "new.txt", scope)), emptySet(),
+                ),
+            )
+            val upgraded = f.store.load().localHashCache
+            assertTrue(upgraded.none { it.relativePath == "legacy.txt" })
+            assertEquals(setOf("keep.txt", "new.txt"), upgraded.map { it.relativePath }.toSet())
+            assertTrue(upgraded.all { it.scope == scope })
+        }
+    }
+
+    @Test
+    fun storeTrimmedDecodedCacheMatchesPersistedBlobAcross50kByteCapAndRestart() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val r1 = rule("r1", "p1", remotePath = "sync1")
+            val r2 = rule("r2", "p1", remotePath = "sync2")
+            val r3 = rule("r3", "p1", remotePath = "sync3")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1, r2, r3))
+            f.store.saveSettings(cacheOn)
+            val hash = sha("shared")
+            fun ruleScope(r: com.webdavsync.data.FolderRule) = LocalHashCache.scopeFor(r, p1)
+            fun batch(r: com.webdavsync.data.FolderRule) = (0 until LocalHashCache.MAX_ENTRIES_PER_RULE).map { i ->
+                LocalHashCacheEntry(
+                    ruleId = r.id,
+                    relativePath = "f-$i.txt",
+                    scope = ruleScope(r),
+                    fileSize = 3L,
+                    lastModifiedMs = 500L,
+                    hash = hash,
+                    algorithm = LocalHashCache.ALGORITHM,
+                    updatedAtEpochMs = i.toLong(),
+                )
+            }
+            // 3 rules x 20k entries = 60k attempted -> total 50k cap then 8 MiB
+            // UTF-8 byte trimming still drops oldest entries.
+            for (r in listOf(r1, r2, r3)) {
+                assertTrue(f.store.updateLocalHashCache(r.id, ruleScope(r), batch(r), emptySet()))
+            }
+            var state = f.store.load()
+            val raw = f.dataStore.data.first()[f.cacheKey]!!
+            assertTrue(raw.toByteArray(Charsets.UTF_8).size <= LocalHashCache.MAX_SERIALIZED_BYTES)
+            val persisted = StateCodec.decodeLocalHashCache(raw)
+            assertTrue(persisted.ok)
+            assertTrue("byte/total caps must trim below 50k", state.localHashCache.size < LocalHashCache.MAX_ENTRIES)
+            assertTrue(state.localHashCache.isNotEmpty())
+            assertEquals("in-memory cache must match persisted decoded blob", persisted.value, state.localHashCache)
+
+            // A following merge keeps memory identical to the persisted trimmed set.
+            val extra = LocalHashCache.entryFor(
+                "r1", ruleScope(r1), "new.txt", 3L, 500L, hash, 99_999L,
+            )!!
+            assertTrue(f.store.updateLocalHashCache("r1", ruleScope(r1), listOf(extra), emptySet()))
+            state = f.store.load()
+            val raw2 = f.dataStore.data.first()[f.cacheKey]!!
+            assertTrue(raw2.toByteArray(Charsets.UTF_8).size <= LocalHashCache.MAX_SERIALIZED_BYTES)
+            val persisted2 = StateCodec.decodeLocalHashCache(raw2)
+            assertTrue(persisted2.ok)
+            assertEquals(persisted2.value, state.localHashCache)
+            assertTrue(state.localHashCache.any { it.ruleId == "r1" && it.relativePath == "new.txt" })
+
+            // Cold Store instance (decoded-cache restart) returns the same bounded set.
+            val restarted = Store(f.dataStore, true)
+            val restartedState = restarted.load()
+            assertEquals(persisted2.value, restartedState.localHashCache)
+            assertEquals(state.localHashCache, restartedState.localHashCache)
         }
     }
 

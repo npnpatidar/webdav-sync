@@ -147,7 +147,7 @@ object TransferUi {
      * known, then file totals; otherwise indeterminate (never divide by zero).
      */
     fun progressBar(snapshot: SyncProgressSnapshot): ProgressBarModel {
-        if (snapshot.hashing) {
+        if (snapshot.hashing && snapshot.phase == SyncPhase.SCANNING) {
             val hashTotal = snapshot.hashFilesTotal
             if (hashTotal != null && hashTotal > 0) {
                 val current = (snapshot.hashFilesCompleted ?: 0).coerceIn(0, hashTotal).toLong()
@@ -212,11 +212,15 @@ object TransferUi {
 
         val ruleName = redacted(snapshot.ruleName ?: snapshot.ruleId, redactionContext)
         val path = redacted(snapshot.currentRelativePath, redactionContext)
-        val hashingLabel = SyncPresentation.hashingProgressLabel(snapshot)
+        val hashingLabel = if (snapshot.phase == SyncPhase.SCANNING) {
+            SyncPresentation.hashingProgressLabel(snapshot)
+        } else {
+            null
+        }
         val status = when {
             paused && snapshot.phase != SyncPhase.PAUSED -> "Pausing after the current file…"
             snapshot.phase == SyncPhase.PAUSED -> "Paused — progress saved"
-            hashingLabel != null && snapshot.phase == SyncPhase.SCANNING -> hashingLabel
+            hashingLabel != null -> hashingLabel
             snapshot.phase == SyncPhase.SCANNING -> "Scanning files…"
             snapshot.phase == SyncPhase.UPLOADING ->
                 if (path != null) "Uploading $path" else "Uploading files…"

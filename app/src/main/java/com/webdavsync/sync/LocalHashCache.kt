@@ -283,12 +283,17 @@ object LocalHashCache {
         ruleId: String,
         upserts: List<LocalHashCacheEntry>,
         removals: Set<String>,
+        scope: String? = null,
     ): List<LocalHashCacheEntry> {
         if (!isValidRuleId(ruleId)) return normalize(existing)
         if (upserts.isEmpty() && removals.isEmpty()) return normalize(existing)
         val byKey = LinkedHashMap<String, LocalHashCacheEntry>()
         for (entry in existing) {
             if (!isValidEntry(entry)) continue
+            // Scope-aware updates fail safe: entries for this rule bound to an
+            // obsolete/mismatched scope can never be reused and are purged on
+            // write/upgrade instead of consuming cap/memory.
+            if (scope != null && entry.ruleId == ruleId && entry.scope != scope) continue
             val key = key(entry.ruleId, entry.relativePath)
             val previous = byKey[key]
             if (previous == null || entry.updatedAtEpochMs >= previous.updatedAtEpochMs) {
@@ -300,6 +305,7 @@ object LocalHashCache {
         }
         for (entry in upserts) {
             if (!isValidEntry(entry) || entry.ruleId != ruleId) continue
+            if (scope != null && entry.scope != scope) continue
             byKey[key(entry.ruleId, entry.relativePath)] = entry
         }
         return capAndSort(byKey.values)

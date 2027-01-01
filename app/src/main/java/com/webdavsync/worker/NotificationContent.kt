@@ -138,9 +138,10 @@ object NotificationContentBuilder {
         val parts = mutableListOf<String>()
         val status = when (phase) {
             SyncPhase.SCANNING -> if (hashing) {
-                val total = snapshot.hashFilesTotal
-                val done = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0)
-                if (total != null) "Hashing local files $done/${total.coerceAtLeast(0)}" else "Hashing local files"
+                val total = snapshot.hashFilesTotal?.coerceAtLeast(0)
+                val rawDone = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0)
+                val done = if (total != null) rawDone.coerceIn(0, total) else rawDone
+                if (total != null) "Hashing local files $done/$total" else "Hashing local files"
             } else {
                 "Scanning files"
             }
