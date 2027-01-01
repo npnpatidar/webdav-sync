@@ -1453,6 +1453,8 @@ class TransferJournalTest {
             "password:notes.txt",
             "secret=Q4.txt",
             "docs/data-notes.txt",
+            "docs/notes:2026.txt",
+            "a:notes.txt",
         )
         for (name in legitimateNames) {
             assertFalse("legitimate name rejected: $name", TransferJournal.containsProhibitedContent(name))
@@ -1464,6 +1466,8 @@ class TransferJournalTest {
             "\"etag-password:notes.txt\"",
             "\"etag-secret=Q4.txt\"",
             "\"etag basic password:notes.txt secret=Q4.txt\"",
+            "\"etag-notes:2026\"",
+            "\"Basic password\"",
         )
         for (etag in legitimateEtags) {
             assertFalse("legitimate etag rejected: $etag", TransferJournal.containsProhibitedContent(etag))
@@ -1481,6 +1485,9 @@ class TransferJournalTest {
             "https:/dav.example.com",
             "Authorization: Bearer sk-secret-token",
             "Basic dXNlcjpwYXNz",
+            "Basic dXNlcjpwYXNzMQ",
+            "Basic dXNlcjpwYXNzMQ==",
+            "Basic YTpi",
             "password=hunter2",
             "token=abc123",
             "cookie: session=abc123",
@@ -1541,6 +1548,87 @@ class TransferJournalTest {
             JournalCodecError.INVALID_FIELD,
             TransferJournal.validateEntry(mkEntry(relativePath = "../escape.txt")),
         )
+
+        // Absolute/SAF/Windows-like forms are rejected across all field kinds,
+        // while legitimate colon-containing names/ETags remain allowed.
+        val safAndAbsoluteValues = listOf(
+            "data/user/0/com.example/files/secret",
+            "C:\\Users\\secret.txt",
+            "C:/Users/secret.txt",
+            "primary:secret",
+            "storage/primary:secret",
+        )
+        for (value in safAndAbsoluteValues) {
+            val pathResult = TransferJournal.validateEntry(
+                mkEntry(relativePath = value),
+            )
+            assertEquals(
+                "path rejection for $value",
+                if (value.contains('\\')) JournalCodecError.INVALID_FIELD else JournalCodecError.PROHIBITED_CONTENT,
+                pathResult,
+            )
+            assertEquals(
+                "backupRef rejection for $value",
+                if (value.contains('\\')) JournalCodecError.INVALID_FIELD else JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(backupRef = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(ruleId = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(remoteEtag = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(spoolRef = value)),
+            )
+            assertEquals(
+                "outcome path rejection for $value",
+                if (value.contains('\\')) JournalCodecError.INVALID_FIELD else JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateOutcome(mkOutcome(removedRelativePath = value)),
+            )
+            assertFalse(TransferJournal.isValidRelativePath(value))
+        }
+        for (quoted in listOf(
+            "\"data/user/0/secret\"",
+            "\"C:/Users/secret\"",
+            "\"C:\\Users\\secret\"",
+            "\"primary:secret\"",
+            "\"storage/primary:secret\"",
+        )) {
+            assertEquals(
+                "ETag rejection for $quoted",
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(remoteEtag = quoted)),
+            )
+        }
+        for (legitColon in listOf(
+            "docs/notes:2026.txt",
+            "a:notes.txt",
+            "docs/password:notes.txt",
+        )) {
+            assertTrue(TransferJournal.isValidRelativePath(legitColon))
+            val legitEntry = mkEntry(relativePath = legitColon)
+            assertTrue("legitimate colon path rejected: $legitColon", TransferJournal.isValidEntry(legitEntry))
+            assertTrue(
+                TransferJournal.isValidEntry(entry.copy(backupRef = legitColon)),
+            )
+        }
+        for (legitEtag in listOf(
+            "\"etag-notes:2026\"",
+            "\"etag-a:notes\"",
+            "\"Basic notes.pdf\"",
+            "\"Basic password\"",
+        )) {
+            assertTrue(
+                "legitimate ETag rejected: $legitEtag",
+                TransferJournal.isValidEntry(entry.copy(remoteEtag = legitEtag)),
+            )
+        }
+        assertFalse(TransferJournal.containsProhibitedContent("Basic password"))
+        assertFalse(TransferJournal.containsProhibitedContent("Basic English.pdf"))
     }
 
     @Test
@@ -1638,6 +1726,60 @@ class TransferJournalTest {
                 plannedConflict.copy(
                     conflictStage = JournalConflictStage.COPY_UPLOADED,
                     conflictCopyOutcome = mkOutcome(direction = JournalOutcomeDirection.UPLOAD),
+                ),
+            ),
+        )
+
+        val conflictUploaded = mkEntry(
+            relativePath = "docs/conflict.txt",
+            action = JournalAction.CONFLICT_COPY,
+            stage = JournalStage.IN_FLIGHT,
+            conflictCopyRel = "docs/conflict.copy.txt",
+            conflictStage = JournalConflictStage.COPY_UPLOADED,
+            conflictCopyOutcome = mkOutcome(direction = JournalOutcomeDirection.UPLOAD),
+        )
+        assertTrue(TransferJournal.isValidEntry(conflictUploaded))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                conflictUploaded.copy(
+                    conflictCopyOutcome = conflictUploaded.conflictCopyOutcome!!.copy(tombstone = true),
+                ),
+            ),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                conflictUploaded.copy(
+                    conflictCopyOutcome = conflictUploaded.conflictCopyOutcome!!.copy(
+                        removedRelativePath = "docs/conflict.copy.txt",
+                    ),
+                ),
+            ),
+        )
+        val conflictRestoreDone = mkEntry(
+            relativePath = "docs/conflict.txt",
+            action = JournalAction.CONFLICT_RESTORE,
+            stage = JournalStage.VERIFIED_DONE,
+            conflictCopyRel = "docs/conflict.copy.txt",
+            conflictStage = JournalConflictStage.DONE,
+        )
+        assertTrue(TransferJournal.isValidEntry(conflictRestoreDone))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                conflictRestoreDone.copy(
+                    conflictCopyOutcome = conflictRestoreDone.conflictCopyOutcome!!.copy(tombstone = true),
+                ),
+            ),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                conflictRestoreDone.copy(
+                    conflictCopyOutcome = conflictRestoreDone.conflictCopyOutcome!!.copy(
+                        removedRelativePath = "docs/conflict.txt",
+                    ),
                 ),
             ),
         )
@@ -1875,8 +2017,24 @@ class TransferJournalTest {
                 maxEntriesPerRule = 8,
             )
             assertEquals(1, pruned.entries.size)
-            assertEquals(JournalStage.PLANNED, pruned.entries.single().stage)
+            assertEquals(JournalStage.IN_FLIGHT, pruned.entries.single().stage)
+            assertTrue(TransferJournal.isProtectedFromEviction(pruned.entries.single()))
             if (expected == null) expected = pruned else assertEquals(expected, pruned)
+        }
+
+        val plannedNewer = planned.copy(
+            updatedAtEpochMs = now + 10L,
+            expiresAtEpochMs = TransferJournal.expiresAt(now + 10L),
+        )
+        for (pair in listOf(listOf(inFlight, plannedNewer), listOf(plannedNewer, inFlight))) {
+            val protectedWins = TransferJournal.prune(
+                mkState(listOf(run), pair),
+                nowMs = now,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+            )
+            assertEquals(1, protectedWins.entries.size)
+            assertEquals(JournalStage.IN_FLIGHT, protectedWins.entries.single().stage)
         }
 
         // Same stage/key: full outcome/fields tie-break (smallest localSize wins).
@@ -1970,6 +2128,24 @@ class TransferJournalTest {
             val p2 = TransferJournal.prune(mkState(listOf(variant, runBase), emptyList()), nowMs = now, maxRuns = 8)
             assertEquals(p1, p2)
             assertEquals(1, p1.runs.size)
+        }
+        for (variant in listOf(
+            runBase.copy(pendingCleanup = true),
+            runBase.copy(completedCount = 7),
+        )) {
+            val forwardTie = TransferJournal.prune(
+                mkState(listOf(runBase, variant), emptyList()),
+                nowMs = now,
+                maxRuns = 8,
+            )
+            val backwardTie = TransferJournal.prune(
+                mkState(listOf(variant, runBase), emptyList()),
+                nowMs = now,
+                maxRuns = 8,
+            )
+            assertEquals(forwardTie, backwardTie)
+            assertEquals(1, forwardTie.runs.size)
+            assertEquals(runBase, forwardTie.runs.single())
         }
     }
 

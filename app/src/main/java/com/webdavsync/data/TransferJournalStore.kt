@@ -29,13 +29,24 @@ sealed interface JournalUpdateResult {
     /** The transform was validated/encoded and durably written; [state] is the canonical new state. */
     data class Committed(override val state: JournalState) : JournalUpdateResult
 
-    /** The transform produced an invalid/oversized state; nothing was written; [state] is the prior state. */
+    /**
+     * The transform produced an invalid/oversized state; journal JSON is not
+     * overwritten and [state] is the prior state. If the previously stored raw
+     * value was corrupt/undecodable, the edit may still persist its corrupt
+     * backup while leaving the corrupt raw journal value untouched.
+     */
     data class Rejected(
         val reason: JournalCodecError,
         override val state: JournalState,
     ) : JournalUpdateResult
 
-    /** Storage I/O/full failure (or transform exception); nothing was written; [state] is best-effort prior state. */
+    /**
+     * Storage I/O/full failure (or transform exception), including a write
+     * failure after the transform ran; journal JSON is not durably committed
+     * and [state] is best-effort prior state (empty if prior state cannot be
+     * read). A corrupt raw value may still be backed up/preserved when the
+     * stored value was undecodable; callers must not treat this as success.
+     */
     data class Failed(override val state: JournalState) : JournalUpdateResult
 }
 
@@ -59,8 +70,9 @@ sealed interface JournalUpdateResult {
  *   [JournalUpdateResult.Failed], never `Committed`. Implementations must
  *   override [tryUpdate] fail-closed; no success-assuming default exists.
  * - [update] returns the resulting persisted state (identical to the prior
- *   state on rejection/failure; callers that gate a side effect must use
- *   [tryUpdate] and require [JournalUpdateResult.Committed]).
+ *   state on rejection/failure when it can be read; an empty state if a read
+ *   failure prevents recovering the prior state; callers that gate a side
+ *   effect must use [tryUpdate] and require [JournalUpdateResult.Committed]).
  * - [clearAll] removes only the journal preference keys (journal JSON, its
  *   corrupt JSON backup and file-reset sentinel) plus the private file-level
  *   corrupt backup file, best-effort; unrelated preferences in the same

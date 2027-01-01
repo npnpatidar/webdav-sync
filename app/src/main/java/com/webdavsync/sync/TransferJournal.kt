@@ -17,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Collections
 import java.util.Locale
 
@@ -44,7 +45,9 @@ import java.util.Locale
  * paths, hashes/resume keys are fixed lower-hex, and ETags are bounded
  * printable content. Every persisted string rejects control characters,
  * unpaired surrogates, URL/URI schemes (`://` plus `file:`/`content:`/`data:`/
- * `http:`/`https:` forms), credential/header/body markers and approval/nonce
+ * `http:`/`https:` forms), absolute/SAF/Windows-path forms (leading `/`,
+ * `primary:`/`storage/primary:`, `data/user/`, drive paths), credential/header/
+ * body markers, decoded Base64 Basic credentials, and approval/nonce
  * assignments. Legitimate logical names/ETags containing ordinary words such
  * as `basic`, `password:` or `secret=` followed by a filename-like value are
  * intentionally allowed. This remains defense-in-depth, not a general DLP
@@ -68,9 +71,10 @@ import java.util.Locale
  * - Entry expiry: evictable stages (`PLANNED`, `FAILED`, `VERIFIED_DONE`)
  *   expire at `expiresAtEpochMs <= nowMs`; protected recovery stages
  *   (in-flight/trash/backed-up/promoted/integrity/ambiguous/needs-attention)
- *   never expire by TTL. Explicit expiry timestamps must be in the future
- *   relative to the entry update (`expiresAtEpochMs > 0` and
- *   `>= updatedAtEpochMs`).
+ *   never expire by TTL. Explicit expiry timestamps must be non-zero and not
+ *   before the entry update (`expiresAtEpochMs > 0` and
+ *   `>= updatedAtEpochMs`); equality with `updatedAtEpochMs` is valid and is
+ *   immediately TTL-eligible when `nowMs >= expiresAtEpochMs`.
  * - Run retention: unreferenced `FINISHED` runs are dropped immediately;
  *   other unreferenced non-active/non-paused runs (`INTERRUPTED`) are pruned
  *   after [DEFAULT_RUN_TTL_MS]; `ACTIVE`/`PAUSED` and referenced runs are
@@ -164,9 +168,21 @@ object TransferJournal {
 
     private val FILENAME_LIKE_REGEX = Regex("^[A-Za-z0-9_.~+-]+\\.[A-Za-z0-9]{1,8}$")
 
-    /** Base64-looking Basic credential token; ordinary words/filenames are allowed. */
+    /** Base64-looking Basic credential token; decoded content is checked below. */
     private val BASIC_CREDENTIAL_REGEX = Regex(
-        "(?i)(?:^|\\s)basic\\s+([A-Za-z0-9+/]{8,}={0,2})(?=\\s|$|[\"'])",
+        "(?i)(?:^|\\s)basic\\s+([A-Za-z0-9+/]{2,}={0,2})(?=\\s|$|[\"'])",
+    )
+
+    private val WINDOWS_DRIVE_PATH_REGEX = Regex(
+        "(?i)(^|[\\s\"'=:/])[a-z]:[\\\\/]",
+    )
+
+    private val SAF_PRIMARY_PREFIX_REGEX = Regex(
+        "(?i)(^|[\\s\"'=:/])(primary:|storage/primary:)",
+    )
+
+    private val DATA_USER_PATH_REGEX = Regex(
+        "(?i)(^|[\\s\"'=:/])data/user(/|$)",
     )
 
     private val ID_PATTERN = Regex("^[A-Za-z0-9._~:-]+$")
@@ -271,13 +287,52 @@ object TransferJournal {
             return true
         }
         if (BASIC_CREDENTIAL_REGEX.findAll(value).any { match ->
-                val token = match.groupValues[1]
-                token.length >= 8 && token.length % 4 == 0
+                isBase64BasicCredential(match.groupValues[1])
             }
         ) {
             return true
         }
         return false
+    }
+
+    /**
+     * Detects actual Basic credentials (base64 of `user:pass`) for padded or
+     * unpadded Base64 tokens of any valid length, avoiding false positives on
+     * ordinary ETags/filenames that merely follow the word "Basic".
+     */
+    private fun isBase64BasicCredential(token: String): Boolean {
+        if (token.length < 4) return false
+        val firstPad = token.indexOf('=')
+        if (firstPad >= 0) {
+            if (token.length % 4 != 0) return false
+            if (token.length - firstPad > 2) return false
+            if (token.substring(firstPad).any { it != '=' }) return false
+        } else if (token.length % 4 == 1) {
+            return false
+        }
+        val padded = if (firstPad >= 0) {
+            token
+        } else {
+            token + "=".repeat((4 - token.length % 4) % 4)
+        }
+        val decodedBytes = try {
+            Base64.getDecoder().decode(padded)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        if (decodedBytes.isEmpty()) return false
+        val decoded = try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(decodedBytes))
+                .toString()
+        } catch (_: Exception) {
+            return false
+        }
+        if (!decoded.contains(':')) return false
+        if (decoded.any { it.isISOControl() }) return false
+        return true
     }
 
     private fun containsUriScheme(value: String): Boolean {
@@ -297,11 +352,17 @@ object TransferJournal {
         return false
     }
 
-    private fun containsAbsoluteOrSafMarker(value: String): Boolean {
-        if (value.startsWith("/")) return true
+    private fun containsAbsoluteOrSafMarker(
+        value: String,
+        kind: FieldKind,
+    ): Boolean {
+        if (value.startsWith("/") || value.startsWith("\\")) return true
+        if (WINDOWS_DRIVE_PATH_REGEX.containsMatchIn(value)) return true
+        if (SAF_PRIMARY_PREFIX_REGEX.containsMatchIn(value)) return true
+        if (DATA_USER_PATH_REGEX.containsMatchIn(value)) return true
         val lower = value.lowercase(Locale.ROOT)
         if (lower.contains("/tree/") || lower.contains("/document/")) return true
-        if (lower.contains("primary:")) return true
+        if (kind == FieldKind.PATH) return false
         return ABSOLUTE_ROOT_NAMES.any { lower.contains("/$it/") }
     }
 
@@ -567,8 +628,9 @@ object TransferJournal {
         val safeMaxRuns = maxRuns.coerceAtLeast(0)
         val safeMaxBytes = maxBytes.coerceAtLeast(0)
 
-        // Deterministic duplicate resolution: newest updatedAt wins, then
-        // a full-field tie-break independent of input order.
+        // Deterministic duplicate resolution: protected recovery stages are
+        // preferred over evictable duplicates first, then newest updatedAt,
+        // then a full-field tie-break independent of input order.
         val dedupRuns = state.runs
             .sortedWith(dedupRunOrder())
             .distinctBy { it.runId }
@@ -732,7 +794,8 @@ object TransferJournal {
             .thenBy { it.pendingCleanup }
 
     private fun dedupEntryOrder(): Comparator<JournalEntry> =
-        compareByDescending<JournalEntry> { it.updatedAtEpochMs }
+        compareBy<JournalEntry> { if (isProtectedFromEviction(it)) 0 else 1 }
+            .thenByDescending { it.updatedAtEpochMs }
             .thenBy { it.entryKey }
             .thenBy { it.runId }
             .thenBy { it.ruleId }
@@ -941,6 +1004,9 @@ object TransferJournal {
         entry.conflictCopyOutcome?.let {
             validateOutcome(it)?.let { e -> return e }
             if (it.direction != JournalOutcomeDirection.UPLOAD) {
+                return JournalCodecError.INVALID_FIELD
+            }
+            if (it.tombstone || it.removedRelativePath != null) {
                 return JournalCodecError.INVALID_FIELD
             }
         }
@@ -1266,7 +1332,16 @@ object TransferJournal {
         kind: FieldKind,
     ): JournalCodecError? {
         checkText(value, maxChars)?.let { return it }
-        if (kind != FieldKind.PATH && containsAbsoluteOrSafMarker(value)) {
+        if (kind == FieldKind.PATH) {
+            if (value.isBlank() || !SafetyPaths.isSafeRelativePath(value)) {
+                return JournalCodecError.INVALID_FIELD
+            }
+            if (containsAbsoluteOrSafMarker(value, kind)) {
+                return JournalCodecError.PROHIBITED_CONTENT
+            }
+            return null
+        }
+        if (containsAbsoluteOrSafMarker(value, kind)) {
             return JournalCodecError.PROHIBITED_CONTENT
         }
         return when (kind) {
@@ -1275,11 +1350,7 @@ object TransferJournal {
             } else {
                 null
             }
-            FieldKind.PATH -> if (value.isBlank() || !SafetyPaths.isSafeRelativePath(value)) {
-                JournalCodecError.INVALID_FIELD
-            } else {
-                null
-            }
+            FieldKind.PATH -> null
             FieldKind.OPAQUE_REF -> if (value.isBlank() || !SafetyPaths.isSafeSegment(value)) {
                 JournalCodecError.INVALID_FIELD
             } else {
@@ -1603,9 +1674,9 @@ sealed interface JournalDecodeResult {
 
 sealed interface JournalEncodeResult {
     data class Valid(val json: String) : JournalEncodeResult {
-        /** Redacted: never prints raw JSON paths/ETags/refs/hashes. */
+        /** Redacted: prints only the JSON length in UTF-16 chars, never content. */
         override fun toString(): String =
-            "JournalEncodeResult.Valid(bytes=${json.length})"
+            "JournalEncodeResult.Valid(chars=${json.length})"
     }
     data class Invalid(val reason: JournalCodecError) : JournalEncodeResult
 }
