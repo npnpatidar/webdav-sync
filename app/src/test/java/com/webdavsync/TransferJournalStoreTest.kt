@@ -30,6 +30,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -115,7 +116,7 @@ class TransferJournalStoreTest {
             corruptBackupFile = backupFile,
             scope = scope,
         )
-        val store = DataStoreTransferJournalStore(dataStore, true)
+        val store = DataStoreTransferJournalStore(dataStore, true, backupFile)
         val journalKey = stringPreferencesKey("journal_json")
         val backupKey = stringPreferencesKey("journal_corrupt_backup_json")
         val resetKey = stringPreferencesKey("journal_file_reset")
@@ -183,6 +184,37 @@ class TransferJournalStoreTest {
         override suspend fun updateData(
             transform: suspend (t: Preferences) -> Preferences,
         ): Preferences = throw IOException("simulated disk full")
+    }
+
+    /**
+     * DataStore that invokes the edit transform (including the caller's
+     * transform) and then throws on the actual write, simulating a disk failure
+     * after the transform already ran/encoded successfully.
+     */
+    private class PostTransformWriteFailingDataStore(
+        private val initial: Preferences,
+    ) : DataStore<Preferences> {
+        override val data: Flow<Preferences> = flowOf(initial)
+        var transformInvoked = false
+
+        override suspend fun updateData(
+            transform: suspend (t: Preferences) -> Preferences,
+        ): Preferences {
+            transform(initial)
+            transformInvoked = true
+            throw IOException("simulated write failure after transform")
+        }
+    }
+
+    /** DataStore whose reads and writes throw the configured failure. */
+    private class ThrowingDataStore(
+        private val readFailure: Throwable,
+        private val writeFailure: Throwable = readFailure,
+    ) : DataStore<Preferences> {
+        override val data: Flow<Preferences> = flow { throw readFailure }
+        override suspend fun updateData(
+            transform: suspend (t: Preferences) -> Preferences,
+        ): Preferences = throw writeFailure
     }
 
     @Test
@@ -458,5 +490,224 @@ class TransferJournalStoreTest {
         fake.clearAll()
         assertEquals(JournalState(), fake.load())
         assertNull(fake.corruptBackup())
+    }
+
+    @Test
+    fun postTransformWriteFailureReportsFailedNeverCommittedOrRejected() = runBlocking {
+        val run = mkRun()
+        val seed = JournalState(
+            updatedAtEpochMs = now,
+            entries = listOf(mkEntry(run)),
+            runs = listOf(run),
+        )
+        val canonicalSeed = TransferJournal.normalizeState(seed)
+        val raw = encodeOrFail(canonicalSeed)
+        val journalKey = stringPreferencesKey("journal_json")
+        val initial = preferencesOf(journalKey to raw)
+
+        val validWriteStore = PostTransformWriteFailingDataStore(initial)
+        val store = DataStoreTransferJournalStore(validWriteStore, true)
+        assertEquals(canonicalSeed, store.load())
+        val committedAttempt = store.tryUpdate { it.copy(configGeneration = 9L) }
+        assertTrue("transform must have run before the write failure", validWriteStore.transformInvoked)
+        assertTrue("write failure after transform must be Failed, got $committedAttempt", committedAttempt is JournalUpdateResult.Failed)
+        assertFalse(committedAttempt is JournalUpdateResult.Committed)
+        assertFalse(committedAttempt is JournalUpdateResult.Rejected)
+        assertEquals(canonicalSeed, committedAttempt.state)
+        assertEquals(canonicalSeed, store.update { it.copy(configGeneration = 9L) })
+
+        val invalidWriteStore = PostTransformWriteFailingDataStore(initial)
+        val invalidStore = DataStoreTransferJournalStore(invalidWriteStore, true)
+        val badEntry = mkEntry(run).copy(entryKey = "not-a-hash")
+        val rejectedAttempt = invalidStore.tryUpdate { it.copy(entries = listOf(badEntry)) }
+        assertTrue("transform must have run before the write failure", invalidWriteStore.transformInvoked)
+        assertTrue("storage failure must not report Committed/Rejected: $rejectedAttempt", rejectedAttempt is JournalUpdateResult.Failed)
+        assertEquals(canonicalSeed, rejectedAttempt.state)
+
+        val throwingTransformStore = PostTransformWriteFailingDataStore(initial)
+        val failingStore = DataStoreTransferJournalStore(throwingTransformStore, true)
+        val thrown = failingStore.tryUpdate { throw IllegalStateException("transform error") }
+        assertTrue(thrown is JournalUpdateResult.Failed)
+        assertEquals(canonicalSeed, thrown.state)
+    }
+
+    @Test
+    fun readFailureReturnsEmptyAndNullBackupWhileCancellationPropagates() = runBlocking {
+        val readStore = DataStoreTransferJournalStore(
+            ThrowingDataStore(IOException("simulated read failure")),
+            true,
+        )
+        assertEquals(JournalState(), readStore.load())
+        assertNull(readStore.corruptBackup())
+        val failedUpdate = readStore.tryUpdate { it.copy(configGeneration = 2L) }
+        assertTrue(failedUpdate is JournalUpdateResult.Failed)
+        assertEquals(JournalState(), failedUpdate.state)
+        assertEquals(JournalState(), readStore.update { it.copy(configGeneration = 2L) })
+        readStore.clearAll()
+        readStore.clearRule("rule-1")
+        assertNull(readStore.corruptBackup())
+
+        val cancelStore = DataStoreTransferJournalStore(
+            ThrowingDataStore(CancellationException("cancelled read")),
+            true,
+        )
+        val loadCancelled = try {
+            cancelStore.load()
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue("load must propagate cancellation", loadCancelled)
+        val backupCancelled = try {
+            cancelStore.corruptBackup()
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue("corruptBackup must propagate cancellation", backupCancelled)
+        val updateCancelled = try {
+            cancelStore.tryUpdate { it }
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue("tryUpdate must propagate cancellation", updateCancelled)
+        val clearCancelled = try {
+            cancelStore.clearAll()
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue("clearAll must propagate cancellation", clearCancelled)
+        val clearRuleCancelled = try {
+            cancelStore.clearRule("rule-1")
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue("clearRule must propagate cancellation", clearRuleCancelled)
+
+        Fixture().use { f ->
+            val run = mkRun()
+            val seed = JournalState(updatedAtEpochMs = now, runs = listOf(run))
+            assertTrue(f.store.tryUpdate { seed } is JournalUpdateResult.Committed)
+            val before = f.store.load()
+            val transformCancelled = try {
+                f.store.tryUpdate { throw CancellationException("cancelled transform") }
+                false
+            } catch (_: CancellationException) {
+                true
+            }
+            assertTrue("tryUpdate must propagate transform cancellation", transformCancelled)
+            assertEquals(before, f.store.load())
+        }
+    }
+
+    @Test
+    fun oversizedRawLoadAndCorruptBackupFailureLeaveRawPreservedAndFailClosed() = runBlocking {
+        Fixture().use { f ->
+            val oversized = " ".repeat(TransferJournal.MAX_SERIALIZED_BYTES + 1)
+            f.dataStore.edit { prefs -> prefs[f.journalKey] = oversized }
+            assertEquals(JournalState(), f.store.load())
+            assertEquals(oversized, f.store.corruptBackup())
+            assertEquals(oversized, f.dataStore.data.first()[f.journalKey])
+        }
+
+        val corruptRaw = "{not-json"
+        val journalKey = stringPreferencesKey("journal_json")
+        val failing = FailingDataStore(preferencesOf(journalKey to corruptRaw))
+        val store = DataStoreTransferJournalStore(failing, true)
+        assertEquals(JournalState(), store.load())
+        assertNull(store.corruptBackup())
+        assertEquals(corruptRaw, failing.data.first()[journalKey])
+    }
+
+    @Test
+    fun fileCorruptionBackupCopyFailurePreservesOriginalFileInsteadOfResetting() = runBlocking {
+        val dir = Files.createTempDirectory("wds-journal-corrupt-copy-fail").toFile()
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val dataStoreFile = File(dir, DataStoreTransferJournalStore.FILE_NAME)
+            val corruptBytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x7B)
+            dataStoreFile.writeBytes(corruptBytes)
+            val blockedParent = File(dir, "blocked-parent")
+            blockedParent.writeText("not-a-directory")
+            val backupFile = File(blockedParent, DataStoreTransferJournalStore.CORRUPT_BACKUP_FILE_NAME)
+            val dataStore = DataStoreTransferJournalStore.createDataStore(
+                produceFile = { dataStoreFile },
+                corruptBackupFile = backupFile,
+                scope = scope,
+            )
+            val store = DataStoreTransferJournalStore(dataStore, true, backupFile)
+            val state = store.load()
+            assertTrue(state.entries.isEmpty())
+            assertTrue("corrupt file must not be reset when backup copy fails", dataStoreFile.isFile)
+            assertArrayEquals(
+                "corrupt raw bytes must be preserved when backup copy fails",
+                corruptBytes,
+                dataStoreFile.readBytes(),
+            )
+            assertFalse(backupFile.isFile)
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun clearAllRemovesPrivateFileCorruptionBackupAndPreferenceBackups() = runBlocking {
+        val corruptBytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x01, 0x02)
+        Fixture(corruptBytes).use { f ->
+            assertTrue(f.store.load().entries.isEmpty())
+            assertTrue("file corruption handler must create private backup", f.backupFile.isFile)
+            assertArrayEquals(corruptBytes, f.backupFile.readBytes())
+            f.dataStore.edit { prefs -> prefs[f.unrelatedKey] = "keep-me" }
+
+            val corruptJson = "{broken"
+            f.dataStore.edit { prefs -> prefs[f.journalKey] = corruptJson }
+            assertEquals(JournalState(), f.store.load())
+            assertEquals(corruptJson, f.store.corruptBackup())
+
+            f.store.clearAll()
+            assertNull(f.store.corruptBackup())
+            assertNull(f.dataStore.data.first()[f.journalKey])
+            assertNull(f.dataStore.data.first()[f.backupKey])
+            assertNull(f.dataStore.data.first()[f.resetKey])
+            assertFalse("clearAll must remove private corrupt backup file", f.backupFile.exists())
+            assertEquals("keep-me", f.dataStore.data.first()[f.unrelatedKey])
+            assertEquals(JournalState(), f.store.load())
+            assertFalse("clearing must not recreate corrupt backup", f.backupFile.exists())
+        }
+    }
+
+    @Test
+    fun clearRuleOnValidStateNeverBacksUpValidRawAsCorrupt() = runBlocking {
+        Fixture().use { f ->
+            val run1 = mkRun(runId = "run-1", ruleId = "rule-1")
+            val run2 = mkRun(runId = "run-2", ruleId = "rule-2")
+            val state = JournalState(
+                updatedAtEpochMs = now,
+                entries = listOf(
+                    mkEntry(run1, "docs/a.txt"),
+                    mkEntry(run2, "docs/b.txt"),
+                ),
+                runs = listOf(run1, run2),
+            )
+            assertTrue(f.store.tryUpdate { state } is JournalUpdateResult.Committed)
+            assertNull(f.store.corruptBackup())
+            f.store.clearRule("rule-1")
+            assertNull(f.dataStore.data.first()[f.backupKey])
+            assertNull("valid clearRule must not create corrupt backup", f.store.corruptBackup())
+            val rawAfter = f.dataStore.data.first()[f.journalKey]!!
+            assertFalse(rawAfter.contains("rule-1"))
+            assertTrue(rawAfter.contains("rule-2"))
+
+            val existingBackup = "{\"prior\":\"corrupt-backup\"}"
+            f.dataStore.edit { prefs -> prefs[f.backupKey] = existingBackup }
+            f.store.clearRule("rule-2")
+            assertEquals(existingBackup, f.store.corruptBackup())
+            val rawCleared = f.dataStore.data.first()[f.journalKey]!!
+            assertFalse(rawCleared.contains("rule-2"))
+        }
     }
 }

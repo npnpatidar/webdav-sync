@@ -2,7 +2,11 @@ package com.webdavsync.sync
 
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.ServerProfile
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -13,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.Locale
 
 /**
@@ -34,9 +39,17 @@ import java.util.Locale
  * passphrases, auth headers, proxy/TLS material, raw request/response bodies
  * or XML errors, exception prose, absolute paths/SAF tree or document URIs,
  * file contents, local hash cache/listing snapshots or one-shot safety
- * approvals/nonces. The privacy guards reject control characters, unpaired
- * surrogates and obvious URL/credential/body markers in every persisted
- * string; this is a defense-in-depth allowlist, not a general DLP scanner.
+ * approvals/nonces. Validation is structural and field-specific: IDs and
+ * opaque refs use bounded allowlists, paths use [SafetyPaths] logical relative
+ * paths, hashes/resume keys are fixed lower-hex, and ETags are bounded
+ * printable content. Every persisted string rejects control characters,
+ * unpaired surrogates, URL/URI schemes (`://` plus `file:`/`content:`/`data:`/
+ * `http:`/`https:` forms), credential/header/body markers and approval/nonce
+ * assignments. Legitimate logical names/ETags containing ordinary words such
+ * as `basic`, `password:` or `secret=` followed by a filename-like value are
+ * intentionally allowed. This remains defense-in-depth, not a general DLP
+ * scanner: a caller that puts an unguessable secret into an otherwise legal
+ * logical filename could still persist it.
  *
  * ## Canonicalization and caps
  * [TransferJournalCodec.encode] emits compact canonical JSON (schema v1,
@@ -47,17 +60,27 @@ import java.util.Locale
  * excessive nesting, unsupported schema versions, unknown fields, invalid
  * enums/paths/fields and cap violations. Unknown fields in v1 are rejected
  * fail-closed; future schema changes must bump `schemaVersion` instead of
- * adding unchecked fields.
+ * adding unchecked fields. Encode/validate accept optional custom cap bounds
+ * (defaulting to the global limits) so a caller that prunes with custom caps
+ * can fail closed on an over-cap protected state.
  *
- * Retention defaults: entries expire after [DEFAULT_ENTRY_TTL_MS] (7 days,
- * aligned with the 7-day resume-sidecar retention); unreferenced runs are
- * pruned after [DEFAULT_RUN_TTL_MS]. [TransferJournal.prune] is deterministic,
- * drops expired entries first, then evicts only non-protected stages
- * (`PLANNED`, `FAILED`, `VERIFIED_DONE`) oldest/tier-first to meet entry,
- * per-rule and serialized-byte caps. Protected stages (in-flight/trash/
- * backed-up/promoted/ambiguous/integrity/needs-attention) are never evicted;
- * if they alone exceed a cap the caller must fail closed (the codec rejects the
- * oversized state).
+ * Retention semantics:
+ * - Entry expiry: evictable stages (`PLANNED`, `FAILED`, `VERIFIED_DONE`)
+ *   expire at `expiresAtEpochMs <= nowMs`; protected recovery stages
+ *   (in-flight/trash/backed-up/promoted/integrity/ambiguous/needs-attention)
+ *   never expire by TTL. Explicit expiry timestamps must be in the future
+ *   relative to the entry update (`expiresAtEpochMs > 0` and
+ *   `>= updatedAtEpochMs`).
+ * - Run retention: unreferenced `FINISHED` runs are dropped immediately;
+ *   other unreferenced non-active/non-paused runs (`INTERRUPTED`) are pruned
+ *   after [DEFAULT_RUN_TTL_MS]; `ACTIVE`/`PAUSED` and referenced runs are
+ *   retained (subject to [MAX_RUNS], protecting runs with protected entries).
+ * [TransferJournal.prune] is deterministic, drops expired evictable entries
+ * first, then evicts only non-protected stages oldest/tier-first to meet
+ * entry, per-rule and serialized-byte caps. Protected stages are never
+ * evicted; if they alone exceed a cap the state is returned over cap and the
+ * caller must fail closed by encoding/validating with the same caps (the
+ * default codec enforces the global caps).
  */
 object TransferJournal {
     const val SCHEMA_VERSION = 1
@@ -86,32 +109,67 @@ object TransferJournal {
     private const val BINDING_HASH_DOMAIN = "wds-transfer-journal-binding-v1"
     private const val CONFIG_KEY_DOMAIN = "wds-transfer-journal-config-key-v1"
 
-    /** Lower-case markers rejected in every persisted string field. */
-    private val PROHIBITED_MARKERS = listOf(
-        "://",
+    /** Structural body/PEM markers rejected in every persisted string field. */
+    private val PROHIBITED_BODY_MARKERS = listOf(
         "-----begin",
-        "authorization:",
-        "proxy-authorization:",
-        "bearer ",
-        "basic ",
-        "password=",
-        "passwd=",
-        "passphrase=",
-        "secret=",
-        "token=",
-        "approval=",
-        "nonce=",
-        "password:",
-        "passphrase:",
-        "secret:",
-        "token:",
-        "cookie:",
-        "set-cookie:",
         "<?xml",
         "<d:error",
         "<html",
         "http/1.",
     )
+
+    /** Known non-`//` URI scheme forms rejected in persisted fields. */
+    private val URI_SCHEME_PREFIXES = listOf(
+        "http:",
+        "https:",
+        "file:",
+        "content:",
+        "data:",
+    )
+
+    private val CREDENTIAL_KEYS = listOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "approval",
+        "nonce",
+    )
+
+    /** Keys whose assignments are always credential/one-shot material. */
+    private val ALWAYS_PROHIBITED_ASSIGNMENT_KEYS = setOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "approval",
+        "nonce",
+    )
+
+    /**
+     * Credential/approval/nonce assignment markers. A value that looks like a
+     * plain filename (e.g. `secret=Q4.txt` or `password:notes.txt`) is allowed
+     * so legitimate logical names/ETags are not over-blocked; values such as
+     * `password=hunter2` or `token=abc123` are rejected.
+     */
+    private val CREDENTIAL_ASSIGNMENT_REGEX = Regex(
+        "(?i)(?:^|[^a-z0-9])(" + CREDENTIAL_KEYS.joinToString("|") +
+            ")\\s*[:=]\\s*([^\\s\"',;\\]\\)}]*)",
+    )
+
+    private val FILENAME_LIKE_REGEX = Regex("^[A-Za-z0-9_.~+-]+\\.[A-Za-z0-9]{1,8}$")
+
+    /** Base64-looking Basic credential token; ordinary words/filenames are allowed. */
+    private val BASIC_CREDENTIAL_REGEX = Regex(
+        "(?i)(?:^|\\s)basic\\s+([A-Za-z0-9+/]{8,}={0,2})(?=\\s|$|[\"'])",
+    )
+
+    private val ID_PATTERN = Regex("^[A-Za-z0-9._~:-]+$")
 
     fun expiresAt(nowMs: Long): Long {
         val base = if (nowMs < 0L) 0L else nowMs
@@ -192,15 +250,73 @@ object TransferJournal {
     }
 
     fun isValidRuleId(ruleId: String): Boolean =
-        checkText(ruleId, MAX_ID_CHARS) == null && ruleId.isNotBlank()
+        checkField(ruleId, MAX_ID_CHARS, FieldKind.ID) == null
 
     fun isValidRelativePath(path: String): Boolean =
-        checkRelativePath(path, MAX_RELATIVE_PATH_CHARS) == null
+        checkField(path, MAX_RELATIVE_PATH_CHARS, FieldKind.PATH) == null
 
     fun containsProhibitedContent(value: String): Boolean {
         val lower = value.lowercase(Locale.ROOT)
-        return PROHIBITED_MARKERS.any { lower.contains(it) }
+        if (containsUriScheme(value)) return true
+        if (PROHIBITED_BODY_MARKERS.any { lower.contains(it) }) return true
+        if (lower.contains("bearer ")) return true
+        if (CREDENTIAL_ASSIGNMENT_REGEX.findAll(value).any { match ->
+                val key = match.groupValues[1].lowercase(Locale.ROOT)
+                val rhs = match.groupValues[2].trim()
+                key in ALWAYS_PROHIBITED_ASSIGNMENT_KEYS ||
+                    rhs.isEmpty() ||
+                    !FILENAME_LIKE_REGEX.matches(rhs)
+            }
+        ) {
+            return true
+        }
+        if (BASIC_CREDENTIAL_REGEX.findAll(value).any { match ->
+                val token = match.groupValues[1]
+                token.length >= 8 && token.length % 4 == 0
+            }
+        ) {
+            return true
+        }
+        return false
     }
+
+    private fun containsUriScheme(value: String): Boolean {
+        val lower = value.lowercase(Locale.ROOT)
+        if (lower.contains("://")) return true
+        for (prefix in URI_SCHEME_PREFIXES) {
+            var idx = lower.indexOf(prefix)
+            while (idx >= 0) {
+                val before = if (idx == 0) null else lower[idx - 1]
+                val isDelimited = before == null ||
+                    !(before.isLetterOrDigit() || before == '+' || before == '.' ||
+                        before == '_' || before == '-')
+                if (isDelimited) return true
+                idx = lower.indexOf(prefix, idx + prefix.length)
+            }
+        }
+        return false
+    }
+
+    private fun containsAbsoluteOrSafMarker(value: String): Boolean {
+        if (value.startsWith("/")) return true
+        val lower = value.lowercase(Locale.ROOT)
+        if (lower.contains("/tree/") || lower.contains("/document/")) return true
+        if (lower.contains("primary:")) return true
+        return ABSOLUTE_ROOT_NAMES.any { lower.contains("/$it/") }
+    }
+
+    private val ABSOLUTE_ROOT_NAMES = listOf(
+        "data",
+        "storage",
+        "sdcard",
+        "sdcard0",
+        "mnt",
+        "system",
+        "proc",
+        "external",
+    )
+
+    private enum class FieldKind { ID, PATH, OPAQUE_REF, ETAG }
 
     fun isValidOutcome(outcome: JournalOutcome): Boolean = validateOutcome(outcome) == null
 
@@ -418,9 +534,13 @@ object TransferJournal {
      * Deterministic bounded pruning (no clock extension on rollback: negative
      * ages are clamped by only expiring when `now >= expiresAt`).
      *
-     * 1. Deduplicate runs/entries deterministically, drop orphan/mismatched
-     *    entries, expired entries (`expiresAtEpochMs <= nowMs`) and stale
-     *    unreferenced runs.
+     * 1. Deduplicate runs/entries deterministically (full field tie-break),
+     *    drop orphan/mismatched entries, expired evictable entries
+     *    (`expiresAtEpochMs > 0 && expiresAtEpochMs <= nowMs`; protected stages
+     *    never expire by TTL) and stale unreferenced runs. Unreferenced
+     *    `FINISHED` runs are dropped immediately; unreferenced `INTERRUPTED`
+     *    runs are dropped after [DEFAULT_RUN_TTL_MS]; `ACTIVE`/`PAUSED` and
+     *    referenced runs are retained.
      * 2. Enforce [maxRuns]: runs with protected entries are retained; other
      *    runs are kept newest-first then by run id deterministically, and
      *    non-protected entries of dropped runs are discarded.
@@ -428,9 +548,10 @@ object TransferJournal {
      *    evictable stages in deterministic `(tier, updatedAt, entryKey)`
      *    order; protected entries are never evicted.
      * 4. Enforce [maxBytes] by evicting remaining evictable entries in the
-     *    same order. If protected entries/runs alone exceed a cap the state is
-     *    returned over cap so the codec fails closed instead of losing
-     *    recovery-critical intents.
+     *    same order. If protected entries/runs alone exceed a cap (including a
+     *    custom lower cap), the state is returned over cap so the caller can
+     *    fail closed with [TransferJournalCodec.encode] using the same caps
+     *    instead of losing recovery-critical intents.
      */
     fun prune(
         state: JournalState,
@@ -447,37 +568,24 @@ object TransferJournal {
         val safeMaxBytes = maxBytes.coerceAtLeast(0)
 
         // Deterministic duplicate resolution: newest updatedAt wins, then
-        // fixed tie-breaks independent of input order.
+        // a full-field tie-break independent of input order.
         val dedupRuns = state.runs
-            .sortedWith(
-                compareByDescending<JournalRun> { it.updatedAtEpochMs }
-                    .thenBy { it.runId }
-                    .thenBy { it.status.ordinal }
-                    .thenBy { it.phase.ordinal }
-                    .thenBy { it.startedAtEpochMs }
-                    .thenBy { it.completedCount }
-                    .thenBy { if (it.pendingCleanup) 1 else 0 },
-            )
+            .sortedWith(dedupRunOrder())
             .distinctBy { it.runId }
             .sortedBy { it.runId }
         val runsById = dedupRuns.associateBy { it.runId }
         var entries = state.entries
-            .sortedWith(
-                compareByDescending<JournalEntry> { it.updatedAtEpochMs }
-                    .thenBy { it.entryKey }
-                    .thenBy { it.runId }
-                    .thenBy { it.stage.ordinal }
-                    .thenBy { it.conflictStage?.ordinal ?: -1 }
-                    .thenBy { it.attemptCount }
-                    .thenBy { it.expiresAtEpochMs },
-            )
+            .sortedWith(dedupEntryOrder())
             .distinctBy { it.entryKey }
             .filter { entry ->
                 val run = runsById[entry.runId] ?: return@filter false
+                val expired = entry.expiresAtEpochMs > 0L &&
+                    entry.expiresAtEpochMs <= now &&
+                    isEvictable(entry)
                 entry.ruleId == run.ruleId &&
                     entry.profileId == run.profileId &&
                     entry.bindingHash == run.bindingHash &&
-                    entry.expiresAtEpochMs > now
+                    !expired
             }
             .sortedBy { it.entryKey }
 
@@ -608,6 +716,96 @@ object TransferJournal {
             .thenBy { it.updatedAtEpochMs }
             .thenBy { it.entryKey }
 
+    private fun dedupRunOrder(): Comparator<JournalRun> =
+        compareByDescending<JournalRun> { it.updatedAtEpochMs }
+            .thenBy { it.runId }
+            .thenBy { it.ruleId }
+            .thenBy { it.profileId }
+            .thenBy { it.bindingHash }
+            .thenBy { it.ruleIdentityScope }
+            .thenBy { it.startedAtEpochMs }
+            .thenBy { it.status.ordinal }
+            .thenBy { it.phase.ordinal }
+            .thenBy { it.source.ordinal }
+            .thenBy { it.completedCount }
+            .thenBy { it.lastHeartbeatEpochMs }
+            .thenBy { it.pendingCleanup }
+
+    private fun dedupEntryOrder(): Comparator<JournalEntry> =
+        compareByDescending<JournalEntry> { it.updatedAtEpochMs }
+            .thenBy { it.entryKey }
+            .thenBy { it.runId }
+            .thenBy { it.ruleId }
+            .thenBy { it.profileId }
+            .thenBy { it.bindingHash }
+            .thenBy { it.relativePath }
+            .thenBy { it.action.ordinal }
+            .thenBy { it.stage.ordinal }
+            .thenBy { it.conflictStage?.ordinal ?: -1 }
+            .thenBy { it.localSize }
+            .thenBy { it.localModified }
+            .thenBy { it.localHash }
+            .thenBy { it.remoteSize }
+            .thenBy { it.remoteEtag }
+            .thenBy { it.remoteModified }
+            .thenBy { it.resumeKey }
+            .thenBy { it.tempNameKind.ordinal }
+            .thenBy { it.sidecarPresent }
+            .thenBy { it.spoolRef }
+            .thenBy { it.conflictCopyRel }
+            .thenBy { it.backupRef }
+            .thenBy { it.chunkRef }
+            .thenBy { it.attemptCount }
+            .thenBy { it.firstAttemptAtEpochMs }
+            .thenBy { it.expiresAtEpochMs }
+            .thenComparator { a, b ->
+                compareOutcomesForTieBreak(a.outcome, b.outcome)
+            }
+            .thenComparator { a, b ->
+                compareOutcomesForTieBreak(a.conflictCopyOutcome, b.conflictCopyOutcome)
+            }
+            .thenBy { it.errorClass?.ordinal ?: -1 }
+            .thenBy { it.integrity }
+
+    private fun compareOutcomesForTieBreak(
+        a: JournalOutcome?,
+        b: JournalOutcome?,
+    ): Int {
+        if (a === b) return 0
+        if (a == null) return -1
+        if (b == null) return 1
+        var result = a.direction.ordinal.compareTo(b.direction.ordinal)
+        if (result != 0) return result
+        result = a.localSize.compareTo(b.localSize)
+        if (result != 0) return result
+        result = a.localModified.compareTo(b.localModified)
+        if (result != 0) return result
+        result = a.remoteSize.compareTo(b.remoteSize)
+        if (result != 0) return result
+        result = a.remoteModified.compareTo(b.remoteModified)
+        if (result != 0) return result
+        result = compareNullableForTieBreak(a.remoteEtag, b.remoteEtag)
+        if (result != 0) return result
+        result = compareNullableForTieBreak(a.localHash, b.localHash)
+        if (result != 0) return result
+        result = a.integrityMismatch.compareTo(b.integrityMismatch)
+        if (result != 0) return result
+        result = a.tombstone.compareTo(b.tombstone)
+        if (result != 0) return result
+        result = compareNullableForTieBreak(a.removedRelativePath, b.removedRelativePath)
+        if (result != 0) return result
+        result = a.checksumVerified.compareTo(b.checksumVerified)
+        if (result != 0) return result
+        return a.ambiguousRecovery.compareTo(b.ambiguousRecovery)
+    }
+
+    private fun compareNullableForTieBreak(a: String?, b: String?): Int = when {
+        a == null && b == null -> 0
+        a == null -> -1
+        b == null -> 1
+        else -> a.compareTo(b)
+    }
+
     /** Stage classification helpers for recovery/UI callers. */
     fun isTerminalStage(stage: JournalStage): Boolean = when (stage) {
         JournalStage.VERIFIED_DONE,
@@ -635,18 +833,35 @@ object TransferJournal {
 
     fun isTerminalRun(run: JournalRun): Boolean = run.status == JournalRunStatus.FINISHED
 
+    private fun expectedOutcomeDirection(action: JournalAction): JournalOutcomeDirection =
+        when (action) {
+            JournalAction.DOWNLOAD,
+            JournalAction.REPLACE_DOWNLOAD,
+            JournalAction.CONFLICT_COPY,
+            JournalAction.CONFLICT_RESTORE,
+            -> JournalOutcomeDirection.DOWNLOAD
+            JournalAction.UPLOAD,
+            JournalAction.REPLACE_UPLOAD,
+            JournalAction.DELETE_REMOTE,
+            JournalAction.DELETE_LOCAL,
+            JournalAction.EXPIRY_DELETE,
+            -> JournalOutcomeDirection.UPLOAD
+        }
+
     fun validateOutcome(outcome: JournalOutcome): JournalCodecError? {
         if (outcome.localSize < 0L || outcome.localModified < 0L ||
             outcome.remoteSize < 0L || outcome.remoteModified < 0L
         ) {
             return JournalCodecError.INVALID_FIELD
         }
-        outcome.remoteEtag?.let { checkText(it, MAX_ETAG_CHARS)?.let { e -> return e } }
+        outcome.remoteEtag?.let {
+            checkField(it, MAX_ETAG_CHARS, FieldKind.ETAG)?.let { e -> return e }
+        }
         outcome.localHash?.let {
             if (!isLowerHex(it, MAX_LOCAL_HASH_CHARS)) return JournalCodecError.INVALID_FIELD
         }
         outcome.removedRelativePath?.let {
-            checkRelativePath(it, MAX_RELATIVE_PATH_CHARS)?.let { e -> return e }
+            checkField(it, MAX_RELATIVE_PATH_CHARS, FieldKind.PATH)?.let { e -> return e }
         }
         if (outcome.tombstone && outcome.removedRelativePath != null) {
             return JournalCodecError.INVALID_FIELD
@@ -655,12 +870,9 @@ object TransferJournal {
     }
 
     fun validateRun(run: JournalRun): JournalCodecError? {
-        checkText(run.runId, MAX_ID_CHARS)?.let { return it }
-        if (run.runId.isBlank()) return JournalCodecError.INVALID_FIELD
-        checkText(run.ruleId, MAX_ID_CHARS)?.let { return it }
-        if (run.ruleId.isBlank()) return JournalCodecError.INVALID_FIELD
-        checkText(run.profileId, MAX_ID_CHARS)?.let { return it }
-        if (run.profileId.isBlank()) return JournalCodecError.INVALID_FIELD
+        checkField(run.runId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
+        checkField(run.ruleId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
+        checkField(run.profileId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
         if (!isLowerHex(run.bindingHash, MAX_BINDING_HASH_CHARS)) {
             return JournalCodecError.INVALID_FIELD
         }
@@ -668,7 +880,8 @@ object TransferJournal {
             return JournalCodecError.INVALID_FIELD
         }
         if (run.startedAtEpochMs < 0L || run.updatedAtEpochMs < run.startedAtEpochMs ||
-            run.lastHeartbeatEpochMs < run.startedAtEpochMs
+            run.lastHeartbeatEpochMs < run.startedAtEpochMs ||
+            run.lastHeartbeatEpochMs > run.updatedAtEpochMs
         ) {
             return JournalCodecError.INVALID_FIELD
         }
@@ -683,16 +896,13 @@ object TransferJournal {
         if (!isLowerHex(entry.entryKey, MAX_ENTRY_KEY_CHARS)) {
             return JournalCodecError.INVALID_FIELD
         }
-        checkText(entry.runId, MAX_ID_CHARS)?.let { return it }
-        if (entry.runId.isBlank()) return JournalCodecError.INVALID_FIELD
-        checkText(entry.ruleId, MAX_ID_CHARS)?.let { return it }
-        if (entry.ruleId.isBlank()) return JournalCodecError.INVALID_FIELD
-        checkText(entry.profileId, MAX_ID_CHARS)?.let { return it }
-        if (entry.profileId.isBlank()) return JournalCodecError.INVALID_FIELD
+        checkField(entry.runId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
+        checkField(entry.ruleId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
+        checkField(entry.profileId, MAX_ID_CHARS, FieldKind.ID)?.let { return it }
         if (!isLowerHex(entry.bindingHash, MAX_BINDING_HASH_CHARS)) {
             return JournalCodecError.INVALID_FIELD
         }
-        checkRelativePath(entry.relativePath, MAX_RELATIVE_PATH_CHARS)?.let { return it }
+        checkField(entry.relativePath, MAX_RELATIVE_PATH_CHARS, FieldKind.PATH)?.let { return it }
         if (entry.localSize < 0L || entry.localModified < 0L) {
             return JournalCodecError.INVALID_FIELD
         }
@@ -705,7 +915,9 @@ object TransferJournal {
         entry.localHash?.let {
             if (!isLowerHex(it, MAX_LOCAL_HASH_CHARS)) return JournalCodecError.INVALID_FIELD
         }
-        entry.remoteEtag?.let { checkText(it, MAX_ETAG_CHARS)?.let { e -> return e } }
+        entry.remoteEtag?.let {
+            checkField(it, MAX_ETAG_CHARS, FieldKind.ETAG)?.let { e -> return e }
+        }
         entry.resumeKey?.let {
             if (!isLowerHex(it, MAX_RESUME_KEY_CHARS)) return JournalCodecError.INVALID_FIELD
         }
@@ -714,20 +926,36 @@ object TransferJournal {
         ) {
             return JournalCodecError.INVALID_FIELD
         }
-        entry.spoolRef?.let { checkOpaqueRef(it, MAX_REF_CHARS)?.let { e -> return e } }
-        entry.backupRef?.let { checkRelativePath(it, MAX_REF_CHARS)?.let { e -> return e } }
-        entry.chunkRef?.let { checkOpaqueRef(it, MAX_REF_CHARS)?.let { e -> return e } }
-        entry.conflictCopyRel?.let {
-            checkRelativePath(it, MAX_RELATIVE_PATH_CHARS)?.let { e -> return e }
+        entry.spoolRef?.let {
+            checkField(it, MAX_REF_CHARS, FieldKind.OPAQUE_REF)?.let { e -> return e }
         }
-        entry.conflictCopyOutcome?.let { validateOutcome(it)?.let { e -> return e } }
-        entry.outcome?.let { validateOutcome(it)?.let { e -> return e } }
+        entry.backupRef?.let {
+            checkField(it, MAX_REF_CHARS, FieldKind.PATH)?.let { e -> return e }
+        }
+        entry.chunkRef?.let {
+            checkField(it, MAX_REF_CHARS, FieldKind.OPAQUE_REF)?.let { e -> return e }
+        }
+        entry.conflictCopyRel?.let {
+            checkField(it, MAX_RELATIVE_PATH_CHARS, FieldKind.PATH)?.let { e -> return e }
+        }
+        entry.conflictCopyOutcome?.let {
+            validateOutcome(it)?.let { e -> return e }
+            if (it.direction != JournalOutcomeDirection.UPLOAD) {
+                return JournalCodecError.INVALID_FIELD
+            }
+        }
+        entry.outcome?.let {
+            validateOutcome(it)?.let { e -> return e }
+            if (it.direction != expectedOutcomeDirection(entry.action)) {
+                return JournalCodecError.INVALID_FIELD
+            }
+        }
 
         if (entry.attemptCount !in 0..MAX_ATTEMPT_COUNT) {
             return JournalCodecError.INVALID_FIELD
         }
         if (entry.firstAttemptAtEpochMs < 0L || entry.updatedAtEpochMs < 0L ||
-            entry.expiresAtEpochMs < 0L
+            entry.expiresAtEpochMs <= 0L
         ) {
             return JournalCodecError.INVALID_FIELD
         }
@@ -744,6 +972,11 @@ object TransferJournal {
                 return JournalCodecError.INVALID_FIELD
             }
             if (entry.conflictCopyRel == entry.relativePath) {
+                return JournalCodecError.INVALID_FIELD
+            }
+            if (entry.stage == JournalStage.PLANNED &&
+                entry.conflictStage != JournalConflictStage.INTENT
+            ) {
                 return JournalCodecError.INVALID_FIELD
             }
         } else {
@@ -765,13 +998,24 @@ object TransferJournal {
             return JournalCodecError.INVALID_FIELD
         }
 
+        val errorClassAllowed = entry.stage == JournalStage.FAILED ||
+            entry.stage == JournalStage.NEEDS_ATTENTION ||
+            entry.stage == JournalStage.INTEGRITY_MARKER
+        if (!errorClassAllowed && entry.errorClass != null) {
+            return JournalCodecError.INVALID_FIELD
+        }
+
         when (entry.stage) {
             JournalStage.PLANNED -> {
                 if (entry.outcome != null || entry.conflictCopyOutcome != null) {
                     return JournalCodecError.INVALID_FIELD
                 }
                 if (entry.integrity) return JournalCodecError.INVALID_FIELD
+                if (entry.errorClass != null) return JournalCodecError.INVALID_FIELD
                 if (entry.attemptCount != 0) return JournalCodecError.INVALID_FIELD
+                if (entry.firstAttemptAtEpochMs != 0L) {
+                    return JournalCodecError.INVALID_FIELD
+                }
             }
             JournalStage.VERIFIED_DONE -> {
                 val outcome = entry.outcome ?: return JournalCodecError.INVALID_FIELD
@@ -843,6 +1087,7 @@ object TransferJournal {
                     return JournalCodecError.INVALID_FIELD
                 }
                 if (entry.integrity) return JournalCodecError.INVALID_FIELD
+                if (entry.errorClass != null) return JournalCodecError.INVALID_FIELD
                 if (entry.attemptCount < 1) return JournalCodecError.INVALID_FIELD
             }
             else -> {
@@ -852,6 +1097,7 @@ object TransferJournal {
                     return JournalCodecError.INVALID_FIELD
                 }
                 if (entry.integrity) return JournalCodecError.INVALID_FIELD
+                if (entry.errorClass != null) return JournalCodecError.INVALID_FIELD
                 if (entry.attemptCount < 1) return JournalCodecError.INVALID_FIELD
             }
         }
@@ -877,13 +1123,21 @@ object TransferJournal {
         return null
     }
 
-    fun validateState(state: JournalState): JournalCodecError? {
+    fun validateState(
+        state: JournalState,
+        maxEntries: Int = MAX_ENTRIES,
+        maxEntriesPerRule: Int = MAX_ENTRIES_PER_RULE,
+        maxRuns: Int = MAX_RUNS,
+    ): JournalCodecError? {
         if (state.schemaVersion != SCHEMA_VERSION) return JournalCodecError.UNSUPPORTED_VERSION
         if (state.configGeneration < 0L || state.updatedAtEpochMs < 0L) {
             return JournalCodecError.INVALID_FIELD
         }
-        if (state.runs.size > MAX_RUNS) return JournalCodecError.CAP_EXCEEDED
-        if (state.entries.size > MAX_ENTRIES) return JournalCodecError.CAP_EXCEEDED
+        val safeMaxEntries = maxEntries.coerceAtLeast(0)
+        val safePerRule = maxEntriesPerRule.coerceAtLeast(0)
+        val safeMaxRuns = maxRuns.coerceAtLeast(0)
+        if (state.runs.size > safeMaxRuns) return JournalCodecError.CAP_EXCEEDED
+        if (state.entries.size > safeMaxEntries) return JournalCodecError.CAP_EXCEEDED
         val runIds = HashSet<String>()
         for (run in state.runs) {
             validateRun(run)?.let { return it }
@@ -902,7 +1156,7 @@ object TransferJournal {
                 return JournalCodecError.INVALID_STATE
             }
             val count = (perRule[entry.ruleId] ?: 0) + 1
-            if (count > MAX_ENTRIES_PER_RULE) return JournalCodecError.CAP_EXCEEDED
+            if (count > safePerRule) return JournalCodecError.CAP_EXCEEDED
             perRule[entry.ruleId] = count
         }
         return null
@@ -1006,21 +1260,40 @@ object TransferJournal {
         -> emptySet()
     }
 
-    private fun checkRelativePath(value: String, maxChars: Int): JournalCodecError? {
+    private fun checkField(
+        value: String,
+        maxChars: Int,
+        kind: FieldKind,
+    ): JournalCodecError? {
         checkText(value, maxChars)?.let { return it }
-        if (value.isBlank() || !SafetyPaths.isSafeRelativePath(value)) {
-            return JournalCodecError.INVALID_FIELD
+        if (kind != FieldKind.PATH && containsAbsoluteOrSafMarker(value)) {
+            return JournalCodecError.PROHIBITED_CONTENT
         }
-        return null
+        return when (kind) {
+            FieldKind.ID -> if (value.isBlank() || !ID_PATTERN.matches(value)) {
+                JournalCodecError.INVALID_FIELD
+            } else {
+                null
+            }
+            FieldKind.PATH -> if (value.isBlank() || !SafetyPaths.isSafeRelativePath(value)) {
+                JournalCodecError.INVALID_FIELD
+            } else {
+                null
+            }
+            FieldKind.OPAQUE_REF -> if (value.isBlank() || !SafetyPaths.isSafeSegment(value)) {
+                JournalCodecError.INVALID_FIELD
+            } else {
+                null
+            }
+            FieldKind.ETAG -> if (value.isBlank()) JournalCodecError.INVALID_FIELD else null
+        }
     }
 
-    private fun checkOpaqueRef(value: String, maxChars: Int): JournalCodecError? {
-        checkText(value, maxChars)?.let { return it }
-        if (value.isBlank() || !SafetyPaths.isSafeSegment(value)) {
-            return JournalCodecError.INVALID_FIELD
-        }
-        return null
-    }
+    private fun checkRelativePath(value: String, maxChars: Int): JournalCodecError? =
+        checkField(value, maxChars, FieldKind.PATH)
+
+    private fun checkOpaqueRef(value: String, maxChars: Int): JournalCodecError? =
+        checkField(value, maxChars, FieldKind.OPAQUE_REF)
 
     private fun checkText(value: String, maxChars: Int): JournalCodecError? {
         if (!isWellFormedUtf16(value)) return JournalCodecError.INVALID_UTF8
@@ -1194,13 +1467,15 @@ data class JournalEntry(
     val errorClass: JournalErrorClass? = null,
     val integrity: Boolean = false,
 ) {
-    /** Redacted: never prints paths, refs, ETags, hashes or secrets. */
+    /** Redacted: never prints paths, refs, IDs, ETags, hashes or secrets. */
     override fun toString(): String =
-        "JournalEntry(entryKey=${entryKey.take(8)}, runId=${runId.take(8)}, " +
-            "ruleId=${ruleId.take(8)}, action=$action, stage=$stage, " +
+        "JournalEntry(action=$action, stage=$stage, " +
             "conflictStage=$conflictStage, attemptCount=$attemptCount, " +
             "updatedAtEpochMs=$updatedAtEpochMs, expiresAtEpochMs=$expiresAtEpochMs, " +
-            "integrity=$integrity, hasOutcome=${outcome != null})"
+            "integrity=$integrity, hasOutcome=${outcome != null}, " +
+            "hasConflictCopyOutcome=${conflictCopyOutcome != null}, " +
+            "hasLocalHash=${localHash != null}, hasRemoteEtag=${remoteEtag != null}, " +
+            "hasRefs=${spoolRef != null || backupRef != null || chunkRef != null})"
 }
 
 @Serializable
@@ -1219,27 +1494,106 @@ data class JournalRun(
     val lastHeartbeatEpochMs: Long = startedAtEpochMs,
     val pendingCleanup: Boolean = false,
 ) {
-    /** Redacted: only opaque short IDs and counts/enums. */
+    /** Redacted: counts/enums only; never IDs, hashes or scopes. */
     override fun toString(): String =
-        "JournalRun(runId=${runId.take(8)}, ruleId=${ruleId.take(8)}, " +
-            "status=$status, phase=$phase, source=$source, " +
+        "JournalRun(status=$status, phase=$phase, source=$source, " +
             "completedCount=$completedCount, pendingCleanup=$pendingCleanup, " +
             "updatedAtEpochMs=$updatedAtEpochMs)"
 }
 
-@Serializable
-data class JournalState(
+@Serializable(with = JournalStateSerializer::class)
+class JournalState(
     val schemaVersion: Int = TransferJournalCodec.SCHEMA_VERSION,
     val configGeneration: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
-    val entries: List<JournalEntry> = emptyList(),
-    val runs: List<JournalRun> = emptyList(),
+    entries: List<JournalEntry> = emptyList(),
+    runs: List<JournalRun> = emptyList(),
 ) {
+    /** Defensive immutable snapshot; caller list mutation cannot alter the state. */
+    val entries: List<JournalEntry> =
+        Collections.unmodifiableList(ArrayList(entries))
+
+    /** Defensive immutable snapshot; caller list mutation cannot alter the state. */
+    val runs: List<JournalRun> =
+        Collections.unmodifiableList(ArrayList(runs))
+
+    fun copy(
+        schemaVersion: Int = this.schemaVersion,
+        configGeneration: Long = this.configGeneration,
+        updatedAtEpochMs: Long = this.updatedAtEpochMs,
+        entries: List<JournalEntry> = this.entries,
+        runs: List<JournalRun> = this.runs,
+    ): JournalState = JournalState(
+        schemaVersion = schemaVersion,
+        configGeneration = configGeneration,
+        updatedAtEpochMs = updatedAtEpochMs,
+        entries = entries,
+        runs = runs,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is JournalState) return false
+        return schemaVersion == other.schemaVersion &&
+            configGeneration == other.configGeneration &&
+            updatedAtEpochMs == other.updatedAtEpochMs &&
+            entries == other.entries &&
+            runs == other.runs
+    }
+
+    override fun hashCode(): Int {
+        var result = schemaVersion
+        result = 31 * result + configGeneration.hashCode()
+        result = 31 * result + updatedAtEpochMs.hashCode()
+        result = 31 * result + entries.hashCode()
+        result = 31 * result + runs.hashCode()
+        return result
+    }
+
     /** Redacted: counts only; never paths/refs/secrets. */
     override fun toString(): String =
         "JournalState(schemaVersion=$schemaVersion, " +
             "configGeneration=$configGeneration, updatedAtEpochMs=$updatedAtEpochMs, " +
             "entries=${entries.size}, runs=${runs.size})"
+
+}
+
+@Serializable
+private data class JournalStateSurrogate(
+    val schemaVersion: Int,
+    val configGeneration: Long,
+    val updatedAtEpochMs: Long,
+    val entries: List<JournalEntry>,
+    val runs: List<JournalRun>,
+)
+
+object JournalStateSerializer : KSerializer<JournalState> {
+    override val descriptor: SerialDescriptor =
+        JournalStateSurrogate.serializer().descriptor
+
+    override fun serialize(encoder: Encoder, value: JournalState) {
+        encoder.encodeSerializableValue(
+            JournalStateSurrogate.serializer(),
+            JournalStateSurrogate(
+                schemaVersion = value.schemaVersion,
+                configGeneration = value.configGeneration,
+                updatedAtEpochMs = value.updatedAtEpochMs,
+                entries = value.entries,
+                runs = value.runs,
+            ),
+        )
+    }
+
+    override fun deserialize(decoder: Decoder): JournalState {
+        val surrogate = decoder.decodeSerializableValue(JournalStateSurrogate.serializer())
+        return JournalState(
+            schemaVersion = surrogate.schemaVersion,
+            configGeneration = surrogate.configGeneration,
+            updatedAtEpochMs = surrogate.updatedAtEpochMs,
+            entries = surrogate.entries,
+            runs = surrogate.runs,
+        )
+    }
 }
 
 sealed interface JournalDecodeResult {
@@ -1248,7 +1602,11 @@ sealed interface JournalDecodeResult {
 }
 
 sealed interface JournalEncodeResult {
-    data class Valid(val json: String) : JournalEncodeResult
+    data class Valid(val json: String) : JournalEncodeResult {
+        /** Redacted: never prints raw JSON paths/ETags/refs/hashes. */
+        override fun toString(): String =
+            "JournalEncodeResult.Valid(bytes=${json.length})"
+    }
     data class Invalid(val reason: JournalCodecError) : JournalEncodeResult
 }
 
@@ -1289,15 +1647,26 @@ object TransferJournalCodec {
         allowStructuredMapKeys = false
     }
 
-    fun encode(state: JournalState): JournalEncodeResult {
-        TransferJournal.validateState(state)?.let { return JournalEncodeResult.Invalid(it) }
+    fun encode(
+        state: JournalState,
+        maxEntries: Int = TransferJournal.MAX_ENTRIES,
+        maxEntriesPerRule: Int = TransferJournal.MAX_ENTRIES_PER_RULE,
+        maxRuns: Int = TransferJournal.MAX_RUNS,
+        maxBytes: Int = TransferJournal.MAX_SERIALIZED_BYTES,
+    ): JournalEncodeResult {
+        TransferJournal.validateState(
+            state,
+            maxEntries = maxEntries,
+            maxEntriesPerRule = maxEntriesPerRule,
+            maxRuns = maxRuns,
+        )?.let { return JournalEncodeResult.Invalid(it) }
         val canonical = TransferJournal.normalizeState(state)
         val json = try {
             journalJson.encodeToString(JournalState.serializer(), canonical)
         } catch (_: Exception) {
             return JournalEncodeResult.Invalid(JournalCodecError.INVALID_STATE)
         }
-        if (utf8ByteLengthExceeds(json, TransferJournal.MAX_SERIALIZED_BYTES)) {
+        if (utf8ByteLengthExceeds(json, maxBytes.coerceAtLeast(0))) {
             return JournalEncodeResult.Invalid(JournalCodecError.OVERSIZED)
         }
         return JournalEncodeResult.Valid(json)

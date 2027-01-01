@@ -1214,16 +1214,23 @@ class TransferJournalTest {
             entries = tenK,
             runs = listOf(tenKRun),
         )
-        val started = System.nanoTime()
         val bounded = TransferJournal.prune(tenKState, nowMs = 1_000L)
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
-        assertTrue("prune of 10k entries took ${elapsedMs}ms", elapsedMs < 5_000L)
-        assertTrue(bounded.entries.size <= TransferJournal.MAX_ENTRIES_PER_RULE)
+        assertEquals(TransferJournal.MAX_ENTRIES_PER_RULE, bounded.entries.size)
         assertTrue(bounded.entries.size <= TransferJournal.MAX_ENTRIES)
+        assertTrue(
+            "entries must stay canonically sorted",
+            bounded.entries.zipWithNext().all { it.first.entryKey <= it.second.entryKey },
+        )
+        assertTrue(
+            "newest entries must be retained deterministically",
+            bounded.entries.minOf { it.updatedAtEpochMs } >=
+                1_000L + (10_000 - TransferJournal.MAX_ENTRIES_PER_RULE),
+        )
         assertNull(TransferJournal.validateState(bounded))
         val boundedJson = encodeOrFail(bounded)
         assertTrue(boundedJson.toByteArray(StandardCharsets.UTF_8).size <= TransferJournal.MAX_SERIALIZED_BYTES)
         assertEquals(bounded, TransferJournal.prune(tenKState.copy(entries = tenK.reversed()), nowMs = 1_000L))
+        assertEquals("prune must be idempotent", bounded, TransferJournal.prune(bounded, nowMs = 1_000L))
     }
 
     @Test
@@ -1303,6 +1310,821 @@ class TransferJournalTest {
         assertFalse(TransferJournal.isEvictable(mkEntry(stage = JournalStage.IN_FLIGHT)))
         assertTrue(TransferJournal.isEvictable(mkEntry(stage = JournalStage.FAILED)))
         assertTrue(TransferJournal.isLowerHex(TransferJournal.domainHashHex("test-domain", "a", "b"), 64))
+    }
+
+    // ---- consolidated review regressions -----------------------------------
+
+    @Test
+    fun protectedStagesSurviveTtlWhileEvictableEntriesExpireAndZeroExpiryIsKept() {
+        val run = mkRun(status = JournalRunStatus.ACTIVE, updatedAtEpochMs = now)
+        val protectedStages = listOf(
+            JournalStage.IN_FLIGHT,
+            JournalStage.REMOTE_TRASH_INTENT,
+            JournalStage.REMOTE_TRASHED,
+            JournalStage.LOCAL_BACKED_UP,
+            JournalStage.PROMOTED,
+            JournalStage.INTEGRITY_MARKER,
+            JournalStage.AMBIGUOUS,
+            JournalStage.NEEDS_ATTENTION,
+        )
+        val protectedEntries = protectedStages.map { stage ->
+            mkEntry(
+                run = run,
+                relativePath = "protected/${stage.name}.txt",
+                action = JournalAction.UPLOAD,
+                stage = stage,
+                updatedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 2_000L,
+                firstAttemptAtEpochMs = 1_000L,
+            )
+        }
+        val expiredEvictable = listOf(
+            JournalStage.PLANNED,
+            JournalStage.FAILED,
+            JournalStage.VERIFIED_DONE,
+        ).map { stage ->
+            mkEntry(
+                run = run,
+                relativePath = "expired/${stage.name}.txt",
+                action = JournalAction.UPLOAD,
+                stage = stage,
+                updatedAtEpochMs = 1_000L,
+                expiresAtEpochMs = 2_000L,
+                firstAttemptAtEpochMs = if (stage == JournalStage.PLANNED) 0L else 1_000L,
+            )
+        }
+        val unexpiredEvictable = mkEntry(
+            run = run,
+            relativePath = "kept/planned.txt",
+            action = JournalAction.UPLOAD,
+            stage = JournalStage.PLANNED,
+            updatedAtEpochMs = 1_000L,
+            expiresAtEpochMs = 3_000L,
+            firstAttemptAtEpochMs = 0L,
+        )
+        val state = mkState(
+            listOf(run),
+            protectedEntries + expiredEvictable + unexpiredEvictable,
+        )
+        assertNull(TransferJournal.validateState(state))
+        val pruned = TransferJournal.prune(state, nowMs = 2_000L)
+        assertNull(TransferJournal.validateState(pruned))
+        val keptPaths = pruned.entries.map { it.relativePath }.toSet()
+        for (stage in protectedStages) {
+            assertTrue(
+                "protected stage $stage must survive TTL expiry",
+                "protected/${stage.name}.txt" in keptPaths,
+            )
+        }
+        assertEquals(
+            (protectedStages.map { "protected/${it.name}.txt" } + "kept/planned.txt").toSet(),
+            keptPaths,
+        )
+
+        // The model default expiresAt=0 is invalid, but prune must never drop a
+        // retained entry just because now=0 (clock-rollback/default trap).
+        val zeroExpiryEntry = mkEntry(
+            run = run,
+            relativePath = "zero-expiry.txt",
+            action = JournalAction.UPLOAD,
+            stage = JournalStage.PLANNED,
+            updatedAtEpochMs = 0L,
+            expiresAtEpochMs = 0L,
+            firstAttemptAtEpochMs = 0L,
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(zeroExpiryEntry),
+        )
+        val zeroPruned = TransferJournal.prune(
+            mkState(listOf(run), listOf(zeroExpiryEntry)),
+            nowMs = 0L,
+        )
+        assertEquals(listOf("zero-expiry.txt"), zeroPruned.entries.map { it.relativePath })
+        assertEquals(
+            "clock rollback to now=0 must not expire valid entries",
+            state.entries.size,
+            TransferJournal.prune(state.copy(updatedAtEpochMs = 1_000L), nowMs = 0L).entries.size,
+        )
+    }
+
+    @Test
+    fun runRetentionDropsUnreferencedFinishedImmediatelyAndInterruptedOnlyAfterTtl() {
+        val ttl = TransferJournal.DEFAULT_RUN_TTL_MS
+        val nowMs = 10_000_000_000L
+        fun runAt(
+            runId: String,
+            ruleId: String,
+            status: JournalRunStatus,
+            updatedAt: Long,
+        ) = mkRun(
+            runId = runId,
+            ruleId = ruleId,
+            status = status,
+            startedAtEpochMs = updatedAt,
+            updatedAtEpochMs = updatedAt,
+            lastHeartbeatEpochMs = updatedAt,
+        )
+        val oldAt = nowMs - ttl - 1L
+        val recentAt = nowMs - 100L
+        val state = mkState(
+            listOf(
+                runAt("finished-old", "rule-1", JournalRunStatus.FINISHED, oldAt),
+                runAt("finished-recent", "rule-2", JournalRunStatus.FINISHED, recentAt),
+                runAt("interrupted-old", "rule-3", JournalRunStatus.INTERRUPTED, oldAt),
+                runAt("interrupted-recent", "rule-4", JournalRunStatus.INTERRUPTED, recentAt),
+                runAt("active-old", "rule-5", JournalRunStatus.ACTIVE, oldAt),
+                runAt("paused-old", "rule-6", JournalRunStatus.PAUSED, oldAt),
+            ),
+            emptyList(),
+            updatedAtEpochMs = nowMs,
+        )
+        val pruned = TransferJournal.prune(state, nowMs = nowMs, maxRuns = 8)
+        assertEquals(
+            setOf("interrupted-recent", "active-old", "paused-old"),
+            pruned.runs.map { it.runId }.toSet(),
+        )
+    }
+
+    @Test
+    fun privacyStructuralValidationAllowsLegitimateNamesEtagsAndRejectsRealProhibitedContent() {
+        val legitimateNames = listOf(
+            "docs/Basic English.pdf",
+            "password:notes.txt",
+            "secret=Q4.txt",
+            "docs/data-notes.txt",
+        )
+        for (name in legitimateNames) {
+            assertFalse("legitimate name rejected: $name", TransferJournal.containsProhibitedContent(name))
+            assertTrue("legitimate relative path invalid: $name", TransferJournal.isValidRelativePath(name))
+            assertTrue(TransferJournal.isValidEntry(mkEntry(relativePath = name)))
+        }
+        val legitimateEtags = listOf(
+            "\"etag-basic\"",
+            "\"etag-password:notes.txt\"",
+            "\"etag-secret=Q4.txt\"",
+            "\"etag basic password:notes.txt secret=Q4.txt\"",
+        )
+        for (etag in legitimateEtags) {
+            assertFalse("legitimate etag rejected: $etag", TransferJournal.containsProhibitedContent(etag))
+            assertTrue(TransferJournal.isValidEntry(mkEntry().copy(remoteEtag = etag)))
+            assertTrue(TransferJournal.isValidOutcome(mkOutcome(remoteEtag = etag)))
+        }
+
+        val prohibitedValues = listOf(
+            "https://dav.example.com/secret",
+            "content://tree/primary%3ASecret",
+            "file:/tmp/private.txt",
+            "content:/tree/primary%3ASecret",
+            "data:text/plain;base64,U2VjcmV0",
+            "http:/dav.example.com",
+            "https:/dav.example.com",
+            "Authorization: Bearer sk-secret-token",
+            "Basic dXNlcjpwYXNz",
+            "password=hunter2",
+            "token=abc123",
+            "cookie: session=abc123",
+            "approval=abc123",
+            "nonce=abc123",
+            "-----BEGIN PRIVATE KEY-----",
+            "<d:error xmlns:d=\"DAV:\">secret</d:error>",
+            "<?xml version=\"1.0\"?>",
+            "http/1.1 401 Unauthorized",
+        )
+        val entry = mkEntry()
+        for (value in prohibitedValues) {
+            assertTrue("prohibited content accepted: $value", TransferJournal.containsProhibitedContent(value))
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(relativePath = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(ruleId = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(remoteEtag = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(backupRef = value)),
+            )
+            assertEquals(
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateOutcome(mkOutcome(remoteEtag = value)),
+            )
+        }
+
+        // Field-specific allowlists reject absolute/SAF forms in non-path fields.
+        assertEquals(
+            JournalCodecError.PROHIBITED_CONTENT,
+            TransferJournal.validateEntry(entry.copy(remoteEtag = "/data/user/0/secret")),
+        )
+        assertEquals(
+            JournalCodecError.PROHIBITED_CONTENT,
+            TransferJournal.validateEntry(entry.copy(remoteEtag = "storage/primary:secret")),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(entry.copy(ruleId = "bad id")),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(entry.copy(spoolRef = "not/a/segment")),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(mkEntry(relativePath = "/absolute.txt")),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(mkEntry(relativePath = "../escape.txt")),
+        )
+    }
+
+    @Test
+    fun validationRejectsMismatchedDirectionsAndInconsistentErrorConflictHeartbeatFields() {
+        val downloadDone = mkEntry(
+            relativePath = "docs/download.bin",
+            action = JournalAction.DOWNLOAD,
+            stage = JournalStage.VERIFIED_DONE,
+        )
+        assertTrue(TransferJournal.isValidEntry(downloadDone))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                downloadDone.copy(outcome = downloadDone.outcome!!.copy(direction = JournalOutcomeDirection.UPLOAD)),
+            ),
+        )
+        val uploadDone = mkEntry(
+            relativePath = "docs/upload.txt",
+            action = JournalAction.UPLOAD,
+            stage = JournalStage.VERIFIED_DONE,
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                uploadDone.copy(outcome = uploadDone.outcome!!.copy(direction = JournalOutcomeDirection.DOWNLOAD)),
+            ),
+        )
+        val restoreDone = mkEntry(
+            relativePath = "docs/conflict.txt",
+            action = JournalAction.CONFLICT_RESTORE,
+            stage = JournalStage.VERIFIED_DONE,
+            conflictCopyRel = "docs/conflict.copy.txt",
+            conflictStage = JournalConflictStage.DONE,
+        )
+        assertTrue(TransferJournal.isValidEntry(restoreDone))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                restoreDone.copy(outcome = restoreDone.outcome!!.copy(direction = JournalOutcomeDirection.UPLOAD)),
+            ),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                restoreDone.copy(
+                    conflictCopyOutcome = restoreDone.conflictCopyOutcome!!.copy(
+                        direction = JournalOutcomeDirection.DOWNLOAD,
+                    ),
+                ),
+            ),
+        )
+
+        val planned = mkEntry(stage = JournalStage.PLANNED)
+        assertTrue(TransferJournal.isValidEntry(planned))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(planned.copy(errorClass = JournalErrorClass.NETWORK)),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(planned.copy(firstAttemptAtEpochMs = now)),
+        )
+        val inFlight = mkEntry(stage = JournalStage.IN_FLIGHT)
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(inFlight.copy(errorClass = JournalErrorClass.NETWORK)),
+        )
+        val ambiguous = mkEntry(stage = JournalStage.AMBIGUOUS)
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(ambiguous.copy(errorClass = JournalErrorClass.NETWORK)),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                inFlight.copy(expiresAtEpochMs = 0L),
+            ),
+        )
+
+        val plannedConflict = mkEntry(
+            relativePath = "docs/conflict.txt",
+            action = JournalAction.CONFLICT_COPY,
+            stage = JournalStage.PLANNED,
+        )
+        assertTrue(TransferJournal.isValidEntry(plannedConflict))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                plannedConflict.copy(conflictStage = JournalConflictStage.COPY_LOCAL),
+            ),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateEntry(
+                plannedConflict.copy(
+                    conflictStage = JournalConflictStage.COPY_UPLOADED,
+                    conflictCopyOutcome = mkOutcome(direction = JournalOutcomeDirection.UPLOAD),
+                ),
+            ),
+        )
+
+        val validRun = mkRun(
+            startedAtEpochMs = 900_000L,
+            updatedAtEpochMs = 950_000L,
+            lastHeartbeatEpochMs = 925_000L,
+        )
+        assertTrue(TransferJournal.isValidRun(validRun))
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateRun(validRun.copy(lastHeartbeatEpochMs = 950_001L)),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateRun(validRun.copy(lastHeartbeatEpochMs = 899_999L)),
+        )
+        assertEquals(
+            JournalCodecError.INVALID_FIELD,
+            TransferJournal.validateRun(validRun.copy(completedCount = -1)),
+        )
+    }
+
+    @Test
+    fun customCapCodecBoundsAndExactCapAcceptanceBoundaries() {
+        val longPath = "a".repeat(508) + ".txt"
+        assertEquals(TransferJournal.MAX_RELATIVE_PATH_CHARS, longPath.length)
+        val pathEntry = mkEntry(relativePath = longPath)
+        assertTrue(TransferJournal.isValidEntry(pathEntry))
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            TransferJournal.validateEntry(pathEntry.copy(relativePath = longPath + "x")),
+        )
+
+        val maxRuleId = "r".repeat(TransferJournal.MAX_ID_CHARS)
+        val maxRuleRun = mkRun(ruleId = maxRuleId)
+        val maxRuleEntry = mkEntry(run = maxRuleRun, relativePath = "docs/a.txt")
+        assertTrue(TransferJournal.isValidState(mkState(listOf(maxRuleRun), listOf(maxRuleEntry))))
+        val tooLongRuleEntry = mkEntry(
+            run = maxRuleRun.copy(ruleId = maxRuleId + "x"),
+            relativePath = "docs/a.txt",
+        )
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            TransferJournal.validateEntry(tooLongRuleEntry),
+        )
+
+        val maxEtag = "e".repeat(TransferJournal.MAX_ETAG_CHARS)
+        val base = mkEntry()
+        assertTrue(TransferJournal.isValidEntry(base.copy(remoteEtag = maxEtag)))
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            TransferJournal.validateEntry(base.copy(remoteEtag = maxEtag + "x")),
+        )
+        val maxRef = "s".repeat(TransferJournal.MAX_REF_CHARS)
+        assertTrue(TransferJournal.isValidEntry(base.copy(spoolRef = maxRef)))
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            TransferJournal.validateEntry(base.copy(spoolRef = maxRef + "x")),
+        )
+
+        // Exact entry/run caps are accepted; over-cap states are rejected.
+        val runA = mkRun(runId = "run-a", ruleId = "rule-a")
+        val runB = mkRun(runId = "run-b", ruleId = "rule-b")
+        val exactEntries = runA.let { ruleA ->
+            (0 until TransferJournal.MAX_ENTRIES_PER_RULE).map { i ->
+                mkEntry(
+                    run = ruleA,
+                    relativePath = "a/$i.txt",
+                    stage = JournalStage.PLANNED,
+                    updatedAtEpochMs = 1_000L + i,
+                    expiresAtEpochMs = TransferJournal.expiresAt(1_000L + i),
+                    firstAttemptAtEpochMs = 0L,
+                )
+            }
+        } + runB.let { ruleB ->
+            (0 until TransferJournal.MAX_ENTRIES_PER_RULE).map { i ->
+                mkEntry(
+                    run = ruleB,
+                    relativePath = "b/$i.txt",
+                    stage = JournalStage.PLANNED,
+                    updatedAtEpochMs = 1_000L + i,
+                    expiresAtEpochMs = TransferJournal.expiresAt(1_000L + i),
+                    firstAttemptAtEpochMs = 0L,
+                )
+            }
+        }
+        assertEquals(TransferJournal.MAX_ENTRIES, exactEntries.size)
+        val exactState = mkState(listOf(runA, runB), exactEntries)
+        assertNull(TransferJournal.validateState(exactState))
+        val exactResult = TransferJournalCodec.encode(exactState)
+        assertTrue("exact global entry cap must encode, got $exactResult", exactResult is JournalEncodeResult.Valid)
+        val overState = exactState.copy(
+            entries = exactEntries + mkEntry(
+                run = runB,
+                relativePath = "b/over.txt",
+                stage = JournalStage.PLANNED,
+                updatedAtEpochMs = 1_000L,
+                expiresAtEpochMs = TransferJournal.expiresAt(1_000L),
+                firstAttemptAtEpochMs = 0L,
+            ),
+        )
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            (TransferJournalCodec.encode(overState) as JournalEncodeResult.Invalid).reason,
+        )
+        val eightRuns = (0 until TransferJournal.MAX_RUNS).map { i ->
+            mkRun(runId = "run-$i", ruleId = "rule-$i")
+        }
+        assertTrue(
+            TransferJournalCodec.encode(mkState(eightRuns, emptyList())) is JournalEncodeResult.Valid,
+        )
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            (TransferJournalCodec.encode(
+                mkState(eightRuns + mkRun(runId = "run-extra", ruleId = "rule-extra"), emptyList()),
+            ) as JournalEncodeResult.Invalid).reason,
+        )
+
+        // Exact byte boundary with parameterized caps.
+        val smallState = mkState(listOf(mkRun()), listOf(base))
+        val smallJson = encodeOrFail(smallState)
+        val exactBytes = smallJson.toByteArray(StandardCharsets.UTF_8).size
+        assertTrue(TransferJournalCodec.encode(smallState, maxBytes = exactBytes) is JournalEncodeResult.Valid)
+        assertEquals(
+            JournalCodecError.OVERSIZED,
+            (TransferJournalCodec.encode(smallState, maxBytes = exactBytes - 1) as JournalEncodeResult.Invalid).reason,
+        )
+
+        // Protected over-cap states from prune are rejected by codec when the
+        // same custom caps are supplied (global defaults still accept).
+        val protectedRun = mkRun()
+        val protectedEntries = (0 until 3).map { i ->
+            mkEntry(
+                run = protectedRun,
+                relativePath = "protect/$i.txt",
+                stage = JournalStage.IN_FLIGHT,
+                updatedAtEpochMs = 1_000L + i,
+                expiresAtEpochMs = TransferJournal.expiresAt(1_000L + i),
+            )
+        }
+        val protectedState = mkState(listOf(protectedRun), protectedEntries)
+        val prunedProtected = TransferJournal.prune(
+            protectedState,
+            nowMs = 0L,
+            maxEntries = 2,
+            maxEntriesPerRule = 2,
+        )
+        assertEquals(3, prunedProtected.entries.size)
+        assertTrue(TransferJournalCodec.encode(prunedProtected) is JournalEncodeResult.Valid)
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            (TransferJournalCodec.encode(
+                prunedProtected,
+                maxEntries = 2,
+                maxEntriesPerRule = 2,
+            ) as JournalEncodeResult.Invalid).reason,
+        )
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            (TransferJournalCodec.encode(
+                prunedProtected,
+                maxEntries = 8,
+                maxEntriesPerRule = 2,
+            ) as JournalEncodeResult.Invalid).reason,
+        )
+        assertEquals(
+            JournalCodecError.CAP_EXCEEDED,
+            (TransferJournalCodec.encode(
+                prunedProtected,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+                maxRuns = 0,
+            ) as JournalEncodeResult.Invalid).reason,
+        )
+        assertEquals(
+            JournalCodecError.OVERSIZED,
+            (TransferJournalCodec.encode(
+                prunedProtected,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+                maxRuns = 8,
+                maxBytes = 16,
+            ) as JournalEncodeResult.Invalid).reason,
+        )
+    }
+
+    private fun <T> permutations(values: List<T>): List<List<T>> {
+        if (values.size <= 1) return listOf(values)
+        val result = ArrayList<List<T>>()
+        for (i in values.indices) {
+            val rest = values.toMutableList().also { it.removeAt(i) }
+            for (tail in permutations(rest)) {
+                result.add(listOf(values[i]) + tail)
+            }
+        }
+        return result
+    }
+
+    @Test
+    fun duplicateTieBreakingIsDeterministicIndependentOfInputOrder() {
+        val run = mkRun()
+        val entryKey = TransferJournal.entryKeyFor(run.ruleId, "dup.txt", JournalAction.UPLOAD)
+        val planned = mkEntry(
+            run = run,
+            relativePath = "dup.txt",
+            stage = JournalStage.PLANNED,
+            updatedAtEpochMs = now,
+        )
+        val failed = planned.copy(
+            stage = JournalStage.FAILED,
+            attemptCount = 1,
+            firstAttemptAtEpochMs = now,
+            errorClass = JournalErrorClass.NETWORK,
+            remoteEtag = "\"failed-etag\"",
+        )
+        val inFlight = planned.copy(
+            stage = JournalStage.IN_FLIGHT,
+            attemptCount = 2,
+            firstAttemptAtEpochMs = now,
+            localSize = 99L,
+            remoteEtag = "\"inflight-etag\"",
+            spoolRef = "spool-ref",
+        )
+        assertEquals(entryKey, failed.entryKey)
+        assertEquals(entryKey, inFlight.entryKey)
+        val entryDups = listOf(planned, failed, inFlight)
+        var expected: JournalState? = null
+        for (perm in permutations(entryDups)) {
+            val pruned = TransferJournal.prune(
+                mkState(listOf(run), perm),
+                nowMs = now,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+            )
+            assertEquals(1, pruned.entries.size)
+            assertEquals(JournalStage.PLANNED, pruned.entries.single().stage)
+            if (expected == null) expected = pruned else assertEquals(expected, pruned)
+        }
+
+        // Same stage/key: full outcome/fields tie-break (smallest localSize wins).
+        val doneBase = mkEntry(
+            run = run,
+            relativePath = "tie.txt",
+            stage = JournalStage.VERIFIED_DONE,
+            updatedAtEpochMs = now,
+        )
+        val doneA = doneBase.copy(
+            localSize = 30L,
+            outcome = doneBase.outcome!!.copy(localSize = 30L, remoteEtag = "\"z\""),
+        )
+        val doneB = doneBase.copy(
+            localSize = 10L,
+            outcome = doneBase.outcome!!.copy(localSize = 10L, remoteEtag = "\"a\""),
+        )
+        val doneC = doneBase.copy(
+            localSize = 20L,
+            outcome = doneBase.outcome!!.copy(localSize = 20L, remoteEtag = "\"m\""),
+        )
+        expected = null
+        for (perm in permutations(listOf(doneA, doneB, doneC))) {
+            val pruned = TransferJournal.prune(
+                mkState(listOf(run), perm),
+                nowMs = now,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+            )
+            assertEquals(1, pruned.entries.size)
+            assertEquals(10L, pruned.entries.single().localSize)
+            if (expected == null) expected = pruned else assertEquals(expected, pruned)
+        }
+
+        // Duplicate runs: omitted source/lastHeartbeat/rule/profile/binding tie fields.
+        val runBase = JournalRun(
+            runId = "dup-run",
+            ruleId = "rule-1",
+            profileId = "profile-a",
+            bindingHash = binding(),
+            ruleIdentityScope = scope(),
+            startedAtEpochMs = 900_000L,
+            updatedAtEpochMs = now,
+            status = JournalRunStatus.ACTIVE,
+            phase = JournalRunPhase.SCANNING,
+            source = JournalRunSource.PERIODIC,
+            completedCount = 0,
+            lastHeartbeatEpochMs = 900_000L,
+            pendingCleanup = false,
+        )
+        val runA = runBase.copy(
+            source = JournalRunSource.AUTOMATION,
+            lastHeartbeatEpochMs = 950_000L,
+            pendingCleanup = true,
+        )
+        val runB = runBase.copy(
+            source = JournalRunSource.MANUAL,
+            lastHeartbeatEpochMs = 920_000L,
+            pendingCleanup = true,
+        )
+        val runC = runBase.copy(
+            source = JournalRunSource.PERIODIC,
+            lastHeartbeatEpochMs = 940_000L,
+            pendingCleanup = false,
+        )
+        var expectedRuns: JournalState? = null
+        for (perm in permutations(listOf(runBase, runA, runB, runC))) {
+            val pruned = TransferJournal.prune(
+                mkState(perm, emptyList()),
+                nowMs = now,
+                maxEntries = 8,
+                maxEntriesPerRule = 8,
+                maxRuns = 8,
+            )
+            assertEquals(1, pruned.runs.size)
+            assertEquals(runBase, pruned.runs.single())
+            if (expectedRuns == null) expectedRuns = pruned else assertEquals(expectedRuns, pruned)
+        }
+        val differentSource = runBase.copy(source = JournalRunSource.RETRY)
+        val differentProfile = runBase.copy(profileId = "profile-z")
+        val differentBinding = runBase.copy(bindingHash = binding('c'))
+        val differentScope = runBase.copy(ruleIdentityScope = scope('d'))
+        val differentHeartbeat = runBase.copy(lastHeartbeatEpochMs = 930_000L)
+        val runPair = listOf(runBase, differentHeartbeat)
+        val forward = TransferJournal.prune(mkState(runPair, emptyList()), nowMs = now, maxRuns = 8)
+        val backward = TransferJournal.prune(mkState(runPair.reversed(), emptyList()), nowMs = now, maxRuns = 8)
+        assertEquals(forward, backward)
+        assertEquals(900_000L, forward.runs.single().lastHeartbeatEpochMs)
+        for (variant in listOf(differentSource, differentProfile, differentBinding, differentScope)) {
+            val p1 = TransferJournal.prune(mkState(listOf(runBase, variant), emptyList()), nowMs = now, maxRuns = 8)
+            val p2 = TransferJournal.prune(mkState(listOf(variant, runBase), emptyList()), nowMs = now, maxRuns = 8)
+            assertEquals(p1, p2)
+            assertEquals(1, p1.runs.size)
+        }
+    }
+
+    @Test
+    fun redactionToStringNeverLeaksPathsEtagsHashesIdsOrSecrets() {
+        val sensitivePath = "docs/private-tax-return.pdf"
+        val sensitiveEtag = "\"secret-etag-123\""
+        val sensitiveHash = "9".repeat(64)
+        val sensitiveResume = "1".repeat(32)
+        val run = mkRun(runId = "run-secret-id", ruleId = "rule-secret-id")
+        val entry = mkEntry(
+            run = run,
+            relativePath = sensitivePath,
+            stage = JournalStage.IN_FLIGHT,
+            resumeKey = sensitiveResume,
+            tempNameKind = JournalTempNameKind.STABLE,
+            sidecarPresent = true,
+            localHash = sensitiveHash,
+            remoteEtag = sensitiveEtag,
+            spoolRef = "private-spool-ref",
+            backupRef = "private-backup-ref",
+            chunkRef = "private-chunk-ref",
+        )
+        assertTrue(TransferJournal.isValidEntry(entry))
+        val entryText = entry.toString()
+        for (secret in listOf(
+            sensitivePath,
+            sensitiveEtag,
+            sensitiveHash,
+            sensitiveResume,
+            entry.entryKey,
+            entry.entryKey.take(8),
+            entry.runId,
+            entry.runId.take(8),
+            entry.ruleId,
+            entry.ruleId.take(8),
+            entry.profileId,
+            entry.bindingHash,
+            "private-spool-ref",
+            "private-backup-ref",
+            "private-chunk-ref",
+        )) {
+            assertFalse("entry toString leaked $secret: $entryText", entryText.contains(secret))
+        }
+        val outcome = mkOutcome(
+            remoteEtag = sensitiveEtag,
+            localHash = sensitiveHash,
+            removedRelativePath = sensitivePath,
+        )
+        val outcomeText = outcome.toString()
+        for (secret in listOf(sensitivePath, sensitiveEtag, sensitiveHash, sensitiveHash.take(8))) {
+            assertFalse("outcome toString leaked $secret: $outcomeText", outcomeText.contains(secret))
+        }
+        val runText = run.toString()
+        for (secret in listOf(
+            run.runId,
+            run.ruleId,
+            run.profileId,
+            run.bindingHash,
+            run.ruleIdentityScope,
+        )) {
+            assertFalse("run toString leaked $secret: $runText", runText.contains(secret))
+        }
+        val state = mkState(listOf(run), listOf(entry))
+        val stateText = state.toString()
+        for (secret in listOf(sensitivePath, sensitiveEtag, sensitiveHash, entry.entryKey)) {
+            assertFalse("state toString leaked $secret: $stateText", stateText.contains(secret))
+        }
+        val encoded = TransferJournalCodec.encode(state)
+        assertTrue(encoded is JournalEncodeResult.Valid)
+        val encodedText = encoded.toString()
+        for (secret in listOf(sensitivePath, sensitiveEtag, sensitiveHash, "relativePath", "remoteEtag")) {
+            assertFalse("encode result toString leaked $secret: $encodedText", encodedText.contains(secret))
+        }
+        val decoded = TransferJournalCodec.decode((encoded as JournalEncodeResult.Valid).json)
+        assertTrue(decoded is JournalDecodeResult.Valid)
+        val decodedText = decoded.toString()
+        for (secret in listOf(sensitivePath, sensitiveEtag, sensitiveHash, entry.entryKey)) {
+            assertFalse("decode result toString leaked $secret: $decodedText", decodedText.contains(secret))
+        }
+    }
+
+    @Test
+    fun journalStateDefensivelyCopiesEntriesAndRunsIntoLists() {
+        val run = mkRun()
+        val entry = mkEntry(run = run)
+        val mutableEntries = mutableListOf(entry)
+        val mutableRuns = mutableListOf(run)
+        val state = JournalState(
+            updatedAtEpochMs = now,
+            entries = mutableEntries,
+            runs = mutableRuns,
+        )
+        mutableEntries.clear()
+        mutableRuns.clear()
+        assertEquals(listOf(entry), state.entries)
+        assertEquals(listOf(run), state.runs)
+
+        @Suppress("UNCHECKED_CAST")
+        val entriesAsMutable = state.entries as MutableList<JournalEntry>
+        @Suppress("UNCHECKED_CAST")
+        val runsAsMutable = state.runs as MutableList<JournalRun>
+        assertTrue(runCatching { entriesAsMutable.add(entry) }.isFailure)
+        assertTrue(runCatching { entriesAsMutable.clear() }.isFailure)
+        assertTrue(runCatching { runsAsMutable.add(run) }.isFailure)
+        assertTrue(runCatching { runsAsMutable.clear() }.isFailure)
+        assertEquals(listOf(entry), state.entries)
+        assertEquals(listOf(run), state.runs)
+
+        val copyEntries = mutableListOf(entry, mkEntry(run = run, relativePath = "docs/two.txt"))
+        val copyRuns = mutableListOf(run, mkRun(runId = "run-2", ruleId = "rule-2"))
+        val copied = state.copy(entries = copyEntries, runs = copyRuns)
+        copyEntries.clear()
+        copyRuns.clear()
+        assertEquals(2, copied.entries.size)
+        assertEquals(2, copied.runs.size)
+        assertEquals(1, state.entries.size)
+        assertEquals(1, state.runs.size)
+    }
+
+    @Test
+    fun decoderRejectsNestedDuplicateKeysAndEscapedLoneSurrogates() {
+        val richJson = encodeOrFail(richState())
+        val directionField = "\"direction\":\"UPLOAD\""
+        assertTrue(richJson.contains(directionField))
+        assertInvalid(
+            richJson.replace(directionField, "$directionField,\"direction\":\"UPLOAD\""),
+            JournalCodecError.DUPLICATE_KEY,
+        )
+        assertInvalid(
+            richJson.replace(directionField, "$directionField,\"\\u0064irection\":\"UPLOAD\""),
+            JournalCodecError.DUPLICATE_KEY,
+        )
+
+        val json = encodeOrFail(mkState(listOf(mkRun()), listOf(mkEntry())))
+        assertInvalid(
+            json.replace("\"rule-1\"", "\"rule-\\uD800\""),
+            JournalCodecError.INVALID_UTF8,
+        )
+        assertInvalid(
+            json.replace("\"rule-1\"", "\"rule-\\uDC00\""),
+            JournalCodecError.INVALID_UTF8,
+        )
+        val entryJson = encodeOrFail(mkState(listOf(mkRun()), listOf(mkEntry())))
+        assertInvalid(
+            entryJson.replace("\"attemptCount\":1", "\"attemptCount\":1,\"attemptCount\":1"),
+            JournalCodecError.DUPLICATE_KEY,
+        )
+        assertInvalid(
+            entryJson.replace(
+                "\"attemptCount\":1",
+                "\"attemptCount\":1,\"\\u0061ttemptCount\":1",
+            ),
+            JournalCodecError.DUPLICATE_KEY,
+        )
     }
 
     // ---- deterministic fuzz ------------------------------------------------

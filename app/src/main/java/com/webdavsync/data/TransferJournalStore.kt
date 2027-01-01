@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.IOException
 
 /** Result of an atomic journal store update (fail-closed contract). */
 sealed interface JournalUpdateResult {
@@ -45,26 +46,34 @@ sealed interface JournalUpdateResult {
  * Contract:
  * - [load] returns an empty [JournalState] for absent/corrupt/oversized
  *   stored JSON or storage read failure; corrupt raw values are preserved in
- *   the store's in-preference backup (`corruptBackup`) before returning empty.
- *   It never replays corrupt/unknown-version data.
- * - [tryUpdate]/[update] run the transform inside one atomic DataStore edit
- *   over the freshest state. Invalid/oversized results are rejected without
- *   overwriting the prior value; transform exceptions and storage failures are
- *   caught and reported fail-closed (`Failed`/`Rejected`) without crashing.
- *   `update` returns the resulting persisted state (identical to the prior
+ *   the store's in-preference backup (`corruptBackup`) before returning empty
+ *   (best-effort: if the backup write itself fails, the corrupt raw journal
+ *   value is left untouched rather than discarded). It never replays
+ *   corrupt/unknown-version data.
+ * - [tryUpdate] runs the transform inside one atomic DataStore edit over the
+ *   freshest state and reports [JournalUpdateResult.Committed] only after
+ *   `edit` returns normally (durable write completed). Invalid/oversized
+ *   transform results are [JournalUpdateResult.Rejected] without overwriting
+ *   the prior value. Transform exceptions and any storage/write failure
+ *   (including one after the transform ran) are reported fail-closed as
+ *   [JournalUpdateResult.Failed], never `Committed`. Implementations must
+ *   override [tryUpdate] fail-closed; no success-assuming default exists.
+ * - [update] returns the resulting persisted state (identical to the prior
  *   state on rejection/failure; callers that gate a side effect must use
  *   [tryUpdate] and require [JournalUpdateResult.Committed]).
  * - [clearAll] removes only the journal preference keys (journal JSON, its
- *   corrupt JSON backup and file-reset sentinel); unrelated preferences in the
- *   same DataStore are preserved. [clearRule] removes only matching rule
+ *   corrupt JSON backup and file-reset sentinel) plus the private file-level
+ *   corrupt backup file, best-effort; unrelated preferences in the same
+ *   DataStore are preserved. [clearRule] removes only matching rule
  *   entries/runs and preserves other rules/unrelated keys; on corrupt raw it
- *   backs up the raw value and leaves it untouched fail-closed.
+ *   backs up the raw value and leaves it untouched fail-closed. On valid raw
+ *   it never treats a re-encode failure as corruption (valid raw is left
+ *   untouched and never copied into `corruptBackup`).
  */
 interface TransferJournalStore {
     suspend fun load(): JournalState
     suspend fun update(transform: (JournalState) -> JournalState): JournalState
-    suspend fun tryUpdate(transform: (JournalState) -> JournalState): JournalUpdateResult =
-        JournalUpdateResult.Committed(update(transform))
+    suspend fun tryUpdate(transform: (JournalState) -> JournalState): JournalUpdateResult
     suspend fun clearAll()
     suspend fun clearRule(ruleId: String)
     suspend fun corruptBackup(): String? = null
@@ -94,11 +103,16 @@ interface TransferJournalStore {
 class DataStoreTransferJournalStore internal constructor(
     private val dataStore: DataStore<Preferences>,
     @Suppress("UNUSED_PARAMETER") testOnly: Boolean,
+    private val corruptBackupFile: File? = null,
 ) : TransferJournalStore {
 
     constructor(context: Context) : this(
         JournalDataStore.get(context.applicationContext),
         testOnly = false,
+        corruptBackupFile = File(
+            context.applicationContext.noBackupFilesDir,
+            CORRUPT_BACKUP_FILE_NAME,
+        ),
     )
 
     private val mutex = Mutex()
@@ -131,9 +145,10 @@ class DataStoreTransferJournalStore internal constructor(
     override suspend fun tryUpdate(
         transform: (JournalState) -> JournalState,
     ): JournalUpdateResult = mutex.withLock {
-        var committed: JournalState? = null
-        var rejected: JournalCodecError? = null
-        var failed = false
+        var pendingCommit: JournalState? = null
+        var pendingReject: JournalCodecError? = null
+        var transformFailed = false
+        var editFailed = false
         var lastState = emptyState()
         try {
             dataStore.edit { prefs ->
@@ -155,33 +170,31 @@ class DataStoreTransferJournalStore internal constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    failed = true
+                    transformFailed = true
                     return@edit
                 }
                 val canonical = TransferJournal.normalizeState(next)
                 when (val encoded = TransferJournalCodec.encode(canonical)) {
                     is JournalEncodeResult.Valid -> {
                         prefs[JOURNAL_KEY] = encoded.json
-                        committed = canonical
+                        pendingCommit = canonical
                     }
                     is JournalEncodeResult.Invalid -> {
-                        rejected = encoded.reason
+                        pendingReject = encoded.reason
                     }
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            failed = true
+            editFailed = true
         }
         when {
-            committed != null -> JournalUpdateResult.Committed(committed!!)
-            rejected != null -> JournalUpdateResult.Rejected(rejected!!, lastState)
-            else -> {
-                // Best-effort persisted state on failure; never throw.
-                val prior = if (failed) load() else lastState
-                JournalUpdateResult.Failed(prior)
-            }
+            editFailed -> JournalUpdateResult.Failed(load())
+            transformFailed -> JournalUpdateResult.Failed(load())
+            pendingCommit != null -> JournalUpdateResult.Committed(pendingCommit!!)
+            pendingReject != null -> JournalUpdateResult.Rejected(pendingReject!!, lastState)
+            else -> JournalUpdateResult.Failed(load())
         }
     }
 
@@ -197,6 +210,18 @@ class DataStoreTransferJournalStore internal constructor(
                 throw e
             } catch (_: Exception) {
                 // Fail closed: clear is best-effort and must never crash.
+            }
+            val backup = corruptBackupFile
+            if (backup != null) {
+                try {
+                    if (backup.exists() && !backup.delete()) {
+                        // Best-effort removal; DataStore preferences are still cleared.
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Best-effort file cleanup; never crash clear.
+                }
             }
         }
     }
@@ -215,8 +240,9 @@ class DataStoreTransferJournalStore internal constructor(
                             when (val encoded = TransferJournalCodec.encode(next)) {
                                 is JournalEncodeResult.Valid -> prefs[JOURNAL_KEY] = encoded.json
                                 is JournalEncodeResult.Invalid -> {
-                                    // Never overwrite an undecodable value; preserve backup.
-                                    prefs[BACKUP_KEY] = raw
+                                    // Valid raw that could not be re-encoded is not
+                                    // corrupt: preserve it untouched and never copy it
+                                    // into the corrupt backup.
                                 }
                             }
                         }
@@ -298,11 +324,28 @@ class DataStoreTransferJournalStore internal constructor(
             scope: CoroutineScope? = null,
         ): DataStore<Preferences> {
             val corruptionHandler = ReplaceFileCorruptionHandler {
-                runCatching {
+                val backup = corruptBackupFile
+                if (backup != null) {
                     val source = produceFile()
-                    if (source.isFile && corruptBackupFile != null) {
-                        corruptBackupFile.parentFile?.mkdirs()
-                        source.copyTo(corruptBackupFile, overwrite = true)
+                    if (source.isFile) {
+                        try {
+                            val parent = backup.parentFile
+                            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                                throw IOException(
+                                    "Unable to create corrupt journal backup directory",
+                                )
+                            }
+                            source.copyTo(backup, overwrite = true)
+                        } catch (e: IOException) {
+                            // Fail closed: do not reset the corrupt file if its
+                            // raw bytes could not be preserved first.
+                            throw e
+                        } catch (e: Exception) {
+                            throw IOException(
+                                "Unable to preserve corrupt journal file",
+                                e,
+                            )
+                        }
                     }
                 }
                 preferencesOf(FILE_RESET_KEY to "1")
