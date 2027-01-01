@@ -20,6 +20,10 @@ import com.webdavsync.ui.ConfigArchiveUi
 import com.webdavsync.ui.FormPreservation
 import com.webdavsync.ui.HashCacheUi
 import com.webdavsync.ui.SyncPresentation
+import com.webdavsync.ui.TransferUi
+import com.webdavsync.worker.NotificationContentBuilder
+import com.webdavsync.sync.ActiveTransferSnapshot
+import com.webdavsync.sync.TransferSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -304,9 +308,177 @@ class LocalHashCacheTest {
                 LocalHashCache.CHECKPOINT_ENTRY_INTERVAL, 5_000L, 1_000L,
             ),
         )
-        // Overflow-safe near Long.MAX_VALUE.
+        // Overflow-safe near Long.MAX_VALUE and Long.MIN_VALUE.
         assertTrue(LocalHashCache.shouldCheckpoint(1, Long.MAX_VALUE - 10L, Long.MAX_VALUE))
+        assertTrue(LocalHashCache.shouldCheckpoint(1, Long.MIN_VALUE, 0L))
+        assertTrue(
+            LocalHashCache.shouldCheckpoint(
+                1, Long.MIN_VALUE, Long.MAX_VALUE, entryInterval = 0,
+            ),
+        )
         assertFalse(LocalHashCache.shouldCheckpoint(0, Long.MAX_VALUE, Long.MAX_VALUE))
+        assertFalse(LocalHashCache.shouldCheckpoint(1, Long.MIN_VALUE, Long.MIN_VALUE, entryInterval = 0))
+        // Adaptive entry threshold doubles and saturates safely.
+        assertEquals(200, LocalHashCache.CHECKPOINT_ENTRY_INTERVAL)
+        assertEquals(400, LocalHashCache.nextCheckpointEntryInterval(200))
+        assertEquals(800, LocalHashCache.nextCheckpointEntryInterval(400))
+        assertEquals(LocalHashCache.CHECKPOINT_MAX_ENTRY_INTERVAL,
+            LocalHashCache.nextCheckpointEntryInterval(LocalHashCache.CHECKPOINT_MAX_ENTRY_INTERVAL / 2))
+        assertEquals(LocalHashCache.CHECKPOINT_MAX_ENTRY_INTERVAL,
+            LocalHashCache.nextCheckpointEntryInterval(Int.MAX_VALUE))
+        assertEquals(200, LocalHashCache.nextCheckpointEntryInterval(0))
+    }
+
+    @Test
+    fun adaptiveCheckpointCadenceBoundsRewritesFor50kEntries() {
+        var interval = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL
+        var pending = 0
+        var lastCheckpoint = 0L
+        var now = 0L
+        var cacheSize = 0
+        var checkpoints = 0
+        var rewrittenEntries = 0L
+        for (i in 1..50_000) {
+            pending++
+            if (LocalHashCache.shouldCheckpoint(pending, lastCheckpoint, now, entryInterval = interval)) {
+                cacheSize += pending
+                rewrittenEntries += cacheSize.toLong()
+                pending = 0
+                checkpoints++
+                lastCheckpoint = now
+                interval = LocalHashCache.nextCheckpointEntryInterval(interval)
+            }
+        }
+        if (pending > 0) {
+            cacheSize += pending
+            rewrittenEntries += cacheSize.toLong()
+        }
+        assertEquals(50_000, cacheSize)
+        // Old fixed 200-entry cadence did ~250 full rewrites / >3M entry
+        // rewrites here; adaptive cadence stays logarithmic + bounded batches.
+        assertTrue("checkpoints=$checkpoints", checkpoints <= 20)
+        assertTrue("rewrittenEntries=$rewrittenEntries", rewrittenEntries < 1_000_000L)
+    }
+
+    @Test
+    fun scopeLengthPrefixedListsAvoidDelimiterAmbiguityAndPathsAreSafetyHardened() {
+        val baseRule = rule()
+        val baseProfile = profile()
+        // Previously joined with ","/"\u0000": these pairs collided in scope.
+        assertNotEquals(
+            LocalHashCache.scopeFor(baseRule.copy(includeExtensions = listOf("a,b")), baseProfile),
+            LocalHashCache.scopeFor(baseRule.copy(includeExtensions = listOf("a", "b")), baseProfile),
+        )
+        assertNotEquals(
+            LocalHashCache.scopeFor(baseRule.copy(includePatterns = listOf("a\u0000b")), baseProfile),
+            LocalHashCache.scopeFor(baseRule.copy(includePatterns = listOf("a", "b")), baseProfile),
+        )
+        // Legitimate names/Unicode remain valid; traversal/backslash/root forms fail.
+        assertTrue(LocalHashCache.isValidRelativePath("photos/फ़ोटो 2026/naïve.jpg"))
+        assertTrue(LocalHashCache.isValidRelativePath("dir/ leading.dot.name "))
+        listOf(
+            ".", "..", "../a.txt", "a/../b.txt", "a/./b.txt", "a/..",
+            "a\\b.txt", "a/b\\c.txt", "/a.txt", "a/", "a//b.txt", "a/\u0000b",
+        ).forEach { invalid ->
+            assertFalse("path must be rejected: $invalid", LocalHashCache.isValidRelativePath(invalid))
+        }
+    }
+
+    @Test
+    fun stateCodecLocalHashCacheRejectsDuplicateKeysDeepNestingAndUtf8ByteCap() {
+        val validEntry = entry()
+        val encoded = StateCodec.encodeLocalHashCache(listOf(validEntry))
+        // Sanity: canonical list encode matches per-entry single-pass output.
+        val expected = StateCodec.json.encodeToString(
+            kotlinx.serialization.builtins.ListSerializer(LocalHashCacheEntry.serializer()),
+            listOf(validEntry),
+        )
+        assertEquals(expected, encoded)
+
+        // Duplicate object keys are rejected before kotlinx's last-wins decode.
+        val validJson = encoded.removePrefix("[").removeSuffix("]")
+        val duplicate = validJson.replaceFirst("{\"ruleId\":\"r1\"", "{\"ruleId\":\"r1\",\"ruleId\":\"r2\"")
+        val dupDecoded = StateCodec.decodeLocalHashCache("[$duplicate]")
+        assertFalse(dupDecoded.ok)
+        assertTrue(dupDecoded.value.isEmpty())
+
+        // Excessive nesting (>256) inside an unknown/extra value fails closed.
+        val nested = "{\"ruleId\":\"r1\",\"relativePath\":\"a.txt\",\"scope\":\"$scopeA\"," +
+            "\"fileSize\":3,\"lastModifiedMs\":500,\"hash\":\"${sha("abc")}\"," +
+            "\"algorithm\":\"sha256-v1\",\"updatedAtEpochMs\":1,\"extra\":" +
+            "[".repeat(300) + "]".repeat(300) + "}"
+        val deepDecoded = StateCodec.decodeLocalHashCache("[$nested]")
+        assertFalse(deepDecoded.ok)
+        assertTrue(deepDecoded.value.isEmpty())
+
+        // UTF-8 byte cap: a multibyte document under the char cap but over the
+        // byte cap is rejected; encoding also trims by bytes, not UTF-16 chars.
+        val multibyteOverCap = "[" + "文".repeat(LocalHashCache.MAX_SERIALIZED_BYTES / 3 + 16) + "]"
+        assertTrue(multibyteOverCap.length < LocalHashCache.MAX_SERIALIZED_CHARS)
+        assertTrue(multibyteOverCap.toByteArray(Charsets.UTF_8).size > LocalHashCache.MAX_SERIALIZED_BYTES)
+        val overDecoded = StateCodec.decodeLocalHashCache(multibyteOverCap)
+        assertFalse(overDecoded.ok)
+        assertTrue(overDecoded.value.isEmpty())
+
+        val longUnicodePath = "segment/" + "文".repeat(LocalHashCache.MAX_PATH_CHARS - 20)
+        val many = (0 until 900).map { i ->
+            entry(
+                path = "${i.toString().padStart(5, '0')}-$longUnicodePath",
+                updatedAt = i.toLong(),
+            )
+        }
+        val capped = StateCodec.encodeLocalHashCache(many)
+        assertTrue(capped.length < LocalHashCache.MAX_SERIALIZED_CHARS)
+        assertTrue(
+            "UTF-8 bytes ${capped.toByteArray(Charsets.UTF_8).size} must fit cap",
+            capped.toByteArray(Charsets.UTF_8).size <= LocalHashCache.MAX_SERIALIZED_BYTES,
+        )
+        val cappedDecoded = StateCodec.decodeLocalHashCache(capped)
+        assertTrue(cappedDecoded.ok)
+        assertTrue(cappedDecoded.value.isNotEmpty())
+        assertTrue(cappedDecoded.value.size < many.size)
+        assertTrue(cappedDecoded.value.any { it.updatedAtEpochMs == 899L })
+        assertTrue(cappedDecoded.value.none { it.updatedAtEpochMs == 0L })
+    }
+
+    @Test
+    fun stateCodecLocalHashCache50kEncodingIsByteBoundedAndLinear() {
+        val entries = (0 until 50_000).map { i ->
+            entry(ruleId = "r1", path = "f-$i.txt", updatedAt = i.toLong())
+        }
+        val started = System.nanoTime()
+        val encoded = StateCodec.encodeLocalHashCache(entries)
+        val encodeMs = (System.nanoTime() - started) / 1_000_000L
+        assertTrue(encoded.toByteArray(Charsets.UTF_8).size <= LocalHashCache.MAX_SERIALIZED_BYTES)
+        val decoded = StateCodec.decodeLocalHashCache(encoded)
+        assertTrue(decoded.ok)
+        // 50k entries exceed the 8 MiB byte budget with normal path/hash fields;
+        // oldest entries are trimmed and the newest are preserved.
+        assertTrue(decoded.value.size in 1 until 50_000)
+        assertTrue(decoded.value.any { it.updatedAtEpochMs == 49_999L })
+        assertTrue(decoded.value.none { it.updatedAtEpochMs == 0L })
+        assertTrue("50k encode took ${encodeMs}ms", encodeMs < 10_000L)
+    }
+
+    @Test
+    fun incrementalApplyUpdateEvictsOldestAtPerRuleCapDuringCheckpoints() {
+        var existing = emptyList<LocalHashCacheEntry>()
+        val other = entry(ruleId = "r2", path = "keep.txt", updatedAt = 1L)
+        existing = listOf(other)
+        for (batch in 0 until 25) {
+            val upserts = (0 until 1_000).map { i ->
+                val seq = batch * 1_000 + i
+                entry(path = "f-$seq.txt", updatedAt = seq.toLong())
+            }
+            existing = LocalHashCache.applyUpdate(existing, "r1", upserts, emptySet())
+            assertTrue(existing.count { it.ruleId == "r1" } <= LocalHashCache.MAX_ENTRIES_PER_RULE)
+            assertTrue(existing.any { it == other })
+        }
+        val r1 = existing.filter { it.ruleId == "r1" }
+        assertEquals(LocalHashCache.MAX_ENTRIES_PER_RULE, r1.size)
+        assertTrue(r1.none { it.updatedAtEpochMs < 5_000L })
+        assertEquals(5_000L, r1.minOf { it.updatedAtEpochMs })
+        assertEquals(other, existing.single { it.ruleId == "r2" })
     }
 
     // ---- StateCodec ---------------------------------------------------------
@@ -548,7 +720,75 @@ class LocalHashCacheTest {
         assertEquals("On", HashCacheUi.toggleSummary(true))
         assertEquals("Off", HashCacheUi.toggleSummary(false))
         assertTrue(HashCacheUi.HELP_TEXT.contains("never exported"))
+        assertTrue(HashCacheUi.HELP_TEXT.contains("upload/download"))
+        assertTrue(HashCacheUi.HELP_TEXT.contains("MediaStore"))
+        assertTrue(HashCacheUi.HELP_TEXT.contains("dedupe"))
+        assertTrue(HashCacheUi.HELP_TEXT.contains("conflict"))
+        assertTrue(HashCacheUi.HELP_TEXT.contains("first-seen"))
         assertTrue(HashCacheUi.TRUST_WARNING.contains("same size"))
+    }
+
+    @Test
+    fun hashingProgressIsWiredIntoTransferUiAndNotificationsWithoutPrivacyLeaks() {
+        val hashing = SyncProgressSnapshot(
+            phase = SyncPhase.SCANNING,
+            ruleId = "r1",
+            ruleName = "Private Rule",
+            currentRelativePath = "secret/a.txt",
+            hashing = true,
+            hashFilesCompleted = 2,
+            hashFilesTotal = 5,
+        )
+        val model = TransferUi.cardModel(
+            ActiveTransferSnapshot(
+                progress = hashing,
+                source = TransferSource.MANUAL,
+            ),
+        )
+        assertTrue(model.visible)
+        assertEquals("Scanning", model.phaseLabel)
+        assertEquals("Hashing local files 2/5…", model.hashingLabel)
+        assertEquals("Hashing local files 2/5…", model.statusText)
+        assertTrue(model.progressBar.determinate)
+        assertEquals(2L, model.progressBar.current)
+        assertEquals(5L, model.progressBar.max)
+        assertEquals(40, model.progressBar.percent)
+        // Non-hashing SCANNING keeps the historical scan label/model.
+        val scanning = TransferUi.cardModel(
+            ActiveTransferSnapshot(
+                progress = SyncProgressSnapshot(phase = SyncPhase.SCANNING, ruleName = "Rule"),
+                source = TransferSource.MANUAL,
+            ),
+        )
+        assertEquals("Scanning files…", scanning.statusText)
+        assertNull(scanning.hashingLabel)
+
+        val visible = NotificationContentBuilder.buildProgress(hashing, hideContent = false)
+        assertEquals("Hashing local files: Private Rule", visible.title)
+        assertTrue(visible.text.contains("Hashing local files 2/5"))
+        assertFalse(visible.title.contains("secret/a.txt"))
+        assertTrue(visible.showProgress)
+        assertFalse(visible.indeterminate)
+        assertEquals(2L, visible.progressCurrent)
+        assertEquals(5L, visible.progressMax)
+
+        val hidden = NotificationContentBuilder.buildProgress(hashing, hideContent = true)
+        assertEquals("Hashing local files…", hidden.title)
+        val hiddenText = listOfNotNull(hidden.title, hidden.text, hidden.bigText).joinToString("\n")
+        assertFalse(hiddenText.contains("Private Rule"))
+        assertFalse(hiddenText.contains("secret/a.txt"))
+        assertTrue(hidden.text.contains("Hashing local files 2/5"))
+        assertEquals(2L, hidden.progressCurrent)
+        assertEquals(5L, hidden.progressMax)
+
+        // Existing SCANNING compatibility: non-hashing still says Scanning.
+        val scanningNotif = NotificationContentBuilder.buildProgress(
+            SyncProgressSnapshot(phase = SyncPhase.SCANNING, ruleName = "Scan Me"),
+            hideContent = false,
+        )
+        assertEquals("Scanning: Scan Me", scanningNotif.title)
+        assertTrue(scanningNotif.text.contains("Scanning files"))
+        assertTrue(scanningNotif.indeterminate)
     }
 
     @Test

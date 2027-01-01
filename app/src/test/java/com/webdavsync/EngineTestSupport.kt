@@ -746,13 +746,17 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         entries: List<LocalHashCacheEntry>,
         removals: Set<String>,
     ): Boolean {
-        onUpdateLocalHashCache?.invoke(entries, removals)
+        if (!state.settings.localHashCacheEnabled) return false
         val rule = state.rules.firstOrNull { it.id == ruleId } ?: return false
         if (!rule.enabled) return false
         val profile = state.profiles.firstOrNull { it.id == rule.profileId } ?: return false
         if (LocalHashCache.scopeFor(rule, profile) != scope) return false
+        val validEntries = entries.filter {
+            it.ruleId == ruleId && it.scope == scope && LocalHashCache.isValidEntry(it)
+        }
+        onUpdateLocalHashCache?.invoke(validEntries, removals)
         state = state.copy(
-            localHashCache = LocalHashCache.applyUpdate(state.localHashCache, ruleId, entries, removals),
+            localHashCache = LocalHashCache.applyUpdate(state.localHashCache, ruleId, validEntries, removals),
         )
         return true
     }

@@ -202,18 +202,21 @@ class TransferProgressTracker(
 
     fun finishHashing() {
         val now = clock()
-        mutate(force = false) { current ->
-            if (!current.hashing && current.hashFilesCompleted == null && current.hashFilesTotal == null) {
-                current
-            } else {
-                current.copy(
-                    hashing = false,
-                    hashFilesCompleted = null,
-                    hashFilesTotal = null,
-                    currentRelativePath = null,
-                    updatedAtMs = now,
-                )
-            }
+        val hadHashing = synchronized(lock) {
+            snapshot.hashing || snapshot.hashFilesCompleted != null || snapshot.hashFilesTotal != null
+        }
+        if (!hadHashing) return
+        // Clearing the hashing indicator is a phase transition: emit
+        // immediately so UI/notifications never remain stuck on hashing while
+        // throttled scanning/plan updates wait for the next interval.
+        mutate(force = true) { current ->
+            current.copy(
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
+                currentRelativePath = null,
+                updatedAtMs = now,
+            )
         }
     }
 

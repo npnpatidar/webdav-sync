@@ -7,16 +7,22 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.webdavsync.data.AppSettings
 import com.webdavsync.data.LocalHashCacheEntry
+import com.webdavsync.data.MediaStoreSource
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.Store
+import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.ContentHash
+import com.webdavsync.sync.ImportMode
+import com.webdavsync.sync.ImportOptions
 import com.webdavsync.sync.LocalHashCache
+import com.webdavsync.sync.MergeConflictPolicy
 import com.webdavsync.sync.QuotaResult
 import com.webdavsync.sync.SyncEngine
 import com.webdavsync.sync.TransferControl
 import com.webdavsync.sync.TransferProgressTracker
 import com.webdavsync.data.SyncMode
+import com.webdavsync.ui.ConfigArchiveUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,6 +46,7 @@ import java.nio.file.Files
 class HashCacheIntegrationTest {
 
     private val cacheOn = AppSettings(localHashCacheEnabled = true)
+    private val day = 24L * 60 * 60 * 1000
 
     private fun sha(value: String): String =
         ContentHash.sha256(ByteArrayInputStream(value.toByteArray()))
@@ -539,6 +546,442 @@ class HashCacheIntegrationTest {
         }
     }
 
+    @Test
+    fun conflictCopyWithKeepBothSeedsCacheForCopyAndRestoredFile() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true,
+        )
+        f.fs.addFile(root, "a.txt", "local".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "remote!".toByteArray(), modified = 600L)
+        f.setState(listOf(rule), settings = cacheOn)
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        val copy = f.store.state.localHashCache.firstOrNull {
+            it.ruleId == rule.id && it.relativePath.startsWith("a.conflict-phone-")
+        }
+        assertNotNull("conflict copy upload should seed the cache", copy)
+        assertEquals(sha("local"), copy!!.hash)
+        assertEquals(sha("remote!"), cacheEntry(f, "a.txt")!!.hash)
+    }
+
+    @Test
+    fun largeBaselineProgressiveCheckpointingIsAdaptiveAndNotQuadratic() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule), settings = cacheOn)
+        val files = 10_000
+        for (i in 0 until files) {
+            val bytes = "x$i".toByteArray()
+            f.fs.addFile(root, "f$i.txt", bytes, modified = 500L)
+            f.remote.addFile("sync/f$i.txt", bytes, modified = 500L)
+        }
+        val batches = mutableListOf<Int>()
+        var rewritten = 0L
+        f.store.onUpdateLocalHashCache = { entries, removals ->
+            if (entries.isNotEmpty() || removals.isNotEmpty()) {
+                batches += entries.size
+                rewritten += f.store.state.localHashCache.size + entries.size
+                assertTrue(
+                    "batch ${entries.size} exceeds adaptive max",
+                    entries.size <= LocalHashCache.CHECKPOINT_MAX_ENTRY_INTERVAL,
+                )
+            }
+        }
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(files, f.store.state.localHashCache.size)
+        assertEquals(files, batches.sum())
+        assertTrue("too many checkpoints: $batches", batches.size <= 8)
+        assertEquals(LocalHashCache.CHECKPOINT_ENTRY_INTERVAL, batches.first())
+        // Adaptive thresholds grow between checkpoints (last entry is the exit flush).
+        assertTrue(batches.dropLast(1).zipWithNext().all { (a, b) -> b >= a })
+        // Old fixed 200-entry cadence rewrote ~250k entries for 10k files.
+        assertTrue("rewritten entries $rewritten look quadratic", rewritten <= 50_000L)
+    }
+
+    @Test
+    fun timeBasedCheckpointTriggersBeforeEntryThresholdWithSlowHashing() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule), settings = cacheOn)
+        val files = 3
+        for (i in 0 until files) {
+            val bytes = "t$i".toByteArray()
+            f.fs.addFile(root, "f$i.txt", bytes, modified = 500L)
+            f.remote.addFile("sync/f$i.txt", bytes, modified = 500L)
+        }
+        val batches = mutableListOf<Int>()
+        f.store.onUpdateLocalHashCache = { entries, removals ->
+            if (entries.isNotEmpty() || removals.isNotEmpty()) batches += entries.size
+        }
+        var opened = 0
+        f.fs.onOpenInput = {
+            opened++
+            if (opened == 2) f.monotonicNow += LocalHashCache.CHECKPOINT_TIME_INTERVAL_MS + 1L
+        }
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        assertEquals(files, f.store.state.localHashCache.size)
+        assertEquals(listOf(2, 1), batches)
+    }
+
+    @Test
+    fun recordKnownSeedsCheckpointProgressivelyForUploadsAndDownloads() {
+        // Uploads: recordKnown-driven adaptive checkpoints [200, 400, 50].
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule), settings = cacheOn)
+        val uploads = 650
+        for (i in 0 until uploads) {
+            f.fs.addFile(root, "f$i.txt", "u$i".toByteArray(), modified = 500L)
+        }
+        val uploadBatches = mutableListOf<Int>()
+        f.store.onUpdateLocalHashCache = { entries, removals ->
+            if (entries.isNotEmpty() || removals.isNotEmpty()) uploadBatches += entries.size
+        }
+        val up = sync(f)
+        assertEquals(0, up.errors)
+        assertEquals(uploads, up.uploaded)
+        assertEquals(uploads, f.store.state.localHashCache.size)
+        assertEquals(listOf(200, 400, 50), uploadBatches)
+
+        // Downloads: recordKnown in the download path checkpoints at 200 then flushes.
+        val g = EngineFixture()
+        g.tree()
+        val downRule = g.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        g.setState(listOf(downRule), settings = cacheOn)
+        val downloads = 250
+        for (i in 0 until downloads) {
+            g.remote.addFile("sync/d$i.txt", "d$i".toByteArray(), modified = 500L)
+        }
+        val downloadBatches = mutableListOf<Int>()
+        g.store.onUpdateLocalHashCache = { entries, removals ->
+            if (entries.isNotEmpty() || removals.isNotEmpty()) downloadBatches += entries.size
+        }
+        val down = sync(g)
+        assertEquals(0, down.errors)
+        assertEquals(downloads, down.downloaded)
+        assertEquals(downloads, g.store.state.localHashCache.size)
+        assertEquals(listOf(200, 50), downloadBatches)
+        assertNotNull(cacheEntry(g, "d0.txt"))
+    }
+
+    @Test
+    fun midRunRuleChangeAndSettingOptOutRejectLateCacheWrites() {
+        fun runCase(mutate: (EngineFixture, com.webdavsync.data.FolderRule) -> Unit) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            f.setState(listOf(rule), settings = cacheOn)
+            for (i in 0 until 6) {
+                val bytes = "m$i".toByteArray()
+                f.fs.addFile(root, "f$i.txt", bytes, modified = 500L)
+                f.remote.addFile("sync/f$i.txt", bytes, modified = 500L)
+            }
+            var opened = 0
+            var attempts = 0
+            f.store.onUpdateLocalHashCache = { _, _ -> attempts++ }
+            f.fs.onOpenInput = {
+                if (++opened == 2) mutate(f, rule)
+            }
+            val s = sync(f)
+            assertEquals(0, s.errors)
+            assertTrue("late cache writes must be rejected", f.store.state.localHashCache.isEmpty())
+            assertEquals(0, attempts)
+        }
+        runCase { f, _ -> f.store.state = f.store.state.copy(rules = emptyList()) }
+        runCase { f, rule -> f.store.state = f.store.state.copy(rules = listOf(rule.copy(enabled = false))) }
+        runCase { f, _ ->
+            f.store.state = f.store.state.copy(
+                profiles = listOf(f.profile.copy(baseUrl = "https://other.example.com/dav")),
+            )
+        }
+        runCase { f, _ ->
+            f.store.state = f.store.state.copy(
+                settings = AppSettings(localHashCacheEnabled = false),
+            )
+        }
+    }
+
+    @Test
+    fun legacyMigrationHonorsPauseCancelAndCleansHashingSnapshot() {
+        fun setup(withRecords: Boolean = true): Pair<EngineFixture, com.webdavsync.data.FolderRule> {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            val records = mutableListOf<com.webdavsync.data.SyncedFileRecord>()
+            for (i in 0 until 8) {
+                val bytes = "content-$i".toByteArray()
+                val node = f.fs.addFile(root, "f$i.txt", bytes, modified = 500L)
+                f.remote.addFile("sync/f$i.txt", bytes, modified = 500L)
+                records += f.record(
+                    rule, node, relativePath = "f$i.txt", syncedAt = f.now - day,
+                    remoteSize = bytes.size.toLong(), localSize = bytes.size.toLong(),
+                    localModified = 500L, remoteModified = 500L,
+                    remoteEtag = "\"e$i\"", localHash = null,
+                )
+            }
+            f.setState(
+                rules = listOf(rule),
+                synced = if (withRecords) records else emptyList(),
+                settings = cacheOn,
+            )
+            return f to rule
+        }
+
+        for (pause in listOf(true, false)) {
+            val (f, _) = setup()
+            val control = TransferControl()
+            val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() })
+            val engine = SyncEngine(f.deps, progress = tracker, control = control)
+            var opened = 0
+            var sawMigrationHashing = false
+            f.fs.onOpenInput = {
+                opened++
+                val snap = tracker.latest()
+                if (snap.hashing && snap.hashFilesTotal == 8) sawMigrationHashing = true
+                if (opened == 4) {
+                    if (pause) control.requestPause() else control.requestCancel()
+                }
+            }
+            val s1 = runBlocking { engine.runAll() }
+            assertEquals(pause, s1.paused)
+            assertEquals(!pause, s1.cancelled)
+            assertEquals(0, s1.errors)
+            assertEquals(4, opened)
+            assertTrue("migration must expose hashing progress", sawMigrationHashing)
+            assertFalse("hashing indicator must clear on stop", tracker.latest().hashing)
+            assertNull(tracker.latest().hashFilesTotal)
+            assertEquals(4, f.store.state.localHashCache.size)
+            assertTrue("stopped migration must not persist premature records",
+                f.store.state.syncedFiles.all { it.localHash == null })
+
+            f.fs.onOpenInput = null
+            control.reset()
+            val s2 = runBlocking { engine.runAll() }
+            assertEquals(0, s2.errors)
+            assertEquals(0, s2.uploaded)
+            assertEquals(8, f.fs.openInputCallCount)
+            assertEquals(8, f.store.state.localHashCache.size)
+            assertTrue(f.store.state.syncedFiles.all { it.localHash != null })
+            assertFalse(tracker.latest().hashing)
+        }
+
+        // Exception/coroutine cancellation during migration cleans progress and flushes staged hashes.
+        val (g, _) = setup()
+        val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() })
+        val engine = SyncEngine(g.deps, progress = tracker)
+        var opened = 0
+        g.fs.onOpenInput = {
+            opened++
+            if (opened == 3) throw kotlinx.coroutines.CancellationException("cancel migration")
+        }
+        val failure = runCatching { runBlocking { engine.runAll() } }.exceptionOrNull()
+        assertTrue(failure is kotlinx.coroutines.CancellationException)
+        assertFalse("exception must clear hashing snapshot", tracker.latest().hashing)
+        assertNull(tracker.latest().hashFilesTotal)
+        assertEquals(2, g.store.state.localHashCache.size)
+    }
+
+    @Test
+    fun pauseDuringBaselineHashingPersistsProgressAndResumes() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(listOf(rule), settings = cacheOn)
+        for (i in 0 until 6) {
+            val bytes = "p$i".toByteArray()
+            f.fs.addFile(root, "f$i.txt", bytes, modified = 500L)
+            f.remote.addFile("sync/f$i.txt", bytes, modified = 500L)
+        }
+        val control = TransferControl()
+        val tracker = TransferProgressTracker(clock = { System.currentTimeMillis() })
+        val engine = SyncEngine(f.deps, progress = tracker, control = control)
+        var opened = 0
+        f.fs.onOpenInput = {
+            if (++opened == 3) control.requestPause()
+        }
+        val s1 = runBlocking { engine.runAll() }
+        assertTrue(s1.paused)
+        assertEquals(0, s1.errors)
+        assertEquals(3, f.store.state.localHashCache.size)
+        assertFalse(tracker.latest().hashing)
+        f.fs.onOpenInput = null
+        control.reset()
+        val s2 = runBlocking { engine.runAll() }
+        assertEquals(0, s2.errors)
+        assertEquals(6, f.fs.openInputCallCount)
+        assertEquals(6, f.store.state.localHashCache.size)
+        assertEquals(6, f.store.state.syncedFiles.size)
+    }
+
+    @Test
+    fun cachePreloadCannotBypassFreshReadReplaceAndDeleteGuards() {
+        // Replace-download guard: stale cached hash says unchanged; fresh read sees local edit.
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true)
+        val node = f.fs.addFile(root, "a.txt", "LOC".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "NEW".toByteArray(), modified = 500L)
+        f.remote.etags["sync/a.txt"] = "\"e2\""
+        val rec = f.record(
+            rule, node, relativePath = "a.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("old"),
+        )
+        f.setState(listOf(rule), listOf(rec), settings = cacheOn)
+        f.store.state = f.store.state.copy(
+            localHashCache = listOf(
+                cacheEntryFor(f, rule.id, "a.txt", 3L, 500L, sha("old")),
+            ),
+        )
+        val replaceRun = sync(f)
+        assertEquals(0, replaceRun.errors)
+        assertEquals(1, replaceRun.conflicts)
+        assertEquals(0, replaceRun.downloaded)
+        assertArrayEquals("LOC".toByteArray(), node.content)
+        assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(f.store.state.logs.last().message.contains("changed since sync"))
+
+        // Delete-local guard: fresh read catches changed local content despite stale cache hit.
+        val g = EngineFixture()
+        val gRoot = g.tree()
+        val gRule = g.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val gNode = g.fs.addFile(gRoot, "a.txt", "NEW".toByteArray(), modified = 500L)
+        val gRec = g.record(
+            gRule, gNode, relativePath = "a.txt", syncedAt = g.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            localHash = sha("old"),
+        )
+        g.setState(listOf(gRule), listOf(gRec), settings = cacheOn)
+        g.store.state = g.store.state.copy(
+            localHashCache = listOf(
+                cacheEntryFor(g, gRule.id, "a.txt", 3L, 500L, sha("old")),
+            ),
+        )
+        val deleteRun = sync(g)
+        assertEquals(0, deleteRun.errors)
+        assertEquals(0, deleteRun.deletedExpired)
+        assertTrue(gNode.exists())
+        assertEquals("NEW", String(gNode.content))
+        assertTrue(g.store.state.logs.last().message.contains("local file content changed since sync"))
+        assertTrue("delete guard reason must come from fresh read", g.fs.openInputCallCount > 0)
+
+        // Download guard/seed: stale preloaded hash for the destination path is ignored;
+        // fresh post-download hash and record use the downloaded bytes.
+        val h = EngineFixture()
+        h.tree()
+        val hRule = h.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+        h.setState(listOf(hRule), settings = cacheOn)
+        h.remote.addFile("sync/d.txt", "REMOTE".toByteArray(), modified = 600L)
+        h.store.state = h.store.state.copy(
+            localHashCache = listOf(
+                cacheEntryFor(h, hRule.id, "d.txt", 6L, 600L, sha("stale")),
+            ),
+        )
+        val downloadRun = sync(h)
+        assertEquals(0, downloadRun.errors)
+        assertEquals(1, downloadRun.downloaded)
+        assertEquals(sha("REMOTE"), h.store.state.syncedFiles.single().localHash)
+        assertEquals(sha("REMOTE"), cacheEntry(h, "d.txt")!!.hash)
+
+        // Restore-download guard inside keep-both conflict: conflict local hash may
+        // reuse the cache for the non-destructive copy, but the destructive restore
+        // still hashes the local file freshly and refuses to overwrite an edit.
+        val i = EngineFixture()
+        val iRoot = i.tree()
+        val iRule = i.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateEdits = true, keepBothConflictCopies = true,
+        )
+        val iNode = i.fs.addFile(iRoot, "a.txt", "LOCAL".toByteArray(), modified = 500L)
+        i.remote.addFile("sync/a.txt", "REMOTE!".toByteArray(), modified = 600L)
+        i.remote.etags["sync/a.txt"] = "\"e2\""
+        val iRec = i.record(
+            iRule, iNode, relativePath = "a.txt", syncedAt = i.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+            remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("old"),
+        )
+        i.setState(listOf(iRule), listOf(iRec), settings = cacheOn)
+        i.store.state = i.store.state.copy(
+            localHashCache = listOf(
+                cacheEntryFor(i, iRule.id, "a.txt", 5L, 500L, sha("old")),
+            ),
+        )
+        val restoreRun = sync(i)
+        assertEquals(1, restoreRun.errors)
+        assertArrayEquals("LOCAL".toByteArray(), iNode.content)
+        assertArrayEquals("REMOTE!".toByteArray(), i.remote.files["sync/a.txt"])
+        assertTrue(i.store.state.logs.last().message.contains("local file changed during download"))
+    }
+
+    @Test
+    fun keepRemoteConflictResolutionCleansLocalHashCache() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val node = f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "server".toByteArray())
+        val rec = f.record(
+            rule, node, syncedAt = f.now - day, remoteSize = 3, localSize = 3,
+            localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec), settings = cacheOn)
+        f.store.state = f.store.state.copy(
+            localHashCache = listOf(
+                cacheEntryFor(f, rule.id, "c.txt", node.size, node.lastModified, sha("abc")),
+            ),
+        )
+        assertTrue(
+            runBlocking {
+                f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_REMOTE)
+            }.isSuccess,
+        )
+        assertTrue(f.store.state.localHashCache.isEmpty())
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.fs.children(root).none { it.name == "c.txt" })
+    }
+
+    @Test
+    fun mediaStoreDedupeReusesUploadedAndCachedHashes() {
+        val f = EngineFixture()
+        val source = MediaStoreSource.IMAGES
+        val root = f.fs.addTree("primary:Media")
+        f.fs.roots[source.treeUri] = root
+        f.fs.addFile(root, "b.jpg", "same".toByteArray(), modified = 100L)
+        f.fs.addFile(root, "a.jpg", "same".toByteArray(), modified = 100L)
+        f.fs.addFile(root, "c.jpg", "other".toByteArray(), modified = 100L)
+        val rule = f.rule(
+            mode = SyncMode.UPLOAD_ONLY,
+            remotePath = "camera",
+            include = listOf("jpg"),
+            treeUri = source.treeUri,
+        ).copy(mediaStoreSource = source, mediaStoreDedupeByHash = true)
+        f.setState(listOf(rule), settings = cacheOn)
+        val s1 = sync(f)
+        assertEquals(0, s1.errors)
+        assertEquals(2, s1.uploaded)
+        assertTrue(f.remote.files.containsKey("camera/a.jpg"))
+        assertFalse(f.remote.files.containsKey("camera/b.jpg"))
+        assertTrue(s1.messages.any { it.contains("skipped 1 duplicate media file") })
+        assertEquals(sha("same"), cacheEntry(f, "a.jpg")!!.hash)
+        assertEquals(sha("same"), cacheEntry(f, "b.jpg")!!.hash)
+        assertEquals(sha("other"), cacheEntry(f, "c.jpg")!!.hash)
+        val readsAfterFirst = f.fs.openInputCallCount
+        val s2 = sync(f)
+        assertEquals(0, s2.errors)
+        assertEquals(0, s2.uploaded)
+        assertEquals("media dedupe second run must reuse cached hashes", readsAfterFirst, f.fs.openInputCallCount)
+    }
+
     // ---- Store persistence / atomicity / invalidation ------------------------
 
     private class StoreFixture : AutoCloseable {
@@ -716,6 +1159,161 @@ class HashCacheIntegrationTest {
             assertEquals("keep", imported.logs.single().title)
             assertEquals(1, imported.settings.scheduleHours)
             assertTrue(imported.settings.localHashCacheEnabled)
+        }
+    }
+
+    @Test
+    fun storeRejectsScopeMismatchDisabledLateWritesAndBacksUpCorruptOnUpdateRemove() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val r1 = rule("r1", "p1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSettings(cacheOn)
+            val scope = LocalHashCache.scopeFor(r1, p1)
+            assertTrue(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "a.txt", scope, hash = sha("good"))), emptySet(),
+                ),
+            )
+            // Mismatched-scope entries cannot overwrite/evict a valid entry,
+            // even when mixed in the same batch as valid scope entries.
+            val wrongScope = LocalHashCache.testScope("evil-scope")
+            assertFalse(
+                f.store.updateLocalHashCache(
+                    "r1", scope,
+                    listOf(
+                        entry("r1", "a.txt", wrongScope, hash = sha("evil"), updatedAt = 99L),
+                    ),
+                    emptySet(),
+                ),
+            )
+            var state = f.store.load()
+            assertEquals(sha("good"), state.localHashCache.single().hash)
+            assertTrue(
+                f.store.updateLocalHashCache(
+                    "r1", scope,
+                    listOf(
+                        entry("r1", "b.txt", scope, updatedAt = 2L),
+                        entry("r1", "a.txt", wrongScope, hash = sha("evil"), updatedAt = 99L),
+                    ),
+                    emptySet(),
+                ),
+            )
+            state = f.store.load()
+            assertEquals(setOf("a.txt", "b.txt"), state.localHashCache.map { it.relativePath }.toSet())
+            assertEquals(sha("good"), state.localHashCache.single { it.relativePath == "a.txt" }.hash)
+            assertTrue(state.localHashCache.all { it.scope == scope })
+
+            // Mid-run/settings-disabled rejection leaves cache untouched.
+            f.store.saveSettings(AppSettings(localHashCacheEnabled = false))
+            assertFalse(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "c.txt", scope)), emptySet(),
+                ),
+            )
+            state = f.store.load()
+            assertTrue(state.localHashCache.none { it.relativePath == "c.txt" })
+            f.store.saveSettings(cacheOn)
+
+            // Corrupt raw cache is backed up before update replacement.
+            f.dataStore.edit { prefs -> prefs[f.cacheKey] = "{bad-update" }
+            assertTrue(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "c.txt", scope)), emptySet(),
+                ),
+            )
+            assertEquals("{bad-update", f.store.corruptBackup("local hash cache"))
+            state = f.store.load()
+            assertEquals(listOf("c.txt"), state.localHashCache.map { it.relativePath })
+            assertTrue(state.corruptKeys.isEmpty())
+
+            // Corrupt raw cache is also backed up before remove.
+            f.dataStore.edit { prefs -> prefs[f.cacheKey] = "{bad-remove" }
+            f.store.removeLocalHashCachePaths("r1", setOf("c.txt"))
+            assertEquals("{bad-remove", f.store.corruptBackup("local hash cache"))
+            assertTrue(f.store.load().localHashCache.isEmpty())
+
+            // Direct rule deletion clears cache and rejects late writes.
+            assertTrue(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "a.txt", scope)), emptySet(),
+                ),
+            )
+            f.store.updateRulesAndSynced { rules, synced, _ ->
+                rules.filterNot { it.id == "r1" } to synced
+            }
+            assertTrue(f.store.load().localHashCache.isEmpty())
+            assertFalse(
+                f.store.updateLocalHashCache(
+                    "r1", scope, listOf(entry("r1", "a.txt", scope)), emptySet(),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun productionConfigImportMergeAndReplaceClearsCacheAtomically() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val r1 = rule("r1", "p1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            f.store.saveSettings(cacheOn)
+            val scope = LocalHashCache.scopeFor(r1, p1)
+            suspend fun seed(): Boolean = f.store.updateLocalHashCache(
+                "r1", scope, listOf(entry("r1", "a.txt", scope)), emptySet(),
+            )
+            assertTrue(seed())
+            val importedState = ConfigState(
+                profiles = listOf(p1),
+                rules = listOf(r1),
+                settings = cacheOn.copy(scheduleHours = 5),
+                syncedFiles = emptyList(),
+            )
+            val pass = "correct horse battery staple"
+            val archive = ConfigArchive.export(
+                importedState, pass,
+                createdAtEpochMs = 1_700_000_000_000L,
+                appVersion = "0.8.0",
+            )
+            val opened = ConfigArchive.openArchive(archive, pass)
+
+            // Production REPLACE path inside the Store transaction.
+            f.store.applyConfigImport { fresh ->
+                val applied = ConfigArchiveUi.mergeAndApplyImportedConfig(
+                    freshExisting = fresh,
+                    opened = opened,
+                    options = ImportOptions(mode = ImportMode.REPLACE),
+                    preEncrypted = ConfigArchiveUi.PreEncryptedSecrets(),
+                )
+                applied.result.state to applied.result
+            }
+            var state = f.store.load()
+            assertTrue("REPLACE import must clear hash cache", state.localHashCache.isEmpty())
+            assertEquals(5, state.settings.scheduleHours)
+            assertTrue(state.settings.localHashCacheEnabled)
+
+            // Production MERGE/SKIP path also clears derived cache, preserves logs.
+            assertTrue(seed())
+            f.store.appendLog(f.store.newLog("keep", "me", success = true))
+            f.store.applyConfigImport { fresh ->
+                val applied = ConfigArchiveUi.mergeAndApplyImportedConfig(
+                    freshExisting = fresh,
+                    opened = opened,
+                    options = ImportOptions(
+                        mode = ImportMode.MERGE,
+                        conflictPolicy = MergeConflictPolicy.SKIP_EXISTING,
+                    ),
+                    preEncrypted = ConfigArchiveUi.PreEncryptedSecrets(),
+                )
+                applied.result.state to applied.result
+            }
+            state = f.store.load()
+            assertTrue("MERGE import must clear hash cache", state.localHashCache.isEmpty())
+            assertEquals(1, state.logs.size)
+            assertEquals("keep", state.logs.single().title)
+            assertEquals(5, state.settings.scheduleHours)
         }
     }
 }

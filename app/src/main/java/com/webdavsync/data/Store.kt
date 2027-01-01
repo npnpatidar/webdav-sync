@@ -83,10 +83,13 @@ interface SyncStore {
     /**
      * SYNC-01/ARCH-04 atomically merges local hash cache entries/removals for
      * [ruleId] after verifying the fresh persisted rule/profile still exists,
-     * is enabled and hashes to [scope]. Returns false (writing nothing) when
-     * the rule was deleted/disabled/changed or its account/tree scope moved
-     * mid-run. Default no-op success keeps existing test fakes compatible;
-     * failures must never fail a sync run.
+     * is enabled and hashes to [scope], and that [com.webdavsync.data.AppSettings.localHashCacheEnabled]
+     * is still enabled. Entries for another rule or [scope] are ignored so
+     * mismatched/malicious writes cannot overwrite valid entries. Returns
+     * false (writing nothing) when the rule was deleted/disabled/changed, the
+     * account/tree scope moved, or the cache was disabled mid-run. Default
+     * no-op success keeps existing test fakes compatible; failures must never
+     * fail a sync run.
      */
     suspend fun updateLocalHashCache(
         ruleId: String,
@@ -151,6 +154,39 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         dataStore: DataStore<Preferences>,
         @Suppress("UNUSED_PARAMETER") testOnly: Boolean,
     ) : this(dataStore)
+
+    // Single-entry parse cache for the potentially large local hash cache
+    // blob: DataStore emits unchanged preference value references on unrelated
+    // edits (logs, synced records, settings...), so stateFlow/load() and cache
+    // writes do not re-parse/re-normalize an up-to-8 MiB cache each time.
+    private val hashCacheCacheLock = Any()
+    private var cachedHashCacheRaw: String? = null
+    private var cachedHashCacheDecoded: Decoded<List<LocalHashCacheEntry>>? = null
+
+    private fun decodeHashCache(raw: String?): Decoded<List<LocalHashCacheEntry>> {
+        synchronized(hashCacheCacheLock) {
+            val decoded = cachedHashCacheDecoded
+            if (decoded != null &&
+                (raw === cachedHashCacheRaw ||
+                    (raw != null && cachedHashCacheRaw != null && raw == cachedHashCacheRaw))
+            ) {
+                return decoded
+            }
+        }
+        val decoded = StateCodec.decodeLocalHashCache(raw)
+        synchronized(hashCacheCacheLock) {
+            cachedHashCacheRaw = raw
+            cachedHashCacheDecoded = decoded
+        }
+        return decoded
+    }
+
+    private fun seedDecodedHashCache(raw: String, decoded: Decoded<List<LocalHashCacheEntry>>) {
+        synchronized(hashCacheCacheLock) {
+            cachedHashCacheRaw = raw
+            cachedHashCacheDecoded = decoded
+        }
+    }
 
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
@@ -235,7 +271,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val logs = StateCodec.decodeLogs(prefs[Keys.logs])
         val diagnostics = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
         val runMetrics = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
-        val hashCache = StateCodec.decodeLocalHashCache(prefs[Keys.localHashCache])
+        val hashCache = decodeHashCache(prefs[Keys.localHashCache])
         val corrupt = buildList {
             if (!profiles.ok) add("servers")
             if (!rules.ok) add("folder rules")
@@ -350,25 +386,30 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
     ): Boolean {
         if (entries.isEmpty() && removals.isEmpty()) return true
         val validEntries = entries.filter {
-            it.ruleId == ruleId && LocalHashCache.isValidEntry(it)
+            it.ruleId == ruleId && it.scope == scope && LocalHashCache.isValidEntry(it)
         }
         if (validEntries.isEmpty() && removals.isEmpty()) return false
         var applied = false
         dataStore.edit { prefs ->
+            // Mid-run opt-out: reject late writes once cache is disabled so
+            // violating a fresh user setting never resurrects cache entries.
+            val settings = StateCodec.decodeSettings(prefs[Keys.settings])
+            if (!settings.ok || !settings.value.localHashCacheEnabled) return@edit
             val rules = StateCodec.decodeRules(prefs[Keys.rules])
             val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
             val rule = rules.value.firstOrNull { it.id == ruleId } ?: return@edit
             if (!rule.enabled) return@edit
             val profile = profiles.value.firstOrNull { it.id == rule.profileId } ?: return@edit
             if (LocalHashCache.scopeFor(rule, profile) != scope) return@edit
-            val current = StateCodec.decodeLocalHashCache(prefs[Keys.localHashCache])
+            val current = decodeHashCache(prefs[Keys.localHashCache])
             if (!current.ok) {
                 prefs[Keys.backupKeyOf(Keys.localHashCache)] =
                     prefs[Keys.localHashCache] ?: ""
             }
-            prefs[Keys.localHashCache] = StateCodec.encodeLocalHashCache(
-                LocalHashCache.applyUpdate(current.value, ruleId, validEntries, removals),
-            )
+            val next = LocalHashCache.applyUpdate(current.value, ruleId, validEntries, removals)
+            val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
+            prefs[Keys.localHashCache] = encoded
+            seedDecodedHashCache(encoded, Decoded(next, ok = true))
             applied = true
         }
         return applied
@@ -378,29 +419,33 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         if (relativePaths.isEmpty()) return
         dataStore.edit { prefs ->
             val raw = prefs[Keys.localHashCache] ?: return@edit
-            val current = StateCodec.decodeLocalHashCache(raw)
+            val current = decodeHashCache(raw)
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
-            prefs[Keys.localHashCache] = StateCodec.encodeLocalHashCache(
-                LocalHashCache.remove(current.value, ruleId, relativePaths),
-            )
+            val next = LocalHashCache.remove(current.value, ruleId, relativePaths)
+            val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
+            prefs[Keys.localHashCache] = encoded
+            seedDecodedHashCache(encoded, Decoded(next, ok = true))
         }
     }
 
     private fun clearHashCacheForRules(prefs: MutablePreferences, ruleIds: Set<String>) {
         if (ruleIds.isEmpty()) return
         val raw = prefs[Keys.localHashCache] ?: return
-        val current = StateCodec.decodeLocalHashCache(raw)
+        val current = decodeHashCache(raw)
         if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
-        prefs[Keys.localHashCache] = StateCodec.encodeLocalHashCache(
-            LocalHashCache.removeRules(current.value, ruleIds),
-        )
+        val next = LocalHashCache.removeRules(current.value, ruleIds)
+        val encoded = StateCodec.encodeLocalHashCacheNormalized(next)
+        prefs[Keys.localHashCache] = encoded
+        seedDecodedHashCache(encoded, Decoded(next, ok = true))
     }
 
     private fun clearAllHashCache(prefs: MutablePreferences) {
         val raw = prefs[Keys.localHashCache] ?: return
-        val current = StateCodec.decodeLocalHashCache(raw)
+        val current = decodeHashCache(raw)
         if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
-        prefs[Keys.localHashCache] = StateCodec.encodeLocalHashCache(emptyList())
+        val encoded = StateCodec.encodeLocalHashCacheNormalized(emptyList())
+        prefs[Keys.localHashCache] = encoded
+        seedDecodedHashCache(encoded, Decoded(emptyList(), ok = true))
     }
 
     private fun sameProfileAccount(a: ServerProfile, b: ServerProfile): Boolean =

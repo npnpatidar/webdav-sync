@@ -2117,7 +2117,7 @@ private fun ActiveTransferCard(
                 }
             }
             Text(
-                model.statusText,
+                model.hashingLabel ?: model.statusText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

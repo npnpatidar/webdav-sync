@@ -1607,14 +1607,17 @@ class SyncEngine(
                 return RunSummary(errors = 1, messages = listOf(msg))
             }
         }
-        val migratedLocalHashes = computeMigratedLocalHashes(
+        val migration = computeMigratedLocalHashes(
             recordSynced = recordSynced,
             inactivePaths = inactivePaths,
             localByPath = localByPath,
             localContentHashes = localContentHashes,
             hashCache = hashCache,
             progress = progress,
+            checkStop = { shouldStopAtBoundary() },
         )
+        if (migration.stopped) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+        val migratedLocalHashes = migration.hashes
         val protectedPaths = mutableSetOf<String>()
         protectedPaths += plan.conflicts
         // Dedupe-skipped paths stay untouched even if they have existing records.
@@ -1817,80 +1820,30 @@ class SyncEngine(
             // Boundary check even when the last action completed the whole run.
         }
 
-        for (relativePath in plan.downloads) {
-            if (shouldStopAtBoundary()) break
-            currentCoroutineContext().ensureActive()
-            val expectedSize = remoteByPath[relativePath]
-            progress?.startFile(SyncPhase.DOWNLOADING, relativePath, expectedSize?.takeIf { it >= 0L })
-            val transferStartedMs = deps.monotonicClockMs()
-            val retriesBefore = client.requestRetryCount()
-            var downloadRetries = 0
-            try {
-                hashCache.invalidate(relativePath)
-                val result = downloadFile(
-                    client, rule, profile, root, relativePath, passphrase,
-                    fileNameKey = fileNameKey,
-                    folderNameKey = folderNameKey,
-                    listing = listing,
-                    expectedRemoteSize = expectedSize,
-                    dirCache = dirCache,
-                    remoteDirCache = remoteDirCache,
-                    resumeEtag = strongEtagOrNull(remoteEtagByPath[relativePath]),
-                    allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
-                    onProgress = { progress?.updateCurrentFileBytes(it) },
-                    onRetry = { downloadRetries++ },
-                )
-                collector.record(
-                    successDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DOWNLOAD,
-                        localBytes = result.localSize,
-                        wireBytes = result.wireBytes,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
-                        checksumVerified = result.checksumVerified,
-                        resumeUsed = result.resumeUsed,
-                    ),
-                )
-                newRecords += SyncedFileRecord(
-                    localUri = result.uri,
-                    ruleId = rule.id,
-                    relativePath = relativePath,
-                    syncedAtEpochMs = deps.clock.now(),
-                    direction = "DOWNLOAD",
-                    localSize = result.localSize,
-                    localModified = result.localModified,
-                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
-                    tombstone = false,
-                    remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
-                    remoteEtag = remoteEtagByPath[relativePath],
-                    localHash = result.localHash,
-                )
-                hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
-                stats.downloaded++
-                progress?.completeFile(expectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                progress?.failFile()
-                stats.errors++
-                protectedPaths += relativePath
-                collector.record(
-                    failureDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DOWNLOAD,
-                        localBytes = -1L,
-                        wireBytes = expectedSize?.takeIf { it >= 0L } ?: -1L,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
-                        error = e,
-                    ),
-                )
-                messages += "${rule.name}: download $relativePath failed: ${e.message}"
-            }
-        }
+        processPlannedDownloads(
+            client = client,
+            rule = rule,
+            profile = profile,
+            root = root,
+            paths = plan.downloads,
+            remoteByPath = remoteByPath,
+            remoteModifiedByPath = remoteModifiedByPath,
+            remoteEtagByPath = remoteEtagByPath,
+            progress = progress,
+            passphrase = passphrase,
+            fileNameKey = fileNameKey,
+            folderNameKey = folderNameKey,
+            listing = listing,
+            dirCache = dirCache,
+            remoteDirCache = remoteDirCache,
+            newRecords = newRecords,
+            stats = stats,
+            protectedPaths = protectedPaths,
+            collector = collector,
+            messages = messages,
+            hashCache = hashCache,
+            checkStop = { shouldStopAtBoundary() },
+        )
         shouldStopAtBoundary()
 
         for (relativePath in plan.replaceUploads) {
@@ -2652,7 +2605,27 @@ class SyncEngine(
             }
         }
         currentCoroutineContext().ensureActive()
+        return finishRuleRunSummary(
+            rule = rule,
+            stats = stats,
+            stopReason = stopReason,
+            unresolvedConflicts = unresolvedConflicts,
+            localByPath = localByPath,
+            remoteByPath = remoteByPath,
+            messages = messages,
+        )
+    }
 
+    /** Builds the final run summary and appends its user-visible log entry. */
+    private suspend fun finishRuleRunSummary(
+        rule: FolderRule,
+        stats: RuleRunStats,
+        stopReason: StopReason?,
+        unresolvedConflicts: Collection<String>,
+        localByPath: Map<String, LocalFile>,
+        remoteByPath: Map<String, Long>,
+        messages: List<String>,
+    ): RunSummary {
         val summary = RunSummary(
             uploaded = stats.uploaded,
             downloaded = stats.downloaded,
@@ -2704,6 +2677,111 @@ class SyncEngine(
             ),
         )
         return summary
+    }
+
+    /**
+     * Executes planned downloads for one rule. Extracted from
+     * [runRuleInternal] to keep that method's bytecode below the JVM method
+     * size limit; behavior is unchanged.
+     */
+    private suspend fun processPlannedDownloads(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        root: FsNode,
+        paths: List<String>,
+        remoteByPath: Map<String, Long>,
+        remoteModifiedByPath: Map<String, Long>,
+        remoteEtagByPath: Map<String, String?>,
+        progress: TransferProgressTracker?,
+        passphrase: String,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        listing: RemoteListing,
+        dirCache: MutableMap<String, FsNode>,
+        remoteDirCache: MutableMap<String, String>,
+        newRecords: MutableList<SyncedFileRecord>,
+        stats: RuleRunStats,
+        protectedPaths: MutableSet<String>,
+        collector: TransferDiagnosticsCollector,
+        messages: MutableList<String>,
+        hashCache: HashCacheSession,
+        checkStop: () -> Boolean,
+    ) {
+        for (relativePath in paths) {
+            if (checkStop()) break
+            currentCoroutineContext().ensureActive()
+            val expectedSize = remoteByPath[relativePath]
+            progress?.startFile(SyncPhase.DOWNLOADING, relativePath, expectedSize?.takeIf { it >= 0L })
+            val transferStartedMs = deps.monotonicClockMs()
+            val retriesBefore = client.requestRetryCount()
+            var downloadRetries = 0
+            try {
+                hashCache.invalidate(relativePath)
+                val result = downloadFile(
+                    client, rule, profile, root, relativePath, passphrase,
+                    fileNameKey = fileNameKey,
+                    folderNameKey = folderNameKey,
+                    listing = listing,
+                    expectedRemoteSize = expectedSize,
+                    dirCache = dirCache,
+                    remoteDirCache = remoteDirCache,
+                    resumeEtag = strongEtagOrNull(remoteEtagByPath[relativePath]),
+                    allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
+                    onRetry = { downloadRetries++ },
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = result.localSize,
+                        wireBytes = result.wireBytes,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
+                        checksumVerified = result.checksumVerified,
+                        resumeUsed = result.resumeUsed,
+                    ),
+                )
+                newRecords += SyncedFileRecord(
+                    localUri = result.uri,
+                    ruleId = rule.id,
+                    relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(),
+                    direction = "DOWNLOAD",
+                    localSize = result.localSize,
+                    localModified = result.localModified,
+                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
+                    tombstone = false,
+                    remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
+                    remoteEtag = remoteEtagByPath[relativePath],
+                    localHash = result.localHash,
+                )
+                hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
+                stats.downloaded++
+                progress?.completeFile(expectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                progress?.failFile()
+                stats.errors++
+                protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = -1L,
+                        wireBytes = expectedSize?.takeIf { it >= 0L } ?: -1L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore) + downloadRetries,
+                        error = e,
+                    ),
+                )
+                messages += "${rule.name}: download $relativePath failed: ${e.message}"
+            }
+        }
     }
 
     // -- local -------------------------------------------------------------
@@ -3779,15 +3857,17 @@ class SyncEngine(
      * SYNC-01/ARCH-04 per-rule local hash session. Reuses metadata-matching
      * cached hashes from the persisted [AppState.localHashCache] map, stages
      * newly computed/downloaded/uploaded hashes and invalidations, checkpoints
-     * progressively (entry count or monotonic time) through the store's atomic
-     * scope-validated merge, and flushes once on exit (including cancellation)
-     * so interrupted baselines resume without rehashing completed files.
+     * progressively with an adaptive entry threshold (200..4000 entries) or
+     * every 2 s of slow hashing through the store's atomic scope-validated
+     * merge, and flushes once on exit (including cancellation) so interrupted
+     * baselines resume without rehashing completed files. The growing entry
+     * threshold keeps total full-cache rewrites bounded on large (50k) caches.
      *
      * Only non-destructive hashing call sites use this session; fresh reads
      * remain for post-download verification, restore verification and all
      * destructive pre-mutation guards. Storage failures are swallowed (sync
-     * outcome is unaffected) and a store rejection (rule deleted/disabled or
-     * scope changed mid-run) stops further cache writes.
+     * outcome is unaffected) and a store rejection (rule deleted/disabled,
+     * scope changed or cache disabled mid-run) stops further cache writes.
      */
     private inner class HashCacheSession(
         rule: FolderRule,
@@ -3802,12 +3882,15 @@ class SyncEngine(
         private val pendingRemovals = LinkedHashSet<String>()
         private var lastCheckpointMs = deps.monotonicClockMs()
         private var lastCheckpointFailed = false
+        private var entryCheckpointInterval = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL
         private var rejected = false
 
         init {
             if (enabled && LocalHashCache.scopeFor(rule, profile) == scope) {
                 for (entry in initialEntries) {
-                    if (entry.ruleId == ruleId && LocalHashCache.isValidEntry(entry)) {
+                    if (entry.ruleId == ruleId && entry.scope == scope &&
+                        LocalHashCache.isValidEntry(entry)
+                    ) {
                         entries[entry.relativePath] = entry
                     }
                 }
@@ -3837,9 +3920,9 @@ class SyncEngine(
         }
 
         /** Seeds a hash already computed while streaming an upload/download. */
-        fun recordKnown(path: String, size: Long, mtime: Long, hash: String?) {
+        suspend fun recordKnown(path: String, size: Long, mtime: Long, hash: String?) {
             if (!active || hash == null) return
-            stageUpsert(path, size, mtime, hash)
+            if (stageUpsert(path, size, mtime, hash)) maybeCheckpoint()
         }
 
         private fun stageUpsert(path: String, size: Long, mtime: Long, hash: String): Boolean {
@@ -3885,17 +3968,31 @@ class SyncEngine(
         private suspend fun maybeCheckpoint() {
             if (!active) return
             val now = deps.monotonicClockMs()
+            val pending = pendingCount()
+            val byEntries = !lastCheckpointFailed &&
+                entryCheckpointInterval > 0 &&
+                pending >= entryCheckpointInterval
             val due = if (lastCheckpointFailed) {
                 LocalHashCache.shouldCheckpoint(
-                    pendingCount = pendingCount(),
+                    pendingCount = pending,
                     lastCheckpointMs = lastCheckpointMs,
                     nowMs = now,
                     entryInterval = 0,
                 )
             } else {
-                LocalHashCache.shouldCheckpoint(pendingCount(), lastCheckpointMs, now)
+                LocalHashCache.shouldCheckpoint(
+                    pendingCount = pending,
+                    lastCheckpointMs = lastCheckpointMs,
+                    nowMs = now,
+                    entryInterval = entryCheckpointInterval,
+                )
             }
-            if (due) checkpoint()
+            if (!due) return
+            val ok = checkpoint()
+            if (ok && byEntries) {
+                entryCheckpointInterval =
+                    LocalHashCache.nextCheckpointEntryInterval(entryCheckpointInterval)
+            }
         }
 
         suspend fun checkpoint(): Boolean {
@@ -3972,21 +4069,23 @@ class SyncEngine(
         if (rule.verifyContents && rule.propagateEdits) {
             val visibleLocalCount = collectedLocals.count { it.relativePath !in filteredOutPaths }
             if (hashCache.enabled) progress?.startHashing(visibleLocalCount)
-            var verifyHashDone = 0
-            for (local in collectedLocals) {
-                if (local.relativePath in filteredOutPaths) continue
-                currentCoroutineContext().ensureActive()
-                if (checkStop()) {
-                    if (hashCache.enabled) progress?.finishHashing()
-                    return PrehashResult(verifyHashes, emptyMap(), emptyMap(), stopped = true)
+            try {
+                var verifyHashDone = 0
+                for (local in collectedLocals) {
+                    if (local.relativePath in filteredOutPaths) continue
+                    currentCoroutineContext().ensureActive()
+                    if (checkStop()) {
+                        return PrehashResult(verifyHashes, emptyMap(), emptyMap(), stopped = true)
+                    }
+                    verifyHashes[local.relativePath] = hashCache.cachedOrHash(local)
+                    verifyHashDone++
+                    if (hashCache.enabled) {
+                        progress?.updateHashing(verifyHashDone, visibleLocalCount, local.relativePath)
+                    }
                 }
-                verifyHashes[local.relativePath] = hashCache.cachedOrHash(local)
-                verifyHashDone++
-                if (hashCache.enabled) {
-                    progress?.updateHashing(verifyHashDone, visibleLocalCount, local.relativePath)
-                }
+            } finally {
+                if (hashCache.enabled) progress?.finishHashing()
             }
-            if (hashCache.enabled) progress?.finishHashing()
         }
 
         // AUTO-09 MediaStore content-hash dedupe: stream each visible selected
@@ -4011,36 +4110,38 @@ class SyncEngine(
             val mediaHashingProgress = hashCache.enabled && verifyHashes.isEmpty()
             var mediaHashDone = 0
             if (mediaHashingProgress) progress?.startHashing(mediaVisibleCount)
-            for (local in collectedLocals) {
-                if (local.relativePath in filteredOutPaths) continue
-                currentCoroutineContext().ensureActive()
-                if (checkStop()) {
-                    if (mediaHashingProgress) progress?.finishHashing()
-                    return PrehashResult(verifyHashes, mediaDedupeHashes, mediaDuplicateToKept, stopped = true)
+            try {
+                for (local in collectedLocals) {
+                    if (local.relativePath in filteredOutPaths) continue
+                    currentCoroutineContext().ensureActive()
+                    if (checkStop()) {
+                        return PrehashResult(verifyHashes, mediaDedupeHashes, mediaDuplicateToKept, stopped = true)
+                    }
+                    val existing = recordByPath[local.relativePath]
+                    val reusableRecordHash = existing?.localHash?.takeIf { hash ->
+                        hash.isNotBlank() && SyncConstraints.isUnchanged(
+                            existing.localSize, local.size, existing.localModified, local.lastModified,
+                        )
+                    }
+                    val hash = when {
+                        verifyHashes.containsKey(local.relativePath) -> verifyHashes[local.relativePath]
+                        reusableRecordHash != null -> reusableRecordHash
+                        else -> hashCache.cachedOrHash(local)
+                    }
+                    if (mediaHashingProgress) {
+                        mediaHashDone++
+                        progress?.updateHashing(mediaHashDone, mediaVisibleCount, local.relativePath)
+                    }
+                    // Record unreadable files with a null sentinel too: migration,
+                    // pre-hash and baseline passes check containsKey and must not
+                    // re-open/re-read a file whose dedupe hash read already failed.
+                    mediaDedupeHashes[local.relativePath] = hash
+                    if (hash == null) continue
+                    hashed += MediaDedupe.HashedFile(local.relativePath, hash)
                 }
-                val existing = recordByPath[local.relativePath]
-                val reusableRecordHash = existing?.localHash?.takeIf { hash ->
-                    hash.isNotBlank() && SyncConstraints.isUnchanged(
-                        existing.localSize, local.size, existing.localModified, local.lastModified,
-                    )
-                }
-                val hash = when {
-                    verifyHashes.containsKey(local.relativePath) -> verifyHashes[local.relativePath]
-                    reusableRecordHash != null -> reusableRecordHash
-                    else -> hashCache.cachedOrHash(local)
-                }
-                if (mediaHashingProgress) {
-                    mediaHashDone++
-                    progress?.updateHashing(mediaHashDone, mediaVisibleCount, local.relativePath)
-                }
-                // Record unreadable files with a null sentinel too: migration,
-                // pre-hash and baseline passes check containsKey and must not
-                // re-open/re-read a file whose dedupe hash read already failed.
-                mediaDedupeHashes[local.relativePath] = hash
-                if (hash == null) continue
-                hashed += MediaDedupe.HashedFile(local.relativePath, hash)
+            } finally {
+                if (mediaHashingProgress) progress?.finishHashing()
             }
-            if (mediaHashingProgress) progress?.finishHashing()
             val selection = MediaDedupe.selectUnique(hashed)
             mediaDuplicateToKept = selection.duplicateToKept
             if (mediaDuplicateToKept.isNotEmpty()) {
@@ -4058,6 +4159,11 @@ class SyncEngine(
      * whose local metadata still matches. Reuses the pre-hash map even when
      * its value is null (unreadable) so a failed read is never retried.
      */
+    private class MigrationResult(
+        val hashes: Map<String, String>,
+        val stopped: Boolean,
+    )
+
     private suspend fun computeMigratedLocalHashes(
         recordSynced: List<SyncedFileRecord>,
         inactivePaths: Set<String>,
@@ -4065,7 +4171,8 @@ class SyncEngine(
         localContentHashes: Map<String, String?>,
         hashCache: HashCacheSession,
         progress: TransferProgressTracker?,
-    ): Map<String, String> {
+        checkStop: () -> Boolean,
+    ): MigrationResult {
         val migratedLocalHashes = mutableMapOf<String, String>()
         val targets = buildList {
             for (record in recordSynced) {
@@ -4081,22 +4188,30 @@ class SyncEngine(
                 add(record to local)
             }
         }
-        if (hashCache.enabled && targets.isNotEmpty()) progress?.startHashing(targets.size)
-        var done = 0
-        for ((record, local) in targets) {
-            val hash = if (localContentHashes.containsKey(record.relativePath)) {
-                localContentHashes[record.relativePath]
-            } else {
-                hashCache.cachedOrHash(local)
+        val hashingProgress = hashCache.enabled && targets.isNotEmpty()
+        if (hashingProgress) progress?.startHashing(targets.size)
+        try {
+            var done = 0
+            for ((record, local) in targets) {
+                currentCoroutineContext().ensureActive()
+                if (checkStop()) {
+                    return MigrationResult(migratedLocalHashes, stopped = true)
+                }
+                val hash = if (localContentHashes.containsKey(record.relativePath)) {
+                    localContentHashes[record.relativePath]
+                } else {
+                    hashCache.cachedOrHash(local)
+                }
+                if (hash != null) migratedLocalHashes[record.relativePath] = hash
+                if (hashCache.enabled) {
+                    done++
+                    progress?.updateHashing(done, targets.size, record.relativePath)
+                }
             }
-            if (hash != null) migratedLocalHashes[record.relativePath] = hash
-            if (hashCache.enabled) {
-                done++
-                progress?.updateHashing(done, targets.size, record.relativePath)
-            }
+        } finally {
+            if (hashingProgress) progress?.finishHashing()
         }
-        if (hashCache.enabled && targets.isNotEmpty()) progress?.finishHashing()
-        return migratedLocalHashes
+        return MigrationResult(migratedLocalHashes, stopped = false)
     }
 
     /**
@@ -4133,46 +4248,48 @@ class SyncEngine(
             0
         }
         if (candidates > 0) progress?.startHashing(candidates)
-        var done = 0
-        for (local in locals) {
-            val path = local.relativePath
-            if (path in inactivePaths) continue
-            if (hashCache.enabled) {
-                currentCoroutineContext().ensureActive()
-                if (checkStop()) {
-                    progress?.finishHashing()
-                    return BaselineResult(records, stopped = true)
+        try {
+            var done = 0
+            for (local in locals) {
+                val path = local.relativePath
+                if (path in inactivePaths) continue
+                if (hashCache.enabled) {
+                    currentCoroutineContext().ensureActive()
+                    if (checkStop()) {
+                        return BaselineResult(records, stopped = true)
+                    }
                 }
+                val remote = remoteByPathEntry[path] ?: continue
+                if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
+                val prehashed = localContentHashes.containsKey(path)
+                val localHash = if (prehashed) {
+                    localContentHashes[path]
+                } else {
+                    hashCache.cachedOrHash(local)
+                }
+                if (hashCache.enabled && !prehashed) {
+                    done++
+                    progress?.updateHashing(done, candidates, path)
+                }
+                if (localHash == null) continue
+                records += SyncedFileRecord(
+                    localUri = local.node.uri,
+                    ruleId = rule.id,
+                    relativePath = path,
+                    syncedAtEpochMs = now,
+                    direction = "BASELINE",
+                    localSize = local.size,
+                    localModified = local.lastModified,
+                    remoteSize = remote.size,
+                    tombstone = false,
+                    remoteModified = remote.lastModifiedMs,
+                    remoteEtag = remote.etag,
+                    localHash = localHash,
+                )
             }
-            val remote = remoteByPathEntry[path] ?: continue
-            if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
-            val prehashed = localContentHashes.containsKey(path)
-            val localHash = if (prehashed) {
-                localContentHashes[path]
-            } else {
-                hashCache.cachedOrHash(local)
-            }
-            if (hashCache.enabled && !prehashed) {
-                done++
-                progress?.updateHashing(done, candidates, path)
-            }
-            if (localHash == null) continue
-            records += SyncedFileRecord(
-                localUri = local.node.uri,
-                ruleId = rule.id,
-                relativePath = path,
-                syncedAtEpochMs = now,
-                direction = "BASELINE",
-                localSize = local.size,
-                localModified = local.lastModified,
-                remoteSize = remote.size,
-                tombstone = false,
-                remoteModified = remote.lastModifiedMs,
-                remoteEtag = remote.etag,
-                localHash = localHash,
-            )
+        } finally {
+            if (candidates > 0) progress?.finishHashing()
         }
-        if (candidates > 0) progress?.finishHashing()
         return BaselineResult(records, stopped = false)
     }
 

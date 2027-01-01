@@ -474,6 +474,11 @@ data class AppSettings(
      * can reuse a stale hash (same trust model as existing size/mtime
      * baselines); post-download verification and destructive pre-mutation
      * guards still read the file freshly.
+     *
+     * Archive note: this setting is emitted with the existing config archive
+     * schema version (1), like other settings; older strict readers that
+     * reject unknown fields cannot read archives exported by newer versions
+     * (old archives without the field remain readable with default false).
      */
     val localHashCacheEnabled: Boolean = false,
 )

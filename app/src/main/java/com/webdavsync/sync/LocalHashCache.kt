@@ -29,8 +29,10 @@ import java.util.Locale
  * Memory/storage is bounded: duplicate keys and invalid entries are dropped
  * on normalization, at most [MAX_ENTRIES_PER_RULE] newest entries per rule and
  * [MAX_ENTRIES] newest entries overall are kept (oldest `updatedAtEpochMs`,
- * ties broken deterministically by rule id/path), and [MAX_SERIALIZED_CHARS]
- * caps the encoded JSON. No plaintext secrets are stored.
+ * ties broken deterministically by rule id/path), and the encoded JSON is
+ * capped at [MAX_SERIALIZED_BYTES] UTF-8 bytes (the legacy constant name
+ * [MAX_SERIALIZED_CHARS] is kept as an alias). No plaintext secrets are
+ * stored.
  */
 object LocalHashCache {
     const val ALGORITHM = "sha256-v1"
@@ -40,11 +42,20 @@ object LocalHashCache {
     const val MAX_PATH_CHARS = 4_096
     const val MAX_SCOPE_CHARS = 64
     const val MAX_HASH_CHARS = 64
-    /** Upper bound for the persisted JSON string (~codec decode rejects larger). */
-    const val MAX_SERIALIZED_CHARS = 8 * 1024 * 1024
-    /** Progressive checkpoint policy: flush after this many staged entries... */
+    /** Upper bound for the persisted JSON string in UTF-8 bytes (~codec decode rejects larger). */
+    const val MAX_SERIALIZED_BYTES = 8 * 1024 * 1024
+    /** Compatibility alias for [MAX_SERIALIZED_BYTES]; the cap is enforced in UTF-8 bytes. */
+    const val MAX_SERIALIZED_CHARS = MAX_SERIALIZED_BYTES
+    /**
+     * Progressive checkpoint policy: initial flush threshold in staged
+     * entries. Successful entry-count checkpoints double this threshold up to
+     * [CHECKPOINT_MAX_ENTRY_INTERVAL] so large baselines do not rewrite the
+     * full cache after every small batch (avoiding quadratic work).
+     */
     const val CHECKPOINT_ENTRY_INTERVAL = 200
-    /** ...or after this much monotonic time once at least one entry is pending. */
+    /** Upper bound for the adaptive entry-count checkpoint threshold. */
+    const val CHECKPOINT_MAX_ENTRY_INTERVAL = 4_000
+    /** ...or after this much monotonic time once at least one entry is pending (slow hashing). */
     const val CHECKPOINT_TIME_INTERVAL_MS = 2_000L
 
     private fun isHex(value: String, length: Int): Boolean {
@@ -64,10 +75,7 @@ object LocalHashCache {
     fun isValidRelativePath(path: String): Boolean =
         path.isNotBlank() &&
             path.length <= MAX_PATH_CHARS &&
-            !hasControl(path) &&
-            !path.startsWith("/") &&
-            !path.endsWith("/") &&
-            !path.contains("//")
+            SafetyPaths.isSafeRelativePath(path)
 
     fun isValidScope(scope: String): Boolean = isHex(scope, MAX_SCOPE_CHARS)
 
@@ -101,7 +109,11 @@ object LocalHashCache {
             digest.update('\n'.code.toByte())
         }
         fun updateBool(value: Boolean) = update(if (value) "1" else "0")
-        update("wds-local-hash-cache-scope-v1")
+        fun updateList(values: List<String>) {
+            update(values.size.toString())
+            for (value in values) update(value)
+        }
+        update("wds-local-hash-cache-scope-v2")
         update(rule.id)
         update(rule.profileId)
         val canonicalBase = profile?.let { p ->
@@ -116,21 +128,21 @@ object LocalHashCache {
         update(rule.mode.name)
         updateBool(rule.recursive)
         updateBool(rule.includeHidden)
-        update(
+        updateList(
             rule.includeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }
-                .toSet().sorted().joinToString(","),
+                .toSet().sorted(),
         )
-        update(
+        updateList(
             rule.excludeExtensions.mapNotNull { ExtensionFilter.normalizeExtension(it) }
-                .toSet().sorted().joinToString(","),
+                .toSet().sorted(),
         )
-        update(
+        updateList(
             rule.includePatterns.map { FileFilter.normalizePattern(it) ?: it }
-                .toSet().sorted().joinToString("\u0000"),
+                .toSet().sorted(),
         )
-        update(
+        updateList(
             rule.excludePatterns.map { FileFilter.normalizePattern(it) ?: it }
-                .toSet().sorted().joinToString("\u0000"),
+                .toSet().sorted(),
         )
         update(rule.includeRegex.orEmpty())
         update(rule.excludeRegex.orEmpty())
@@ -240,8 +252,13 @@ object LocalHashCache {
                 dedup[key] = entry
             }
         }
-        if (dedup.isEmpty()) return emptyList()
-        val sorted = dedup.values.sortedWith(
+        return capAndSort(dedup.values)
+    }
+
+    /** Deterministic sort and per-rule/total caps for already unique valid entries. */
+    private fun capAndSort(unique: Collection<LocalHashCacheEntry>): List<LocalHashCacheEntry> {
+        if (unique.isEmpty()) return emptyList()
+        val sorted = unique.sortedWith(
             compareBy<LocalHashCacheEntry> { it.updatedAtEpochMs }
                 .thenBy { it.ruleId }
                 .thenBy { it.relativePath },
@@ -270,8 +287,13 @@ object LocalHashCache {
         if (!isValidRuleId(ruleId)) return normalize(existing)
         if (upserts.isEmpty() && removals.isEmpty()) return normalize(existing)
         val byKey = LinkedHashMap<String, LocalHashCacheEntry>()
-        for (entry in normalize(existing)) {
-            byKey[key(entry.ruleId, entry.relativePath)] = entry
+        for (entry in existing) {
+            if (!isValidEntry(entry)) continue
+            val key = key(entry.ruleId, entry.relativePath)
+            val previous = byKey[key]
+            if (previous == null || entry.updatedAtEpochMs >= previous.updatedAtEpochMs) {
+                byKey[key] = entry
+            }
         }
         for (path in removals) {
             byKey.remove(key(ruleId, path))
@@ -280,7 +302,7 @@ object LocalHashCache {
             if (!isValidEntry(entry) || entry.ruleId != ruleId) continue
             byKey[key(entry.ruleId, entry.relativePath)] = entry
         }
-        return normalize(byKey.values.toList())
+        return capAndSort(byKey.values)
     }
 
     /** Removes all entries for [ruleId] at the given paths. */
@@ -315,11 +337,33 @@ object LocalHashCache {
         if (pendingCount <= 0) return false
         if (entryInterval > 0 && pendingCount >= entryInterval) return true
         if (timeIntervalMs <= 0L || nowMs < lastCheckpointMs) return false
-        return if (lastCheckpointMs > Long.MAX_VALUE - timeIntervalMs) {
-            true
+        if (lastCheckpointMs > Long.MAX_VALUE - timeIntervalMs) return true
+        // Saturating subtraction: Long.MIN_VALUE last/positive now must not
+        // wrap negative and suppress a due time checkpoint.
+        val elapsed = if (lastCheckpointMs < 0L &&
+            nowMs > Long.MAX_VALUE + lastCheckpointMs
+        ) {
+            Long.MAX_VALUE
         } else {
-            nowMs - lastCheckpointMs >= timeIntervalMs
+            nowMs - lastCheckpointMs
         }
+        return elapsed >= timeIntervalMs
+    }
+
+    /**
+     * Next adaptive entry-count checkpoint threshold: starts at
+     * [CHECKPOINT_ENTRY_INTERVAL], doubles after each successful entry-count
+     * checkpoint and saturates at [CHECKPOINT_MAX_ENTRY_INTERVAL]. Bounds both
+     * per-checkpoint loss on interruption and total rewrites on large caches.
+     */
+    fun nextCheckpointEntryInterval(
+        current: Int,
+        maxInterval: Int = CHECKPOINT_MAX_ENTRY_INTERVAL,
+    ): Int {
+        if (current <= 0) return CHECKPOINT_ENTRY_INTERVAL
+        val cap = maxInterval.coerceAtLeast(CHECKPOINT_ENTRY_INTERVAL)
+        if (current >= cap) return cap
+        return if (current > cap / 2) cap else (current * 2).coerceAtMost(cap)
     }
 
     /** Lowercase 64-char SHA-256 of a UTF-8 string (test/helper). */

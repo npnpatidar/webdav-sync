@@ -8,14 +8,17 @@ object HashCacheUi {
     const val TITLE = "Local hash cache"
     const val TOGGLE_TITLE = "Cache local file hashes (opt-in)"
     const val TOGGLE_SUBTITLE =
-        "Reuse SHA-256 hashes of unchanged local files across syncs (requires matching size and mtime)"
+        "Reuse SHA-256 hashes of unchanged local files across syncs (requires matching size and mtime) " +
+            "(verifyContents, baselines, dedupe, transfers and conflict checks)"
     const val HELP_TEXT =
-        "When enabled, local hashes computed for content verification, legacy baseline migration " +
-            "and first-seen BASELINE records are cached on this device, keyed by rule scope and " +
-            "relative path. Unchanged files (exact size + mtime match) avoid repeat reads and " +
-            "interrupted first-time baselines resume from saved progress. The cache is bounded " +
-            "(up to 50,000 entries, 20,000 per rule) and stays on this device: it is never exported " +
-            "in configuration archives and is cleared by configuration import and affected " +
+        "When enabled, local SHA-256 hashes are cached on this device, keyed by rule scope and " +
+            "relative path, when size and mtime still match exactly. Cached hashes are reused for " +
+            "content verification (verifyContents), legacy baseline hash migration, first-seen " +
+            "BASELINE records, upload/download and conflict-copy hash seeding, MediaStore " +
+            "content-hash dedupe and conflict local-hash checks, so unchanged files avoid repeat " +
+            "reads and interrupted hashing resumes from saved checkpoints. The cache is bounded " +
+            "(up to 50,000 entries, 20,000 per rule, 8 MiB) and stays on this device: it is never " +
+            "exported in configuration archives and is cleared by configuration import and affected " +
             "rule/profile changes."
     const val TRUST_WARNING =
         "Hashing is a metadata heuristic: a file replaced with the exact same size and modification " +

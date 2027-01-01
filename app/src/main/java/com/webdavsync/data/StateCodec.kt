@@ -2,6 +2,7 @@ package com.webdavsync.data
 
 import kotlinx.serialization.KSerializer
 import com.webdavsync.sync.Bandwidth
+import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.LocalHashCache
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -78,16 +79,25 @@ object StateCodec {
 
     /**
      * SYNC-01/ARCH-04 device-local local hash cache. Missing/legacy value
-     * decodes to an empty list (ok=true); corrupt JSON, oversized raw blobs or
-     * any semantically invalid entry (bad hash/scope/path/algorithm, negative
+     * decodes to an empty list (ok=true); corrupt JSON, oversized raw blobs
+     * (UTF-8 byte cap), duplicate object keys, excessive nesting (>256) or any
+     * semantically invalid entry (bad hash/scope/path/algorithm, negative
      * size/updated timestamp, unknown mtime) fail closed to empty with
-     * ok=false so Store backs up the raw blob before replacement. Valid
+     * ok=false so Store backs up the raw blob before replacement. The
+     * duplicate-key/depth scan matches the strict archive JSON parser. Valid
      * entries are normalized/deduplicated and capped deterministically by
      * [LocalHashCache.normalize].
      */
     fun decodeLocalHashCache(raw: String?): Decoded<List<LocalHashCacheEntry>> {
         if (raw == null) return Decoded(emptyList(), ok = true)
-        if (raw.length > LocalHashCache.MAX_SERIALIZED_CHARS) {
+        if (raw.length > LocalHashCache.MAX_SERIALIZED_BYTES ||
+            ConfigArchive.utf8ByteLengthExceeds(raw, LocalHashCache.MAX_SERIALIZED_BYTES)
+        ) {
+            return Decoded(emptyList(), ok = false)
+        }
+        // Fail closed before kotlinx's last-wins decoder can hide duplicate
+        // keys or recurse on excessive nesting.
+        if (!ConfigArchive.hasUniqueJsonKeys(raw)) {
             return Decoded(emptyList(), ok = false)
         }
         return try {
@@ -107,31 +117,46 @@ object StateCodec {
     /**
      * Encodes the bounded local hash cache. Entries are normalized (invalid
      * dropped, duplicate keys resolved, per-rule/total caps) and, if the JSON
-     * still exceeds [LocalHashCache.MAX_SERIALIZED_CHARS], the oldest entries
-     * are dropped deterministically until it fits so persisted storage stays
-     * bounded.
+     * still exceeds [LocalHashCache.MAX_SERIALIZED_BYTES] UTF-8 bytes, the
+     * oldest entries are dropped deterministically in one newest-first pass
+     * (no repeated full-list encodes) so persisted storage stays bounded.
      */
-    fun encodeLocalHashCache(value: List<LocalHashCacheEntry>): String {
-        val serializer = ListSerializer(LocalHashCacheEntry.serializer())
-        val normalized = LocalHashCache.normalize(value)
-        val encoded = encode(normalized, serializer)
-        if (encoded.length <= LocalHashCache.MAX_SERIALIZED_CHARS) return encoded
-        val empty = encode(emptyList<LocalHashCacheEntry>(), serializer)
-        if (empty.length > LocalHashCache.MAX_SERIALIZED_CHARS) return empty
-        var low = 0
-        var high = normalized.size - 1
-        var best = empty
-        while (low <= high) {
-            val mid = (low + high) ushr 1
-            val candidate = encode(normalized.drop(mid), serializer)
-            if (candidate.length <= LocalHashCache.MAX_SERIALIZED_CHARS) {
-                best = candidate
-                high = mid - 1
-            } else {
-                low = mid + 1
+    fun encodeLocalHashCache(value: List<LocalHashCacheEntry>): String =
+        encodeLocalHashCacheNormalized(LocalHashCache.normalize(value))
+
+    /**
+     * Single-pass encoder for an already normalized (unique, valid, sorted
+     * oldest-first, capped) list. Measures each entry's exact UTF-8 byte size
+     * and keeps the longest newest suffix that fits the byte budget.
+     */
+    internal fun encodeLocalHashCacheNormalized(
+        normalized: List<LocalHashCacheEntry>,
+    ): String {
+        if (normalized.isEmpty()) return "[]"
+        val entrySerializer = LocalHashCacheEntry.serializer()
+        val kept = ArrayDeque<String>()
+        var totalBytes = 2 // "[]"
+        for (index in normalized.indices.reversed()) {
+            val encodedEntry = json.encodeToString(entrySerializer, normalized[index])
+            val entryBytes = ConfigArchive.utf8ByteLength(encodedEntry)
+            val separator = if (kept.isEmpty()) 0 else 1
+            if (totalBytes + separator + entryBytes > LocalHashCache.MAX_SERIALIZED_BYTES) {
+                break
             }
+            kept.addFirst(encodedEntry)
+            totalBytes += separator + entryBytes
         }
-        return best
+        if (kept.isEmpty()) return "[]"
+        return buildString(totalBytes) {
+            append('[')
+            var first = true
+            for (entry in kept) {
+                if (!first) append(',')
+                first = false
+                append(entry)
+            }
+            append(']')
+        }
     }
 
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
