@@ -214,6 +214,46 @@ class RuleRecordCommitter(
         flush()
     }
 
+    /**
+     * ARCH-03 B2 rule-level batch commit: atomically enqueues [records] (in
+     * order) and runs one records commit even when [records] is empty, so a
+     * caller can merge rule-level prune/tombstone/baseline-refresh transforms
+     * with the same single serialized Store transaction. [commit] is used as
+     * the records callback for this flush only, allowing the engine to bind
+     * the current rule-run merge context while keeping one committer instance
+     * per rule run. Hash pending entries (if any) flush in the same mutex
+     * critical section after records, matching [flush]. Returns false when
+     * record commits are already rejected or the commit callback returns false;
+     * throws callback exceptions while retaining pending records for retry.
+     */
+    suspend fun commitBatch(
+        records: List<SyncedFileRecord>,
+        commit: suspend (List<SyncedFileRecord>) -> Boolean,
+    ): Boolean = mutex.withLock {
+        if (recordsRejected) return false
+        pendingRecords.addAll(records)
+        val outcome = flushLocked(
+            forceRecords = true,
+            commitRecordsOverride = commit,
+            recordsOnly = true,
+        )
+        outcome.throwIfFailed()
+        outcome.ok && !recordsRejected
+    }
+
+    /**
+     * Flushes only pending hash upserts/removals (leaving any pending record
+     * batch untouched for the record commit path). Used by the engine's
+     * hash-cache session so a failed record commit is never retried by a
+     * later hash checkpoint/flush. Returns false when hash writes are rejected;
+     * throws hash callback exceptions while retaining the failing queue.
+     */
+    suspend fun flushHashOnly(): Boolean = mutex.withLock {
+        val outcome = flushLocked(hashOnly = true)
+        outcome.hashCache.error?.let { throw it }
+        outcome.hashCache.ok && !hashCacheRejected
+    }
+
     suspend fun pendingCounts(): PendingCounts = mutex.withLock {
         PendingCounts(
             records = pendingRecords.size,
@@ -253,14 +293,20 @@ class RuleRecordCommitter(
      * attempted when the failure is non-cancellation; cancellation skips the
      * hash queue and is propagated to the caller.
      */
-    private suspend fun flushLocked(): FlushOutcome {
+    private suspend fun flushLocked(
+        forceRecords: Boolean = false,
+        commitRecordsOverride: (suspend (List<SyncedFileRecord>) -> Boolean)? = null,
+        hashOnly: Boolean = false,
+        recordsOnly: Boolean = false,
+    ): FlushOutcome {
+        val recordsCommit = commitRecordsOverride ?: commitRecords
         var recordsOutcome = QueueOutcome(ok = true)
         var hashOutcome = QueueOutcome(ok = true)
         var cancellation: Throwable? = null
-        if (pendingRecords.isNotEmpty() && !recordsRejected) {
+        if (!hashOnly && (pendingRecords.isNotEmpty() || forceRecords) && !recordsRejected) {
             val batch = pendingRecords.toList()
             try {
-                if (commitRecords(batch)) {
+                if (recordsCommit(batch)) {
                     pendingRecords.clear()
                 } else {
                     pendingRecords.clear()
@@ -278,7 +324,10 @@ class RuleRecordCommitter(
         val removals = pendingHashRemovals.toSet()
         if (cancellation != null) {
             hashOutcome = QueueOutcome(ok = false, error = cancellation)
-        } else if ((upserts.isNotEmpty() || removals.isNotEmpty()) && !hashCacheRejected) {
+        } else if (!recordsOnly &&
+            (upserts.isNotEmpty() || removals.isNotEmpty()) &&
+            !hashCacheRejected
+        ) {
             try {
                 if (commitHashCache(upserts, removals)) {
                     pendingHashUpserts.clear()
