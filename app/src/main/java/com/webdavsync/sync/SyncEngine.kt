@@ -2153,7 +2153,11 @@ class SyncEngine(
         )
 
         val conflictPaths = (plan.conflicts + lateConflicts).distinct().sorted()
-        if (conflictPaths.isNotEmpty()) progress?.enterPhase(SyncPhase.CONFLICT)
+        // Never overwrite a PAUSED/CANCELLED progress phase with CONFLICT once
+        // an earlier phase observed a stop boundary.
+        if (conflictPaths.isNotEmpty() && stopReason == null) {
+            progress?.enterPhase(SyncPhase.CONFLICT)
+        }
         processConflictCopies(
             client = client,
             rule = rule,
@@ -9586,6 +9590,13 @@ class SyncEngine(
 
         private suspend fun deleteLocal(s: ExpiryActionState, record: SyncedFileRecord, path: String) {
             if (halted || s.done || !s.readyToDelete) return
+            // Final stop check immediately before the destructive delete: a
+            // pause/cancel requested after VERIFY_BASELINE (including in a
+            // beforeStage(DELETE_LOCAL) test hook) must stop without mutation.
+            if (shouldStop()) {
+                s.done = true
+                return
+            }
             val doc = s.doc ?: return
             val deleteResult: Boolean? = try {
                 deps.fs.delete(doc)

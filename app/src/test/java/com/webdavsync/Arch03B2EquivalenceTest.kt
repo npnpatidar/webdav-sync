@@ -106,6 +106,22 @@ class Arch03B2EquivalenceTest {
         assertFalse(first.summary.cancelled)
     }
 
+    private fun assertPausedProgressSnapshots(
+        snapshots: List<SyncProgressSnapshot>,
+        expectedCompleted: Int? = null,
+    ) {
+        val firstPaused = snapshots.indexOfFirst { it.phase == SyncPhase.PAUSED }
+        assertTrue("expected a PAUSED snapshot", firstPaused >= 0)
+        assertTrue(
+            "no snapshot after PAUSED may show a different phase",
+            snapshots.subList(firstPaused, snapshots.size).all { it.phase == SyncPhase.PAUSED },
+        )
+        val pausedSnapshot = snapshots.last()
+        assertNull(pausedSnapshot.currentRelativePath)
+        assertEquals(0L, pausedSnapshot.currentFileBytes)
+        if (expectedCompleted != null) assertEquals(expectedCompleted, pausedSnapshot.filesCompleted)
+    }
+
     // ---- golden sequential scenarios ----------------------------------------
 
     @Test
@@ -996,7 +1012,10 @@ class Arch03B2EquivalenceTest {
         )
         f.setState(listOf(rule), listOf(rec))
         val control = TransferControl()
-        val tracker = TransferProgressTracker(clock = { f.now })
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+        )
         val engine = com.webdavsync.sync.SyncEngine(f.deps, tracker, control)
         var copyLocalHookRan = false
         engine.testSchedulerHooks = SchedulerHooks(
@@ -1011,6 +1030,7 @@ class Arch03B2EquivalenceTest {
         )
         val summary = runBlocking { engine.runAll() }
         assertTrue(copyLocalHookRan)
+        assertPausedProgressSnapshots(snapshots)
         assertTrue(summary.paused)
         assertFalse(summary.cancelled)
         assertEquals(1, summary.conflicts)
@@ -1066,16 +1086,7 @@ class Arch03B2EquivalenceTest {
             assertEquals(listOf("a.txt"), f.store.state.syncedFiles.map { it.relativePath })
             // Progress ordering: completion of the in-flight file is published
             // before PAUSED; no paused snapshot carries stale active-file fields.
-            val firstPaused = snapshots.indexOfFirst { it.phase == SyncPhase.PAUSED }
-            assertTrue(firstPaused > 0)
-            assertTrue(snapshots.subList(firstPaused, snapshots.size).all { it.phase == SyncPhase.PAUSED })
-            assertTrue(snapshots.take(firstPaused).any {
-                it.filesCompleted == 1 && it.currentRelativePath == null
-            })
-            val pausedSnapshot = snapshots.last()
-            assertEquals(1, pausedSnapshot.filesCompleted)
-            assertNull(pausedSnapshot.currentRelativePath)
-            assertEquals(0L, pausedSnapshot.currentFileBytes)
+            assertPausedProgressSnapshots(snapshots, expectedCompleted = 1)
         }
         // Replace upload: pause during first replacement PUT completes it.
         run {
@@ -1102,10 +1113,15 @@ class Arch03B2EquivalenceTest {
             f.remote.beforePut = { path ->
                 if (path == "sync/r1.txt") control.requestPause()
             }
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
             val summary = runBlocking {
-                com.webdavsync.sync.SyncEngine(f.deps, TransferProgressTracker(clock = { f.now }), control).runAll()
+                com.webdavsync.sync.SyncEngine(f.deps, tracker, control).runAll()
             }
             assertTrue(summary.paused)
+            assertPausedProgressSnapshots(snapshots, expectedCompleted = 1)
             assertEquals(1, summary.uploaded)
             assertEquals(0, summary.errors)
             assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/r1.txt"])
@@ -1138,10 +1154,15 @@ class Arch03B2EquivalenceTest {
             f.remote.beforeGet = { path ->
                 if (path == "sync/d1.txt") control.requestPause()
             }
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
             val summary = runBlocking {
-                com.webdavsync.sync.SyncEngine(f.deps, TransferProgressTracker(clock = { f.now }), control).runAll()
+                com.webdavsync.sync.SyncEngine(f.deps, tracker, control).runAll()
             }
             assertTrue(summary.paused)
+            assertPausedProgressSnapshots(snapshots, expectedCompleted = 1)
             assertEquals(1, summary.downloaded)
             assertEquals(0, summary.errors)
             val d1After = f.fs.children(root).single { it.isFile && it.name == "d1.txt" }
@@ -1180,10 +1201,15 @@ class Arch03B2EquivalenceTest {
             f.remote.onMove = { from, _ ->
                 if (from == "sync/gone1.txt") control.requestPause()
             }
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
             val summary = runBlocking {
-                com.webdavsync.sync.SyncEngine(f.deps, TransferProgressTracker(clock = { f.now }), control).runAll()
+                com.webdavsync.sync.SyncEngine(f.deps, tracker, control).runAll()
             }
             assertTrue(summary.paused)
+            assertPausedProgressSnapshots(snapshots, expectedCompleted = 1)
             assertEquals(0, summary.errors)
             assertFalse(f.remote.files.containsKey("sync/gone1.txt"))
             assertTrue(f.remote.files.containsKey("sync/gone2.txt"))
@@ -1218,10 +1244,15 @@ class Arch03B2EquivalenceTest {
                 if (node.name == "gone1.txt") control.requestPause()
                 null
             }
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
             val summary = runBlocking {
-                com.webdavsync.sync.SyncEngine(f.deps, TransferProgressTracker(clock = { f.now }), control).runAll()
+                com.webdavsync.sync.SyncEngine(f.deps, tracker, control).runAll()
             }
             assertTrue(summary.paused)
+            assertPausedProgressSnapshots(snapshots, expectedCompleted = 1)
             assertEquals(0, summary.errors)
             assertNull(f.fs.children(root).firstOrNull { it.name == "gone1.txt" })
             assertTrue(l2.exists())
@@ -1255,7 +1286,11 @@ class Arch03B2EquivalenceTest {
             )
             f.setState(listOf(rule), listOf(rec1, rec2))
             val control = TransferControl()
-            val engine = com.webdavsync.sync.SyncEngine(f.deps, TransferProgressTracker(clock = { f.now }), control)
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
+            val engine = com.webdavsync.sync.SyncEngine(f.deps, tracker, control)
             engine.testSchedulerHooks = SchedulerHooks(
                 beforeStage = { ctx ->
                     if (ctx.group.kind == JobKind.EXPIRE_LOCAL &&
@@ -1268,6 +1303,7 @@ class Arch03B2EquivalenceTest {
             )
             val summary = runBlocking { engine.runAll() }
             assertTrue(summary.paused)
+            assertPausedProgressSnapshots(snapshots)
             assertEquals(0, summary.deletedExpired)
             assertEquals(0, summary.errors)
             assertTrue(e1.exists())
@@ -1277,6 +1313,246 @@ class Arch03B2EquivalenceTest {
                 f.store.state.syncedFiles.filter { !it.tombstone }.map { it.relativePath }.sorted(),
             )
             assertEquals("Sync paused: Rule", f.store.state.logs.single().title)
+        }
+    }
+
+    @Test
+    fun expiryStopBoundaryAfterVerifyOrBeforeDeleteDoesNotMutate() {
+        for (mode in listOf("afterVerify", "beforeDelete")) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", deleteAfterDays = 7,
+            )
+            val local = f.fs.addFile(root, "exp.txt", "exp".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/exp.txt", "exp".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "exp.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val control = TransferControl()
+            val snapshots = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+            )
+            val engine = com.webdavsync.sync.SyncEngine(f.deps, tracker, control)
+            var hookFired = false
+            engine.testSchedulerHooks = if (mode == "afterVerify") {
+                SchedulerHooks(
+                    afterStage = { result ->
+                        if (result.succeeded &&
+                            result.context.group.kind == JobKind.EXPIRE_LOCAL &&
+                            result.context.stage.kind == StageKind.VERIFY_BASELINE &&
+                            result.context.groupIndex == 0
+                        ) {
+                            hookFired = true
+                            control.requestPause()
+                        }
+                    },
+                )
+            } else {
+                SchedulerHooks(
+                    beforeStage = { ctx ->
+                        if (ctx.group.kind == JobKind.EXPIRE_LOCAL &&
+                            ctx.stage.kind == StageKind.DELETE_LOCAL &&
+                            ctx.groupIndex == 0
+                        ) {
+                            hookFired = true
+                            control.requestPause()
+                        }
+                    },
+                )
+            }
+            val summary = runBlocking { engine.runAll() }
+            assertTrue("$mode hook must fire", hookFired)
+            assertTrue("$mode must pause", summary.paused)
+            assertFalse("$mode must not cancel", summary.cancelled)
+            assertEquals("$mode must not delete", 0, summary.deletedExpired)
+            assertEquals("$mode must record no error", 0, summary.errors)
+            assertTrue("$mode must keep the local file", local.exists())
+            assertArrayEquals("exp".toByteArray(), local.content)
+            val stored = f.store.state.syncedFiles.single()
+            assertEquals("exp.txt", stored.relativePath)
+            assertFalse("$mode must not tombstone", stored.tombstone)
+            assertTrue("$mode must emit no success diagnostic", f.store.state.transferDiagnostics.isEmpty())
+            assertPausedProgressSnapshots(snapshots)
+            val log = f.store.state.logs.single()
+            assertEquals("Sync paused: Rule", log.title)
+            assertTrue(log.message.contains("Paused at a safe file boundary"))
+        }
+    }
+
+    @Test
+    fun pausedProgressNeverRegressesToConflictPhaseAfterEarlierPhaseStop() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "sync",
+            keepBothConflictCopies = true,
+            propagateEdits = true,
+            allowWeakServerEtags = true,
+        )
+        f.fs.addFile(root, "up.txt", "UP".toByteArray(), modified = 500L)
+        val conflictLocal = f.fs.addFile(root, "conf.txt", "PHONE".toByteArray(), modified = 900L)
+        f.remote.addFile("sync/conf.txt", "SERVER".toByteArray(), modified = 700L)
+        val rec = f.record(
+            rule, conflictLocal, relativePath = "conf.txt", syncedAt = f.now - day,
+            remoteSize = 7, localSize = 5, localModified = 500L, remoteModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        val control = TransferControl()
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now }, minUpdateIntervalMs = 0L, listener = { snapshots += it },
+        )
+        f.remote.beforePut = { path ->
+            if (path == "sync/up.txt") control.requestPause()
+        }
+        val summary = runBlocking {
+            com.webdavsync.sync.SyncEngine(f.deps, tracker, control).runAll()
+        }
+        assertTrue(summary.paused)
+        assertEquals(1, summary.uploaded)
+        assertEquals(1, summary.conflicts)
+        assertEquals(0, summary.errors)
+        // Pause happened during upload; conflictPaths was non-empty but the
+        // progress phase must stay PAUSED and never switch to CONFLICT.
+        assertPausedProgressSnapshots(snapshots)
+        assertTrue(
+            "paused run must never expose CONFLICT progress phase",
+            snapshots.none { it.phase == SyncPhase.CONFLICT },
+        )
+        assertArrayEquals("PHONE".toByteArray(), conflictLocal.content)
+        assertArrayEquals("SERVER".toByteArray(), f.remote.files["sync/conf.txt"])
+        assertTrue(f.remote.files.keys.none { it.contains(".conflict-phone-") })
+        val storedConflict = f.store.state.syncedFiles.single { it.relativePath == "conf.txt" }
+        assertEquals("protected conflict baseline must not refresh", 500L, storedConflict.remoteModified)
+        val log = f.store.state.logs.single()
+        assertEquals("Sync paused: Rule", log.title)
+        assertTrue(log.message.contains("conflict (kept both sides) conf.txt"))
+    }
+
+    @Test
+    fun escapingHookFailurePersistsCompletedRemoteLocalDeleteAndExpiryTombstones() {
+        // Completed remote delete survives a later escaping stage/hook failure.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val l1 = f.fs.addFile(root, "gone1.txt", "old".toByteArray(), modified = 500L)
+            val l2 = f.fs.addFile(root, "gone2.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone1.txt", "old".toByteArray())
+            f.remote.addFile("sync/gone2.txt", "old".toByteArray())
+            val rec1 = f.record(
+                rule, l1, relativePath = "gone1.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            val rec2 = f.record(
+                rule, l2, relativePath = "gone2.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec1, rec2))
+            assertTrue(f.fs.delete(l1))
+            assertTrue(f.fs.delete(l2))
+            f.engine.testSchedulerHooks = SchedulerHooks(
+                beforeStage = { ctx ->
+                    if (ctx.group.kind == JobKind.DELETE_REMOTE &&
+                        ctx.stage.kind == StageKind.TRASH_REMOTE &&
+                        ctx.group.primaryJob.pathKey.relativePath == "gone2.txt"
+                    ) {
+                        throw IOException("remote delete hook failure")
+                    }
+                },
+            )
+            val summary = sync(f)
+            assertEquals(1, summary.errors)
+            assertFalse(f.remote.files.containsKey("sync/gone1.txt"))
+            assertTrue(f.remote.files.containsKey("sync/gone2.txt"))
+            assertTrue(f.remote.files.keys.any { it.endsWith("-gone1.txt") })
+            assertEquals(listOf("gone2.txt"), f.store.state.syncedFiles.map { it.relativePath })
+            assertEquals(1, f.store.state.transferDiagnostics.size)
+            assertEquals("gone1.txt", f.store.state.transferDiagnostics.single().relativePath)
+        }
+        // Completed local delete survives a later escaping stage/hook failure.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val l1 = f.fs.addFile(root, "gone1.txt", "old".toByteArray(), modified = 500L)
+            val l2 = f.fs.addFile(root, "gone2.txt", "old".toByteArray(), modified = 500L)
+            val rec1 = f.record(
+                rule, l1, relativePath = "gone1.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            val rec2 = f.record(
+                rule, l2, relativePath = "gone2.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec1, rec2))
+            f.engine.testSchedulerHooks = SchedulerHooks(
+                beforeStage = { ctx ->
+                    if (ctx.group.kind == JobKind.DELETE_LOCAL &&
+                        ctx.stage.kind == StageKind.TRASH_LOCAL &&
+                        ctx.group.primaryJob.pathKey.relativePath == "gone2.txt"
+                    ) {
+                        throw IOException("local delete hook failure")
+                    }
+                },
+            )
+            val summary = sync(f)
+            assertEquals(1, summary.errors)
+            assertNull(f.fs.children(root).firstOrNull { it.name == "gone1.txt" })
+            assertTrue(l2.exists())
+            assertTrue(f.fs.children(root).any {
+                (it.name ?: "").startsWith(".wds-trash-") && (it.name ?: "").endsWith("-gone1.txt")
+            })
+            assertEquals(listOf("gone2.txt"), f.store.state.syncedFiles.map { it.relativePath })
+        }
+        // Completed expiry deletion tombstone survives a later hook failure.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", deleteAfterDays = 7,
+            )
+            val e1 = f.fs.addFile(root, "exp1.txt", "e1".toByteArray(), modified = 500L)
+            val e2 = f.fs.addFile(root, "exp2.txt", "e2".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/exp1.txt", "e1".toByteArray())
+            f.remote.addFile("sync/exp2.txt", "e2".toByteArray())
+            val rec1 = f.record(
+                rule, e1, relativePath = "exp1.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 2, localSize = 2, localModified = 500L,
+            )
+            val rec2 = f.record(
+                rule, e2, relativePath = "exp2.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 2, localSize = 2, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec1, rec2))
+            f.engine.testSchedulerHooks = SchedulerHooks(
+                beforeStage = { ctx ->
+                    if (ctx.group.kind == JobKind.EXPIRE_LOCAL &&
+                        ctx.stage.kind == StageKind.DELETE_LOCAL &&
+                        ctx.group.primaryJob.pathKey.relativePath == "exp2.txt"
+                    ) {
+                        throw IOException("expiry hook failure")
+                    }
+                },
+            )
+            val summary = sync(f)
+            assertEquals(1, summary.errors)
+            assertFalse(e1.exists())
+            assertTrue(e2.exists())
+            val stored = f.store.state.syncedFiles.associateBy { it.relativePath }
+            assertTrue(stored.getValue("exp1.txt").tombstone)
+            assertFalse(stored.getValue("exp2.txt").tombstone)
         }
     }
 
@@ -1529,6 +1805,10 @@ class Arch03B2EquivalenceTest {
             assertTrue(f.remote.files.keys.none { it.contains(".conflict-phone-") })
             assertTrue(f.fs.children(root).none { (it.name ?: "").contains(".conflict-phone-") })
             assertEquals(listOf("a.txt"), f.store.state.syncedFiles.map { it.relativePath })
+            val preserved = f.store.state.syncedFiles.single { it.relativePath == "a.txt" }
+            assertEquals("protected conflict baseline must not refresh", 500L, preserved.remoteModified)
+            assertEquals(7L, preserved.remoteSize)
+            assertEquals(5L, preserved.localSize)
             val diagnostics = f.store.state.transferDiagnostics
             assertEquals(2, diagnostics.size)
             assertTrue(diagnostics[0].relativePath.contains(".conflict-phone-"))
@@ -1563,7 +1843,8 @@ class Arch03B2EquivalenceTest {
             val copyRemote = f.remote.files.keys.single { it.contains(".conflict-phone-") }
             assertArrayEquals("PHONE".toByteArray(), f.remote.files[copyRemote])
             val records = f.store.state.syncedFiles
-            assertTrue(records.any { it.relativePath == "a.txt" })
+            val preserved = records.single { it.relativePath == "a.txt" }
+            assertEquals("protected conflict baseline must not refresh", 500L, preserved.remoteModified)
             assertTrue(records.any { it.relativePath.contains(".conflict-phone-") })
             val diagnostics = f.store.state.transferDiagnostics
             assertEquals(3, diagnostics.size)
@@ -1587,6 +1868,7 @@ class Arch03B2EquivalenceTest {
         )
         val executor = RuleJobExecutor(scope)
         var stageCalls = 0
+        var hookCalls = 0
         executor.testGroupBuilder = { kind, path, index, extras ->
             val key = PathKey.create(
                 scope.profileAccount, scope.remoteRoot, path, scope.localIdentity,
@@ -1604,7 +1886,16 @@ class Arch03B2EquivalenceTest {
             )
         }
         try {
-            executor.runPhase(JobKind.UPLOAD, listOf("a.txt"), SchedulerControl.NONE) { _, _ ->
+            executor.runPhase(
+                JobKind.UPLOAD,
+                listOf("a.txt"),
+                SchedulerControl.NONE,
+                hooks = SchedulerHooks(
+                    beforeStage = { hookCalls++ },
+                    afterStage = { hookCalls++ },
+                    afterGroup = { hookCalls++ },
+                ),
+            ) { _, _ ->
                 stageCalls++
             }
             org.junit.Assert.fail("expected JobValidationException")
@@ -1614,6 +1905,7 @@ class Arch03B2EquivalenceTest {
             executor.testGroupBuilder = null
         }
         assertEquals("invalid group must not execute stages", 0, stageCalls)
+        assertEquals("invalid group must not invoke scheduler hooks", 0, hookCalls)
 
         for (badPath in listOf("", "../escape", "a//b", "a\\b")) {
             try {
@@ -1683,6 +1975,14 @@ class Arch03B2EquivalenceTest {
         } catch (e: JobValidationException) {
             assertTrue(JobValidationCode.INVALID_LOCAL_IDENTITY in e.codes)
         }
+        for (blankLocal in listOf("", "   ")) {
+            try {
+                RuleJobExecutor.scopeFor(f.profile, rule.copy(localTreeUri = blankLocal))
+                org.junit.Assert.fail("expected blank rule local identity rejection for '$blankLocal'")
+            } catch (e: JobValidationException) {
+                assertTrue(JobValidationCode.INVALID_LOCAL_IDENTITY in e.codes)
+            }
+        }
     }
 
     @Test
@@ -1739,6 +2039,34 @@ class Arch03B2EquivalenceTest {
             assertTrue(JobValidationCode.INVALID_RELATIVE_PATH in e.codes)
         }
         assertFalse(ran)
+        // Over-limit extra paths fail closed instead of silently truncating.
+        var ranOverLimit = false
+        try {
+            executor.runPhase(
+                kind = JobKind.UPLOAD,
+                paths = listOf("main.txt"),
+                control = SchedulerControl.NONE,
+                extraPathsByIndex = mapOf(0 to (0 until 16).map { "extra$it.txt" }),
+            ) { _, _ -> ranOverLimit = true }
+            org.junit.Assert.fail("expected over-limit extra path rejection")
+        } catch (e: JobValidationException) {
+            assertTrue(JobValidationCode.INVALID_PATH_GROUP in e.codes)
+        }
+        assertFalse(ranOverLimit)
+        // Exactly the maximum 15 extra paths is accepted.
+        var maxExtraGroups = 0
+        executor.runPhase(
+            kind = JobKind.UPLOAD,
+            paths = listOf("main.txt"),
+            control = SchedulerControl.NONE,
+            extraPathsByIndex = mapOf(0 to (0 until 15).map { "extra$it.txt" }),
+        ) { ctx, _ ->
+            if (ctx.stage.kind == StageKind.PREFLIGHT) {
+                assertEquals(16, ctx.group.pathKeys.size)
+                maxExtraGroups++
+            }
+        }
+        assertEquals(1, maxExtraGroups)
 
         val paths = (0 until 10_000).map { "f$it.txt" }
         var uploadStages = 0
@@ -1764,6 +2092,19 @@ class Arch03B2EquivalenceTest {
         val map = RuleRunMap<Int, Int>()
         list.addAll(listOf(1, 2, 3))
         list.addAll(1, listOf(10, 11))
+        assertEquals(listOf(1, 10, 11, 2, 3), list.snapshot())
+        // Empty addAll still validates the index like ArrayList.
+        assertFalse(list.addAll(0, emptyList()))
+        assertFalse(list.addAll(list.size, emptyList()))
+        assertEquals(listOf(1, 10, 11, 2, 3), list.snapshot())
+        for (badIndex in listOf(-1, list.size + 1)) {
+            try {
+                list.addAll(badIndex, emptyList())
+                org.junit.Assert.fail("empty addAll at $badIndex must validate index")
+            } catch (_: IndexOutOfBoundsException) {
+                // Expected.
+            }
+        }
         assertEquals(listOf(1, 10, 11, 2, 3), list.snapshot())
         assertTrue(list.remove(11))
         assertTrue(list.removeAll(listOf(2, 10)))

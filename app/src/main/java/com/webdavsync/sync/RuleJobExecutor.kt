@@ -43,13 +43,11 @@ internal class RuleRunList<T> : AbstractMutableList<T>() {
     }
 
     override fun addAll(index: Int, elements: Collection<T>): Boolean = synchronized(lock) {
-        if (elements.isEmpty()) {
-            false
-        } else {
-            // Validate index even for a non-empty range, matching ArrayList.
-            if (index < 0 || index > items.size) {
-                throw IndexOutOfBoundsException("Index: $index, Size: ${items.size}")
-            }
+        // Validate index even for an empty range, matching ArrayList.
+        if (index < 0 || index > items.size) {
+            throw IndexOutOfBoundsException("Index: $index, Size: ${items.size}")
+        }
+        if (elements.isEmpty()) false else {
             items.addAll(index, elements)
             true
         }
@@ -394,6 +392,12 @@ internal class RuleJobExecutor(
                 hookFailures = emptyList(),
             )
         }
+        // Validate before entering the scheduler: invalid group input must fail
+        // closed with no stage callbacks, afterGroup hooks or side effects.
+        val validationErrors = scheduler.validateInput(groups)
+        if (validationErrors.isNotEmpty()) {
+            throw JobValidationException(validationErrors)
+        }
         val alignedControl = AlignedActionControl(control, kind)
         val executor = StageExecutor { context ->
             try {
@@ -430,8 +434,9 @@ internal class RuleJobExecutor(
      *   before any restore mutation). Once restore starts it runs through
      *   COMMIT.
      * - EXPIRE_LOCAL: PREFLIGHT + VERIFY_BASELINE run as one action and stop
-     *   may be observed before DELETE_LOCAL (the original loop's pre-delete
-     *   safe boundary); the actual delete+commit then finish.
+     *   may be observed before stage index 2 DELETE_LOCAL (the original loop's
+     *   pre-delete safe boundary); boundary 3 COMMIT is not a stop point (the
+     *   mutation already happened in DELETE_LOCAL).
      *
      * While the next canonical stage boundary is not aligned (`state()` returns
      * RUNNING without invoking the delegate), the scheduler's internal
@@ -451,7 +456,7 @@ internal class RuleJobExecutor(
         // the canonical plan), and expiry's pre-delete boundary.
         private val allowedBoundaries: Set<Int> = when (kind) {
             JobKind.CONFLICT_COPY -> setOf(0, 5, 7)
-            JobKind.EXPIRE_LOCAL -> setOf(0, 3)
+            JobKind.EXPIRE_LOCAL -> setOf(0, 2)
             else -> setOf(0)
         }
         @Volatile
@@ -484,7 +489,18 @@ internal class RuleJobExecutor(
             .map { pathKeyFor(it) }
             .filter { it != pathKey }
             .distinct()
-            .take(TransferJobLimits.MAX_PATHS_PER_GROUP - 1)
+        if (extraKeys.size > TransferJobLimits.MAX_PATHS_PER_GROUP - 1) {
+            throw JobValidationException(
+                listOf(
+                    JobValidationError(
+                        JobValidationCode.INVALID_PATH_GROUP,
+                        "extraPathKeys must be distinct and bounded by " +
+                            "${TransferJobLimits.MAX_PATHS_PER_GROUP - 1} extra paths " +
+                            "(group paths are capped at ${TransferJobLimits.MAX_PATHS_PER_GROUP})",
+                    ),
+                ),
+            )
+        }
         val kindTag = kind.name.lowercase(Locale.ROOT)
         val job = TransferJob(
             id = "job-$kindTag-$index",
@@ -518,18 +534,16 @@ internal class RuleJobExecutor(
     companion object {
         /**
          * Binds a rule to an opaque account/root/local scope. Invalid rule
-         * remote paths or invalid non-blank local identities fail closed with
+         * remote paths and invalid/blank local identities fail closed with
          * [JobValidationException] instead of being normalized to account root
          * or dropped (which would collapse distinct rule scopes).
          */
         fun scopeFor(profile: ServerProfile, rule: FolderRule): JobScope {
             val account = JobKeys.accountBinding(profile.baseUrl, profile.username)
             val root = JobPaths.normalizeRemoteRoot(rule.remotePath).getOrThrow()
-            val localIdentity = rule.localTreeUri.takeIf { it.isNotBlank() }
-            if (localIdentity != null) {
-                JobPaths.validateLocalIdentity(localIdentity)?.let { error ->
-                    throw JobValidationException(listOf(error))
-                }
+            val localIdentity = rule.localTreeUri
+            JobPaths.validateLocalIdentity(localIdentity)?.let { error ->
+                throw JobValidationException(listOf(error))
             }
             return JobScope(
                 profileAccount = account,
