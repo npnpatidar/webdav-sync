@@ -9,6 +9,12 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.ChecksumAlgorithm
 import com.webdavsync.sync.ConfigArchive
+import com.webdavsync.sync.FsNode
+import com.webdavsync.sync.InvalidResponseException
+import com.webdavsync.sync.LocalFs
+import com.webdavsync.sync.SyncPhase
+import com.webdavsync.sync.SyncProgressSnapshot
+import com.webdavsync.sync.TransferProgressTracker
 import com.webdavsync.sync.ConfigArchiveException
 import com.webdavsync.sync.ConfigState
 import com.webdavsync.sync.ContentHash
@@ -39,6 +45,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -171,8 +178,15 @@ class RemoteContentVerificationTest {
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("streaming"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("bandwidth"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("mismatch"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("always stream"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("file boundaries"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("no separate retry/backoff"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("Baseline mismatches"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("Explicit conflict resolution"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("trash-retention"))
         assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("off by default"))
         assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("re-download"))
+        assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("encrypted rules always stream/decrypt"))
     }
 
     // ---- BASELINE verification ---------------------------------------------
@@ -1353,4 +1367,800 @@ class RemoteContentVerificationTest {
         assertTrue(unsupportedSummary.messages.any { it.contains("remote content verification failed") })
         assertTrue(noTemps(unsupported, unsupportedRoot))
     }
+
+    // ---- review-fix coverage ------------------------------------------------
+
+    @Test
+    fun expiryVerificationPositiveDeleteMismatchAndUppercaseDisabledVsEnabled() {
+        fun expiredFixture(
+            content: String = "hello",
+            storedHash: String = sha("hello"),
+            settings: AppSettings = verifyOn,
+        ): Pair<EngineFixture, FakeLocalFs.Node> {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", deleteAfterDays = 7,
+            )
+            val node = f.fs.addFile(root, "a.txt", content.toByteArray(), modified = 500L)
+            f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+            f.setState(
+                listOf(rule),
+                listOf(
+                    f.record(
+                        rule, node, syncedAt = f.now - 8 * day,
+                        remoteSize = 5, localSize = 5, localModified = 500L,
+                        remoteModified = 500L, localHash = storedHash,
+                    ),
+                ),
+                settings = settings,
+            )
+            return f to node
+        }
+
+        // Verification enabled + fresh matching baseline hash deletes expired local.
+        val (ok, okNode) = expiredFixture()
+        val okSummary = sync(ok)
+        assertEquals(0, okSummary.errors)
+        assertEquals(1, okSummary.deletedExpired)
+        assertFalse(okNode.exists())
+        assertTrue(ok.store.state.syncedFiles.single().tombstone)
+
+        // Verification enabled + same-size/same-mtime content edit blocks deletion.
+        val (bad, badNode) = expiredFixture(content = "HELLO")
+        val badSummary = sync(bad)
+        assertEquals(1, badSummary.errors)
+        assertEquals(0, badSummary.deletedExpired)
+        assertTrue(badNode.exists())
+        assertArrayEquals("HELLO".toByteArray(), badNode.content)
+        assertFalse(bad.store.state.syncedFiles.single().tombstone)
+        assertTrue(badSummary.messages.any { it.contains("content changed since sync") })
+
+        // Non-canonical uppercase legacy hash: disabled mode keeps the
+        // historical exact-string comparison (kept, no delete), while enabled
+        // verification canonicalizes constant-time and deletes.
+        val upper = sha("hello").uppercase(Locale.US)
+        val (off, offNode) = expiredFixture(storedHash = upper, settings = AppSettings())
+        val offSummary = sync(off)
+        assertEquals(0, offSummary.errors)
+        assertEquals(0, offSummary.deletedExpired)
+        assertTrue(offNode.exists())
+        assertFalse(off.store.state.syncedFiles.single().tombstone)
+        assertTrue(offSummary.messages.any { it.contains("content changed since sync") })
+
+        val (on, onNode) = expiredFixture(storedHash = upper, settings = verifyOn)
+        val onSummary = sync(on)
+        assertEquals(0, onSummary.errors)
+        assertEquals(1, onSummary.deletedExpired)
+        assertFalse(onNode.exists())
+        assertTrue(on.store.state.syncedFiles.single().tombstone)
+    }
+
+    @Test
+    fun unreadableLocalHashOpenInputExceptionUsesStandardVerificationFailure() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val payload = "hello".toByteArray()
+        f.fs.addFile(root, "a.txt", payload, modified = 500L)
+        f.remote.addFile("sync/a.txt", payload, modified = 500L)
+        // Force the fresh MD5 local-digest path to open the local file.
+        f.remote.checksums["sync/a.txt"] = ServerChecksum(
+            ChecksumAlgorithm.MD5, digestHex(ChecksumAlgorithm.MD5, payload),
+        )
+        f.setState(listOf(rule), settings = verifyOn)
+
+        val throwingFs = object : LocalFs by f.fs {
+            override fun openInput(node: FsNode): InputStream? {
+                if (node.name == "a.txt") throw IOException("RAW_PROVIDER_SECRET")
+                return f.fs.openInput(node)
+            }
+        }
+        val summary = runBlocking {
+            SyncEngine(f.deps.copy(fs = throwingFs)).runAll()
+        }
+        assertEquals(1, summary.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.remote.rangeGetCalls.isEmpty())
+        assertTrue(summary.messages.any {
+            it.contains("remote content verification failed for a.txt") &&
+                it.contains("cannot read local file")
+        })
+        assertFalse(summary.messages.any { it.contains("RAW_PROVIDER_SECRET") })
+        assertArrayEquals(payload, f.remote.files["sync/a.txt"])
+        assertTrue(noTemps(f, root))
+    }
+
+    @Test
+    fun replaceDownloadVerificationReadsLocalHashOnceAndKeepsSnapshotGuard() {
+        // Match: one fresh pre-GET hash for baseline guard + expectedLocalHash,
+        // plus the deliberate post-GET snapshot guard re-hash.
+        val ok = EngineFixture()
+        val okRoot = ok.tree()
+        val okRule = ok.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true, allowMassDeletes = true,
+        )
+        val okLocal = ok.fs.addFile(okRoot, "a.txt", "OLD".toByteArray(), modified = 500L)
+        ok.remote.addFile("sync/a.txt", "NEW-REMOTE".toByteArray(), modified = 700L)
+        ok.remote.etags["sync/a.txt"] = "\"e2\""
+        ok.setState(
+            listOf(okRule),
+            listOf(
+                ok.record(
+                    okRule, okLocal, relativePath = "a.txt", syncedAt = ok.now - 1000L,
+                    remoteSize = 3, localSize = 3, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        val okSummary = sync(ok)
+        assertEquals(0, okSummary.errors)
+        assertEquals(1, okSummary.downloaded)
+        assertEquals(2, ok.fs.openInputAttemptsByName["a.txt"])
+        val replaced = ok.fs.children(okRoot).single { it.name == "a.txt" } as FakeLocalFs.Node
+        assertArrayEquals("NEW-REMOTE".toByteArray(), replaced.content)
+
+        // Mismatch guard fails after exactly one pre-GET local read.
+        val bad = EngineFixture()
+        val badRoot = bad.tree()
+        val badRule = bad.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true, allowMassDeletes = true,
+        )
+        val badLocal = bad.fs.addFile(badRoot, "a.txt", "OLD".toByteArray(), modified = 500L)
+        badLocal.content = "NEW".toByteArray() // same size + mtime, edited locally
+        bad.remote.addFile("sync/a.txt", "REMOTE".toByteArray(), modified = 700L)
+        bad.remote.etags["sync/a.txt"] = "\"e2\""
+        bad.setState(
+            listOf(badRule),
+            listOf(
+                bad.record(
+                    badRule, badLocal, relativePath = "a.txt", syncedAt = bad.now - 1000L,
+                    remoteSize = 3, localSize = 3, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        val badSummary = sync(bad)
+        assertEquals(1, badSummary.conflicts)
+        assertEquals(1, bad.fs.openInputAttemptsByName["a.txt"])
+        assertArrayEquals("NEW".toByteArray(), badLocal.content)
+
+        // Local change during GET is still caught by the post-GET snapshot
+        // guard using the same expectedLocalHash.
+        val race = EngineFixture()
+        val raceRoot = race.tree()
+        val raceRule = race.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true, allowMassDeletes = true,
+        )
+        val raceLocal = race.fs.addFile(raceRoot, "a.txt", "OLD".toByteArray(), modified = 500L)
+        race.remote.addFile("sync/a.txt", "NEW-REMOTE".toByteArray(), modified = 700L)
+        race.remote.etags["sync/a.txt"] = "\"e2\""
+        race.setState(
+            listOf(raceRule),
+            listOf(
+                race.record(
+                    raceRule, raceLocal, relativePath = "a.txt", syncedAt = race.now - 1000L,
+                    remoteSize = 3, localSize = 3, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        race.remote.beforeGet = { path ->
+            if (path == "sync/a.txt") raceLocal.content = "NEW".toByteArray()
+        }
+        val raceSummary = sync(race)
+        assertEquals(1, raceSummary.errors)
+        assertArrayEquals("NEW".toByteArray(), raceLocal.content)
+        assertTrue(race.fs.children(raceRoot).none { (it.name ?: "").startsWith(".wds-trash-") })
+        assertEquals(sha("OLD"), race.store.state.syncedFiles.single().localHash)
+        assertTrue(noTemps(race, raceRoot))
+    }
+
+    @Test
+    fun pauseDuringDestructiveVerificationClearsProgressAndSkipsMutation() {
+        // Remote delete pause after successful pre-delete verification.
+        val del = EngineFixture()
+        val delRoot = del.tree()
+        val delRule = del.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true, allowMassDeletes = true,
+        )
+        val delLocal = del.fs.addFile(delRoot, "gone.txt", "REMOTE".toByteArray(), modified = 500L)
+        del.remote.addFile("sync/gone.txt", "REMOTE".toByteArray(), modified = 500L)
+        del.remote.etags["sync/gone.txt"] = "\"e1\""
+        del.setState(
+            listOf(delRule),
+            listOf(
+                del.record(
+                    delRule, delLocal, relativePath = "gone.txt", syncedAt = del.now - 1000L,
+                    remoteSize = 6, localSize = 6, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("REMOTE"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        assertTrue(del.fs.delete(delLocal))
+        val delControl = TransferControl()
+        val delSnapshots = mutableListOf<SyncProgressSnapshot>()
+        val delListenerTracker = TransferProgressTracker(
+            clock = { del.now }, minUpdateIntervalMs = 0L, listener = { delSnapshots += it },
+        )
+        del.remote.openGetRangeHandler = { _, bytes ->
+            delControl.requestPause()
+            RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+        }
+        val delSummary = runBlocking {
+            SyncEngine(deps = del.deps, progress = delListenerTracker, control = delControl).runAll()
+        }
+        assertTrue(delSummary.paused)
+        assertEquals(0, delSummary.errors)
+        assertTrue(del.remote.moveCalls.isEmpty())
+        assertTrue(del.remote.files.containsKey("sync/gone.txt"))
+        assertTrue(del.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        assertTrue(del.store.state.syncedFiles.single().localHash == sha("REMOTE"))
+        val delLatest = delListenerTracker.latest()
+        assertEquals(SyncPhase.PAUSED, delLatest.phase)
+        assertNull(delLatest.currentRelativePath)
+        assertNull(delLatest.currentFileTotal)
+        assertEquals(0L, delLatest.currentFileBytes)
+        assertEquals(0, delLatest.errors)
+        assertTrue(delSnapshots.last().let { it.phase == SyncPhase.PAUSED && it.currentRelativePath == null })
+
+        // Replace upload pause after successful pre-replace verification.
+        val rep = EngineFixture()
+        val repRoot = rep.tree()
+        val repRule = rep.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true, allowMassDeletes = true,
+        )
+        val repLocal = rep.fs.addFile(repRoot, "a.txt", "NEW".toByteArray(), modified = 900L)
+        rep.remote.addFile("sync/a.txt", "OLD".toByteArray(), modified = 500L)
+        rep.remote.etags["sync/a.txt"] = "\"e1\""
+        rep.setState(
+            listOf(repRule),
+            listOf(
+                rep.record(
+                    repRule, repLocal, relativePath = "a.txt", syncedAt = rep.now - 1000L,
+                    remoteSize = 3, localSize = 3, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        val repControl = TransferControl()
+        val repTracker = TransferProgressTracker(clock = { rep.now }, minUpdateIntervalMs = 0L)
+        rep.remote.openGetRangeHandler = { _, bytes ->
+            repControl.requestPause()
+            RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+        }
+        val repSummary = runBlocking {
+            SyncEngine(deps = rep.deps, progress = repTracker, control = repControl).runAll()
+        }
+        assertTrue(repSummary.paused)
+        assertEquals(0, repSummary.errors)
+        assertEquals(0, repSummary.uploaded)
+        assertTrue(rep.remote.putReplaceCalls.isEmpty())
+        assertTrue(rep.remote.moveCalls.isEmpty())
+        assertArrayEquals("OLD".toByteArray(), rep.remote.files["sync/a.txt"])
+        assertEquals(sha("OLD"), rep.store.state.syncedFiles.single().localHash)
+        val repLatest = repTracker.latest()
+        assertEquals(SyncPhase.PAUSED, repLatest.phase)
+        assertNull(repLatest.currentRelativePath)
+        assertNull(repLatest.currentFileTotal)
+        assertEquals(0, repLatest.errors)
+    }
+
+    @Test
+    fun baselineStopDrainsCollectedVerificationMismatchAndError() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        val a = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        val b = f.fs.addFile(root, "b.txt", "hello".toByteArray(), modified = 500L)
+        val c = f.fs.addFile(root, "c.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/b.txt", "HELLO".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/c.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.checksums["sync/b.txt"] = ServerChecksum(
+            ChecksumAlgorithm.SHA256, sha("HELLO"),
+        )
+        f.setState(listOf(rule), settings = verifyOn)
+
+        val control = TransferControl()
+        f.fs.openInputPredicate = { it.name == "a.txt" }
+        f.fs.onOpenInput = { node -> if (node.name == "c.txt") control.requestPause() }
+        val summary = runBlocking {
+            SyncEngine(deps = f.deps, control = control).runAll()
+        }
+        assertTrue(summary.paused)
+        assertEquals(1, summary.errors)
+        assertEquals(1, summary.conflicts)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.remote.rangeGetCalls.isEmpty())
+        assertTrue(summary.messages.any { it.contains("verification failed for a.txt") })
+        assertTrue(summary.messages.any {
+            it.contains("verification mismatch for b.txt") &&
+                it.contains("did not create a baseline record")
+        })
+        assertTrue(summary.messages.any { it.contains("conflict (kept both sides) b.txt") })
+        val log = f.store.state.logs.single()
+        assertEquals(com.webdavsync.data.LogOutcome.ERROR, log.outcome)
+        assertTrue(log.message.contains("a.txt"))
+        assertTrue(log.message.contains("b.txt"))
+        assertArrayEquals("hello".toByteArray(), a.content)
+        assertArrayEquals("hello".toByteArray(), b.content)
+        assertArrayEquals("hello".toByteArray(), c.content)
+        assertArrayEquals("HELLO".toByteArray(), f.remote.files["sync/b.txt"])
+    }
+
+    @Test
+    fun verificationGetPartialInvalidResponseAndUnsatisfiableFailClosed() {
+        fun fixture(): EngineFixture {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+            f.setState(listOf(rule), settings = verifyOn)
+            return f
+        }
+
+        // 206 Partial on a plain offset-0 verification GET.
+        val partial = fixture()
+        partial.remote.openGetRangeHandler = { _, bytes ->
+            val data = bytes!!
+            RangeGetResult.Partial(
+                body = data.toResponseBody("application/octet-stream".toMediaType()),
+                start = 0L,
+                endInclusive = data.size - 1L,
+                total = data.size.toLong(),
+            )
+        }
+        val partialSummary = sync(partial)
+        assertEquals(1, partialSummary.errors)
+        assertEquals(0, partialSummary.conflicts)
+        assertTrue(partial.store.state.syncedFiles.isEmpty())
+        assertTrue(partialSummary.messages.any { it.contains("unexpected partial response") })
+        assertArrayEquals("hello".toByteArray(), partial.remote.files["sync/a.txt"])
+
+        // Malformed Content-Range surfaces as InvalidResponseException from the
+        // client and fails verification without creating a baseline.
+        val malformed = fixture()
+        malformed.remote.openGetRangeHandler = { call, _ ->
+            throw InvalidResponseException(
+                "GET ${call.path}: invalid or missing Content-Range header on 206 response",
+            )
+        }
+        val malformedSummary = sync(malformed)
+        assertEquals(1, malformedSummary.conflicts)
+        assertTrue(malformed.store.state.syncedFiles.isEmpty())
+        assertTrue(malformedSummary.messages.any {
+            it.contains("remote content verification mismatch for a.txt") &&
+                it.contains("Content-Range")
+        })
+        assertTrue(noTemps(malformed, malformed.fs.roots.values.first()))
+
+        // 416 Unsatisfiable fails closed as verification error.
+        val unsatisfiable = fixture()
+        unsatisfiable.remote.openGetRangeHandler = { _, bytes ->
+            RangeGetResult.Unsatisfiable(
+                total = bytes!!.size.toLong(),
+                message = "GET sync/a.txt: requested range is not satisfiable (416)",
+            )
+        }
+        val unSummary = sync(unsatisfiable)
+        assertEquals(1, unSummary.errors)
+        assertTrue(unsatisfiable.store.state.syncedFiles.isEmpty())
+        assertTrue(unSummary.messages.any { it.contains("unsatisfiable") })
+        assertArrayEquals("hello".toByteArray(), unsatisfiable.remote.files["sync/a.txt"])
+    }
+
+    @Test
+    fun verificationMalformedEtagTruncatedBodyAndUnknownLengthCapFailClosed() {
+        // Malformed listing ETag fails before any GET.
+        val etag = EngineFixture()
+        val etagRoot = etag.tree()
+        val etagRule = etag.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        etag.fs.addFile(etagRoot, "a.txt", "hello".toByteArray(), modified = 500L)
+        etag.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+        etag.remote.etags["sync/a.txt"] = "not-a-quoted-etag"
+        etag.setState(listOf(etagRule), settings = verifyOn)
+        val etagSummary = sync(etag)
+        assertEquals(1, etagSummary.errors)
+        assertTrue(etag.remote.rangeGetCalls.isEmpty())
+        assertTrue(etag.store.state.syncedFiles.isEmpty())
+        assertTrue(etagSummary.messages.any { it.contains("malformed remote ETag") })
+
+        // Truncated body (clean EOF shorter than expected listing size) conflicts.
+        val trunc = EngineFixture()
+        val truncRoot = trunc.tree()
+        val truncRule = trunc.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        trunc.fs.addFile(truncRoot, "a.txt", "hello".toByteArray(), modified = 500L)
+        trunc.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+        trunc.setState(listOf(truncRule), settings = verifyOn)
+        trunc.remote.openGetRangeHandler = { _, bytes ->
+            RangeGetResult.Full(
+                scriptedResponseBody(bytes!!, deliverBytes = 2),
+            )
+        }
+        val truncSummary = sync(trunc)
+        assertEquals(1, truncSummary.conflicts)
+        assertTrue(trunc.store.state.syncedFiles.isEmpty())
+        assertTrue(truncSummary.messages.any { it.contains("size mismatch") })
+        assertArrayEquals("hello".toByteArray(), trunc.remote.files["sync/a.txt"])
+
+        // Unknown-length encrypted remote whose response body exceeds the
+        // bounded unknown-length verification cap fails closed before reading.
+        val pass = "correct horse battery staple"
+        val cap = EngineFixture()
+        val capRoot = cap.tree()
+        val capRule = cap.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "vault", encryption = true, passphrase = pass,
+        )
+        cap.fs.addFile(capRoot, "a.txt", "secret".toByteArray(), modified = 500L)
+        cap.remote.addFile("vault/a.txt.enc", encrypt("secret", pass), modified = 500L)
+        cap.remote.listedSizes["vault/a.txt.enc"] = -1L
+        cap.setState(listOf(capRule), settings = verifyOn)
+        cap.remote.openGetRangeHandler = { _, _ ->
+            RangeGetResult.Full(object : ResponseBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength(): Long = SyncEngine.MAX_UNKNOWN_REMOTE_BYTES + 1L
+                override fun source(): BufferedSource = Buffer().write(ByteArray(0))
+            })
+        }
+        val capSummary = sync(cap)
+        assertEquals(1, capSummary.errors)
+        assertTrue(cap.store.state.syncedFiles.isEmpty())
+        assertTrue(capSummary.messages.any { it.contains("exceeds verification limit") })
+        assertTrue(noTemps(cap, capRoot))
+    }
+
+    @Test
+    fun encryptedWrongPassphraseAuthTagPaddingFailAndPaddedWds4Verifies() {
+        val pass = "correct horse battery staple"
+        val plain = "secret payload"
+        fun encryptedFixture(cipher: ByteArray, rulePass: String, padded: Boolean = false): EngineFixture {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "vault", encryption = true,
+                passphrase = rulePass, padEncryptedSizes = padded,
+            )
+            f.fs.addFile(root, "a.txt", plain.toByteArray(), modified = 500L)
+            f.remote.addFile("vault/a.txt.enc", cipher, modified = 500L)
+            f.setState(listOf(rule), settings = verifyOn)
+            return f
+        }
+
+        // Wrong passphrase fails decryption closed (no baseline, no temp).
+        val wrong = encryptedFixture(encrypt(plain, "different passphrase"), pass)
+        val wrongSummary = sync(wrong)
+        assertEquals(1, wrongSummary.errors)
+        assertEquals(0, wrongSummary.conflicts)
+        assertTrue(wrong.store.state.syncedFiles.isEmpty())
+        assertTrue(wrongSummary.messages.any { it.contains("cannot decrypt remote content") })
+        assertTrue(noTemps(wrong, wrong.fs.roots.values.first()))
+
+        // Tampered authentication tag fails closed.
+        val goodCipher = encrypt(plain, pass)
+        val badTag = goodCipher.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 1).toByte() }
+        val tag = encryptedFixture(badTag, pass)
+        val tagSummary = sync(tag)
+        assertEquals(1, tagSummary.errors)
+        assertTrue(tag.store.state.syncedFiles.isEmpty())
+        assertTrue(tagSummary.messages.any { it.contains("cannot decrypt remote content") })
+
+        // Validly authenticated WDS4 with non-zero padding is rejected.
+        val badPadOut = ByteArrayOutputStream()
+        FileCrypto.encryptPaddedWithParams(
+            ByteArrayInputStream(plain.toByteArray()), badPadOut, pass,
+            iterations = 10_000, salt = ByteArray(16) { 1 }, baseNonce = ByteArray(8) { 2 },
+            plainSize = plain.toByteArray().size.toLong(), paddingByte = 1,
+        )
+        val padding = encryptedFixture(badPadOut.toByteArray(), pass, padded = true)
+        val paddingSummary = sync(padding)
+        assertEquals(1, paddingSummary.errors)
+        assertTrue(padding.store.state.syncedFiles.isEmpty())
+        assertTrue(paddingSummary.messages.any { it.contains("cannot decrypt remote content") })
+
+        // Valid padded WDS4 verifies by streaming/decrypting (even with wire checksum).
+        val paddedOut = ByteArrayOutputStream()
+        FileCrypto.encryptPadded(
+            ByteArrayInputStream(plain.toByteArray()), paddedOut, pass, plain.toByteArray().size.toLong(),
+        )
+        val paddedCipher = paddedOut.toByteArray()
+        val valid = encryptedFixture(paddedCipher, pass, padded = true)
+        valid.remote.etags["vault/a.txt.enc"] = "\"e1\""
+        valid.remote.checksums["vault/a.txt.enc"] = ServerChecksum(
+            ChecksumAlgorithm.SHA256, sha(paddedCipher),
+        )
+        val validSummary = sync(valid)
+        assertEquals(0, validSummary.errors)
+        assertEquals(0, validSummary.conflicts)
+        assertEquals(1, valid.remote.rangeGetCalls.size)
+        val record = valid.store.state.syncedFiles.single()
+        assertEquals("BASELINE", record.direction)
+        assertEquals(sha(plain), record.localHash)
+        assertTrue(noTemps(valid, valid.fs.roots.values.first()))
+    }
+
+    @Test
+    fun destructiveMd5AndSha512ChecksumsUseStreamingFallback() {
+        for (algorithm in listOf(ChecksumAlgorithm.MD5, ChecksumAlgorithm.SHA512)) {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val payload = "REMOTE".toByteArray()
+            val dummy = f.fs.addFile(root, "gone.txt", payload, modified = 500L)
+            f.remote.addFile("sync/gone.txt", payload, modified = 500L)
+            f.remote.etags["sync/gone.txt"] = "\"e1\""
+            f.remote.checksums["sync/gone.txt"] = ServerChecksum(
+                algorithm, digestHex(algorithm, payload),
+            )
+            f.setState(
+                listOf(rule),
+                listOf(
+                    f.record(
+                        rule, dummy, relativePath = "gone.txt", syncedAt = f.now - 1000L,
+                        remoteSize = 6, localSize = 6, localModified = 500L,
+                        remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha(payload),
+                    ),
+                ),
+                settings = verifyOn,
+            )
+            assertTrue(f.fs.delete(dummy))
+            val summary = sync(f)
+            assertEquals("$algorithm errors", 0, summary.errors)
+            assertEquals("$algorithm must stream for recorded-baseline proof", 1, f.remote.rangeGetCalls.size)
+            assertFalse(f.remote.files.containsKey("sync/gone.txt"))
+            assertTrue(f.remote.files.keys.any { it.startsWith("sync/.wds-trash/") })
+        }
+    }
+
+    @Test
+    fun conflictingDuplicateChecksumsFailClosedAndIdenticalDuplicatesVerify() {
+        val pass = "correct horse battery staple"
+        val plain = "secret payload"
+        val cipher = encrypt(plain, pass)
+
+        fun encryptedFixture(): EngineFixture {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "vault", encryption = true, passphrase = pass,
+            )
+            f.fs.addFile(root, "a.txt", plain.toByteArray(), modified = 500L)
+            f.remote.addFile("vault/a.txt.enc", cipher, modified = 500L)
+            f.setState(listOf(rule), settings = verifyOn)
+            return f
+        }
+
+        // Listing and response Digest agree on algorithm but disagree on value.
+        val conflict = encryptedFixture()
+        conflict.remote.checksums["vault/a.txt.enc"] = ServerChecksum(
+            ChecksumAlgorithm.SHA256, sha(cipher),
+        )
+        conflict.remote.getResponseChecksum = { _, _ ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, "0".repeat(64))
+        }
+        val conflictSummary = sync(conflict)
+        assertEquals(1, conflictSummary.conflicts)
+        assertTrue(conflict.store.state.syncedFiles.isEmpty())
+        assertTrue(conflictSummary.messages.any {
+            it.contains("contradictory server checksum metadata") && it.contains("sha-256")
+        })
+        assertArrayEquals(cipher, conflict.remote.files["vault/a.txt.enc"])
+
+        // Identical duplicate checksum values dedupe and verify normally.
+        val identical = encryptedFixture()
+        identical.remote.checksums["vault/a.txt.enc"] = ServerChecksum(
+            ChecksumAlgorithm.SHA256, sha(cipher),
+        )
+        identical.remote.getResponseChecksum = { _, _ ->
+            ServerChecksum(ChecksumAlgorithm.SHA256, sha(cipher))
+        }
+        val identicalSummary = sync(identical)
+        assertEquals(0, identicalSummary.errors)
+        assertEquals(0, identicalSummary.conflicts)
+        assertEquals("BASELINE", identical.store.state.syncedFiles.single().direction)
+
+        // Plain destructive path streaming fallback also rejects contradictory
+        // MD5 listing vs response metadata and blocks deletion.
+        val del = EngineFixture()
+        val delRoot = del.tree()
+        val delRule = del.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val payload = "REMOTE".toByteArray()
+        val dummy = del.fs.addFile(delRoot, "gone.txt", payload, modified = 500L)
+        del.remote.addFile("sync/gone.txt", payload, modified = 500L)
+        del.remote.etags["sync/gone.txt"] = "\"e1\""
+        del.remote.checksums["sync/gone.txt"] = ServerChecksum(
+            ChecksumAlgorithm.MD5, digestHex(ChecksumAlgorithm.MD5, payload),
+        )
+        del.remote.getResponseChecksum = { _, _ ->
+            ServerChecksum(ChecksumAlgorithm.MD5, "0".repeat(32))
+        }
+        del.setState(
+            listOf(delRule),
+            listOf(
+                del.record(
+                    delRule, dummy, relativePath = "gone.txt", syncedAt = del.now - 1000L,
+                    remoteSize = 6, localSize = 6, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha(payload),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        assertTrue(del.fs.delete(dummy))
+        val delSummary = sync(del)
+        assertEquals(1, delSummary.errors)
+        assertTrue(del.remote.moveCalls.isEmpty())
+        assertTrue(del.remote.files.containsKey("sync/gone.txt"))
+        assertTrue(delSummary.messages.any { it.contains("contradictory server checksum metadata") })
+    }
+
+    @Test
+    fun verificationGetRetriesAreNotCountedInDestructiveDiagnostics() {
+        // Delete remote: verification GET increments client retry counter; the
+        // DELETE transfer diagnostic must still report zero mutation retries.
+        val del = EngineFixture()
+        val delRoot = del.tree()
+        val delRule = del.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val delLocal = del.fs.addFile(delRoot, "gone.txt", "REMOTE".toByteArray(), modified = 500L)
+        del.remote.addFile("sync/gone.txt", "REMOTE".toByteArray(), modified = 500L)
+        del.remote.etags["sync/gone.txt"] = "\"e1\""
+        del.setState(
+            listOf(delRule),
+            listOf(
+                del.record(
+                    delRule, delLocal, relativePath = "gone.txt", syncedAt = del.now - 1000L,
+                    remoteSize = 6, localSize = 6, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("REMOTE"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        assertTrue(del.fs.delete(delLocal))
+        del.remote.openGetRangeHandler = { _, bytes ->
+            del.remote.reportedRetryCount += 1
+            RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+        }
+        val delSummary = sync(del)
+        assertEquals(0, delSummary.errors)
+        val delDiag = del.store.state.transferDiagnostics.single { it.direction == "DELETE" }
+        assertEquals(0, delDiag.retries)
+        assertEquals(1, delDiag.attempts)
+        assertEquals(1, del.remote.reportedRetryCount)
+
+        // Replace upload: same accounting for the UPLOAD diagnostic.
+        val rep = EngineFixture()
+        val repRoot = rep.tree()
+        val repRule = rep.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateEdits = true, allowMassDeletes = true,
+        )
+        val repLocal = rep.fs.addFile(repRoot, "a.txt", "NEW".toByteArray(), modified = 900L)
+        rep.remote.addFile("sync/a.txt", "OLD".toByteArray(), modified = 500L)
+        rep.remote.etags["sync/a.txt"] = "\"e1\""
+        rep.setState(
+            listOf(repRule),
+            listOf(
+                rep.record(
+                    repRule, repLocal, relativePath = "a.txt", syncedAt = rep.now - 1000L,
+                    remoteSize = 3, localSize = 3, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                ),
+            ),
+            settings = verifyOn,
+        )
+        rep.remote.openGetRangeHandler = { _, bytes ->
+            rep.remote.reportedRetryCount += 1
+            RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+        }
+        val repSummary = sync(rep)
+        assertEquals(0, repSummary.errors)
+        assertEquals(1, repSummary.uploaded)
+        val repDiag = rep.store.state.transferDiagnostics.single { it.direction == "UPLOAD" }
+        assertEquals(0, repDiag.retries)
+        assertEquals(1, repDiag.attempts)
+        assertEquals(1, rep.remote.reportedRetryCount)
+    }
+
+    @Test
+    fun baselineMismatchWithKeepBothConflictCopiesStaysProtectedWithoutCopy() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            keepBothConflictCopies = true, propagateEdits = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "HELLO".toByteArray(), modified = 500L)
+        f.remote.checksums["sync/a.txt"] = ServerChecksum(
+            ChecksumAlgorithm.SHA256, sha("HELLO"),
+        )
+        f.setState(listOf(rule), settings = verifyOn)
+        val summary = sync(f)
+        assertEquals(1, summary.conflicts)
+        assertEquals(0, summary.errors)
+        assertEquals(0, summary.uploaded)
+        assertEquals(0, summary.downloaded)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        assertTrue(f.fs.children(root).none { (it.name ?: "").contains("conflict-phone") })
+        assertTrue(f.remote.files.keys.none { it.contains("conflict-phone") })
+        assertArrayEquals("hello".toByteArray(), local.content)
+        assertArrayEquals("HELLO".toByteArray(), f.remote.files["sync/a.txt"])
+        assertTrue(summary.messages.any { it.contains("verification mismatch for a.txt") })
+    }
+
+    @Test
+    fun conflictCopyRestoreWorksWithVerificationEnabled() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            keepBothConflictCopies = true, propagateEdits = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 600L)
+        val remoteContent = "server version".toByteArray()
+        f.remote.addFile("sync/c.txt", remoteContent, modified = 700L)
+        f.remote.etags["sync/c.txt"] = "\"e2\""
+        f.setState(listOf(rule), settings = verifyOn)
+        val summary = sync(f)
+        assertEquals(0, summary.errors)
+        assertEquals(1, summary.uploaded)
+        assertEquals(1, summary.downloaded)
+        val canonical = f.fs.children(root).single { it.isFile && it.name == "c.txt" } as FakeLocalFs.Node
+        assertArrayEquals(remoteContent, canonical.content)
+        val copyRemote = f.remote.files.keys.single { it.startsWith("sync/c.conflict-phone-") && it.endsWith(".txt") }
+        assertArrayEquals("phone".toByteArray(), f.remote.files[copyRemote])
+        assertTrue(f.store.state.syncedFiles.any { it.relativePath.startsWith("c.conflict-phone-") })
+        val canonicalRecord = f.store.state.syncedFiles.single { it.relativePath == "c.txt" }
+        assertEquals(sha(remoteContent), canonicalRecord.localHash)
+        assertTrue(noTemps(f, root))
+    }
+
+    @Test
+    fun verificationGetDoesNotEmitProgressListenerFileCallbacks() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+        f.setState(listOf(rule), settings = verifyOn)
+        val snapshots = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { f.now },
+            minUpdateIntervalMs = 0L,
+            listener = { snapshots += it },
+        )
+        val summary = runBlocking { SyncEngine(deps = f.deps, progress = tracker).runAll() }
+        assertEquals(0, summary.errors)
+        assertEquals(0, summary.conflicts)
+        assertEquals(1, f.remote.rangeGetCalls.size)
+        assertEquals("BASELINE", f.store.state.syncedFiles.single().direction)
+        assertEquals(0L, f.store.state.runMetrics.last().bytesDownloaded)
+        assertTrue(f.store.state.transferDiagnostics.isEmpty())
+        assertTrue(snapshots.isNotEmpty())
+        assertTrue(
+            "verification GET must not emit transfer/file progress callbacks: $snapshots",
+            snapshots.none { snapshot ->
+                snapshot.phase == SyncPhase.UPLOADING ||
+                    snapshot.phase == SyncPhase.DOWNLOADING ||
+                    snapshot.phase == SyncPhase.DELETING ||
+                    snapshot.currentRelativePath != null ||
+                    snapshot.currentFileBytes != 0L
+            },
+        )
+    }
+
 }

@@ -207,8 +207,12 @@ data class EngineDeps(
  * Excluded by design: opt-in trash-retention sweeps (bounded/configured
  * retention, cleanup only) and explicit per-path conflict resolution
  * ([resolveConflicts], which requires separate user confirmation and guards
- * each path/root target individually). A safety-blocked rule stops later
- * rules in the same run; earlier rules may already have completed.
+ * each path/root target individually). SYNC-02 remote content verification
+ * likewise does not guard those two explicitly user-directed/retention paths,
+ * nor keep-both conflict-copy uploads beyond normal ambiguous-PUT recovery
+ * (a conflict copy is a new file with no prior remote baseline). A
+ * safety-blocked rule stops later rules in the same run; earlier rules may
+ * already have completed.
  */
 private fun productionDeps(context: Context, store: Store): EngineDeps {
     val secretCrypto = SecretCrypto { encoded, context ->
@@ -533,6 +537,11 @@ class SyncEngine(
      * filtered-out file from a stale conflict log). [meteredNetwork] selects
      * the rule's effective bandwidth profile (sampled once by the caller; the
      * UI passes the current network state).
+     *
+     * Explicit user-directed resolution intentionally bypasses opt-in remote
+     * content verification ([AppSettings.verifyRemoteContent]) even when it
+     * is enabled: the user explicitly chooses which side to preserve, so no
+     * verification GET or baseline proof runs before the trash move.
      */
     suspend fun resolveConflicts(
         ruleId: String,
@@ -1704,9 +1713,34 @@ class SyncEngine(
             passphrase = passphrase,
             verifyRemoteContent = verifyRemoteContent,
         )
+        if (baseline.stopped) {
+            // Preserve every verification result already collected before the
+            // stop boundary (mismatches/errors/notices) in the stopped summary
+            // and log without creating baseline records or running later
+            // transfers, conflict copies, expiry or trash sweeps.
+            protectedPaths += baseline.failedPaths
+            protectedPaths += baseline.conflicts
+            protectedPaths += plannedPaths
+            stats.errors += baseline.errors
+            messages += baseline.notices
+            stats.unresolvedConflicts += baseline.conflicts
+            val stoppedConflicts = stats.unresolvedConflicts
+            for (relativePath in stoppedConflicts) {
+                messages += "${rule.name}: conflict (kept both sides) $relativePath"
+            }
+            return finishRuleRunSummary(
+                rule = rule,
+                stats = stats,
+                stopReason = stopReason,
+                unresolvedConflicts = stoppedConflicts,
+                localByPath = localByPath,
+                remoteByPath = remoteByPath,
+                messages = messages,
+            )
+        }
         newRecords += baseline.records
-        if (baseline.stopped) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         protectedPaths += baseline.failedPaths
+        protectedPaths += baseline.conflicts
         stats.errors += baseline.errors
         messages += baseline.notices
         stats.unresolvedConflicts += baseline.conflicts
@@ -1909,12 +1943,15 @@ class SyncEngine(
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
                 hashCache.invalidate(relativePath)
                 val existingRecord = recordByPath[relativePath]
+                // One fresh pre-GET local hash serves both the verification
+                // guard and expectedLocalHash (the download snapshot guard
+                // re-hashes only after the GET to catch races mid-download).
                 val currentHash = hashNode(local.node)
-                val effectiveBaselineHash = existingRecord?.localHash ?: migratedLocalHashes[relativePath]
                 if (verifyRemoteContent) {
-                    if (checkLocalBaselineHash(local.node, existingRecord?.localHash) !=
-                        LocalBaselineCheck.Match
-                    ) {
+                    val baselineHash = normalizedSha256(existingRecord?.localHash)
+                    val baselineMatches = baselineHash != null && currentHash != null &&
+                        constantTimeHexEquals(baselineHash, currentHash)
+                    if (!baselineMatches) {
                         progress?.completeFile(0L)
                         protectedPaths += relativePath
                         lateConflicts += relativePath
@@ -1922,14 +1959,17 @@ class SyncEngine(
                             "(replace download): local baseline hash missing, unreadable or mismatched — kept both sides"
                         continue
                     }
-                } else if (effectiveBaselineHash != null &&
-                    (currentHash == null || currentHash != effectiveBaselineHash)
-                ) {
-                    progress?.completeFile(0L)
-                    protectedPaths += relativePath
-                    lateConflicts += relativePath
-                    messages += "${rule.name}: local file $relativePath changed since sync"
-                    continue
+                } else {
+                    val effectiveBaselineHash = existingRecord?.localHash ?: migratedLocalHashes[relativePath]
+                    if (effectiveBaselineHash != null &&
+                        (currentHash == null || currentHash != effectiveBaselineHash)
+                    ) {
+                        progress?.completeFile(0L)
+                        protectedPaths += relativePath
+                        lateConflicts += relativePath
+                        messages += "${rule.name}: local file $relativePath changed since sync"
+                        continue
+                    }
                 }
                 val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
                 val result = downloadFile(
@@ -2307,7 +2347,8 @@ class SyncEngine(
             currentCoroutineContext().ensureActive()
             progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
             val transferStartedMs = deps.monotonicClockMs()
-            val retriesBefore = client.requestRetryCount()
+            var retriesBefore = client.requestRetryCount()
+            var verificationDone = !verifyRemoteContent
             try {
                 if (recordByPath[relativePath] == null) {
                     throw IOException("refusing to delete remote path with no baseline record (untracked)")
@@ -2326,7 +2367,14 @@ class SyncEngine(
                         remoteByPathEntry[relativePath], recordByPath[relativePath],
                         "delete remote",
                     )
-                    if (shouldStopAtBoundary()) break
+                    verificationDone = true
+                    // Count only mutation attempts in diagnostics: exclude
+                    // retries performed by the verification GET itself.
+                    retriesBefore = client.requestRetryCount()
+                    if (shouldStopAtBoundary()) {
+                        progress?.completeFile(0L)
+                        break
+                    }
                 }
                 val etagCandidate = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
                 val strongEtag = strongEtagOrNull(etagCandidate)
@@ -2372,7 +2420,11 @@ class SyncEngine(
                         localBytes = 0L,
                         wireBytes = 0L,
                         startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
+                        retries = if (verificationDone) {
+                            transferRetriesSince(client, retriesBefore)
+                        } else {
+                            0
+                        },
                         error = e,
                     ),
                 )
@@ -2502,7 +2554,8 @@ class SyncEngine(
                 SyncPhase.UPLOADING, relativePath, replaceLocal?.size?.takeIf { it >= 0L },
             )
             val transferStartedMs = deps.monotonicClockMs()
-            val retriesBefore = client.requestRetryCount()
+            var retriesBefore = client.requestRetryCount()
+            var verificationDone = !verifyRemoteContent
             try {
                 val local = replaceLocal ?: throw IOException("local file disappeared")
                 val rel = remotePathFor(
@@ -2517,7 +2570,13 @@ class SyncEngine(
                         remotePathEntry[relativePath], recordByPath[relativePath],
                         "replace upload",
                     )
-                    if (shouldStopAtBoundary()) break
+                    verificationDone = true
+                    // Exclude verification GET retries from upload diagnostics.
+                    retriesBefore = client.requestRetryCount()
+                    if (shouldStopAtBoundary()) {
+                        progress?.completeFile(0L)
+                        break
+                    }
                 }
                 val etag = strongEtagOrNull(remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath])
                 if (etag == null) {
@@ -2589,7 +2648,11 @@ class SyncEngine(
                         localBytes = replaceLocal?.size ?: -1L,
                         wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
                         startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
+                        retries = if (verificationDone) {
+                            transferRetriesSince(client, retriesBefore)
+                        } else {
+                            0
+                        },
                         error = e,
                     ),
                 )
@@ -4538,6 +4601,14 @@ class SyncEngine(
      * SYNC-01 BASELINE record creation for already-matching unrecorded pairs.
      * Progress/cache-enabled runs check pause/cancel between files and use the
      * opt-in cache; cache-off behavior matches the historical single pass.
+     *
+     * With remote content verification enabled, a mismatch is reported as an
+     * unresolved protected conflict (and a verification failure as an error);
+     * neither creates a baseline record or mutates either side. Baseline
+     * mismatches are resolved explicitly via [resolveConflicts] and do not
+     * create keep-both conflict copies or enter the CONFLICT transfer phase.
+     * On pause/cancel, results collected before the stop boundary are returned
+     * so the caller can surface them in the stopped summary/log.
      */
     private suspend fun buildBaselineRecords(
         rule: FolderRule,
@@ -4584,7 +4655,11 @@ class SyncEngine(
                 if (hashCache.enabled) {
                     currentCoroutineContext().ensureActive()
                     if (checkStop()) {
-                        return BaselineResult(records, stopped = true)
+                        return BaselineResult(
+                            records, stopped = true, conflicts = verificationConflicts,
+                            failedPaths = verificationFailedPaths, errors = verificationErrors,
+                            notices = verificationNotices,
+                        )
                     }
                 }
                 val remote = remoteByPathEntry[path] ?: continue
@@ -4805,11 +4880,16 @@ class SyncEngine(
             actual.lowercase(Locale.US).toByteArray(Charsets.US_ASCII),
         )
 
-    /** Fresh streaming local digest in [algorithm] (never uses the local hash cache). */
+    /**
+     * Fresh streaming local digest in [algorithm] (never uses the local hash
+     * cache). Returns null on any open/read failure (including a provider
+     * exception from openInput) so callers fail closed with their standard
+     * verification-failure message instead of leaking a raw provider error.
+     */
     private suspend fun hashLocalNodeFresh(node: FsNode, algorithm: ChecksumAlgorithm): String? {
         val context = currentCoroutineContext()
-        val input = deps.fs.openInput(node) ?: return null
         return try {
+            val input = deps.fs.openInput(node) ?: return null
             input.use { inp ->
                 val md = MessageDigest.getInstance(algorithm.jcaName)
                 val buffer = ByteArray(COPY_BUFFER_SIZE)
@@ -4836,6 +4916,17 @@ class SyncEngine(
      * straight into a plaintext SHA-256 hasher with no temp file), verifies
      * response/listing checksums over the wire bytes, enforces the configured
      * size cap and optional expected size/ETag, and propagates cancellation.
+     *
+     * Contradictory duplicate checksums for the same algorithm (for example a
+     * listing checksum and a response `Digest` that disagree) fail closed as
+     * a mismatch instead of silently dropping one value.
+     *
+     * Verification GETs use the shared client's normal GET transport only:
+     * there is no separate engine retry/backoff loop around verification.
+     * Pause/cancel is observed at file boundaries, so an in-progress
+     * verification GET/hash/decrypt completes before stopping; coroutine
+     * cancellation is still checked cooperatively per read in
+     * [WireDigestingInputStream].
      */
     private suspend fun streamRemoteContentForVerification(
         client: RemoteApi,
@@ -4894,10 +4985,22 @@ class SyncEngine(
             }
         }
         try {
-            val responseChecksum = result.checksum?.let { Checksum.normalize(it) }
-            val validChecksums = (checksums + listOfNotNull(responseChecksum))
+            val normalizedChecksums = (checksums + listOfNotNull(result.checksum))
                 .mapNotNull { Checksum.normalize(it) }
-                .distinctBy { it.algorithm }
+            val checksumByAlgorithm = LinkedHashMap<ChecksumAlgorithm, ServerChecksum>()
+            for (checksum in normalizedChecksums) {
+                val existing = checksumByAlgorithm[checksum.algorithm]
+                if (existing != null &&
+                    !constantTimeHexEquals(existing.hexDigest, checksum.hexDigest)
+                ) {
+                    throw RemoteContentMismatchException(
+                        "remote content verification mismatch for $label ($action): " +
+                            "contradictory server checksum metadata (${checksum.algorithm.id})",
+                    )
+                }
+                if (existing == null) checksumByAlgorithm[checksum.algorithm] = checksum
+            }
+            val validChecksums = checksumByAlgorithm.values.toList()
             val algorithms = LinkedHashSet<ChecksumAlgorithm>()
             algorithms += ChecksumAlgorithm.SHA256
             for (checksum in validChecksums) algorithms += checksum.algorithm
@@ -7071,7 +7174,8 @@ class SyncEngine(
      * Retention sweep for both trashes. Re-checks the fresh rule (enabled,
      * same identity, same profile account) before touching anything; shares the
      * retention limit with sibling rules on the same local tree/remote root;
-     * never sweeps remote trash for download-only rules.
+     * never sweeps remote trash for download-only rules. Trash-retention
+     * sweeps intentionally bypass opt-in remote content verification.
      */
     private suspend fun sweepTrash(
         rule: FolderRule,
@@ -7478,17 +7582,23 @@ class SyncEngine(
                     }
                     val effectiveBaselineHash =
                         record.localHash ?: migratedLocalHashes[record.relativePath]
-                    val verifiedBaseline = if (verifyRemoteContent) {
-                        normalizedSha256(record.localHash)
-                    } else {
-                        effectiveBaselineHash
-                    }
-                    val hashConfirmed = if (verifyRemoteContent && verifiedBaseline == null) {
-                        false
-                    } else {
-                        verifiedBaseline?.let { expected ->
+                    // Disabled mode preserves the historical exact-string
+                    // comparison against the effective baseline hash (only a
+                    // non-canonical legacy hash could differ). Enabled
+                    // verification requires a canonical recorded SHA-256 and
+                    // compares it constant-time/case-insensitively.
+                    val hashConfirmed = if (verifyRemoteContent) {
+                        val expected = normalizedSha256(record.localHash)
+                        if (expected == null) {
+                            false
+                        } else {
                             val actual = hashNode(doc)
                             actual != null && constantTimeHexEquals(expected, actual)
+                        }
+                    } else {
+                        effectiveBaselineHash?.let { expected ->
+                            val actual = hashNode(doc)
+                            actual != null && actual == expected
                         } ?: true
                     }
                     if (!hashConfirmed) {

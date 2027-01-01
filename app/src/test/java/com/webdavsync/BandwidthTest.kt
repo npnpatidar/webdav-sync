@@ -1142,6 +1142,30 @@ class BandwidthTest {
     }
 
     @Test
+    fun verificationGetUsesConfiguredDownloadBandwidthLimiter() = runBlocking {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            .copy(downloadLimitKiBps = 32)
+        val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
+        f.fs.addFile(root, "a.bin", payload, modified = 500L)
+        f.remote.addFile("sync/a.bin", payload, modified = 500L)
+        f.setState(listOf(rule), settings = AppSettings(verifyRemoteContent = true))
+        val time = FakeTime()
+        val deps = throttledDeps(f, time)
+
+        val summary = SyncEngine(deps).runAll()
+
+        assertEquals(0, summary.errors)
+        assertEquals(0, summary.conflicts)
+        assertEquals(1, f.remote.rangeGetCalls.size)
+        assertEquals("BASELINE", f.store.state.syncedFiles.single().direction)
+        assertTrue("verification GET must be paced by the download limiter", time.sleeps.isNotEmpty())
+        assertTrue("verification GET must account pacing time", time.nowNanos > 0L)
+        assertEquals(0L, f.store.state.runMetrics.last().bytesDownloaded)
+    }
+
+    @Test
     fun engineResolveConflictsPassesMeteredBandwidthLimits() {
         fun capturedLimits(metered: Boolean): List<Bandwidth.EffectiveLimits> {
             val f = EngineFixture()
