@@ -144,7 +144,7 @@ private class ConflictPathList : AbstractMutableList<String>() {
 
 /**
  * Thread-safe mutable per-rule-run counters so partial work survives
- * cancellation/exceptions and future B2 parallel stages can update counters
+ * cancellation/exceptions and future parallel stages can update counters
  * without lost increments. Conflict paths keep insertion order/duplicates in a
  * thread-safe list for sequential compatibility.
  */
@@ -294,22 +294,23 @@ data class EngineDeps(
  * records are not written back; expiry re-checks the fresh rule before every
  * deletion.
  *
- * ARCH-03 Slice B1 engine support primitives: quota accounting uses the
- * thread-safe [QuotaBudget] (spend/refund/reserve ready for B2), the local
- * hash session is the monitor/Mutex-guarded [HashCacheSession], diagnostics
- * use the synchronized deterministic collector, progress has a bounded
- * multi-active API while retaining the legacy single-current-file behavior,
- * run counters are atomic and local trash moves serialize per parent
- * directory. Workers remain sequential (1 upload/1 download, no settings)
- * and action phases still run in the existing fixed order. Remaining shared
- * per-rule mutable collections/caches (`newRecords`, `protectedPaths`,
- * `removedRelativePaths`, `handledConflictPaths`, `lateConflicts`,
- * `quotaBlockedPaths`, `messages`, `dirCache`, `remoteDirCache`,
- * `ensuredDirs`, listing caches) are intentionally serial in B1 and must be
- * guarded/partitioned or pre-created when B2 extracts stages into parallel
- * workers; see [RuleRecordCommitter] for the planned per-rule commit batching
- * (implemented and tested in B1, not yet wired to keep sequential persistence
- * timing identical).
+ * ARCH-03 Slice B2 engine execution: each action phase (uploads, downloads,
+ * replace uploads/downloads, remote/local delete propagation, conflict copies,
+ * expiry) runs through the sequential [RuleJobExecutor] (1 upload / 1 download,
+ * serial lane) using the canonical [JobStages] plans, while per-action
+ * behavior/diagnostics/records remain in the engine stage handlers. Per-run
+ * mutable state uses the guarded [RuleRunState] collections, and the per-rule
+ * [RuleRecordCommitter] serializes record/hash-cache commits (records via
+ * commitBatch, hash cache via its coalescing queue/flush only) with sequential
+ * persistence timing preserved. Phase-local per-group action-state maps are
+ * [ConcurrentHashMap]s (guarded for future workers), but compound
+ * check-then-act sequences over [RuleRunMap]/local directory caches
+ * (`ensureLocalDir`, `ensureRemoteDir`, `getOrPut`-style lookups) plus
+ * conflict-copy extra path keys (copy names generated during PREFLIGHT) are
+ * intentionally B2 sequential-only: parallel workers in Slice C/D must make
+ * those compound spans atomic and bind/lock generated conflict-copy paths.
+ * Workers remain sequential (1 upload/1 download, no settings) and action
+ * phases run in the fixed order above.
  *
  * Delete-after-sync is conservative; the local file is deleted only when:
  * - the rule (freshly loaded) still exists, is enabled, has the same
@@ -435,6 +436,7 @@ class SyncEngine(
      * tests (default null; production runs have no hooks). Internal for unit
      * tests only; never configured by settings/UI.
      */
+    @Volatile
     internal var testSchedulerHooks: SchedulerHooks? = null
     /**
      * Session for the currently running rule (guarded by [runMutex] and
@@ -1727,7 +1729,7 @@ class SyncEngine(
         var quotaFetchAttempted = false
         // ARCH-03 B1: thread-safe budget replacing the plain remaining var.
         // Still spends actual remoteSize after confirmed success and fails open
-        // when unknown/unsupported; B2 can reserve per parallel upload.
+        // when unknown/unsupported; Slice C/D parallel uploads can reserve.
         val quotaBudget = QuotaBudget()
         val quotaFetchAllowed = profile.lastCapabilities?.quotaSupported != false
 
@@ -2022,9 +2024,7 @@ class SyncEngine(
             now = now,
             quotaBudget = quotaBudget,
         )
-        if (shouldStopAtBoundary()) {
-            // Boundary check even when the last action completed the whole run.
-        }
+        shouldStopAtBoundary()
 
         processPlannedDownloads(
             client = client,
@@ -2212,6 +2212,28 @@ class SyncEngine(
                 )
             }
             throw e
+        } catch (e: Exception) {
+            // A stage/hook failure that escapes a phase aborts the rule after
+            // FAIL_FAST. Persist every already-completed record/removal first
+            // (NonCancellable, no S5 listing token advance) so a single later
+            // failure never drops earlier completed work.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                try {
+                    mergeRuleRecords(
+                        rule, profile, newRecords, emptySet(), emptySet(), emptySet(),
+                        removedRelativePaths = removedRelativePaths,
+                        protectedPaths = protectedPaths,
+                        migratedLocalHashes = migratedLocalHashes,
+                        filteredOutPaths = inactivePaths,
+                        recordCommitter = recordCommitter,
+                    )
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (persist: Exception) {
+                    e.addSuppressed(persist)
+                }
+            }
+            throw e
         }
         var stopped = stopReason != null
         if (stopped) {
@@ -2220,6 +2242,7 @@ class SyncEngine(
             for (path in (plan.conflicts + lateConflicts).distinct().sorted()) {
                 if (path !in handledConflictPaths && path !in unresolvedConflicts) {
                     unresolvedConflicts += path
+                    protectedPaths += path
                 }
             }
         }
@@ -2509,11 +2532,13 @@ class SyncEngine(
     /**
      * ARCH-03 B2 sequential job-stage upload phase (canonical
      * [JobKind.UPLOAD] stages: PREFLIGHT -> UPLOAD -> VERIFY_UPLOAD -> COMMIT).
-     * Mirrors the previous inline loop exactly: quota-blocked paths skip before
-     * progress/upload; uploadFile runs atomically in UPLOAD (it verifies remote
-     * size/checksum/DAV-09 content before returning); only COMMIT appends the
-     * verified record/hash-cache/quota/stats/progress updates. Per-file failures
-     * are recorded in the same place/order as before and continue; cancellation
+     * Mirrors the previous inline loop exactly: PREFLIGHT validates quota/local
+     * presence; UPLOAD starts progress and runs uploadFile (which verifies
+     * remote size/checksum/DAV-09 content before returning); VERIFY_UPLOAD is
+     * a canonical no-op stub (verification already completed inside
+     * uploadFile's non-stoppable atomic span); COMMIT appends the verified
+     * record/hash-cache/quota/stats/progress updates. Per-file failures are
+     * recorded in the same place/order as before and continue; cancellation
      * propagates at the scheduler boundary without persisting a record.
      */
     private suspend fun processPlannedUploads(
@@ -2570,7 +2595,7 @@ class SyncEngine(
         private val now: Long,
         private val quotaBudget: QuotaBudget,
     ) {
-        private val states = HashMap<Int, UploadActionState>()
+        private val states = ConcurrentHashMap<Int, UploadActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -2800,7 +2825,7 @@ class SyncEngine(
         private val control: SchedulerControl,
         private val hooks: () -> SchedulerHooks?,
     ) {
-        private val states = HashMap<Int, DeleteRemoteActionState>()
+        private val states = ConcurrentHashMap<Int, DeleteRemoteActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -2956,9 +2981,11 @@ class SyncEngine(
     /**
      * ARCH-03 B2 sequential job-stage local-delete propagation (canonical
      * [JobKind.DELETE_LOCAL] stages: PREFLIGHT -> VERIFY_BASELINE ->
-     * TRASH_LOCAL -> COMMIT). Baseline/hash/safety checks run in PREFLIGHT;
-     * local trash MOVE (rename-first with verified copy fallback) runs in
-     * TRASH_LOCAL; COMMIT records success only after the verified move.
+     * TRASH_LOCAL -> COMMIT). PREFLIGHT performs baseline/hash/safety checks
+     * and starts progress; VERIFY_BASELINE is a canonical no-op stub (all
+     * baseline checks ran in PREFLIGHT); TRASH_LOCAL runs the local trash MOVE
+     * (rename-first with verified copy fallback); COMMIT records success only
+     * after the verified move.
      */
     private inner class DeleteLocalPhase(
         private val root: FsNode,
@@ -2978,7 +3005,7 @@ class SyncEngine(
         private val control: SchedulerControl,
         private val hooks: () -> SchedulerHooks?,
     ) {
-        private val states = HashMap<Int, DeleteLocalActionState>()
+        private val states = ConcurrentHashMap<Int, DeleteLocalActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -3112,13 +3139,14 @@ class SyncEngine(
     /**
      * ARCH-03 B2 sequential job-stage replace-download phase (canonical
      * [JobKind.REPLACE_DOWNLOAD] stages: PREFLIGHT -> DOWNLOAD ->
-     * VERIFY_DOWNLOAD -> BACKUP_LOCAL -> PROMOTE_LOCAL -> COMMIT). The
-     * pre-GET local baseline/hash guard runs in PREFLIGHT (including the late
-     * conflict downgrade which completes as a zero-byte progress item and
-     * protects the path); the existing atomic downloadFile (temp download +
+     * VERIFY_DOWNLOAD -> BACKUP_LOCAL -> PROMOTE_LOCAL -> COMMIT). PREFLIGHT
+     * starts progress and runs the pre-GET local baseline/hash guard (including
+     * the late conflict downgrade which completes as a zero-byte progress item
+     * and protects the path). DOWNLOAD, VERIFY_DOWNLOAD and BACKUP_LOCAL are
+     * canonical no-op stubs: the existing atomic downloadFile (temp download +
      * verify + local trash backup + promote) executes inside the non-stoppable
      * PROMOTE_LOCAL stage so a pause/cancel can never stop between mutation and
-     * record commit, and COMMIT appends the verified record after success.
+     * record commit; COMMIT appends the verified record after success.
      */
     private suspend fun processReplaceDownloads(
         paths: List<String>,
@@ -3178,7 +3206,7 @@ class SyncEngine(
         private val collector: TransferDiagnosticsCollector,
         private val verifyRemoteContent: Boolean,
     ) {
-        private val states = HashMap<Int, ReplaceDownloadActionState>()
+        private val states = ConcurrentHashMap<Int, ReplaceDownloadActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -3401,12 +3429,14 @@ class SyncEngine(
      * ARCH-03 B2 sequential job-stage replace-upload phase (canonical
      * [JobKind.REPLACE_UPLOAD] stages: PREFLIGHT -> TRASH_REMOTE -> UPLOAD ->
      * VERIFY_UPLOAD -> COMMIT). Pre-mutation verification/stop handling stays
-     * in PREFLIGHT; the no-strong-ETag safe fallback (remote unchanged check +
-     * trash MOVE) is TRASH_REMOTE; uploadFile runs in the non-stoppable UPLOAD
-     * stage directly after TRASH_REMOTE so pause/cancel can never split the
-     * safety-critical trash+PUT span; COMMIT records only after verified
-     * upload success. Failures use the exact previous diagnostics/retry/quota/
-     * integrity-marker bookkeeping and continue.
+     * in PREFLIGHT and starts progress; the no-strong-ETag safe fallback
+     * (remote unchanged check + trash MOVE) is TRASH_REMOTE; uploadFile runs
+     * in the non-stoppable UPLOAD stage directly after TRASH_REMOTE so
+     * pause/cancel can never split the safety-critical trash+PUT span;
+     * VERIFY_UPLOAD is a canonical no-op stub (uploadFile verifies before
+     * returning); COMMIT records only after verified upload success. Failures
+     * use the exact previous diagnostics/retry/quota/integrity-marker
+     * bookkeeping and continue.
      */
     private inner class ReplaceUploadPhase(
         private val client: RemoteApi,
@@ -3440,7 +3470,7 @@ class SyncEngine(
         private val control: SchedulerControl,
         private val hooks: () -> SchedulerHooks?,
     ) {
-        private val states = HashMap<Int, ReplaceUploadActionState>()
+        private val states = ConcurrentHashMap<Int, ReplaceUploadActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -3700,14 +3730,22 @@ class SyncEngine(
      * ARCH-03 B2 sequential job-stage conflict phase (canonical
      * [JobKind.CONFLICT_COPY] stages: PREFLIGHT -> COPY_LOCAL -> UPLOAD ->
      * VERIFY_UPLOAD -> COMMIT_COPY -> DOWNLOAD -> VERIFY_DOWNLOAD ->
-     * BACKUP_LOCAL -> PROMOTE_LOCAL -> COMMIT). Integrity/non-keep-both
-     * conflicts stay unresolved with identical progress/diagnostics; keep-both
-     * creates+uploads the conflict copy atomically before COMMIT_COPY, checks
-     * the existing safe stop boundary after the copy is committed (deferring
-     * canonical restore with the same unresolved/message semantics), and runs
-     * the existing atomic downloadFile restore inside the non-stoppable
-     * PROMOTE_LOCAL stage followed by COMMIT. Failures preserve exact
-     * diagnostics/retries/quota/integrity-marker/copy cleanup behavior.
+     * BACKUP_LOCAL -> PROMOTE_LOCAL -> COMMIT). PREFLIGHT plans
+     * integrity/non-keep-both/quota/filter outcomes and validates local input;
+     * COPY_LOCAL creates/copies the local conflict copy and starts upload
+     * progress; UPLOAD uploads the copy; VERIFY_UPLOAD is a canonical no-op
+     * stub (uploadFile verifies before returning); COMMIT_COPY commits the
+     * copy record/diagnostics/stats/hash/quota and then checks the existing
+     * safe stop boundary (deferring canonical restore with the same
+     * unresolved/message semantics); DOWNLOAD, VERIFY_DOWNLOAD and BACKUP_LOCAL
+     * are canonical no-op stubs because the existing atomic downloadFile
+     * restore (temp download + verify + local backup + promote) runs inside the
+     * non-stoppable PROMOTE_LOCAL stage; COMMIT records the restored canonical
+     * download. Conflict-copy extra path keys are generated during execution
+     * and are NOT passed via extraPathsByIndex: the CONFLICT_COPY lane is
+     * serial/sequential-only in B2 (Slice C/D must bind/lock the copy path for
+     * parallel workers). Failures preserve exact diagnostics/retries/quota/
+     * integrity-marker/copy cleanup behavior.
      */
     private inner class ConflictPhase(
         private val client: RemoteApi,
@@ -3754,7 +3792,7 @@ class SyncEngine(
         private val quotaFetchAttempted =
             java.util.concurrent.atomic.AtomicBoolean(quotaFetchAttemptedInitial)
 
-        private val states = HashMap<Int, ConflictActionState>()
+        private val states = ConcurrentHashMap<Int, ConflictActionState>()
 
         suspend fun run(paths: List<String>) {
             val result = executor.runPhase(
@@ -3773,6 +3811,15 @@ class SyncEngine(
                     unresolvedConflicts += path
                     messages += "${rule.name}: conflict copy saved; restoring server version deferred for $path"
                     s.deferred = true
+                } else if (!s.copyCommitted && !s.restoreCommitted && !s.deferred &&
+                    !s.aborted && !s.skip && path !in handledConflictPaths
+                ) {
+                    // A stop/failure between PREFLIGHT and the copy commit must
+                    // never drop the conflict from unresolved/summary/log or
+                    // leave it unprotected. Mark it handled and report it.
+                    handledConflictPaths += path
+                    protectedPaths += path
+                    if (path !in unresolvedConflicts) unresolvedConflicts += path
                 }
             }
         }
@@ -3794,8 +3841,8 @@ class SyncEngine(
             val plannedConflict = path in planConflicts
             s.plannedConflict = plannedConflict
             val integrityMarker = recordByPath[path]?.integrityMismatch == true
-            handledConflictPaths += path
             if (integrityMarker) {
+                handledConflictPaths += path
                 if (plannedConflict) {
                     progress?.startFile(SyncPhase.CONFLICT, path, 0L)
                     progress?.completeFile(0L)
@@ -3808,6 +3855,7 @@ class SyncEngine(
                 return
             }
             if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
+                handledConflictPaths += path
                 if (plannedConflict) {
                     progress?.startFile(SyncPhase.CONFLICT, path, 0L)
                     progress?.completeFile(0L)
@@ -3820,6 +3868,7 @@ class SyncEngine(
             try {
                 val local = localByPath[path]
                 if (local == null) {
+                    handledConflictPaths += path
                     unresolvedConflicts += path
                     s.skip = true
                     return
@@ -3846,6 +3895,7 @@ class SyncEngine(
                     filter.matchesMetadata(local.size, now)
                 if (!copyPathAllowed || !copyMetadataAllowed) {
                     messages += "${rule.name}: conflict copy for $path skipped by current filters"
+                    handledConflictPaths += path
                     unresolvedConflicts += path
                     s.skip = true
                     return
@@ -3884,6 +3934,7 @@ class SyncEngine(
                     stats.incErrors()
                     stats.incQuotaBlockedConflictCopyCount()
                     protectedPaths += path
+                    handledConflictPaths += path
                     unresolvedConflicts += path
                     quotaBlockedConflictPaths += path
                     collector.record(
@@ -4034,6 +4085,7 @@ class SyncEngine(
                     progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
                 }
                 s.copyCommitted = true
+                handledConflictPaths += path
             } catch (e: CancellationException) {
                 hashCache.invalidate(copyRel)
                 runCatching { if (copyNode.exists()) deps.fs.delete(copyNode) }
@@ -4193,7 +4245,8 @@ class SyncEngine(
             if (s.plannedConflict) progress?.failFile()
             stats.incErrors()
             messages += "${rule.name}: conflict copy $path failed: ${e.message}"
-            unresolvedConflicts += path
+            handledConflictPaths += path
+            if (path !in unresolvedConflicts) unresolvedConflicts += path
             s.aborted = true
         }
     }
@@ -4237,9 +4290,12 @@ class SyncEngine(
     /**
      * ARCH-03 B2 sequential job-stage planned-download phase (canonical
      * [JobKind.DOWNLOAD] stages: PREFLIGHT -> DOWNLOAD -> VERIFY_DOWNLOAD ->
-     * COMMIT). downloadFile's internal temp download + verify + promote runs
-     * atomically inside the DOWNLOAD stage; COMMIT records after success and
-     * failures are recorded per file exactly as before (continue).
+     * COMMIT). PREFLIGHT records the expected listing size; DOWNLOAD starts
+     * progress and runs downloadFile's internal temp download + verify +
+     * promote atomically; VERIFY_DOWNLOAD is a canonical no-op stub
+     * (verification already completed inside downloadFile); COMMIT records
+     * after success and failures are recorded per file exactly as before
+     * (continue).
      */
     private inner class PlannedDownloadPhase(
         private val client: RemoteApi,
@@ -4266,7 +4322,7 @@ class SyncEngine(
         private val control: SchedulerControl,
         private val hooks: () -> SchedulerHooks?,
     ) {
-        private val states = HashMap<Int, PlannedDownloadActionState>()
+        private val states = ConcurrentHashMap<Int, PlannedDownloadActionState>()
 
         suspend fun run(paths: List<String>) {
             executor.runPhase(
@@ -4478,6 +4534,17 @@ class SyncEngine(
         return out
     }
 
+    /**
+     * Ensures [relativeDir] exists under the local rule [root], caching
+     * resolved/created directory nodes in [cache].
+     *
+     * Concurrency note (ARCH-03 B2/C-D): the cache lookup -> provider
+     * `children`/`createDirectory` -> cache put sequence is check-then-act
+     * across separate [RuleRunMap] operations and is NOT atomic. B2 executes
+     * all phases sequentially (workers 1/1) so this is safe; Slice C/D
+     * parallel workers touching the same directory must serialize this helper
+     * or pre-create/partition the directory cache.
+     */
     private fun ensureLocalDir(root: FsNode, relativeDir: String, cache: MutableMap<String, FsNode>): FsNode {
         val normalized = WebDavPaths.normalizeRelativePath(relativeDir)
         if (normalized.isEmpty()) return root
@@ -5531,6 +5598,17 @@ class SyncEngine(
         )
     }
 
+    /**
+     * Ensures [remoteDir] exists remotely once per rule run, tracked in
+     * [ensured].
+     *
+     * Concurrency note (ARCH-03 B2/C-D): the `normalized in ensured` check,
+     * remote MKCOL and `ensured += normalized` span separate guarded
+     * [RuleRunSet] operations and are NOT atomic across calls. B2 is
+     * sequential (and checks are idempotent); Slice C/D parallel uploads/
+     * deletes must coordinate remote directory creation per rule/directory
+     * (external lock or single-flight helper).
+     */
     private fun ensureRemoteDir(client: RemoteApi, remoteDir: String, ensured: MutableSet<String>) {
         // Preserve segment whitespace: this path is derived from real folder
         // names (only the user-entered rule root is trimmed by callers).
@@ -9209,14 +9287,16 @@ class SyncEngine(
      * [JobKind.EXPIRE_LOCAL] stages: PREFLIGHT -> VERIFY_BASELINE ->
      * DELETE_LOCAL -> COMMIT). PREFLIGHT keeps the existing per-record
      * filtering/fresh-rule recheck/provider lookup/name/root safety checks;
-     * VERIFY_BASELINE keeps the protected/other-rule decision and content-hash
-     * confirmation (including KEEP_EDITED/removedKeys/tombstones for
-     * already-gone files); DELETE_LOCAL performs the existing single
-     * local delete and immediately tombstones/invalidates on success; COMMIT is
-     * a no-op structural boundary (the deletion is already counted for the
-     * rule-level atomic merge). Cancellation mid-expiry still persists already
-     * completed records/deletes/tombstones under NonCancellable before
-     * rethrowing.
+     * VERIFY_BASELINE keeps the protected/other-rule decision, stop check and
+     * content-hash confirmation (including KEEP_EDITED/removedKeys/tombstones
+     * for already-gone files); DELETE_LOCAL performs the existing single local
+     * delete and immediately tombstones/invalidates on success; COMMIT is a
+     * canonical no-op structural boundary (the deletion is already counted for
+     * the rule-level atomic merge). A fresh-rule halt stops scheduling the
+     * remaining record groups with hooks suppressed (no no-op groups/hooks),
+     * matching the original `break`. Cancellation or an escaping
+     * stage/hook failure mid-expiry still persists already completed records/
+     * deletes/tombstones under NonCancellable before rethrowing.
      */
     private inner class ExpiryPhase(
         private val rule: FolderRule,
@@ -9249,7 +9329,7 @@ class SyncEngine(
         private var halted = false
         private val removedKeys = LinkedHashSet<String>()
         private val tombstoneKeys = LinkedHashSet<String>()
-        private val states = HashMap<Int, ExpiryActionState>()
+        private val states = ConcurrentHashMap<Int, ExpiryActionState>()
 
         private suspend fun freshStateIfRuleStillValid(): AppState? {
             val state = deps.store.load()
@@ -9269,24 +9349,61 @@ class SyncEngine(
                 it.ruleId == rule.id && !it.tombstone &&
                     EngineRules.recordBelongsToRule(it, rule, snapshotFilter)
             }
+            suspend fun persistCompleted() {
+                mergeRuleRecords(
+                    rule, profile, completedRecords, pruneKeys, removedKeys,
+                    tombstoneKeys, remoteBaselines, removedRelativePaths,
+                    remoteEtags, protectedPaths, migratedLocalHashes,
+                    filteredOutPaths, recordCommitter = recordCommitter,
+                )
+            }
+            // Once expiry halts (fresh rule disabled/changed/deleted), stop
+            // scheduling the remaining records immediately and suppress all
+            // scheduler hooks from that point on: the original loop simply
+            // `break`ed without processing or mutating later records.
+            val baseHooks = hooks()
+            val phaseHooks = baseHooks?.let { h ->
+                SchedulerHooks(
+                    beforeStage = h.beforeStage?.let { callback ->
+                        { ctx -> if (!halted) callback(ctx) }
+                    },
+                    afterStage = h.afterStage?.let { callback ->
+                        { result -> if (!halted) callback(result) }
+                    },
+                    afterGroup = h.afterGroup?.let { callback ->
+                        { result -> if (!halted) callback(result) }
+                    },
+                )
+            }
+            val expiryControl = SchedulerControl {
+                if (halted) SchedulerControlState.CANCELLED else control.state()
+            }
             try {
                 executor.runPhase(
                     kind = JobKind.EXPIRE_LOCAL,
                     paths = records.map { it.relativePath },
-                    control = control,
-                    hooks = hooks(),
+                    control = expiryControl,
+                    hooks = phaseHooks,
                     stage = { context, path -> onStage(context, path, records[context.groupIndex]) },
                 )
             } catch (e: CancellationException) {
                 withContext(kotlinx.coroutines.NonCancellable) {
                     // Persist completed transfer/delete records AND expiry tombstones
                     // so cancelling mid-expiry never loses earlier work.
-                    mergeRuleRecords(
-                        rule, profile, completedRecords, pruneKeys, removedKeys,
-                        tombstoneKeys, remoteBaselines, removedRelativePaths,
-                        remoteEtags, protectedPaths, migratedLocalHashes,
-                        filteredOutPaths, recordCommitter = recordCommitter,
-                    )
+                    persistCompleted()
+                }
+                throw e
+            } catch (e: Exception) {
+                // Escaping stage/hook failure: persist completed records and
+                // expiry tombstones before failing the rule (no S5 advance).
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    try {
+                        persistCompleted()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (persist: Exception) {
+                        e.addSuppressed(persist)
+                    }
                 }
                 throw e
             }

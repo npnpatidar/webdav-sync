@@ -17,8 +17,8 @@ import kotlinx.coroutines.withContext
  * `SyncStore.updateLocalHashCache`) behind one coroutine [Mutex], coalescing
  * pending hash-cache upserts/removals by path and batching completed records
  * until a count threshold, a time interval, or an explicit flush. This gives
- * future B2 parallel workers a single ordered commit path per rule without
- * multiplying whole-store rewrites.
+ * B2 (and future parallel workers) a single ordered commit path per rule
+ * without multiplying whole-store rewrites.
  *
  * Semantics (chosen to preserve the existing engine's final merge results
  * when wired in B2):
@@ -55,15 +55,21 @@ import kotlinx.coroutines.withContext
  *   cancellation/exception persistence; pending entries remain in memory until
  *   the callback confirms success, so a failed/aborted commit never loses
  *   records.
+ * - [commitBatch] is a records-only atomic merge point: it appends [records]
+ *   and invokes the records callback (even for an empty batch so rule-level
+ *   prune/tombstone/baseline-refresh transforms run) while deliberately
+ *   leaving any pending hash-cache queue untouched (no hash flush). Hash work
+ *   is committed only by [flush]/[flushIfDue]/[flushHashOnly]/hash enqueue
+ *   auto-flush, keeping the two queues independent. Callback `false` rejects
+ *   the records queue; exceptions/cancellation retain pending records for
+ *   retry.
  *
- * B1 wiring note: the sequential engine still calls its existing single
- * end-of-rule/cancellation merge points in [SyncEngine] (identical behavior,
- * zero persistence-timing change). B2 stage extraction should create one
- * committer per rule run, enqueue each completed job's record/hash update,
- * call [flushIfDue] at stage boundaries, and flush via [flushNonCancellable]
- * before expiry/sweep and in the rule-run `finally` while passing the existing
- * `updateSyncedIfRule`/`updateLocalHashCache` semantics as callbacks. The
- * class is pure JVM (no Android imports) and fully unit-testable.
+ * B2 wiring: the sequential engine creates one committer per rule run and
+ * routes every rule-record merge through [commitBatch] (including the DAV-02
+ * S5 atomic listing+records Store callback) and hash-cache persistence through
+ * records-free hash queue enqueues plus [flushHashOnly]. Persistence timing is
+ * unchanged from the previous direct sequential Store writes. The class is
+ * pure JVM (no Android imports) and fully unit-testable.
  */
 class RuleRecordCommitter(
     val ruleId: String,
@@ -215,16 +221,21 @@ class RuleRecordCommitter(
     }
 
     /**
-     * ARCH-03 B2 rule-level batch commit: atomically enqueues [records] (in
-     * order) and runs one records commit even when [records] is empty, so a
-     * caller can merge rule-level prune/tombstone/baseline-refresh transforms
-     * with the same single serialized Store transaction. [commit] is used as
-     * the records callback for this flush only, allowing the engine to bind
-     * the current rule-run merge context while keeping one committer instance
-     * per rule run. Hash pending entries (if any) flush in the same mutex
-     * critical section after records, matching [flush]. Returns false when
-     * record commits are already rejected or the commit callback returns false;
-     * throws callback exceptions while retaining pending records for retry.
+     * ARCH-03 B2 rule-level records-only batch commit: atomically appends
+     * [records] (in order) and runs one records commit even when [records] is
+     * empty, so a caller can merge rule-level prune/tombstone/baseline-refresh
+     * transforms with the same single serialized Store transaction. [commit]
+     * is used as the records callback for this flush only, allowing the engine
+     * to bind the current rule-run merge context while keeping one committer
+     * instance per rule run.
+     *
+     * Records-only: pending hash upserts/removals are NOT flushed or modified
+     * by this call (unlike [flush], which drains both queues); use
+     * [flushHashOnly] for the hash queue. Returns false when record commits are
+     * already rejected (in which case [records] are not enqueued and no
+     * callback runs) or when the commit callback returns false (clears pending
+     * records and marks the records queue rejected). Throws callback
+     * exceptions/cancellation while retaining pending records for retry.
      */
     suspend fun commitBatch(
         records: List<SyncedFileRecord>,
