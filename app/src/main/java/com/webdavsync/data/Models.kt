@@ -481,6 +481,33 @@ data class AppSettings(
      * (old archives without the field remain readable with default false).
      */
     val localHashCacheEnabled: Boolean = false,
+    /**
+     * SYNC-02 opt-in remote content verification. Default false preserves all
+     * existing behavior and never adds network reads. When true the engine
+     * proves remote bytes match local/recorded content before:
+     * - creating a BASELINE record for an unrecorded both-sides pair;
+     * - promoting a resumed download (post-resume verification);
+     * - accepting an ambiguous PUT recovery;
+     * - destructive operations (remote delete/replace propagation, local
+     *   delete propagation, replace-download local overwrite and expiry local
+     *   deletion).
+     * Server checksums (DAV-09 listing/Digest) are preferred when they can be
+     * compared; otherwise bounded streaming GET hashing (and streaming
+     * decryption for encrypted rules) is used without temp files. A mismatch
+     * or failed/unavailable verification never silently baselines, promotes,
+     * deletes or overwrites: the affected path is protected and surfaced as a
+     * conflict/error. Local hashes used as proof are always read freshly (the
+     * local hash cache is not trusted for verification). Verification GETs use
+     * the configured bandwidth limiter but do not advance file progress or
+     * transfer diagnostics/metrics. Global app setting only (no per-rule
+     * override). Not part of RuleIdentity, so toggling keeps synced records.
+     *
+     * Archive note: emitted with the existing config archive schema version
+     * (1) like other settings; old archives without this field decode with
+     * default false, and corrupt persisted values in StateCodec fail closed to
+     * false while preserving other settings.
+     */
+    val verifyRemoteContent: Boolean = false,
 )
 
 /**
