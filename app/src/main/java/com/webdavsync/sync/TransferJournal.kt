@@ -481,6 +481,44 @@ object TransferJournal {
     }
 
     /**
+     * Normalizes an optional persisted generation: missing/negative values
+     * fail closed to 0. Values are always non-negative and monotonic.
+     */
+    fun normalizeConfigGeneration(value: Long?): Long =
+        if (value == null || value < 0L) 0L else value
+
+    /** Parses a persisted generation string; invalid/negative values default to 0. */
+    fun parseConfigGeneration(raw: String?): Long =
+        normalizeConfigGeneration(raw?.trim()?.toLongOrNull())
+
+    fun formatConfigGeneration(value: Long): String =
+        normalizeConfigGeneration(value).toString()
+
+    /**
+     * Overflow-safe monotonic increment: negative/corrupt inputs normalize to
+     * 0 then increment to 1; values at [Long.MAX_VALUE] saturate instead of
+     * wrapping negative/zero.
+     */
+    fun nextConfigGeneration(current: Long): Long {
+        val safe = normalizeConfigGeneration(current)
+        return if (safe >= Long.MAX_VALUE - 1L) Long.MAX_VALUE else safe + 1L
+    }
+
+    fun isCurrentGeneration(state: JournalState, expectedGeneration: Long): Boolean =
+        state.configGeneration == normalizeConfigGeneration(expectedGeneration)
+
+    /**
+     * Explicit generation-invalidation helper used by recovery: a matching
+     * generation returns [state] unchanged; any mismatch discards all
+     * entries/runs fail-closed and records [expectedGeneration].
+     */
+    fun invalidateForGeneration(state: JournalState, expectedGeneration: Long): JournalState {
+        val expected = normalizeConfigGeneration(expectedGeneration)
+        if (state.configGeneration == expected) return state
+        return reconcileConfigGeneration(state, expected)
+    }
+
+    /**
      * Config generation mismatch invalidates the whole journal fail-closed:
      * entries/runs are discarded and the expected generation is recorded; a
      * matching generation returns the state unchanged.

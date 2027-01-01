@@ -14,7 +14,13 @@ import com.webdavsync.sync.EncryptedNames
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.JournalCompletion
+import com.webdavsync.sync.JournalCompletionResult
+import com.webdavsync.sync.JournalMerge
+import com.webdavsync.sync.JournalMergeStatus
+import com.webdavsync.sync.JournalRuleBinding
 import com.webdavsync.sync.LocalHashCache
+import com.webdavsync.sync.TransferJournal
 import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
@@ -876,6 +882,90 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
 
     override suspend fun clearAllSyncListingStates() {
         state = state.copy(syncListingStates = emptyMap())
+    }
+
+    // XFER-07 S2 parity with Store: generation outside AppState + atomic
+    // journal completion merge using the same pure validation/merge rules.
+    var journalGeneration: Long = 0L
+
+    override suspend fun currentJournalGeneration(): Long = journalGeneration
+
+    override suspend fun applyJournalCompletions(
+        ruleId: String,
+        expectedBinding: JournalRuleBinding?,
+        expectedGeneration: Long?,
+        completions: List<JournalCompletion>,
+        protectedPaths: Set<String>,
+        ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
+    ): JournalCompletionResult {
+        val generation = TransferJournal.normalizeConfigGeneration(journalGeneration)
+        if (expectedGeneration != null &&
+            generation != TransferJournal.normalizeConfigGeneration(expectedGeneration)
+        ) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.STALE_GENERATION,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        val freshRule = state.rules.firstOrNull { it.id == ruleId }
+            ?: return JournalCompletionResult(
+                status = JournalMergeStatus.RULE_MISSING,
+                generation = generation,
+                rejected = completions.size,
+            )
+        if (!freshRule.enabled) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.RULE_DISABLED,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        val freshProfile = state.profiles.firstOrNull { it.id == freshRule.profileId }
+        if (freshProfile == null ||
+            (expectedBinding != null &&
+                (expectedBinding.ruleId != ruleId ||
+                    !expectedBinding.matches(freshRule, freshProfile)))
+        ) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.IDENTITY_MISMATCH,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        if (ruleMatches != null && !ruleMatches(freshRule, state.profiles)) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.IDENTITY_MISMATCH,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        if (!JournalMerge.areValidForRule(ruleId, completions)) {
+            return JournalCompletionResult(
+                status = JournalMergeStatus.INVALID_COMPLETIONS,
+                generation = generation,
+                rejected = completions.size,
+            )
+        }
+        val outcome = JournalMerge.apply(
+            records = state.syncedFiles,
+            ruleId = ruleId,
+            completions = completions,
+            protectedPaths = protectedPaths,
+        )
+        if (outcome.changed > 0) {
+            state = state.copy(syncedFiles = outcome.records)
+        }
+        return JournalCompletionResult(
+            status = JournalMergeStatus.APPLIED,
+            generation = generation,
+            applied = outcome.applied,
+            changed = outcome.changed,
+            inserted = outcome.inserted,
+            updated = outcome.updated,
+            removed = outcome.removed,
+            rejected = outcome.rejected,
+        )
     }
 
     fun setRules(rules: List<FolderRule>) {
