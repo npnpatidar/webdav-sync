@@ -32,6 +32,12 @@ import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.ResumeKeyProvider
 import com.webdavsync.sync.SecretCrypto
 import com.webdavsync.sync.ServerChecksum
+import com.webdavsync.sync.SyncLevel
+import com.webdavsync.sync.SyncCollectionLimits
+import com.webdavsync.sync.SyncCollectionReportResult
+import com.webdavsync.sync.SyncCollectionFallbackReason
+import com.webdavsync.sync.SyncTokenFetchResult
+import com.webdavsync.sync.SyncTokenUnavailableReason
 import com.webdavsync.sync.SyncListingBinding
 import com.webdavsync.sync.SyncListingCodec
 import com.webdavsync.sync.SyncListingDecodeResult
@@ -416,7 +422,56 @@ class FakeRemote : RemoteApi {
     var beforeDeleteRemote: ((String) -> Unit)? = null
     var failMove: ((String, String) -> Exception?)? = null
     var moveResultOverride: Boolean? = null
-    /** XFER-09 fake monotonically increasing retry counter (tests set/advance it). */
+    /** DAV-02 S5 request-order log shared by list/token/REPORT calls. */
+    val requestOrder = mutableListOf<String>()
+    /** DAV-02 S5 token-first fetch calls (normalized path). */
+    val syncTokenCalls = mutableListOf<String>()
+    var onFetchSyncToken: ((String) -> SyncTokenFetchResult)? = null
+
+    data class ReportCall(
+        val remoteRelativePath: String,
+        val syncToken: String?,
+        val syncLevel: SyncLevel,
+        val limit: Int?,
+        val initialSync: Boolean,
+        val limits: SyncCollectionLimits,
+        val origin: String?,
+    )
+
+    val reportCalls = mutableListOf<ReportCall>()
+    var onReportSyncCollection: ((ReportCall) -> SyncCollectionReportResult)? = null
+
+    override fun fetchSyncToken(
+        remoteRelativePath: String,
+        limits: SyncCollectionLimits,
+    ): SyncTokenFetchResult {
+        val normPath = norm(remoteRelativePath)
+        syncTokenCalls += normPath
+        requestOrder += "token:$normPath"
+        onFetchSyncToken?.invoke(normPath)?.let { return it }
+        return SyncTokenFetchResult.Unavailable(SyncTokenUnavailableReason.UNSUPPORTED)
+    }
+
+    override fun reportSyncCollection(
+        remoteRelativePath: String,
+        syncToken: String?,
+        syncLevel: SyncLevel,
+        limit: Int?,
+        initialSync: Boolean,
+        limits: SyncCollectionLimits,
+        origin: String?,
+    ): SyncCollectionReportResult {
+        val normPath = norm(remoteRelativePath)
+        val call = ReportCall(normPath, syncToken, syncLevel, limit, initialSync, limits, origin)
+        reportCalls += call
+        requestOrder += "report:$normPath"
+        return onReportSyncCollection?.invoke(call) ?: SyncCollectionReportResult.Fallback(
+            reason = SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL,
+            httpStatus = null,
+        )
+    }
+
+    /** DAV-02 S5 fake monotonically increasing retry counter (tests set/advance it). */
     var reportedRetryCount: Long = 0L
     override fun requestRetryCount(): Long = reportedRetryCount
 
@@ -460,6 +515,7 @@ class FakeRemote : RemoteApi {
     override fun list(remoteRelativePath: String): List<PropfindEntry> {
         val dir = norm(remoteRelativePath)
         listCalls += dir
+        requestOrder += "list:$dir"
         onList?.invoke(dir)
         failList?.invoke(dir)?.let { throw it }
         listErrors[dir]?.let { throw it }
@@ -1097,6 +1153,7 @@ class EngineFixture(
         enabled: Boolean = true,
         profileId: String = "p1",
         treeUri: String? = null,
+        useSyncCollection: Boolean = false,
     ) = FolderRule(
         id = id, profileId = profileId, name = name,
         localTreeUri = treeUri ?: fs.treeUriFor(treeId),
@@ -1114,6 +1171,7 @@ class EngineFixture(
         keepBothConflictCopies = keepBothConflictCopies,
         allowMassDeletes = allowMassDeletes,
         encryptedPassphrase = passphrase, enabled = enabled,
+        useSyncCollection = useSyncCollection,
     )
 
     fun setState(
@@ -1121,6 +1179,7 @@ class EngineFixture(
         synced: List<SyncedFileRecord> = emptyList(),
         settings: com.webdavsync.data.AppSettings = com.webdavsync.data.AppSettings(),
         localHashCache: List<LocalHashCacheEntry> = emptyList(),
+        profile: ServerProfile = this.profile,
     ) {
         var st = AppState(
             profiles = listOf(profile),

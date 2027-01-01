@@ -149,6 +149,9 @@ enum class SyncCollectionErrorCode {
     WRONG_NAMESPACE,
     CONTRADICTORY_HREF,
     INITIAL_SYNC_REMOVED_ENTRY,
+    MISSING_RESPONSE,
+    UNEXPECTED_RESPONSE_COUNT,
+    MISSING_SYNC_TOKEN_PROPERTY,
 }
 
 /**
@@ -250,6 +253,25 @@ data class SyncCollectionErrorBody(
 )
 
 /**
+ * Result of strictly parsing a Depth-0 PROPFIND response for the
+ * `DAV:sync-token` property (DAV-02 S5 token-first baseline seeding).
+ * Exactly one of [token]/[error] is set; [ok] is true only for a validated
+ * bounded absolute-URI token. Errors are bounded static metadata and never
+ * echo raw tokens/paths.
+ */
+data class SyncTokenPropfindResult(
+    val token: String? = null,
+    val error: SyncCollectionError? = null,
+) {
+    val ok: Boolean get() = token != null && error == null
+
+    /** Redacted: never includes the raw token or server paths. */
+    override fun toString(): String =
+        "SyncTokenPropfindResult(ok=$ok, tokenPresent=${token != null}, " +
+            "errorCode=${error?.code?.name ?: "null"})"
+}
+
+/**
  * Pure RFC 6578 `REPORT sync-collection` / `DAV:sync-token` protocol layer
  * (DAV-02 Slice 1): request XML builder, strict bounded 207 multistatus
  * parser, opaque URI token validation and HTTP 403/507 error-body helpers.
@@ -307,6 +329,10 @@ data class SyncCollectionErrorBody(
 object SyncCollection {
     const val NAMESPACE = "DAV:"
     const val REPORT_METHOD = "REPORT"
+
+    const val SYNC_TOKEN_PROPFIND_BODY: String =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+            "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:sync-token/></D:prop></D:propfind>"
 
     /** RFC 6578 §3.2: only Depth 0 is defined; send it explicitly. */
     const val REPORT_DEPTH = "0"
@@ -605,6 +631,169 @@ object SyncCollection {
             ),
         )
         return parse(text, requestPath, expectedOrigin, eff, initialSync)
+    }
+
+    /**
+     * Strictly parses a 207 Depth-0 PROPFIND `DAV:multistatus` response for
+     * the `DAV:sync-token` property on the target collection (RFC 6578 §3.1
+     * / §4). Fails closed for malformed/hostile/oversize XML, wrong root,
+     * non-DAV structural elements, a missing/malformed/duplicate href, a
+     * response for a different resource, ambiguity or a missing/invalid/
+     * duplicate token property. A 404 propstat for `sync-token` (server has
+     * no token) yields [SyncCollectionErrorCode.MISSING_SYNC_TOKEN_PROPERTY].
+     * Never throws for untrusted input; token validation reuses
+     * [isValidSyncToken].
+     */
+    fun parseSyncTokenPropfind(
+        xml: String,
+        requestPath: String,
+        expectedOrigin: String? = null,
+        limits: SyncCollectionLimits = SyncCollectionLimits(),
+    ): SyncTokenPropfindResult {
+        val eff = limits.clamped()
+        return try {
+            val ctx = buildContext(requestPath, expectedOrigin, eff, initialSync = false)
+            if (xml.isEmpty()) fail(SyncCollectionErrorCode.EMPTY_INPUT, "empty sync-token response")
+            if (utf8LengthExceeds(xml, eff.maxXmlBytes)) {
+                fail(SyncCollectionErrorCode.INPUT_TOO_LARGE, "response body exceeds size limit")
+            }
+            val cleaned = if (xml.startsWith("\uFEFF")) xml.substring(1) else xml
+            if (cleaned.isBlank()) {
+                fail(SyncCollectionErrorCode.EMPTY_INPUT, "empty sync-token response")
+            }
+            val root = parseXmlDocument(cleaned, eff)
+            if (root.namespace != DAV_NS || root.localName != "multistatus") {
+                fail(SyncCollectionErrorCode.WRONG_ROOT, "response root is not DAV:multistatus")
+            }
+            for (child in root.children) {
+                if (child.namespace != DAV_NS &&
+                    child.localName in setOf("response", "responsedescription", "sync-token")
+                ) {
+                    fail(
+                        SyncCollectionErrorCode.WRONG_NAMESPACE,
+                        "multistatus contains a non-DAV response-like element",
+                    )
+                }
+            }
+            val responseNodes = root.childrenDav("response")
+            if (responseNodes.isEmpty()) {
+                fail(SyncCollectionErrorCode.MISSING_RESPONSE, "multistatus has no DAV:response")
+            }
+            if (responseNodes.size > eff.maxResponses) {
+                fail(SyncCollectionErrorCode.TOO_MANY_RESPONSES, "multistatus has too many responses")
+            }
+            if (responseNodes.size != 1) {
+                fail(
+                    SyncCollectionErrorCode.UNEXPECTED_RESPONSE_COUNT,
+                    "Depth-0 PROPFIND multistatus must contain exactly one DAV:response",
+                )
+            }
+            val response = responseNodes.single()
+            val hrefNodes = response.childrenDav("href")
+            if (hrefNodes.isEmpty()) {
+                fail(SyncCollectionErrorCode.MISSING_HREF, "response is missing DAV:href")
+            }
+            if (hrefNodes.size > 1) {
+                fail(SyncCollectionErrorCode.MULTIPLE_HREFS, "response has multiple DAV:href elements")
+            }
+            val hrefNode = hrefNodes.single()
+            if (hrefNode.children.isNotEmpty()) {
+                fail(SyncCollectionErrorCode.INVALID_HREF, "DAV:href must contain only text")
+            }
+            val resolved = resolveHref(hrefNode.rawTextValue(), ctx)
+            if (resolved.relativePath != null) {
+                fail(
+                    SyncCollectionErrorCode.INVALID_SELF_ENTRY,
+                    "sync-token response href does not identify the request collection",
+                )
+            }
+            if (response.childrenDav("status").isNotEmpty()) {
+                fail(
+                    SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS,
+                    "sync-token response must carry DAV:propstat properties",
+                )
+            }
+            val propstatNodes = response.childrenDav("propstat")
+            if (propstatNodes.isEmpty()) {
+                fail(
+                    SyncCollectionErrorCode.MALFORMED_PROPSTAT,
+                    "sync-token response has no DAV:propstat",
+                )
+            }
+            var foundToken: String? = null
+            for (propstat in propstatNodes) {
+                val statusNodes = propstat.childrenDav("status")
+                val propNodes = propstat.childrenDav("prop")
+                if (statusNodes.size != 1 || propNodes.size != 1) {
+                    fail(
+                        SyncCollectionErrorCode.MALFORMED_PROPSTAT,
+                        "DAV:propstat requires exactly one DAV:status and one DAV:prop",
+                    )
+                }
+                val status = parseStatusNode(statusNodes.single(), resolved, ctx)
+                when {
+                    status.code in 200..299 -> {
+                        for (prop in propNodes.single().children) {
+                            if (prop.localName != "sync-token") continue
+                            if (prop.namespace != DAV_NS) {
+                                fail(
+                                    SyncCollectionErrorCode.WRONG_NAMESPACE,
+                                    "DAV:sync-token property is not in the DAV namespace",
+                                )
+                            }
+                            if (foundToken != null) {
+                                fail(
+                                    SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN,
+                                    "response has multiple DAV:sync-token properties",
+                                )
+                            }
+                            if (prop.children.isNotEmpty()) {
+                                fail(
+                                    SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+                                    "DAV:sync-token must contain only text",
+                                )
+                            }
+                            val rawToken = prop.rawTextValue()
+                            if (rawToken.length > eff.maxPropertyTextChars) {
+                                fail(
+                                    SyncCollectionErrorCode.TEXT_TOO_LARGE,
+                                    "DAV:sync-token property exceeds text limit",
+                                )
+                            }
+                            if (rawToken != rawToken.trim() || !isValidSyncToken(rawToken)) {
+                                fail(
+                                    SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+                                    "DAV:sync-token property is not a valid bounded URI token",
+                                )
+                            }
+                            foundToken = rawToken
+                        }
+                    }
+                    status.code == 404 -> Unit
+                    else -> fail(
+                        SyncCollectionErrorCode.UNSUPPORTED_PROPSTAT_STATUS,
+                        "unsupported DAV:propstat status in sync-token response",
+                        status = status.code,
+                    )
+                }
+            }
+            if (foundToken == null) {
+                fail(
+                    SyncCollectionErrorCode.MISSING_SYNC_TOKEN_PROPERTY,
+                    "DAV:sync-token property is unavailable",
+                )
+            }
+            SyncTokenPropfindResult(token = foundToken)
+        } catch (e: XmlParseException) {
+            SyncTokenPropfindResult(error = e.error)
+        } catch (_: RuntimeException) {
+            SyncTokenPropfindResult(
+                error = SyncCollectionError(
+                    SyncCollectionErrorCode.MALFORMED_XML,
+                    "malformed or unsupported XML",
+                ),
+            )
+        }
     }
 
     private fun buildContext(

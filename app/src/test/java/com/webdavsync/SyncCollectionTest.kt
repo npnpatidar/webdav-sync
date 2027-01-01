@@ -1254,6 +1254,327 @@ class SyncCollectionTest {
     }
 
     // ---------------------------------------------------------------------
+    // DAV-02 S5 Depth-0 sync-token PROPFIND strict parser
+    // ---------------------------------------------------------------------
+
+    private fun tokenPropfindXml(
+        href: String = "$root/",
+        propstat: String = "<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>" +
+            "<D:status>HTTP/1.1 200 OK</D:status></D:propstat>",
+        responseExtra: String = "",
+        rootExtra: String = "",
+        xmlns: String = "xmlns:D=\"DAV:\"",
+        rootName: String = "D:multistatus",
+    ): String = """<?xml version="1.0" encoding="utf-8"?><$rootName $xmlns>""" +
+        """<D:response><D:href>$href</D:href>$responseExtra$propstat</D:response>$rootExtra</$rootName>"""
+
+    private fun assertTokenError(
+        result: com.webdavsync.sync.SyncTokenPropfindResult,
+        expected: SyncCollectionErrorCode,
+        status: Int? = null,
+    ) {
+        assertFalse("expected failure $expected", result.ok)
+        assertNull(result.token)
+        assertNotNull(result.error)
+        assertEquals(expected, result.error?.code)
+        assertNull(result.error?.href)
+        assertTrue(result.error!!.message.length <= 256)
+        if (status != null) assertEquals(status, result.error?.status)
+    }
+
+    @Test
+    fun parseSyncTokenPropfindAcceptsStrictValidResponses() {
+        val plain = SyncCollection.parseSyncTokenPropfind(
+            tokenPropfindXml(),
+            requestPath = root,
+            expectedOrigin = origin,
+        )
+        assertTrue(plain.ok)
+        assertEquals(token1, plain.token)
+        assertNull(plain.error)
+        assertFalse(plain.toString().contains(token1))
+
+        // Default DAV namespace + absolute same-origin href + an extra 404
+        // propstat for unavailable properties is valid.
+        val xml = """<?xml version="1.0" encoding="utf-8"?><multistatus xmlns="DAV:">""" +
+            """<response><href>$origin$root/</href>""" +
+            """<propstat><prop><sync-token>$token1</sync-token></prop>""" +
+            """<status>HTTP/1.1 200 OK</status></propstat>""" +
+            """<propstat><prop/><status>HTTP/1.1 404 Not Found</status></propstat>""" +
+            """</response></multistatus>"""
+        val defaultNs = SyncCollection.parseSyncTokenPropfind(xml, root, origin)
+        assertTrue(defaultNs.ok)
+        assertEquals(token1, defaultNs.token)
+    }
+
+    @Test
+    fun parseSyncTokenPropfindRejectsStrictStructuralAndTokenViolations() {
+        val cases: List<Triple<String, String, SyncCollectionErrorCode>> = listOf(
+            Triple("empty", "", SyncCollectionErrorCode.EMPTY_INPUT),
+            Triple("blank", "   ", SyncCollectionErrorCode.EMPTY_INPUT),
+            Triple(
+                "wrong root",
+                "<D:response xmlns:D=\"DAV:\"/>",
+                SyncCollectionErrorCode.WRONG_ROOT,
+            ),
+            Triple(
+                "wrong root namespace",
+                "<X:multistatus xmlns:X=\"urn:evil\"/>",
+                SyncCollectionErrorCode.WRONG_ROOT,
+            ),
+            Triple(
+                "wrong response namespace",
+                "<D:multistatus xmlns:D=\"DAV:\" xmlns:X=\"urn:evil\"><X:response/></D:multistatus>",
+                SyncCollectionErrorCode.WRONG_NAMESPACE,
+            ),
+            Triple(
+                "wrong token property namespace",
+                """<D:multistatus xmlns:D="DAV:" xmlns:X="urn:evil"><D:response><D:href>$root/</D:href>""" +
+                    """<D:propstat><D:prop><X:sync-token>$token1</X:sync-token></D:prop>""" +
+                    """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>""",
+                SyncCollectionErrorCode.WRONG_NAMESPACE,
+            ),
+            Triple(
+                "missing response",
+                """<D:multistatus xmlns:D="DAV:"/>""",
+                SyncCollectionErrorCode.MISSING_RESPONSE,
+            ),
+            Triple(
+                "multiple responses duplicate token",
+                tokenPropfindXml(
+                    rootExtra = """<D:response><D:href>$root/</D:href><D:propstat><D:prop>""" +
+                        """<D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
+                ),
+                SyncCollectionErrorCode.UNEXPECTED_RESPONSE_COUNT,
+            ),
+            Triple(
+                "missing href",
+                """<D:multistatus xmlns:D="DAV:"><D:response><D:propstat><D:prop>""" +
+                    """<D:sync-token>$token1</D:sync-token></D:prop>""" +
+                    """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>""",
+                SyncCollectionErrorCode.MISSING_HREF,
+            ),
+            Triple(
+                "multiple hrefs",
+                """<D:multistatus xmlns:D="DAV:"><D:response><D:href>$root/</D:href>""" +
+                    """<D:href>$root/</D:href><D:propstat><D:prop>""" +
+                    """<D:sync-token>$token1</D:sync-token></D:prop>""" +
+                    """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>""",
+                SyncCollectionErrorCode.MULTIPLE_HREFS,
+            ),
+            Triple(
+                "href mismatch child path",
+                tokenPropfindXml(href = "$root/a.txt"),
+                SyncCollectionErrorCode.INVALID_SELF_ENTRY,
+            ),
+            Triple(
+                "href out of root",
+                tokenPropfindXml(href = "/other/root/"),
+                SyncCollectionErrorCode.OUT_OF_ROOT_HREF,
+            ),
+            Triple(
+                "missing propstat",
+                """<D:multistatus xmlns:D="DAV:"><D:response><D:href>$root/</D:href>""" +
+                    """</D:response></D:multistatus>""",
+                SyncCollectionErrorCode.MALFORMED_PROPSTAT,
+            ),
+            Triple(
+                "status ambiguity response status plus propstat",
+                tokenPropfindXml(responseExtra = "<D:status>HTTP/1.1 200 OK</D:status>"),
+                SyncCollectionErrorCode.UNSUPPORTED_RESPONSE_STATUS,
+            ),
+            Triple(
+                "duplicate token across propstats",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status></D:propstat>""" +
+                        """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN,
+            ),
+            Triple(
+                "propstat duplicate status",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.MALFORMED_PROPSTAT,
+            ),
+            Triple(
+                "propstat duplicate prop",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.MALFORMED_PROPSTAT,
+            ),
+            Triple(
+                "propstat 404 only missing token",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop/><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.MISSING_SYNC_TOKEN_PROPERTY,
+            ),
+            Triple(
+                "propstat unsupported status",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.UNSUPPORTED_PROPSTAT_STATUS,
+            ),
+            Triple(
+                "empty token",
+                tokenPropfindXml().replace("<D:sync-token>$token1</D:sync-token>", "<D:sync-token/>"),
+                SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+            ),
+            Triple(
+                "whitespace token",
+                tokenPropfindXml().replace("<D:sync-token>$token1</D:sync-token>", "<D:sync-token> $token1 </D:sync-token>"),
+                SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+            ),
+            Triple(
+                "invalid token URI",
+                tokenPropfindXml().replace(token1, "not a uri"),
+                SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+            ),
+            Triple(
+                "token with child element",
+                tokenPropfindXml().replace(
+                    "<D:sync-token>$token1</D:sync-token>",
+                    "<D:sync-token><D:x/></D:sync-token>",
+                ),
+                SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+            ),
+            Triple(
+                "missing token property in 2xx prop",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.MISSING_SYNC_TOKEN_PROPERTY,
+            ),
+            Triple(
+                "DTD rejected",
+                """<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]>""" + tokenPropfindXml(),
+                SyncCollectionErrorCode.UNSUPPORTED_DECLARATION,
+            ),
+            Triple(
+                "unsupported entity",
+                tokenPropfindXml().replace(token1, "http://example.com/&bogus;"),
+                SyncCollectionErrorCode.UNSUPPORTED_ENTITY,
+            ),
+            Triple(
+                "malformed XML truncated",
+                "<D:multistatus xmlns:D=\"DAV:\"><D:response>",
+                SyncCollectionErrorCode.MALFORMED_XML,
+            ),
+            Triple(
+                "duplicate XML attributes",
+                """<D:multistatus xmlns:D="DAV:" a="1" a="2"><D:response><D:href>$root/</D:href>""" +
+                    """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                    """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>""",
+                SyncCollectionErrorCode.MALFORMED_XML,
+            ),
+            Triple(
+                "malformed status line",
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>OK</D:status></D:propstat>""",
+                ),
+                SyncCollectionErrorCode.MALFORMED_STATUS,
+            ),
+            Triple(
+                "multiple root elements",
+                tokenPropfindXml() + "<D:multistatus xmlns:D=\"DAV:\"/>",
+                SyncCollectionErrorCode.MALFORMED_XML,
+            ),
+        )
+        for ((label, xml, expected) in cases) {
+            val result = SyncCollection.parseSyncTokenPropfind(xml, root, origin)
+            assertTokenError(result, expected)
+            assertFalse("leaked token for $label", result.toString().contains(token1))
+        }
+        // Protocol status is surfaced for unsupported propstat status.
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                tokenPropfindXml(
+                    propstat = """<D:propstat><D:prop><D:sync-token>$token1</D:sync-token></D:prop>""" +
+                        """<D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>""",
+                ),
+                root,
+                origin,
+            ),
+            SyncCollectionErrorCode.UNSUPPORTED_PROPSTAT_STATUS,
+            status = 403,
+        )
+    }
+
+    @Test
+    fun parseSyncTokenPropfindEnforcesLimitsAndValidatorArguments() {
+        val xml = tokenPropfindXml()
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                xml, root, origin, SyncCollectionLimits(maxXmlBytes = 64),
+            ),
+            SyncCollectionErrorCode.INPUT_TOO_LARGE,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                xml, root, origin, SyncCollectionLimits(maxPropertyTextChars = 5),
+            ),
+            SyncCollectionErrorCode.TEXT_TOO_LARGE,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                tokenPropfindXml(href = "$root/extra/"),
+                root,
+                expectedOrigin = null,
+                limits = SyncCollectionLimits(maxHrefChars = 12),
+            ),
+            SyncCollectionErrorCode.INVALID_HREF,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                tokenPropfindXml(
+                    rootExtra = """<D:response><D:href>$root/</D:href><D:propstat><D:prop/>""" +
+                        """<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""",
+                ),
+                root,
+                origin,
+                SyncCollectionLimits(maxResponses = 1),
+            ),
+            SyncCollectionErrorCode.TOO_MANY_RESPONSES,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                xml, root, origin, SyncCollectionLimits(maxNodes = 2),
+            ),
+            SyncCollectionErrorCode.NODE_LIMIT_EXCEEDED,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(
+                xml, root, origin, SyncCollectionLimits(maxDepth = 2),
+            ),
+            SyncCollectionErrorCode.DEPTH_EXCEEDED,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(xml, "not-absolute", origin),
+            SyncCollectionErrorCode.INVALID_REQUEST_PATH,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(xml, root, "not-an-origin"),
+            SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN,
+        )
+        assertTokenError(
+            SyncCollection.parseSyncTokenPropfind(xml, root, "ftp://cloud.example.com"),
+            SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN,
+        )
+    }
+
+    // ---------------------------------------------------------------------
     // Fuzz-style deterministic robustness
     // ---------------------------------------------------------------------
 

@@ -78,6 +78,11 @@ object RuleTemplatesUi {
         val verifyContents: Boolean = false,
         val propagateDeletions: Boolean = false,
         val keepBothConflictCopies: Boolean = false,
+        /**
+         * DAV-02 S5 opt-in carried through template application unchanged
+         * (no template manages it; no visible toggle until S6).
+         */
+        val useSyncCollection: Boolean = false,
     )
 
     val templates: List<RuleTemplate> = listOf(
@@ -207,6 +212,7 @@ object RuleTemplatesUi {
             remotePath = "",
             encryptionEnabled = false,
             scheduleHours = 0,
+            useSyncCollection = false,
             // A picked SAF folder alone is not a template-managed edit (templates
             // preserve it); a MediaStore source/sentinel is template-managed.
             localTreeUri = if (hasMedia) values.localTreeUri else "",

@@ -176,8 +176,10 @@ object RuleOverlap {
  * pattern lists compare as normalized order-insensitive sets (reordering or
  * de-duplicating patterns keeps identity); regex strings compare verbatim.
  * Name, passphrase (handled separately: a new passphrase also clears
- * records), enabled flag and expiry days do not change which files are
- * tracked.
+ * records), enabled flag, expiry days and transport-only opt-ins such as
+ * `FolderRule.useSyncCollection` (RFC 6578 incremental listings; default off;
+ * toggling keeps synced records while the Store clears the device-local
+ * listing snapshot/token) do not change which files are tracked.
  */
 object RuleIdentity {
     /**

@@ -1412,11 +1412,14 @@ class SyncEngine(
         // allows the run so a blocked run has no remote side effects. Listing
         // a missing writable rule root (404) is treated as an empty folder
         // and created below once safety passes.
-        val listing = try {
-            listRemoteFiles(client, rule, fileNameKey, folderNameKey, profile)
+        val listingResolution = try {
+            resolveRemoteListing(client, rule, profile, fileNameKey, folderNameKey)
         } catch (e: SafetyPathException) {
             return safetyPathBlocked(rule, state.settings, e.reason, e.detail)
         }
+        val listing = listingResolution.listing
+        val listingStateCommit = listingResolution.stateCommit
+        val listingExpectedIdentity = listingResolution.expectedIdentity
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
         messages += listing.notes
         val remotes = listing.files
@@ -2353,6 +2356,19 @@ class SyncEngine(
             protectedPaths += plannedPaths
         }
 
+        // DAV-02 S5: advance the listing state/token only on a clean,
+        // non-paused/cancelled/error run and commit it atomically with the
+        // synced-record merge below. This applies equally to incremental
+        // REPORT updates and freshly reconciled full-listing baselines
+        // (initial/staleness/fallback/confirmed-removal runs). Safety-blocked/
+        // early-returned/error/paused/cancelled runs keep the old state/token
+        // so changes replay next run.
+        val allowListingCommit = listingStateCommit != null &&
+            stopReason == null &&
+            stats.errors == 0 &&
+            currentCoroutineContext()[Job]?.isActive != false
+        val listingCommitToPersist = if (allowListingCommit) listingStateCommit else null
+
         // Persist BEFORE sweep: completed records must survive cancellation
         // that happens during retention cleanup.
         withContext(kotlinx.coroutines.NonCancellable) {
@@ -2362,6 +2378,8 @@ class SyncEngine(
                 remoteModifiedByPath, removedRelativePaths, remoteEtagByPath,
                 protectedPaths, migratedLocalHashes,
                 filteredOutPaths = inactivePaths,
+                listingStateCommit = listingCommitToPersist,
+                listingExpectedIdentity = listingExpectedIdentity,
             )
         }
 
@@ -3558,6 +3576,7 @@ class SyncEngine(
         fileNameKey: SecretKey?,
         folderNameKey: SecretKey?,
         profile: ServerProfile? = null,
+        rawEntriesOut: MutableMap<String, SyncListingEntry>? = null,
     ): RemoteListing {
         val files = mutableListOf<RemoteEntry>()
         val notes = mutableListOf<String>()
@@ -3614,6 +3633,30 @@ class SyncEngine(
                         "unsafe remote file/folder name rejected (${reason.name}); " +
                             "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
                     )
+                }
+                // DAV-02 S5 token-first baseline snapshot: capture EVERY raw
+                // server-relative entry the full PROPFIND reports, including
+                // reserved engine names (trash/temp/backup) and hidden or
+                // encrypted names, BEFORE local hidden/filter/decryption
+                // projection. S2 merges REPORT entries by raw server path, so
+                // reserved-name deltas/removals must find the same parent
+                // hierarchy here instead of causing HIERARCHY_CONFLICT or
+                // churn. The engine projection still filters reserved names
+                // (isReservedRemoteName) before planning exactly as below.
+                if (rawEntriesOut != null) {
+                    val rawRelative = WebDavPaths.joinRelativePath(actualDir, rawName)
+                    if (rawRelative.isNotEmpty()) {
+                        rawEntriesOut[rawRelative] = SyncListingEntry(
+                            relativePath = rawRelative,
+                            isCollection = entry.isCollection,
+                            size = entry.size,
+                            etag = entry.etag,
+                            lastModifiedEpochMs = entry.lastModifiedEpochMs,
+                            lastModifiedRaw = null,
+                            checksum = entry.checksum?.let { SyncListingChecksum.fromServerChecksum(it) },
+                            checksumMalformed = entry.checksumMalformed,
+                        )
+                    }
                 }
                 // Reserved engine names (trash + temp/backup prefixes) are
                 // never synced, even with includeHidden, and are filtered
@@ -3720,6 +3763,615 @@ class SyncEngine(
         }
         // One per listing/run: warn before propagation stops safely on a
         // server that returns weak/missing/unusable file ETags.
+        if (files.isNotEmpty() && !weakCompatAllowed &&
+            (rule.propagateEdits || rule.propagateDeletions) &&
+            files.any { file ->
+                val tag = file.etag?.trim()
+                tag.isNullOrEmpty() || !isStrongEtag(tag)
+            }
+        ) {
+            notes += "${rule.name}: server returns weak/missing/unusable ETags; replace/delete propagation on this server " +
+                "may stop safely until 'Allow weak/missing ETag servers' is enabled"
+        }
+        return RemoteListing(files, notes, remotePaths, remoteDirs)
+    }
+
+    // -- DAV-02 S5 opt-in RFC 6578 incremental listing flow -----------------
+
+    private sealed interface ListingStateCommit {
+        data class Replace(
+            val state: SyncListingState,
+            val encoded: String,
+        ) : ListingStateCommit
+    }
+
+    private data class ListingResolution(
+        val listing: RemoteListing,
+        val stateCommit: ListingStateCommit? = null,
+        val expectedIdentity: SyncListingIdentity? = null,
+    )
+
+    private sealed interface IncrementalAttemptOutcome {
+        data class Success(
+            val state: SyncListingState,
+            val listing: RemoteListing,
+        ) : IncrementalAttemptOutcome
+
+        data class Fallback(val reason: String) : IncrementalAttemptOutcome
+
+        data object ConfirmRemovals : IncrementalAttemptOutcome
+    }
+
+    /**
+     * DAV-02 S5 listing boundary: exactly the existing full recursive
+     * PROPFIND listing when the per-rule opt-in is off (default; no REPORT or
+     * sync-token request/state changes). When enabled, applies the S2/S3
+     * policy:
+     * - no/invalid/stale/clock-rollback/level-mismatched listing state:
+     *   token-first full PROPFIND baseline (token fetched BEFORE listing);
+     * - current valid state: bounded incremental REPORT via the S2 pager,
+     *   projected to the identical engine [RemoteListing] shape;
+     * - any REPORT fallback (token-expired/limit/protocol/malformed/
+     *   truncated/unsupported traversal), projection failure or removal
+     *   confirmation: authoritative full PROPFIND for this run. On a clean,
+     *   successful run a fresh token is captured token-first and the
+     *   reconciled listing is built through the S2 helpers
+     *   ([finishFullReconcile]/[confirmRemovalsWithFullListing] with the
+     *   previous state, or [baselineFromFullListing] when no valid previous
+     *   state exists) and committed atomically with the synced records at the
+     *   normal commit point so the next run resumes incrementally. The old
+     *   snapshot/token is retained when the run is aborted/paused/cancelled/
+     *   error/safety-blocked, when the token fetch is unavailable/fails
+     *   transiently, or when the fresh rule/identity/profile commit check
+     *   rejects (changes replay next run);
+     * - hard HTTP/network/auth errors propagate as normal rule errors, except
+     *   that on a reconcile with an existing valid state a transient
+     *   token-only failure lets the authoritative full listing proceed with
+     *   the old state retained (auth failures 401/403 and cancellation
+     *   still propagate; see [fullListingResolution]).
+     * Notes are static/sanitized (never tokens or server paths).
+     * A server profile that explicitly advertised `sync-collection` as
+     * unsupported keeps the existing full listing path and old state/token
+     * (no token/REPORT request is made).
+     */
+    private suspend fun resolveRemoteListing(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+    ): ListingResolution {
+        if (!rule.useSyncCollection) {
+            return ListingResolution(
+                listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey, profile),
+            )
+        }
+        val expectedIdentity = SyncListingBinding.identityFor(rule, profile)
+        val capability = profile.lastCapabilities?.syncCollectionSupported
+        if (capability == false) {
+            val listing = listRemoteFiles(client, rule, fileNameKey, folderNameKey, profile)
+            val note = "${rule.name}: sync-collection is not advertised by the server; used full listing"
+            return ListingResolution(
+                listing = listing.copy(notes = listing.notes + note),
+                expectedIdentity = expectedIdentity,
+            )
+        }
+        val state = if (expectedIdentity != null) {
+            deps.store.loadSyncListingState(rule.id)
+        } else {
+            null
+        }
+        val nowMs = deps.clock.now()
+        val decision = if (expectedIdentity != null) {
+            SyncListingPolicy.evaluateIncremental(
+                state = state,
+                nowMs = nowMs,
+                recursive = rule.recursive,
+                expectedIdentity = expectedIdentity,
+            )
+        } else {
+            SyncListingIncrementalDecision(
+                useIncremental = false,
+                fallbackReason = SyncListingFallbackReason.NO_STATE,
+                requiresFullReconcile = true,
+            )
+        }
+        if (decision.useIncremental && state != null && expectedIdentity != null) {
+            when (val outcome = attemptIncrementalListing(
+                client = client,
+                rule = rule,
+                profile = profile,
+                baseState = state,
+                expectedIdentity = expectedIdentity,
+                nowMs = nowMs,
+                fileNameKey = fileNameKey,
+                folderNameKey = folderNameKey,
+            )) {
+                is IncrementalAttemptOutcome.Success -> {
+                    val encoded = SyncListingCodec.encode(outcome.state)
+                    if (encoded != null) {
+                        return ListingResolution(
+                            listing = outcome.listing,
+                            stateCommit = ListingStateCommit.Replace(outcome.state, encoded),
+                            expectedIdentity = expectedIdentity,
+                        )
+                    }
+                    val note = "${rule.name}: sync-collection incremental state too large; used full listing"
+                    return fullListingResolution(
+                        client = client,
+                        rule = rule,
+                        profile = profile,
+                        fileNameKey = fileNameKey,
+                        folderNameKey = folderNameKey,
+                        expectedIdentity = expectedIdentity,
+                        previousState = state,
+                        confirmRemovals = false,
+                        extraNote = note,
+                    )
+                }
+                is IncrementalAttemptOutcome.Fallback -> {
+                    val note = "${rule.name}: sync-collection incremental listing unavailable " +
+                        "(${outcome.reason}); used full listing"
+                    return fullListingResolution(
+                        client = client,
+                        rule = rule,
+                        profile = profile,
+                        fileNameKey = fileNameKey,
+                        folderNameKey = folderNameKey,
+                        expectedIdentity = expectedIdentity,
+                        previousState = state,
+                        confirmRemovals = false,
+                        extraNote = note,
+                    )
+                }
+                IncrementalAttemptOutcome.ConfirmRemovals -> {
+                    val note = "${rule.name}: sync-collection removed members require full listing confirmation"
+                    return fullListingResolution(
+                        client = client,
+                        rule = rule,
+                        profile = profile,
+                        fileNameKey = fileNameKey,
+                        folderNameKey = folderNameKey,
+                        expectedIdentity = expectedIdentity,
+                        previousState = state,
+                        confirmRemovals = true,
+                        extraNote = note,
+                    )
+                }
+            }
+        }
+        val reason = decision.fallbackReason
+        val note = if (state != null && reason != null && reason != SyncListingFallbackReason.NO_STATE) {
+            "${rule.name}: sync-collection full reconcile (${reason.name})"
+        } else {
+            null
+        }
+        return fullListingResolution(
+            client = client,
+            rule = rule,
+            profile = profile,
+            fileNameKey = fileNameKey,
+            folderNameKey = folderNameKey,
+            expectedIdentity = expectedIdentity,
+            previousState = state,
+            confirmRemovals = false,
+            extraNote = note,
+        )
+    }
+
+    /**
+     * Attempts the opt-in incremental REPORT flow for a current valid
+     * listing state: bounded paging (S2 pager), strict response validation,
+     * removal confirmation signal, and snapshot-to-engine projection parity.
+     * Never mutates persisted state; exceptions from hard HTTP/network/auth
+     * errors propagate unchanged.
+     */
+    private suspend fun attemptIncrementalListing(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        baseState: SyncListingState,
+        expectedIdentity: SyncListingIdentity,
+        nowMs: Long,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+    ): IncrementalAttemptOutcome {
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        val syncLevel = SyncLevel.forRecursive(rule.recursive)
+        val limits = SyncListingLimits()
+        val context = SyncListingMergeContext(
+            nowMs = nowMs,
+            requestPath = client.decodedServerPath(rootRemote),
+            origin = SyncListingBinding.accountOriginFor(profile),
+            initialSync = false,
+            syncLevel = syncLevel,
+            expectedRequestToken = baseState.syncToken,
+            expectedIdentity = expectedIdentity,
+            limits = limits,
+        )
+        var pager = when (val start = beginIncrementalPaging(baseState, context)) {
+            is SyncListingPagingStart.Rejected ->
+                return IncrementalAttemptOutcome.Fallback(start.result.error?.code?.name ?: "INVALID_STATE")
+            is SyncListingPagingStart.Ready -> start.pager
+        }
+        var pageToken = baseState.syncToken
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val report = try {
+                client.reportSyncCollection(
+                    remoteRelativePath = rootRemote,
+                    syncToken = pageToken,
+                    syncLevel = syncLevel,
+                    limit = null,
+                    initialSync = false,
+                    limits = SyncCollectionLimits(),
+                    origin = null,
+                )
+            } catch (e: HttpStatusException) {
+                // S4 reports HTTP 404 as a hard error so S5 can run the
+                // existing missing-root flow through the full listing path
+                // (writable roots are created after safety checks; read-only
+                // missing roots still fail there consistently).
+                if (e.code == 404) {
+                    return IncrementalAttemptOutcome.Fallback("MISSING_ROOT")
+                }
+                throw e
+            }
+            when (report) {
+                is SyncCollectionReportResult.Fallback ->
+                    return IncrementalAttemptOutcome.Fallback(report.reason.name)
+                is SyncCollectionReportResult.Multistatus -> {
+                    val response = report.response
+                    if (response.requiresFallback || !response.ok) {
+                        val reason = response.error?.code?.name ?: "UNSUPPORTED_TRAVERSAL"
+                        return IncrementalAttemptOutcome.Fallback(reason)
+                    }
+                    when (val step = pager.addPage(response)) {
+                        is SyncListingPagingStep.NeedMore -> {
+                            pager = step.pager
+                            pageToken = step.nextSyncToken
+                        }
+                        is SyncListingPagingStep.Completed -> {
+                            val result = step.result
+                            if (result.requiresRemovalConfirmation ||
+                                result.outcome == SyncListingOutcome.REMOVAL_CONFIRMATION_REQUIRED
+                            ) {
+                                return IncrementalAttemptOutcome.ConfirmRemovals
+                            }
+                            val newState = result.state
+                            if (!result.complete || newState == null) {
+                                return IncrementalAttemptOutcome.Fallback(
+                                    result.error?.code?.name ?: "MERGE_FAILED",
+                                )
+                            }
+                            val listing = try {
+                                projectSyncListingState(
+                                    state = newState,
+                                    rule = rule,
+                                    fileNameKey = fileNameKey,
+                                    folderNameKey = folderNameKey,
+                                    profile = profile,
+                                )
+                            } catch (_: SafetyPathException) {
+                                return IncrementalAttemptOutcome.Fallback("PROJECTION_REJECTED")
+                            } catch (_: IOException) {
+                                return IncrementalAttemptOutcome.Fallback("PROJECTION_FAILED")
+                            }
+                            return IncrementalAttemptOutcome.Success(newState, listing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Token-first authoritative full PROPFIND path used for initial
+     * baselines, periodic/staleness/rollback/level/identity reconciliation and
+     * REPORT fallbacks/removal confirmations. The sync token is fetched BEFORE
+     * the recursive listing so concurrent changes after token capture replay
+     * on the next incremental report.
+     *
+     * Persistence contract:
+     * - A token is fetched only when a new baseline can be persisted
+     *   ([expectedIdentity] non-null). A fresh token is required to persist;
+     *   if the fetch returns [SyncTokenFetchResult.Unavailable] (404/
+     *   400/403/405/... property/Depth rejected, malformed/oversize 207,
+     *   missing/invalid token) the full listing still runs, no new state is
+     *   persisted and a sanitized note is logged (an existing state/token is
+     *   retained so changes replay next run).
+     * - Hard token-fetch errors: on an initial baseline (no [previousState])
+     *   all HTTP/network/IO errors propagate (token-first). With an existing
+     *   valid [previousState] (fallback/confirmation/staleness reconcile), an
+     *   auth failure (401/403) or cancellation still propagates; any
+     *   other HTTP status (429/5xx/redirect/etc.) or IOException is treated as
+     *   a transient token-only failure so the authoritative full listing
+     *   proceeds with the old state retained and a sanitized note (if the
+     *   listing itself fails, that normal error surfaces).
+     * - On a fresh token + complete authoritative listing the new baseline is
+     *   built via [baselineFromFullListing] (no previous state) or
+     *   [finishFullReconcile]/[confirmRemovalsWithFullListing] (existing
+     *   state; resets counters, validates identity/level/token and fails
+     *   closed on clock rollback). It is only returned as an atomic
+     *   [ListingStateCommit.Replace] and the caller commits it together with
+     *   synced records at the normal commit point. Encoding/validation
+     *   failure or clock rollback leaves the old state/token intact and logs
+     *   a static note.
+     */
+    private suspend fun fullListingResolution(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        expectedIdentity: SyncListingIdentity?,
+        previousState: SyncListingState?,
+        confirmRemovals: Boolean,
+        extraNote: String?,
+    ): ListingResolution {
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        val notes = ArrayList<String>()
+        if (extraNote != null) notes += extraNote
+        val token = if (expectedIdentity != null) {
+            fetchTokenForFullListing(
+                client = client,
+                rootRemote = rootRemote,
+                ruleName = rule.name,
+                hasPreviousState = previousState != null,
+                notes = notes,
+            )
+        } else {
+            null
+        }
+        val rawEntries = LinkedHashMap<String, SyncListingEntry>()
+        val listing = listRemoteFiles(
+            client, rule, fileNameKey, folderNameKey, profile, rawEntriesOut = rawEntries,
+        )
+        var commit: ListingStateCommit? = null
+        if (token != null && expectedIdentity != null) {
+            val fullListing = rawEntries.values.toList()
+            val nowMs = deps.clock.now()
+            val result = when {
+                previousState != null && confirmRemovals -> confirmRemovalsWithFullListing(
+                    previous = previousState,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    expectedIdentity = expectedIdentity,
+                )
+                previousState != null -> finishFullReconcile(
+                    previous = previousState,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    expectedIdentity = expectedIdentity,
+                    syncLevel = SyncLevel.forRecursive(rule.recursive),
+                )
+                else -> baselineFromFullListing(
+                    identity = expectedIdentity,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    syncLevel = SyncLevel.forRecursive(rule.recursive),
+                )
+            }
+            val state = result.state
+            if (result.commitAllowed && state != null) {
+                val encoded = SyncListingCodec.encode(state)
+                if (encoded != null) {
+                    commit = ListingStateCommit.Replace(state, encoded)
+                } else {
+                    notes += "${rule.name}: sync-collection baseline state not saved (SNAPSHOT_TOO_LARGE)"
+                }
+            } else {
+                val code = result.error?.code?.name ?: "INVALID_STATE"
+                notes += "${rule.name}: sync-collection baseline state not saved ($code)"
+            }
+        }
+        return ListingResolution(
+            listing = if (notes.isEmpty()) listing else listing.copy(notes = listing.notes + notes),
+            stateCommit = commit,
+            expectedIdentity = expectedIdentity,
+        )
+    }
+
+    /**
+     * Fetches the token-first baseline token for [fullListingResolution].
+     * Unavailable results and (only when an existing valid state can be
+     * retained) transient token-only IOException/HTTP failures are recorded
+     * as static sanitized notes and return null; auth failures (401/403),
+     * cancellation and initial-baseline hard failures propagate.
+     */
+    private suspend fun fetchTokenForFullListing(
+        client: RemoteApi,
+        rootRemote: String,
+        ruleName: String,
+        hasPreviousState: Boolean,
+        notes: MutableList<String>,
+    ): String? {
+        val result = try {
+            client.fetchSyncToken(rootRemote)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HttpStatusException) {
+            if (hasPreviousState && e.code !in TOKEN_FETCH_AUTH_HTTP_CODES) {
+                notes += "${ruleName}: sync-collection sync token fetch failed (HTTP ${e.code}); " +
+                    "previous listing state retained and full listing used"
+                return null
+            }
+            throw e
+        } catch (e: IOException) {
+            if (hasPreviousState) {
+                notes += "${ruleName}: sync-collection sync token fetch failed; " +
+                    "previous listing state retained and full listing used"
+                return null
+            }
+            throw e
+        }
+        return when (result) {
+            is SyncTokenFetchResult.Available -> result.token
+            is SyncTokenFetchResult.Unavailable -> {
+                notes += if (hasPreviousState) {
+                    "${ruleName}: sync-collection sync token unavailable (${result.reason.name}); " +
+                        "previous listing state retained and full listing used"
+                } else {
+                    "${ruleName}: sync-collection sync token unavailable; full listing used"
+                }
+                null
+            }
+        }
+    }
+
+    /**
+     * Projects a raw persisted sync-listing snapshot to the engine's logical
+     * [RemoteListing] using the exact same reserved-name, hidden, encrypted
+     * file/folder name, collision, directory traversal, malformed-checksum
+     * and weak-ETag note transforms as [listRemoteFiles]. Any projection
+     * anomaly throws the same safe/hard error; callers fall back to full
+     * PROPFIND rather than risk omissions.
+     */
+    private fun projectSyncListingState(
+        state: SyncListingState,
+        rule: FolderRule,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        profile: ServerProfile?,
+    ): RemoteListing {
+        val files = mutableListOf<RemoteEntry>()
+        val notes = mutableListOf<String>()
+        val remotePaths = mutableMapOf<String, String>()
+        val remoteDirs = mutableMapOf<String, String>()
+        remoteDirs[""] = ""
+        val seenDirs = mutableSetOf("")
+        val seenFiles = mutableSetOf<String>()
+        var malformedChecksumFiles = 0
+        var ignoredPlaintext = 0
+        val weakCompatAllowed = rule.allowWeakServerEtags || profile?.allowWeakServerEtags == true
+        val childrenByParent = HashMap<String, MutableList<SyncListingEntry>>()
+        for (entry in state.entries) {
+            val parent = entry.relativePath.substringBeforeLast('/', "")
+            childrenByParent.getOrPut(parent) { ArrayList() } += entry
+        }
+        for (children in childrenByParent.values) children.sortBy { it.relativePath }
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.add("" to "")
+        while (queue.isNotEmpty()) {
+            val (relativeDir, actualDir) = queue.removeFirst()
+            if (relativeDir.count { it == '/' } >= MAX_REMOTE_DEPTH) {
+                throw IOException("Remote folder is nested too deeply (more than $MAX_REMOTE_DEPTH levels)")
+            }
+            val entries = childrenByParent[actualDir] ?: continue
+            for (entry in entries) {
+                val rawName = entry.fileName
+                if (rawName.isEmpty()) continue
+                if (!SafetyPaths.isSafeRelativePath(rawName)) {
+                    val reason = unsafePathReason(rawName)
+                    throw SafetyPathException(
+                        reason,
+                        "unsafe remote file/folder name rejected (${reason.name}); " +
+                            "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
+                    )
+                }
+                if (isReservedRemoteName(rawName)) continue
+                if (rawName.startsWith(".") && !rule.includeHidden) continue
+                if (entry.isCollection) {
+                    val logicalName = when {
+                        folderNameKey != null && EncryptedNames.isEncryptedFolderName(rawName) -> {
+                            EncryptedNames.decryptFolderName(rawName, folderNameKey)
+                                ?: throw IOException(
+                                    "Remote listing failed: cannot decrypt encrypted folder name '$rawName' " +
+                                        "in '${displayRemoteDir(relativeDir)}' — check the passphrase " +
+                                        "or resolve the folder on the server",
+                                )
+                        }
+                        else -> rawName
+                    }
+                    if (!SafetyPaths.isSafeSegment(logicalName)) {
+                        val reason = unsafePathReason(logicalName)
+                        throw SafetyPathException(
+                            reason,
+                            "unsafe remote folder name rejected (${reason.name}); " +
+                                "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
+                        )
+                    }
+                    if (logicalName.startsWith(".") && !rule.includeHidden) continue
+                    if (isReservedRemoteName(logicalName)) continue
+                    val logicalPath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
+                    if (logicalPath in seenFiles) {
+                        throw IOException(
+                            "Remote folder contains a file and a folder with the same logical name " +
+                                "'$logicalPath' — resolve it on the server first",
+                        )
+                    }
+                    if (!seenDirs.add(logicalPath)) {
+                        throw IOException(
+                            "Remote folder contains two folders for the same logical name '$logicalPath' " +
+                                "(e.g. plaintext and encrypted folder names) — resolve it on the server first",
+                        )
+                    }
+                    val actualPath = WebDavPaths.joinRelativePath(actualDir, rawName)
+                    remoteDirs[logicalPath] = actualPath
+                    if (rule.recursive) queue.add(logicalPath to actualPath)
+                } else {
+                    if (rule.encryptionEnabled && !rawName.endsWith(".enc")) {
+                        ignoredPlaintext++
+                        continue
+                    }
+                    val logicalName = when {
+                        rule.encryptionEnabled && fileNameKey != null -> {
+                            val stem = rawName.dropLast(4)
+                            EncryptedNames.decryptFileName(stem, fileNameKey)
+                                ?: WebDavPaths.logicalFileName(rawName, true)
+                        }
+                        else -> WebDavPaths.logicalFileName(rawName, rule.encryptionEnabled)
+                    }
+                    if (!SafetyPaths.isSafeSegment(logicalName)) {
+                        val reason = unsafePathReason(logicalName)
+                        throw SafetyPathException(
+                            reason,
+                            "unsafe remote file name rejected (${reason.name}); " +
+                                "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
+                        )
+                    }
+                    if (logicalName.startsWith(".") && !rule.includeHidden) continue
+                    if (isReservedRemoteName(logicalName)) continue
+                    val relativePath = WebDavPaths.joinRelativePath(relativeDir, logicalName)
+                    if (relativePath in seenDirs) {
+                        throw IOException(
+                            "Remote folder contains a file and a folder with the same logical name " +
+                                "'$relativePath' — resolve it on the server first",
+                        )
+                    }
+                    if (!seenFiles.add(relativePath)) {
+                        throw IOException(
+                            "Remote folder contains two files for the same name '$relativePath' " +
+                                "(e.g. plaintext and .enc, or legacy and encrypted names) — resolve it on the server first",
+                        )
+                    }
+                    if (files.size >= MAX_REMOTE_FILES) {
+                        throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
+                    }
+                    if (entry.checksumMalformed) malformedChecksumFiles++
+                    files += RemoteEntry(
+                        relativePath,
+                        entry.size,
+                        entry.lastModifiedEpochMs ?: 0L,
+                        entry.etag,
+                        entry.checksum?.toServerChecksum(),
+                    )
+                    remotePaths[relativePath] = WebDavPaths.joinRelativePath(actualDir, rawName)
+                }
+            }
+            if (files.size > MAX_REMOTE_FILES) {
+                throw IOException("Remote folder has too many files (limit $MAX_REMOTE_FILES)")
+            }
+        }
+        if (ignoredPlaintext > 0) {
+            notes += "${rule.name}: ignored $ignoredPlaintext remote file(s) without .enc (encryption is on for this rule)"
+        }
+        if (malformedChecksumFiles > 0) {
+            notes += "${rule.name}: ignored malformed server checksum metadata for $malformedChecksumFiles file(s)"
+        }
         if (files.isNotEmpty() && !weakCompatAllowed &&
             (rule.propagateEdits || rule.propagateDeletions) &&
             files.any { file ->
@@ -7325,17 +7977,11 @@ class SyncEngine(
         protectedPaths: Set<String> = emptySet(),
         migratedLocalHashes: Map<String, String> = emptyMap(),
         filteredOutPaths: Set<String> = emptySet(),
+        listingStateCommit: ListingStateCommit? = null,
+        listingExpectedIdentity: SyncListingIdentity? = null,
     ): Boolean {
         val filter = FileFilter.fromRule(rule)
-        return deps.store.updateSyncedIfRule(
-            ruleId = rule.id,
-            ruleMatches = { fresh, profiles ->
-                fresh != null &&
-                    RuleIdentity.sameIdentity(fresh, rule) &&
-                    fresh.profileId == profile.id &&
-                    profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
-            },
-        ) { current ->
+        val transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord> = { current ->
             val merged = current
                 .filter { it.ruleId != rule.id || EngineRules.recordBelongsToRule(it, rule, filter) }
                 .filter { recordKey(it) !in pruneKeys && recordKey(it) !in removedKeys }
@@ -7381,6 +8027,37 @@ class SyncEngine(
             }
             merged
         }
+        val replaceCommit = listingStateCommit as? ListingStateCommit.Replace
+        if (replaceCommit != null && listingExpectedIdentity != null) {
+            // DAV-02 S5 atomic commit: fresh rule/identity/opt-in match is
+            // rechecked inside the same Store transaction as the record merge;
+            // rejected/disabled/edited/deleted rules leave old records AND old
+            // listing state/token untouched.
+            return deps.store.commitSyncListingAndSyncedIfRule(
+                ruleId = rule.id,
+                expectedIdentity = listingExpectedIdentity,
+                encodedListingState = replaceCommit.encoded,
+                recordsTransform = { current -> transform(current) },
+                ruleMatches = { fresh, profiles ->
+                    fresh != null &&
+                        fresh.useSyncCollection &&
+                        RuleIdentity.sameIdentity(fresh, rule) &&
+                        fresh.profileId == profile.id &&
+                        profiles.firstOrNull { it.id == profile.id }
+                            ?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+                },
+            )
+        }
+        return deps.store.updateSyncedIfRule(
+            ruleId = rule.id,
+            ruleMatches = { fresh, profiles ->
+                fresh != null &&
+                    RuleIdentity.sameIdentity(fresh, rule) &&
+                    fresh.profileId == profile.id &&
+                    profiles.firstOrNull { it.id == profile.id }?.let { RuleOverlap.sameProfileAccount(it, profile) } == true
+            },
+            transform = transform,
+        )
     }
 
     /**
@@ -7733,6 +8410,8 @@ class SyncEngine(
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
         private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)
+        /** Token-fetch failures that must surface immediately instead of allowing a fallback full listing. */
+        private val TOKEN_FETCH_AUTH_HTTP_CODES = setOf(401, 403)
         private const val LOG_MESSAGE_LIMIT = 8
         private const val MAX_REMOTE_FILES = 100_000
         private const val MAX_REMOTE_DEPTH = 32
