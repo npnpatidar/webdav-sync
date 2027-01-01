@@ -746,6 +746,131 @@ class WebDavClient(
     }
 
     /**
+     * DAV-02 S5: read-only Depth-0 `PROPFIND` requesting only
+     * `DAV:sync-token` (RFC 6578 §3.1 / §4) used to capture a token BEFORE
+     * the authoritative full recursive listing. It never sends a REPORT and
+     * never persists anything. The request uses the same URL/path safety,
+     * auth, TLS, proxy, retry and cancellation handling as other PROPFIND
+     * requests; request paths are validated/capped before any network call.
+     *
+     * Outcomes:
+     * - 207 with a valid bounded token property -> [SyncTokenFetchResult.Available].
+     * - 404 (missing collection/root), 400/403/405/409/415/422/501 (property
+     *   or Depth-0 rejected), malformed/HTML/oversize/ambiguous 207, missing
+     *   or invalid token property -> [SyncTokenFetchResult.Unavailable]
+     *   (caller performs the normal full listing without persisting state;
+     *   a real 403 auth error will still surface from that listing).
+     * - 401, 429, other 5xx, redirects (never followed), body read I/O
+     *   errors and network failures throw [HttpStatusException]/`IOException`
+     *   /`CancellationException` (never masked).
+     */
+    override fun fetchSyncToken(
+        remoteRelativePath: String,
+        limits: SyncCollectionLimits,
+    ): SyncTokenFetchResult {
+        if (isReportCancelled(null)) throw CancellationException("Canceled")
+        val effectiveLimits = limits.clamped()
+        val normalizedPath = normalizeSyncCollectionPath(remoteRelativePath, effectiveLimits)
+        val requestPath = decodedServerPath(normalizedPath)
+        if (requestPath.length > effectiveLimits.maxHrefChars) {
+            throw IllegalArgumentException("PROPFIND sync-token: invalid collection path")
+        }
+        val url = WebDavPaths.joinUrl(normalizedBase, normalizedPath).trimEnd('/') + "/"
+        val wirePathLength = url.toHttpUrlOrNull()?.encodedPath?.length ?: url.length
+        if (wirePathLength > effectiveLimits.maxHrefChars) {
+            throw IllegalArgumentException("PROPFIND sync-token: invalid collection path")
+        }
+        val origin = syncCollectionExpectedOrigin() ?: return SyncTokenFetchResult.Unavailable(
+            SyncTokenUnavailableReason.UNSUPPORTED,
+        )
+        val req = request(
+            url,
+            "PROPFIND",
+            SyncCollection.SYNC_TOKEN_PROPFIND_BODY.toRequestBody(
+                SyncCollection.CONTENT_TYPE.toMediaType(),
+            ),
+        ).newBuilder()
+            .header("Depth", "0")
+            .build()
+        val call = client.newCall(req)
+        val resp = try {
+            call.execute()
+        } catch (e: IOException) {
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            throw e
+        }
+        resp.use { response ->
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            val code = response.code
+            if (code == 207) {
+                val body = response.body
+                if (body != null && body.contentLength() > effectiveLimits.maxXmlBytes) {
+                    return SyncTokenFetchResult.Unavailable(SyncTokenUnavailableReason.MALFORMED, 207)
+                }
+                val text = readReportBodyBounded(response, effectiveLimits.maxXmlBytes, call)
+                    ?: return SyncTokenFetchResult.Unavailable(SyncTokenUnavailableReason.MALFORMED, 207)
+                val parsed = SyncCollection.parseSyncTokenPropfind(
+                    text, requestPath, origin, effectiveLimits,
+                )
+                val token = parsed.token
+                if (parsed.ok && token != null) {
+                    return SyncTokenFetchResult.Available(token)
+                }
+                val reason = when (parsed.error?.code) {
+                    SyncCollectionErrorCode.MISSING_SYNC_TOKEN_PROPERTY,
+                    SyncCollectionErrorCode.INVALID_SYNC_TOKEN,
+                    SyncCollectionErrorCode.DUPLICATE_SYNC_TOKEN,
+                    -> SyncTokenUnavailableReason.INVALID_TOKEN
+                    else -> SyncTokenUnavailableReason.MALFORMED
+                }
+                return SyncTokenFetchResult.Unavailable(reason, 207)
+            }
+            if (code in setOf(400, 403, 404, 405, 409, 415, 422, 501)) {
+                readReportErrorBody(response, MAX_REPORT_ERROR_DRAIN_BYTES, call)
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
+                val reason = if (code == 404) {
+                    SyncTokenUnavailableReason.NOT_FOUND
+                } else {
+                    SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED
+                }
+                return SyncTokenFetchResult.Unavailable(reason, code)
+            }
+            throw reportHttpFailure(code, retryAfter(response), "PROPFIND sync-token")
+        }
+    }
+
+    /**
+     * Reads a bounded REPORT/PROPFIND XML body with cancellation checks,
+     * strict UTF-8 validation and the exact streaming byte cap. Returns null
+     * for oversize/invalid-encoding (fail closed) and propagates
+     * cancellation; I/O errors propagate.
+     */
+    private fun readReportBodyBounded(
+        resp: Response,
+        maxBytes: Int,
+        call: okhttp3.Call,
+    ): String? {
+        val body = resp.body ?: return ""
+        if (body.contentLength() > maxBytes) return null
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        body.byteStream().use { input ->
+            while (true) {
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
+                val remaining = maxBytes - out.size()
+                val want = minOf(buffer.size, remaining + 1)
+                if (want <= 0) return null
+                val read = input.read(buffer, 0, want)
+                if (read < 0) break
+                if (read == 0) return null
+                if (read > remaining) return null
+                out.write(buffer, 0, read)
+            }
+        }
+        return decodeReportUtf8Strict(out.toByteArray())
+    }
+
+    /**
      * Validates an explicit REPORT origin override before any network request
      * (and before building/sending the request body). Reuses
      * [SyncCollection.parse]'s strict expected-origin validation (http/https
@@ -894,17 +1019,23 @@ class WebDavClient(
         }
     }
 
-    /** Static, bounded REPORT error mapping; never includes token/body/href/path. */
-    private fun reportHttpFailure(code: Int, retryAfter: String?): HttpStatusException {
+    /** Static, bounded REPORT/PROPFIND error mapping; never includes token/body/href/path. */
+    private fun reportHttpFailure(
+        code: Int,
+        retryAfter: String?,
+        what: String = "REPORT sync-collection",
+    ): HttpStatusException {
         if (code in REDIRECT_CODES) {
             return HttpStatusException(
                 code = code,
-                message = "REPORT sync-collection: server redirects (HTTP $code) — redirects are not followed; " +
+                message = "$what: server redirects (HTTP $code) — redirects are not followed; " +
                     "use the final Base URL.",
                 retryAfterSeconds = RetryAfter.parseSeconds(retryAfter),
             )
         }
-        return httpFailure("REPORT", "sync-collection", code, retryAfter)
+        val method = what.substringBefore(' ')
+        val path = what.substringAfter(' ', "sync-collection")
+        return httpFailure(method, path, code, retryAfter)
     }
 
     /**
@@ -2578,6 +2709,22 @@ interface RemoteApi {
      * the before/after delta per transfer.
      */
     fun requestRetryCount(): Long = 0L
+
+    /**
+     * Optional DAV-02 S5 token-first baseline seed: issues a read-only
+     * Depth-0 `PROPFIND` for only `DAV:sync-token` on [remoteRelativePath]
+     * (empty/`/` = Base URL collection) and parses the property strictly
+     * with [SyncCollection.parseSyncTokenPropfind]. Default returns
+     * [SyncTokenFetchResult.Unavailable] (unsupported) so existing fakes keep
+     * compiling; [WebDavClient] implements the real transport. Never mutates
+     * state and never sends a REPORT.
+     */
+    fun fetchSyncToken(
+        remoteRelativePath: String,
+        limits: SyncCollectionLimits = SyncCollectionLimits(),
+    ): SyncTokenFetchResult = SyncTokenFetchResult.Unavailable(
+        SyncTokenUnavailableReason.UNSUPPORTED,
+    )
 
     /**
      * Optional DAV-02 S4 RFC 6578 `REPORT sync-collection` transport.

@@ -379,6 +379,26 @@ data class FolderRule(
     val downloadLimitKiBps: Int? = null,
     val meteredUploadLimitKiBps: Int? = null,
     val meteredDownloadLimitKiBps: Int? = null,
+    /**
+     * DAV-02 S5 opt-in per-rule RFC 6578 `REPORT sync-collection` incremental
+     * listings. Default false preserves the existing full recursive PROPFIND
+     * listing path (no REPORT or sync-token requests). When true and the
+     * server profile last advertised `sync-collection` (or is unknown), the
+     * engine seeds a token-first full-listing baseline and then uses bounded
+     * incremental REPORT + snapshot merges for later runs, falling back to
+     * full PROPFIND for any protocol/state/removal anomaly. Only the remote
+     * listing transport changes: planning, safety brakes, deletion
+     * propagation, tombstones, records and all other behavior are identical
+     * (REPORT removal markers never synthesize remote deletes).
+     *
+     * Toggling this opt-in is not part of [com.webdavsync.sync.RuleIdentity],
+     * so synced records/baselines are kept; the device-local listing state is
+     * cleared on any toggle (Store save hooks) so re-enabling starts with a
+     * fresh token-first baseline. The persisted listing state/tokens are
+     * device-local and never exported in configuration archives. No user
+     * visible toggle is exposed yet (DAV-02 S6).
+     */
+    val useSyncCollection: Boolean = false,
 )
 
 @Serializable

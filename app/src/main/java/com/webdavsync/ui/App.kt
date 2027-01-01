@@ -5713,7 +5713,11 @@ internal object FormPreservation {
         updateSchedulingFields: Boolean = false,
     ): FolderRule {
         if (existing == null) return candidate
-        if (updateSchedulingFields) return candidate
+        if (updateSchedulingFields) {
+            // DAV-02 S5 has no visible form toggle yet (S6): every save path
+            // preserves the stored opt-in instead of accepting candidate default.
+            return candidate.copy(useSyncCollection = existing.useSyncCollection)
+        }
         return candidate.copy(
             scheduleSpec = existing.scheduleSpec,
             priority = existing.priority,
@@ -5730,6 +5734,10 @@ internal object FormPreservation {
             downloadLimitKiBps = existing.downloadLimitKiBps,
             meteredUploadLimitKiBps = existing.meteredUploadLimitKiBps,
             meteredDownloadLimitKiBps = existing.meteredDownloadLimitKiBps,
+            // DAV-02 S5 has no visible form toggle yet (S6): preserve the
+            // existing rule's opt-in across every legacy save path so it is
+            // never silently lost or enabled by an unrelated edit.
+            useSyncCollection = existing.useSyncCollection,
         )
     }
 }
@@ -6363,6 +6371,7 @@ private fun FolderForm(
         verifyContents = verifyContents && propagateEdits,
         propagateDeletions = propagateDeletions,
         keepBothConflictCopies = keepBothConflictCopies && mode == SyncMode.TWO_WAY,
+        useSyncCollection = existing?.useSyncCollection ?: false,
     )
 
     fun clearTemplateSelection() {
@@ -6678,6 +6687,9 @@ private fun FolderForm(
             minNetworkSpeedKbps = minSpeedV,
             mediaStoreSource = sourceV,
             mediaStoreDedupeByHash = dedupeV,
+            // DAV-02 S5 has no visible toggle in this form yet (S6); preserve
+            // the stored opt-in so edits never lose or enable it implicitly.
+            useSyncCollection = existing?.useSyncCollection ?: false,
         ).let { FormPreservation.preserveRuleSchedulingFields(it, existing, updateSchedulingFields = true) }
         val clashesUi = RuleOverlap.conflictsWith(candidate, state.rules, state.profiles)
         if (clashesUi.isNotEmpty()) {

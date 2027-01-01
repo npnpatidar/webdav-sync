@@ -565,6 +565,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                         val oldIdentity = SyncListingBinding.identityFor(old, profileMap[old.profileId])
                         val newIdentity = SyncListingBinding.identityFor(new, profileMap[new.profileId])
                         old.profileId != new.profileId ||
+                            old.useSyncCollection != new.useSyncCollection ||
                             oldIdentity == null || newIdentity == null || oldIdentity != newIdentity
                     }
                 }.mapTo(HashSet()) { it.id }
@@ -1394,6 +1395,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                             ?: oldProfiles[new.profileId]
                         val newIdentity = SyncListingBinding.identityFor(new, newProfile)
                         old.profileId != new.profileId ||
+                            old.useSyncCollection != new.useSyncCollection ||
                             oldIdentity == null || newIdentity == null || oldIdentity != newIdentity ||
                             (old.id in oldRecordRuleIds && old.id !in newRecordRuleIds)
                     }

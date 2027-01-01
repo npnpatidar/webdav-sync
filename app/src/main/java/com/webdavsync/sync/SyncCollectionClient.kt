@@ -92,6 +92,43 @@ sealed class SyncCollectionReportResult {
     }
 }
 
+/** Why a Depth-0 `DAV:sync-token` property fetch did not yield a usable token. */
+enum class SyncTokenUnavailableReason {
+    /** Transport/fake does not implement the token property fetch. */
+    UNSUPPORTED,
+    /** Collection/root does not exist (404): caller keeps its missing-root flow. */
+    NOT_FOUND,
+    /** 207 response was malformed, wrong-root, ambiguous or over limits. */
+    MALFORMED,
+    /** 207 parsed but the DAV:sync-token property is missing/404 or invalid. */
+    INVALID_TOKEN,
+    /** Depth-0 PROPFIND for the property was rejected as unsupported (400/403/405/etc.). */
+    PROPERTY_UNSUPPORTED,
+}
+
+/**
+ * Result of the optional DAV-02 S5 token-first baseline fetch
+ * ([RemoteApi.fetchSyncToken]): a Depth-0 `PROPFIND` requesting only
+ * `DAV:sync-token` before the authoritative full listing. A [Unavailable]
+ * result is a graceful fallback (full listing runs without persisting a
+ * token/state); hard auth/network/429/5xx failures throw normal
+ * `HttpStatusException`/`IOException`/`CancellationException` instead. Both
+ * variants redact `toString` (never includes tokens/paths).
+ */
+sealed class SyncTokenFetchResult {
+    data class Available(val token: String) : SyncTokenFetchResult() {
+        override fun toString(): String = "SyncTokenFetchResult.Available(tokenPresent=true)"
+    }
+
+    data class Unavailable(
+        val reason: SyncTokenUnavailableReason,
+        val httpStatus: Int? = null,
+    ) : SyncTokenFetchResult() {
+        override fun toString(): String =
+            "SyncTokenFetchResult.Unavailable(reason=${reason.name}, httpStatus=$httpStatus)"
+    }
+}
+
 /**
  * Pure classification helpers for the DAV-02 S4 REPORT transport.
  *

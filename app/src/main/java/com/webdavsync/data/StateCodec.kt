@@ -311,7 +311,10 @@ object StateCodec {
      *   matching source;
      * - any remaining invalid/unknown MediaStore sentinel or malformed combo is
      *   rejected fail-closed (`ok=false`, empty list) via
-     *   [com.webdavsync.sync.MediaStoreRuleConfig.validate].
+     *   [com.webdavsync.sync.MediaStoreRuleConfig.validate];
+     * - a non-boolean `useSyncCollection` (DAV-02 S5 opt-in) fails closed to
+     *   the off default false (preserving every other field); missing/legacy
+     *   values decode to false unchanged.
      */
     fun decodeRules(raw: String?): Decoded<List<FolderRule>> {
         if (raw == null) return Decoded(emptyList(), ok = true)
@@ -392,6 +395,16 @@ object StateCodec {
             val isBoolean = primitive != null && !primitive.isString &&
                 (primitive.content == "true" || primitive.content == "false")
             if (!isBoolean) set("mediaStoreDedupeByHash", JsonPrimitive(true))
+        }
+
+        // DAV-02 S5 RFC 6578 opt-in: corrupt/non-boolean persisted values fail
+        // closed to false (default off) while preserving every other rule field.
+        val syncCollection = copy["useSyncCollection"]
+        if (syncCollection != null) {
+            val primitive = syncCollection as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) set("useSyncCollection", JsonPrimitive(false))
         }
 
         // XFER-04 per-rule bandwidth overrides: blank/null inherits (null);

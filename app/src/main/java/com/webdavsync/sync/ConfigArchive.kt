@@ -355,7 +355,13 @@ private data class ArchiveCipher(
  * atomically so no stale pre-import hash can be reused. Likewise the SYNC-02
  * [AppSettings.verifyRemoteContent] opt-in is a normal strict-boolean setting
  * (old archives without it decode to default false; non-boolean archive
- * values are rejected as malformed payloads).
+ * values are rejected as malformed payloads). The DAV-02 S5 per-rule
+ * [FolderRule.useSyncCollection] opt-in is likewise a normal strict-boolean
+ * rule field included by `encodeDefaults=true`; old archives without it
+ * decode to default false, non-boolean archive values are rejected as
+ * malformed payloads, and the device-local sync-listing snapshots/tokens it
+ * enables remain excluded from archives (import clears them so sync falls
+ * back to a full listing).
  *
  * Forward-compatibility limitation (SYNC-01/ARCH-04): [PAYLOAD_SCHEMA_VERSION]
  * intentionally stays 1, matching the existing pattern where every new
@@ -716,6 +722,9 @@ object ConfigArchive {
         for (key in REQUIRED_PAYLOAD_KEYS) {
             if (key !in payloadElement) throw malformedPayload()
         }
+        // Strict boolean validation for DAV-02 S5 opt-in rule fields before
+        // kotlinx decoding can coerce/ignore a non-boolean JSON value.
+        if (!hasStrictRuleBooleanFields(payloadElement)) throw malformedPayload()
         val payload = try {
             archiveJson.decodeFromJsonElement(ConfigPayload.serializer(), payloadElement)
         } catch (_: Exception) {
@@ -886,6 +895,26 @@ object ConfigArchive {
         profileProxyPasswords = secrets.profileProxyPasswords.filterKeys { it in profileIds },
         rulePassphrases = secrets.rulePassphrases.filterKeys { it in ruleIds },
     )
+
+    /**
+     * Strictly validates DAV-02 S5 rule boolean fields in the raw payload
+     * element: when present `useSyncCollection` must be a JSON boolean
+     * (`true`/`false`), never a string/number/null/object/array. Missing
+     * fields keep the legacy default false. Returns false on malformed shape
+     * so the caller rejects the payload.
+     */
+    private fun hasStrictRuleBooleanFields(payload: JsonObject): Boolean {
+        val rules = payload["rules"] ?: return true
+        if (rules !is kotlinx.serialization.json.JsonArray) return true
+        for (item in rules) {
+            if (item !is JsonObject) continue
+            val raw = item["useSyncCollection"] ?: continue
+            val primitive = raw as? kotlinx.serialization.json.JsonPrimitive ?: return false
+            if (primitive.isString) return false
+            if (primitive.content != "true" && primitive.content != "false") return false
+        }
+        return true
+    }
 
     private fun validateArchivePayload(payload: ConfigPayload) {
         validateState(
