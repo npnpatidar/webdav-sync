@@ -175,6 +175,71 @@ object StateCodec {
         normalized: List<LocalHashCacheEntry>,
     ): String = encodeLocalHashCacheNormalizedWithEntries(normalized).raw
 
+    /**
+     * DAV-02 S3 device-local per-rule sync-listing state map (rule id ->
+     * canonical JSON produced by [com.webdavsync.sync.SyncListingCodec]).
+     * Missing/legacy value decodes to an empty map (`ok=true`); a corrupt or
+     * oversize outer blob fails closed to empty with `ok=false`; a corrupt
+     * individual rule entry is dropped while other valid rules are preserved
+     * with `ok=false` so the Store backs up the raw blob before replacement.
+     * The total-byte cap is enforced after canonicalization using the same
+     * newest-first deterministic selection as encoding (dropping rules with
+     * `ok=false`). Never contains raw URLs/credentials/passphrases (S2
+     * identity fields are hashes); excluded from configuration archives and
+     * exports.
+     */
+    fun decodeSyncListingStates(
+        raw: String?,
+        limits: com.webdavsync.sync.SyncListingStoreLimits =
+            com.webdavsync.sync.SyncListingStoreLimits(),
+    ): Decoded<Map<String, String>> {
+        val decoded = com.webdavsync.sync.SyncListingStoreCodec.decode(raw, limits)
+        return Decoded(decoded.states, ok = decoded.ok)
+    }
+
+    /**
+     * Deterministic bounded encoder for the device-local sync-listing state
+     * map: canonicalizes each per-rule state through
+     * [com.webdavsync.sync.SyncListingCodec], validates identity/key binding,
+     * drops invalid/oversize entries and applies deterministic count/global
+     * byte caps (newest token timestamps kept first; ties by rule id). The
+     * output is an outer JSON object with sorted rule ids.
+     */
+    fun encodeSyncListingStates(
+        value: Map<String, String>,
+        limits: com.webdavsync.sync.SyncListingStoreLimits =
+            com.webdavsync.sync.SyncListingStoreLimits(),
+    ): String = com.webdavsync.sync.SyncListingStoreCodec.encode(value, limits).raw
+
+    internal fun encodeSyncListingStatesWithResult(
+        value: Map<String, String>,
+        limits: com.webdavsync.sync.SyncListingStoreLimits =
+            com.webdavsync.sync.SyncListingStoreLimits(),
+        protectedRuleId: String? = null,
+    ): com.webdavsync.sync.SyncListingStatesEncodeResult =
+        com.webdavsync.sync.SyncListingStoreCodec.encode(value, limits, protectedRuleId)
+
+    /**
+     * Fast path for the Store hot write path: [value] entries were already
+     * validated/canonicalized (cached [decodeSyncListingStates] output or
+     * [com.webdavsync.sync.SyncListingStoreCodec.canonicalForRule]) and
+     * [tokenUpdatedAtMs] supplies their eviction timestamps. Missing metadata
+     * falls back to per-entry validation in the codec.
+     */
+    internal fun encodeSyncListingStatesValidated(
+        value: Map<String, String>,
+        tokenUpdatedAtMs: Map<String, Long>,
+        limits: com.webdavsync.sync.SyncListingStoreLimits =
+            com.webdavsync.sync.SyncListingStoreLimits(),
+        protectedRuleId: String? = null,
+    ): com.webdavsync.sync.SyncListingStatesEncodeResult =
+        com.webdavsync.sync.SyncListingStoreCodec.encodeValidated(
+            value,
+            tokenUpdatedAtMs,
+            limits,
+            protectedRuleId,
+        )
+
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()), emptyList())
 

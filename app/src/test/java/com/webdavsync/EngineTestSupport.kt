@@ -26,6 +26,12 @@ import com.webdavsync.sync.RemoteStat
 import com.webdavsync.sync.ResumeKeyProvider
 import com.webdavsync.sync.SecretCrypto
 import com.webdavsync.sync.ServerChecksum
+import com.webdavsync.sync.SyncListingBinding
+import com.webdavsync.sync.SyncListingCodec
+import com.webdavsync.sync.SyncListingDecodeResult
+import com.webdavsync.sync.SyncListingIdentity
+import com.webdavsync.sync.SyncListingState
+import com.webdavsync.sync.SyncListingStoreCodec
 import com.webdavsync.sync.WebDavPaths
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -768,6 +774,108 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         state = state.copy(
             localHashCache = LocalHashCache.remove(state.localHashCache, ruleId, relativePaths),
         )
+    }
+
+    // DAV-02 S3 parity with Store (bounded/normalized map, fresh identity
+    // checks, atomic records+listing commit, clear APIs).
+    private fun decodedListingStates(): Map<String, String> =
+        SyncListingStoreCodec.normalize(state.syncListingStates).states
+
+    override suspend fun loadSyncListingState(ruleId: String): SyncListingState? {
+        val encoded = decodedListingStates()[ruleId] ?: return null
+        val listing = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
+            ?: return null
+        if (listing.identity.ruleId != ruleId) return null
+        val rule = state.rules.firstOrNull { it.id == ruleId } ?: return null
+        val profile = state.profiles.firstOrNull { it.id == rule.profileId } ?: return null
+        val expected = SyncListingBinding.identityFor(rule, profile) ?: return null
+        return listing.takeIf { it.identity == expected }
+    }
+
+    override suspend fun loadSyncListingStates(): Map<String, SyncListingState> {
+        val rulesById = state.rules.associateBy { it.id }
+        val profilesById = state.profiles.associateBy { it.id }
+        val result = LinkedHashMap<String, SyncListingState>()
+        for ((ruleId, encoded) in decodedListingStates()) {
+            val listing = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
+                ?: continue
+            if (listing.identity.ruleId != ruleId) continue
+            val rule = rulesById[ruleId] ?: continue
+            val profile = profilesById[rule.profileId] ?: continue
+            val expected = SyncListingBinding.identityFor(rule, profile) ?: continue
+            if (listing.identity == expected) result[ruleId] = listing
+        }
+        return result
+    }
+
+    override suspend fun saveSyncListingState(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String,
+    ): Boolean {
+        val canonical = SyncListingStoreCodec.canonicalForRule(
+            ruleId, expectedIdentity, encodedListingState,
+        ) ?: return false
+        val rule = state.rules.firstOrNull { it.id == ruleId } ?: return false
+        if (!rule.enabled) return false
+        val profile = state.profiles.firstOrNull { it.id == rule.profileId } ?: return false
+        if (SyncListingBinding.identityFor(rule, profile) != expectedIdentity) return false
+        val freshRuleIds = state.rules.mapTo(HashSet()) { it.id }
+        val next = LinkedHashMap<String, String>()
+        for ((id, encoded) in decodedListingStates()) {
+            if (id in freshRuleIds) next[id] = encoded
+        }
+        next[ruleId] = canonical
+        val encoded = SyncListingStoreCodec.encode(next, protectedRuleId = ruleId)
+        if (ruleId !in encoded.states) return false
+        state = state.copy(syncListingStates = encoded.states)
+        return true
+    }
+
+    override suspend fun commitSyncListingAndSyncedIfRule(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encodedListingState: String?,
+        recordsTransform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>?,
+        ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
+    ): Boolean {
+        val canonical: String? = if (encodedListingState != null) {
+            SyncListingStoreCodec.canonicalForRule(
+                ruleId, expectedIdentity, encodedListingState,
+            ) ?: return false
+        } else {
+            null
+        }
+        val rule = state.rules.firstOrNull { it.id == ruleId } ?: return false
+        if (!rule.enabled) return false
+        val profile = state.profiles.firstOrNull { it.id == rule.profileId } ?: return false
+        if (SyncListingBinding.identityFor(rule, profile) != expectedIdentity) return false
+        if (ruleMatches != null && !ruleMatches(rule, state.profiles)) return false
+        val nextSynced = recordsTransform(state.syncedFiles) ?: return false
+        val freshRuleIds = state.rules.mapTo(HashSet()) { it.id }
+        val next = LinkedHashMap<String, String>()
+        for ((id, encoded) in decodedListingStates()) {
+            if (id in freshRuleIds) next[id] = encoded
+        }
+        if (canonical != null) next[ruleId] = canonical else next.remove(ruleId)
+        val encoded = SyncListingStoreCodec.encode(
+            next,
+            protectedRuleId = if (canonical != null) ruleId else null,
+        )
+        if (canonical != null && ruleId !in encoded.states) return false
+        state = state.copy(syncedFiles = nextSynced, syncListingStates = encoded.states)
+        return true
+    }
+
+    override suspend fun clearSyncListingState(ruleId: String) {
+        val current = decodedListingStates()
+        if (ruleId !in current) return
+        val next = current - ruleId
+        state = state.copy(syncListingStates = SyncListingStoreCodec.encode(next).states)
+    }
+
+    override suspend fun clearAllSyncListingStates() {
+        state = state.copy(syncListingStates = emptyMap())
     }
 
     fun setRules(rules: List<FolderRule>) {

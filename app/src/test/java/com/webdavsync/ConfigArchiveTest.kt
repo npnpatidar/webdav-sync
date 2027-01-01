@@ -2383,6 +2383,7 @@ class ConfigArchiveTest {
         assertFalse(archive.contains("private.txt"))
         assertFalse(archive.contains("transferDiagnostics"))
         assertFalse(archive.contains("runMetrics"))
+        assertFalse(archive.contains("syncListingStates"))
         val imported = ConfigArchive.importArchive(archive, passphrase)
         assertEquals(stripped(base), imported.state)
         // Imported state has no observability fields to carry; conversion
@@ -2394,6 +2395,32 @@ class ConfigArchiveTest {
             syncedFiles = imported.state.syncedFiles,
         )
         assertEquals(imported.state, appImported.toConfigState())
+    }
+
+    @Test
+    fun deviceLocalSyncListingStatesAreExcludedFromConfigArchive() {
+        val base = fullState()
+        val tokenMarker = "https://sync.example/TOKEN_SECRET_ARCHIVE_EXCLUSION"
+        val pathMarker = "private-listing/path.txt"
+        val appState = AppState(
+            profiles = base.profiles,
+            rules = base.rules,
+            settings = base.settings,
+            syncedFiles = base.syncedFiles,
+            syncListingStates = mapOf(
+                "r-1" to "{\"syncToken\":\"$tokenMarker\",\"relativePath\":\"$pathMarker\"}",
+            ),
+        )
+        // Device-local listing snapshots/tokens never enter ConfigState.
+        assertEquals(base, appState.toConfigState())
+        val archive = export(appState.toConfigState())
+        assertFalse(archive.contains(tokenMarker))
+        assertFalse(archive.contains(pathMarker))
+        assertFalse(archive.contains("syncListingStates"))
+        val imported = ConfigArchive.importArchive(archive, passphrase)
+        assertEquals(stripped(base), imported.state)
+        // Old/new archive roundtrip remains unaffected; imports have no listing state.
+        assertEquals(ConfigState(), ConfigArchive.importArchive(export(ConfigState()), passphrase).state)
     }
 
     @Test

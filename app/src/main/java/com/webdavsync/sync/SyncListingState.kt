@@ -90,11 +90,15 @@ import java.util.TreeMap
  *   listing completeness or that the listing matches the token.
  *
  * ## Limits / follow-ups for S3/S5
- * - S3 must store the encoded state outside ConfigArchive (no tokens/snapshots
- *   in backups/imports), clear it on rule deletion/profile account change/
- *   identity change/import/toggle-off, and commit token+snapshot atomically
- *   only after the record merge and safety checks (or discard/keep the old
- *   state on failure so the old token replays).
+ * - S3 stores the encoded state outside ConfigArchive (no tokens/snapshots
+ *   in backups/imports) and clears it on rule deletion/profile account
+ *   change/identity change/import, and commits token+snapshot atomically
+ *   only after the record merge and safety checks (or discards/keeps the old
+ *   state on failure so the old token replays). Disabling/re-enabling a rule
+ *   retains the bounded state (staleness policy still forces a full listing
+ *   after 24h / 50 reports / 7d) while late writes are rejected as long as
+ *   the rule is disabled; an explicit toggle-off state-clearing option is
+ *   deferred to S5/S6.
  * - S5 consumes [SyncListingPolicy.evaluateIncremental] before issuing an
  *   incremental REPORT, [SyncListingPolicy.httpFallbackReason] for HTTP
  *   errors (non-token 403/401/429/5xx must stay normal errors), the pager for

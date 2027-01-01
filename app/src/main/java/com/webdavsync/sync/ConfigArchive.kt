@@ -22,7 +22,13 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import javax.security.auth.Destroyable
 
-/** Portable configuration collections (no logs or corruption metadata). */
+/**
+ * Portable configuration collections (no logs or corruption metadata).
+ * Device-local derived state — local hash cache, sync run metrics, transfer
+ * diagnostics and DAV-02 per-rule sync-listing snapshots/tokens
+ * (`AppState.syncListingStates`) — is never part of [ConfigState] and never
+ * exported; imports clear it atomically so no stale token crosses configs.
+ */
 data class ConfigState(
     val profiles: List<ServerProfile> = emptyList(),
     val rules: List<FolderRule> = emptyList(),
@@ -38,9 +44,10 @@ data class ConfigState(
 
 /**
  * Converts persisted state for configuration export. Logs, `lastSeenLogId`,
- * corruption markers and `storeReset` are deliberately excluded. Device-bound
- * Keystore ciphertext fields are left in place here and stripped by
- * [ConfigArchive.export] unless plaintext secrets are explicitly included.
+ * corruption markers, derived local hash cache, observability collections and
+ * DAV-02 device-local sync listing states/tokens are deliberately excluded.
+ * Device-bound Keystore ciphertext fields are left in place here and stripped
+ * by [ConfigArchive.export] unless plaintext secrets are explicitly included.
  */
 fun AppState.toConfigState(): ConfigState = ConfigState(
     profiles = profiles,

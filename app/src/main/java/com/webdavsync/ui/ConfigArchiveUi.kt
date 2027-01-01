@@ -592,6 +592,9 @@ object ConfigArchiveUi {
                 // SYNC-01/ARCH-04: derived local hash cache is cleared on every
                 // import (REPLACE/MERGE); never carried by the archive.
                 localHashCache = emptyList(),
+                // DAV-02 S3: device-local listing snapshots/tokens are never
+                // carried by the archive and are cleared on every import.
+                syncListingStates = emptyMap(),
                 // logs, lastSeenLogId, corruptKeys and storeReset are local-only and stay untouched.
             ),
             warnings = warnings,

@@ -395,6 +395,30 @@ class DebugBundleExportTest {
     }
 
     @Test
+    fun bundleNeverIncludesDeviceLocalSyncListingStatesTokensOrPaths() {
+        val tokenMarker = "https://sync.example/TOKEN_SECRET_DEBUG_BUNDLE"
+        val pathMarker = "secret-listing/private-file.txt"
+        val state = realisticState("PATHS").copy(
+            syncListingStates = mapOf(
+                "r1" to "{\"syncToken\":\"$tokenMarker\",\"entries\":[{\"relativePath\":\"$pathMarker\"}]}",
+            ),
+        )
+        val bundle = DiagnosticsBundle.build(inputFor(state, LogRedactionLevel.NONE))
+        assertFalse(bundle.contains(tokenMarker))
+        assertFalse(bundle.contains("TOKEN_SECRET_DEBUG_BUNDLE"))
+        assertFalse(bundle.contains(pathMarker))
+        assertFalse(bundle.contains("secret-listing"))
+        assertFalse(bundle.contains("syncListingStates"))
+        val root = parse(bundle)
+        assertFalse(root.containsKey("syncListingStates"))
+        // Same bundle shape/output as without listing states (excluded entirely).
+        assertEquals(
+            bundle,
+            DiagnosticsBundle.build(inputFor(realisticState("PATHS"), LogRedactionLevel.NONE)),
+        )
+    }
+
+    @Test
     fun forcedPathsBundleHidesUnsyncedFailedRunPathsAndRuleFolderMetadata() {
         val base = realisticState("PATHS")
         val profile = base.profiles.single().copy(
