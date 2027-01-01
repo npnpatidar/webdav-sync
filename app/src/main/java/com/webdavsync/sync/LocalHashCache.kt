@@ -345,7 +345,12 @@ object LocalHashCache {
     ): Boolean {
         if (pendingCount <= 0) return false
         if (entryInterval > 0 && pendingCount >= entryInterval) return true
-        if (timeIntervalMs <= 0L || nowMs < lastCheckpointMs) return false
+        // Backwards or unchanged clock (including now == last near
+        // Long.MAX_VALUE) is never a due time checkpoint.
+        if (timeIntervalMs <= 0L || nowMs <= lastCheckpointMs) return false
+        // Overflow-safe near Long.MAX_VALUE: conservatively treat a last
+        // checkpoint within the interval of the maximum as due once time moved
+        // forward (legacy bounded-policy behavior).
         if (lastCheckpointMs > Long.MAX_VALUE - timeIntervalMs) return true
         // Saturating subtraction: Long.MIN_VALUE last/positive now must not
         // wrap negative and suppress a due time checkpoint.
@@ -423,14 +428,26 @@ internal class HashCacheSession(
         val byEntries: Boolean,
     )
 
+    /**
+     * Tracks an in-flight [cachedOrHash] computation so a concurrent
+     * invalidate/retain/newer write can cancel stale staging (compute-vs-
+     * invalidate/retain TOCTOU). Guarded by [stateLock].
+     */
+    private class ComputeToken(val path: String) {
+        var canceled: Boolean = false
+    }
+
     private val stateLock = Any()
     private val checkpointMutex = Mutex()
     private val entries = HashMap<String, LocalHashCacheEntry>()
     private val pendingUpserts = LinkedHashMap<String, LocalHashCacheEntry>()
     private val pendingRemovals = LinkedHashSet<String>()
+    private val inFlightComputes = HashMap<String, MutableList<ComputeToken>>()
     private var lastCheckpointMs = monotonicNowMs()
     private var lastCheckpointFailed = false
     private var entryCheckpointInterval = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL
+
+    @Volatile
     private var rejected = false
 
     init {
@@ -447,7 +464,30 @@ internal class HashCacheSession(
 
     private fun activeLocked(): Boolean = enabled && !rejected
 
-    fun isActive(): Boolean = synchronized(stateLock) { activeLocked() }
+    /** Lock-free volatile fast path so disabled sessions avoid all locking/allocation. */
+    fun isActive(): Boolean = enabled && !rejected
+
+    private fun registerComputeLocked(path: String): ComputeToken {
+        val token = ComputeToken(path)
+        inFlightComputes.getOrPut(path) { ArrayList(1) }.add(token)
+        return token
+    }
+
+    private fun removeComputeLocked(token: ComputeToken) {
+        val list = inFlightComputes[token.path] ?: return
+        list.remove(token)
+        if (list.isEmpty()) inFlightComputes.remove(token.path)
+    }
+
+    private fun cancelComputesLocked(path: String) {
+        inFlightComputes[path]?.forEach { it.canceled = true }
+    }
+
+    private fun cancelComputesExceptLocked(localPaths: Set<String>) {
+        for ((path, list) in inFlightComputes) {
+            if (path !in localPaths) list.forEach { it.canceled = true }
+        }
+    }
 
     private fun cachedHashLocked(path: String, size: Long, mtime: Long): String? {
         val entry = entries[path] ?: return null
@@ -461,7 +501,13 @@ internal class HashCacheSession(
     /**
      * Returns a reusable cached hash, otherwise computes it with [computeHash]
      * (outside all locks) and stages it. Disabled/rejected sessions always call
-     * [computeHash] directly with no staging or persistence.
+     * [computeHash] directly with no staging, locking or extra allocation.
+     *
+     * A compute token is registered before hashing and checked when staging:
+     * a concurrent [invalidate], [retainLocalPaths] (path pruned) or newer
+     * staged write cancels the token, so a stale in-flight computation never
+     * resurrects invalidated entries or overwrites a newer hash (the freshly
+     * computed value is still returned to the caller).
      */
     suspend fun cachedOrHash(
         relativePath: String,
@@ -470,13 +516,52 @@ internal class HashCacheSession(
         computeHash: suspend () -> String?,
     ): String? {
         if (!isActive()) return computeHash()
-        val hit = synchronized(stateLock) {
+        var hit: String? = null
+        val token: ComputeToken? = synchronized(stateLock) {
             if (!activeLocked()) return@synchronized null
-            cachedHashLocked(relativePath, fileSize, lastModifiedMs)
+            val cached = cachedHashLocked(relativePath, fileSize, lastModifiedMs)
+            if (cached != null) {
+                hit = cached
+                null
+            } else {
+                registerComputeLocked(relativePath)
+            }
         }
         if (hit != null) return hit
-        val hash = computeHash() ?: return null
-        if (stageUpsert(relativePath, fileSize, lastModifiedMs, hash)) maybeCheckpoint()
+        if (token == null) return computeHash()
+        val hash = try {
+            computeHash()
+        } catch (e: Throwable) {
+            synchronized(stateLock) { removeComputeLocked(token) }
+            throw e
+        }
+        if (hash == null) {
+            synchronized(stateLock) { removeComputeLocked(token) }
+            return null
+        }
+        val entry = LocalHashCache.entryFor(
+            ruleId = ruleId,
+            scope = scope,
+            relativePath = relativePath,
+            fileSize = fileSize,
+            lastModifiedMs = lastModifiedMs,
+            hash = hash,
+            updatedAtEpochMs = nowMs(),
+        )
+        val staged = synchronized(stateLock) {
+            removeComputeLocked(token)
+            if (token.canceled || !activeLocked() || entry == null) {
+                false
+            } else {
+                entries[relativePath] = entry
+                pendingUpserts[relativePath] = entry
+                pendingRemovals.remove(relativePath)
+                // A newer staged value wins over any other in-flight computes.
+                cancelComputesLocked(relativePath)
+                true
+            }
+        }
+        if (staged) maybeCheckpoint()
         return hash
     }
 
@@ -501,6 +586,7 @@ internal class HashCacheSession(
             entries[path] = entry
             pendingUpserts[path] = entry
             pendingRemovals.remove(path)
+            cancelComputesLocked(path)
             return true
         }
     }
@@ -511,6 +597,7 @@ internal class HashCacheSession(
             entries.remove(path)
             pendingUpserts.remove(path)
             pendingRemovals.add(path)
+            cancelComputesLocked(path)
         }
     }
 
@@ -522,7 +609,7 @@ internal class HashCacheSession(
      */
     fun retainLocalPaths(localPaths: Set<String>) {
         synchronized(stateLock) {
-            if (!activeLocked() || entries.isEmpty()) return
+            if (!activeLocked()) return
             for (path in entries.keys.toList()) {
                 if (path !in localPaths) {
                     entries.remove(path)
@@ -530,6 +617,9 @@ internal class HashCacheSession(
                     pendingRemovals.add(path)
                 }
             }
+            // Also cancel in-flight computes for paths not present in the
+            // current listing (they may not have reached entries yet).
+            cancelComputesExceptLocked(localPaths)
         }
     }
 
@@ -603,7 +693,12 @@ internal class HashCacheSession(
         }
     }
 
-    /** Called with [checkpointMutex] held; persist runs outside [stateLock]. */
+    /**
+     * Called with [checkpointMutex] held; persist runs outside [stateLock] but
+     * intentionally still under [checkpointMutex] so store writes/checkpoint
+     * snapshots remain serialized per session without blocking concurrent
+     * state staging/invalidation on [stateLock].
+     */
     private suspend fun commitPlan(plan: CheckpointPlan): Boolean {
         val result: Boolean? = try {
             persist(plan.upserts, plan.removals)

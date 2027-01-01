@@ -22,13 +22,24 @@ import kotlinx.coroutines.withContext
  *
  * Semantics (chosen to preserve the existing engine's final merge results
  * when wired in B2):
- * - All enqueue/flush operations are serialized by one mutex; callbacks run
- *   under that mutex (so store writes for one rule never overlap/reorder) but
- *   are suspending and never hold any blocking monitor across IO.
- * - A batch is removed from pending only after its callback returns `true`
- *   (records first, then hash cache); an exception or cancellation retains the
- *   uncommitted pending batch and propagates so the caller can retry or call
- *   [flushNonCancellable] in a cancellation/error `finally`.
+ * - All enqueue/flush operations are serialized by one coroutine [Mutex];
+ *   callbacks run under that mutex (so store writes for one rule never
+ *   overlap/reorder) but are suspending and never hold any blocking monitor
+ *   across IO. The mutex is non-reentrant: callbacks must NOT call back into
+ *   this committer (record/flush/pendingCounts/etc.) or they will deadlock;
+ *   enqueue the follow-up work after the awaited call returns instead.
+ * - Each queue is tracked independently: a successful records callback clears
+ *   only pending records, a successful hash callback clears only hash
+ *   pending state. An exception/cancellation retains only the failing queue so
+ *   a retry never re-commits or duplicates an already-committed queue. If
+ *   records fails with a non-cancellation exception the hash queue is still
+ *   attempted, matching the existing independent store paths.
+ * - Auto-flush return values are per-queue: [record] reports the records
+ *   queue outcome and [recordHashUpsert]/[recordHashRemoval] report the hash
+ *   queue outcome; a failure in the *other* queue is retained for the next
+ *   flush and never causes an already-committed enqueue to look failed (which
+ *   would invite duplicate retry). Explicit [flush]/[flushIfDue] throw any
+ *   callback exception and return false when either queue was rejected.
  * - Callback `false` (rule deleted/disabled, identity changed or cache
  *   disabled mid-run) clears that pending queue and marks it rejected; later
  *   enqueues are ignored so stale records/cache are never resurrected. A
@@ -59,7 +70,7 @@ class RuleRecordCommitter(
     private val maxPendingRecords: Int = DEFAULT_MAX_PENDING_RECORDS,
     private val maxPendingHashEntries: Int = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL,
     private val flushIntervalMs: Long = LocalHashCache.CHECKPOINT_TIME_INTERVAL_MS,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { defaultMonotonicClockMs() },
     private val commitRecords: suspend (List<SyncedFileRecord>) -> Boolean,
     private val commitHashCache: suspend (
         upserts: List<LocalHashCacheEntry>,
@@ -72,6 +83,28 @@ class RuleRecordCommitter(
         val hashRemovals: Int,
     ) {
         val isEmpty: Boolean get() = records == 0 && hashUpserts == 0 && hashRemovals == 0
+    }
+
+    private class QueueOutcome(
+        val ok: Boolean,
+        val error: Throwable? = null,
+    )
+
+    private data class FlushOutcome(
+        val records: QueueOutcome,
+        val hashCache: QueueOutcome,
+    ) {
+        val ok: Boolean get() = records.ok && hashCache.ok
+
+        fun throwIfFailed() {
+            val errors = listOfNotNull(records.error, hashCache.error)
+            if (errors.isEmpty()) return
+            val primary = errors.firstOrNull { it is CancellationException } ?: errors.first()
+            for (error in errors) {
+                if (error !== primary) primary.addSuppressed(error)
+            }
+            throw primary
+        }
     }
 
     private val mutex = Mutex()
@@ -92,24 +125,43 @@ class RuleRecordCommitter(
 
     /**
      * Queues a completed record and flushes immediately when the record
-     * threshold or time interval is reached. Returns false only when the queue
-     * is rejected or an automatically triggered flush was rejected.
+     * threshold or time interval is reached. Returns false when records are
+     * rejected or the triggered records commit was rejected; a records
+     * callback exception propagates (retained for retry). A failure in the
+     * independent hash queue is retained for the next flush instead of
+     * failing this already-committed record enqueue (documented per-queue
+     * auto-flush semantics).
      */
     suspend fun record(record: SyncedFileRecord): Boolean = mutex.withLock {
         if (recordsRejected) return false
         pendingRecords.add(record)
-        if (dueByThresholdOrTimeLocked()) flushLocked() else true
+        if (dueByThresholdOrTimeLocked()) {
+            val outcome = flushLocked()
+            outcome.records.error?.let { throw it }
+            outcome.records.ok
+        } else {
+            true
+        }
     }
 
     /**
      * Queues/coalesces a hash cache upsert and flushes when due. Returns false
-     * when hash cache writes are rejected or an auto flush was rejected.
+     * when hash writes are rejected or the triggered hash commit was rejected;
+     * a hash callback exception propagates and is retained for retry. A
+     * failure in the independent records queue is retained for the next
+     * flush instead of failing this already-committed hash enqueue.
      */
     suspend fun recordHashUpsert(entry: LocalHashCacheEntry): Boolean = mutex.withLock {
         if (hashCacheRejected) return false
         pendingHashUpserts[entry.relativePath] = entry
         pendingHashRemovals.remove(entry.relativePath)
-        if (dueByThresholdOrTimeLocked()) flushLocked() else true
+        if (dueByThresholdOrTimeLocked()) {
+            val outcome = flushLocked()
+            outcome.hashCache.error?.let { throw it }
+            outcome.hashCache.ok
+        } else {
+            true
+        }
     }
 
     /** Queues/coalesces a hash cache removal and flushes when due. */
@@ -117,22 +169,44 @@ class RuleRecordCommitter(
         if (hashCacheRejected) return false
         pendingHashUpserts.remove(path)
         pendingHashRemovals.add(path)
-        if (dueByThresholdOrTimeLocked()) flushLocked() else true
+        if (dueByThresholdOrTimeLocked()) {
+            val outcome = flushLocked()
+            outcome.hashCache.error?.let { throw it }
+            outcome.hashCache.ok
+        } else {
+            true
+        }
     }
 
     /**
      * Flushes all pending records/hash updates now (force). Callbacks run in
-     * order records -> hash cache under the committer mutex.
+     * order records -> hash cache under the committer mutex; each queue is
+     * cleared independently on success so a later callback failure/cancel
+     * retains only the failing queue for retry. Returns true only when both
+     * queues are accepted (neither rejected) and this flush succeeded; false
+     * when either queue rejected (including both rejected). Throws callback
+     * exceptions after processing/retaining the failing queue.
      */
-    suspend fun flush(): Boolean = mutex.withLock { flushLocked() }
+    suspend fun flush(): Boolean = mutex.withLock {
+        val outcome = flushLocked()
+        outcome.throwIfFailed()
+        outcome.ok && !recordsRejected && !hashCacheRejected
+    }
 
     /**
      * Flushes only when pending and either count threshold or time interval is
      * due; intended for B2 stage boundaries/periodic checks (no background
-     * timer). Returns true when nothing needed flushing or flush succeeded.
+     * timer). Returns true when nothing needed flushing or both queues are
+     * accepted and succeeded; false when either queue is rejected. Throws
+     * callback exceptions after retaining the failing queue.
      */
     suspend fun flushIfDue(): Boolean = mutex.withLock {
-        if (dueByThresholdOrTimeLocked()) flushLocked() else true
+        if (!dueByThresholdOrTimeLocked()) {
+            return@withLock !recordsRejected && !hashCacheRejected
+        }
+        val outcome = flushLocked()
+        outcome.throwIfFailed()
+        outcome.ok && !recordsRejected && !hashCacheRejected
     }
 
     /** Flushes inside NonCancellable for rule end/cancellation/error persistence. */
@@ -171,53 +245,64 @@ class RuleRecordCommitter(
         )
     }
 
-    /** Called with [mutex] held. Retains uncommitted snapshots on throw/retry. */
-    private suspend fun flushLocked(): Boolean {
-        var ok = true
+    /**
+     * Called with [mutex] held. Processes each queue independently so a
+     * success clears only that queue and a throw/cancellation retains only the
+     * failing queue. Callback exceptions are returned in the outcome (the
+     * public/auto callers decide whether to rethrow) so both queues can be
+     * attempted when the failure is non-cancellation; cancellation skips the
+     * hash queue and is propagated to the caller.
+     */
+    private suspend fun flushLocked(): FlushOutcome {
+        var recordsOutcome = QueueOutcome(ok = true)
+        var hashOutcome = QueueOutcome(ok = true)
+        var cancellation: Throwable? = null
         if (pendingRecords.isNotEmpty() && !recordsRejected) {
             val batch = pendingRecords.toList()
-            val applied = try {
-                commitRecords(batch)
+            try {
+                if (commitRecords(batch)) {
+                    pendingRecords.clear()
+                } else {
+                    pendingRecords.clear()
+                    recordsRejected = true
+                    recordsOutcome = QueueOutcome(ok = false)
+                }
             } catch (e: CancellationException) {
-                throw e
+                recordsOutcome = QueueOutcome(ok = false, error = e)
+                cancellation = e
             } catch (e: Exception) {
-                lastFlushMs = clockMs()
-                throw e
-            }
-            if (applied) {
-                pendingRecords.clear()
-            } else {
-                pendingRecords.clear()
-                recordsRejected = true
-                ok = false
+                recordsOutcome = QueueOutcome(ok = false, error = e)
             }
         }
         val upserts = pendingHashUpserts.values.toList()
         val removals = pendingHashRemovals.toSet()
-        if ((upserts.isNotEmpty() || removals.isNotEmpty()) && !hashCacheRejected) {
-            val applied = try {
-                commitHashCache(upserts, removals)
+        if (cancellation != null) {
+            hashOutcome = QueueOutcome(ok = false, error = cancellation)
+        } else if ((upserts.isNotEmpty() || removals.isNotEmpty()) && !hashCacheRejected) {
+            try {
+                if (commitHashCache(upserts, removals)) {
+                    pendingHashUpserts.clear()
+                    pendingHashRemovals.clear()
+                } else {
+                    pendingHashUpserts.clear()
+                    pendingHashRemovals.clear()
+                    hashCacheRejected = true
+                    hashOutcome = QueueOutcome(ok = false)
+                }
             } catch (e: CancellationException) {
-                throw e
+                hashOutcome = QueueOutcome(ok = false, error = e)
             } catch (e: Exception) {
-                lastFlushMs = clockMs()
-                throw e
-            }
-            if (applied) {
-                pendingHashUpserts.clear()
-                pendingHashRemovals.clear()
-            } else {
-                pendingHashUpserts.clear()
-                pendingHashRemovals.clear()
-                hashCacheRejected = true
-                ok = false
+                hashOutcome = QueueOutcome(ok = false, error = e)
             }
         }
         lastFlushMs = clockMs()
-        return ok
+        return FlushOutcome(recordsOutcome, hashOutcome)
     }
 
     companion object {
         const val DEFAULT_MAX_PENDING_RECORDS: Int = 64
+
+        /** Default clock is monotonic (immune to wall-clock changes). */
+        internal fun defaultMonotonicClockMs(): Long = System.nanoTime() / 1_000_000L
     }
 }

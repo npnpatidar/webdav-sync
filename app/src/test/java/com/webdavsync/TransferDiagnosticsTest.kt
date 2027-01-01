@@ -19,6 +19,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
@@ -361,6 +362,7 @@ class TransferDiagnosticsTest {
         val collector = TransferDiagnosticsCollector(maxEntries = total)
         val start = CountDownLatch(1)
         val done = CountDownLatch(threads)
+        val failures = ConcurrentLinkedQueue<Throwable>()
         val workers = (0 until threads).map { t ->
             Thread {
                 start.await()
@@ -372,6 +374,8 @@ class TransferDiagnosticsTest {
                             sequence = seq.toLong(),
                         )
                     }
+                } catch (e: Throwable) {
+                    failures += e
                 } finally {
                     done.countDown()
                 }
@@ -380,6 +384,7 @@ class TransferDiagnosticsTest {
         start.countDown()
         assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
         workers.forEach { it.join(1_000L) }
+        failures.firstOrNull()?.let { throw AssertionError("worker failed", it) }
 
         val snapshot = collector.snapshot()
         assertEquals(total, snapshot.size)
@@ -420,6 +425,7 @@ class TransferDiagnosticsTest {
         val collector = TransferDiagnosticsCollector(maxEntries = 50)
         val start = CountDownLatch(1)
         val done = CountDownLatch(threads)
+        val failures = ConcurrentLinkedQueue<Throwable>()
         val workers = (0 until threads).map { t ->
             Thread {
                 start.await()
@@ -427,6 +433,8 @@ class TransferDiagnosticsTest {
                     for (j in 0 until perThread) {
                         collector.record(diagnostic("c$t-$j", retries = 2))
                     }
+                } catch (e: Throwable) {
+                    failures += e
                 } finally {
                     done.countDown()
                 }
@@ -435,6 +443,7 @@ class TransferDiagnosticsTest {
         start.countDown()
         assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
         workers.forEach { it.join(1_000L) }
+        failures.firstOrNull()?.let { throw AssertionError("worker failed", it) }
 
         val totals = collector.totals()
         assertEquals(total, totals.recorded)

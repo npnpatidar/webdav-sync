@@ -87,7 +87,11 @@ data class TransferDiagnosticsTotals(
  * ties broken by arrival order) rather than wall-clock timestamps, so
  * concurrent recording can never corrupt the deque and explicit sequences
  * produce deterministic bounded snapshots. Sequential insertion order is
- * unchanged.
+ * unchanged. Note: [record] re-sorts the retained list on each call; this is
+ * intentional and bounded because the list is capped at `maxEntries`
+ * (default [TransferDiagnostics.MAX_ENTRIES_PER_RUN] = 50), so worst-case
+ * work is O(cap log cap) per record and deterministic under explicit or
+ * out-of-order sequences.
  */
 class TransferDiagnosticsCollector(
     private val maxEntries: Int = TransferDiagnostics.MAX_ENTRIES_PER_RUN,

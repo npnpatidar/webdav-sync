@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -535,6 +536,7 @@ class TransferProgressTest {
         val threads = 4
         val start = CountDownLatch(1)
         val done = CountDownLatch(threads)
+        val failures = ConcurrentLinkedQueue<Throwable>()
         val workers = (0 until threads).map { i ->
             Thread {
                 start.await()
@@ -547,6 +549,8 @@ class TransferProgressTest {
                         assertTrue(tracker.updateTransferBytes(id, step * 10L))
                     }
                     assertTrue(tracker.completeTransfer(id))
+                } catch (t: Throwable) {
+                    failures += t
                 } finally {
                     done.countDown()
                 }
@@ -555,6 +559,7 @@ class TransferProgressTest {
         start.countDown()
         assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
         workers.forEach { it.join(1_000L) }
+        failures.firstOrNull()?.let { throw AssertionError("worker failed", it) }
 
         val snapshot = tracker.latest()
         assertEquals(400L, snapshot.bytesTransferred)
@@ -695,5 +700,305 @@ class TransferProgressTest {
         assertEquals(220L, done.bytesTransferred)
         assertEquals(300L, done.bytesTotal)
         assertEquals(0L, done.etaSeconds)
+    }
+
+    @Test
+    fun pauseResumePreservesMultiActiveBytesAndMonotonicAggregate() {
+        val clock = FakeClock(0L)
+        val emitted = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { clock.now },
+            minUpdateIntervalMs = 0L,
+            listener = { emitted += it },
+        )
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(3, 300L)
+        val a = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", 100L, "a")
+        val b = tracker.startTransfer(SyncPhase.UPLOADING, "b.bin", 100L, "b")
+        emitted.clear()
+        clock.now = 1_000L
+        assertTrue(tracker.updateTransferBytes(a, 40L))
+        assertTrue(tracker.updateTransferBytes(b, 60L))
+        assertEquals(100L, tracker.latest().bytesTransferred)
+        assertEquals(100L, tracker.latest().speedBytesPerSec)
+
+        // Pause hides the active-file indicator but keeps the aggregate and
+        // internally retains both active jobs/partial bytes.
+        tracker.markPaused()
+        val paused = tracker.latest()
+        assertEquals(SyncPhase.PAUSED, paused.phase)
+        assertEquals(100L, paused.bytesTransferred)
+        assertNull(paused.currentRelativePath)
+        assertEquals(0L, paused.currentFileBytes)
+        assertNull(paused.currentFileTotal)
+        assertEquals(listOf("a.bin", "b.bin"), tracker.activeTransfers().map { it.relativePath })
+        assertEquals(
+            listOf(40L, 60L),
+            tracker.activeTransfers().map { it.bytesTransferred },
+        )
+
+        // Resume restores the primary active fields and excludes paused time.
+        clock.now = 5_000L
+        tracker.markResumed()
+        val resumed = tracker.latest()
+        assertEquals(SyncPhase.UPLOADING, resumed.phase)
+        assertEquals(100L, resumed.bytesTransferred)
+        assertEquals("a.bin", resumed.currentRelativePath)
+        assertEquals(40L, resumed.currentFileBytes)
+        assertEquals(100L, resumed.currentFileTotal)
+
+        clock.now = 6_000L
+        assertTrue(tracker.updateTransferBytes(a, 80L))
+        assertEquals(140L, tracker.latest().bytesTransferred)
+        assertEquals(70L, tracker.latest().speedBytesPerSec)
+        assertTrue(tracker.updateTransferBytes(b, 100L))
+        val updated = tracker.latest()
+        assertEquals(180L, updated.bytesTransferred)
+        assertEquals(90L, updated.speedBytesPerSec)
+        assertEquals(2L, updated.etaSeconds)
+
+        // Completions/failures after resume remain accurate and monotonic.
+        assertTrue(tracker.completeTransfer(a))
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(200L, tracker.latest().bytesTransferred)
+        assertEquals("b.bin", tracker.latest().currentRelativePath)
+        assertTrue(tracker.failTransfer(b))
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(1, tracker.latest().errors)
+        assertEquals(200L, tracker.latest().bytesTransferred)
+        assertNull(tracker.latest().currentRelativePath)
+        assertTrue(tracker.activeTransfers().isEmpty())
+
+        val withBytes = emitted.filter { it.bytesTransferred != null }
+        assertTrue(withBytes.isNotEmpty())
+        assertTrue(
+            "bytes must never drop across pause/resume",
+            withBytes.zipWithNext().all { (x, y) ->
+                (y.bytesTransferred ?: 0L) >= (x.bytesTransferred ?: 0L)
+            },
+        )
+        assertTrue(
+            "filesCompleted must be monotonic",
+            emitted.zipWithNext().all { (x, y) ->
+                (y.filesCompleted ?: 0) >= (x.filesCompleted ?: 0)
+            },
+        )
+        assertTrue(
+            "errors must be monotonic",
+            emitted.zipWithNext().all { (x, y) -> y.errors >= x.errors },
+        )
+    }
+
+    @Test
+    fun mixedLegacyAfterMultiBridgesToPrimaryWithoutDoubleCounting() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(1, 100L)
+        val a = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", 100L, "a")
+        clock.now = 1_000L
+        assertTrue(tracker.updateTransferBytes(a, 40L))
+        assertEquals(40L, tracker.latest().bytesTransferred)
+
+        // Legacy update targets the primary named job instead of creating a
+        // duplicate shadow job seeded from primary fields.
+        tracker.updateCurrentFileBytes(60L)
+        assertEquals(60L, tracker.latest().bytesTransferred)
+        assertEquals(60L, tracker.latest().currentFileBytes)
+        assertEquals(1, tracker.activeTransfers().size)
+        assertEquals(60L, tracker.activeTransfer(a)?.bytesTransferred)
+
+        // Legacy completion commits the primary named job once.
+        tracker.completeFile()
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(100L, tracker.latest().bytesTransferred)
+        assertTrue(tracker.activeTransfers().isEmpty())
+        assertFalse(tracker.completeTransfer(a))
+        assertFalse(tracker.failTransfer(a))
+        assertEquals(100L, tracker.latest().bytesTransferred)
+        assertEquals(1, tracker.latest().filesCompleted)
+        tracker.markDone(uploaded = 1)
+        assertEquals(100L, tracker.latest().bytesTransferred)
+    }
+
+    @Test
+    fun mixedMultiAfterLegacyCompletesBothWithoutDoubleCounting() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, 200L)
+        tracker.startFile(SyncPhase.UPLOADING, "a.bin", 100L)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(40L)
+        val b = tracker.startTransfer(SyncPhase.DOWNLOADING, "b.bin", 100L, "b")
+        clock.now = 2_000L
+        assertTrue(tracker.updateTransferBytes(b, 30L))
+        assertEquals(70L, tracker.latest().bytesTransferred)
+        assertEquals("a.bin", tracker.latest().currentRelativePath)
+        assertEquals(40L, tracker.latest().currentFileBytes)
+
+        // Legacy bytes update the legacy job, not the named job.
+        tracker.updateCurrentFileBytes(50L)
+        assertEquals(50L, tracker.latest().currentFileBytes)
+        assertEquals(30L, tracker.activeTransfer(b)?.bytesTransferred)
+        assertEquals(80L, tracker.latest().bytesTransferred)
+
+        // completeFile commits only the legacy file; named b remains active.
+        tracker.completeFile()
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(130L, tracker.latest().bytesTransferred)
+        assertEquals("b.bin", tracker.latest().currentRelativePath)
+        assertEquals(listOf("b.bin"), tracker.activeTransfers().map { it.relativePath })
+
+        // failFile when only named job remains fails the primary named job once.
+        tracker.failFile()
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(1, tracker.latest().errors)
+        assertEquals(130L, tracker.latest().bytesTransferred)
+        assertNull(tracker.latest().currentRelativePath)
+        assertTrue(tracker.activeTransfers().isEmpty())
+        assertFalse(tracker.completeTransfer(b))
+        assertEquals(130L, tracker.latest().bytesTransferred)
+    }
+
+    @Test
+    fun mixedAbandonCoversBothApisWithoutLeavingOrCountingShadowJobs() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, null)
+        val a = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", null, "a")
+        val b = tracker.startTransfer(SyncPhase.UPLOADING, "b.bin", null, "b")
+        clock.now = 1_000L
+        assertTrue(tracker.updateTransferBytes(a, 10L))
+        assertTrue(tracker.updateTransferBytes(b, 20L))
+        assertEquals(30L, tracker.latest().bytesTransferred)
+
+        // Mixed legacy update bridges to primary named a only.
+        tracker.updateCurrentFileBytes(15L)
+        assertEquals(15L, tracker.activeTransfer(a)?.bytesTransferred)
+        assertEquals(20L, tracker.activeTransfer(b)?.bytesTransferred)
+        assertEquals(35L, tracker.latest().bytesTransferred)
+        assertEquals(2, tracker.activeTransfers().size)
+
+        // abandonFile abandons the primary named job without committing bytes.
+        tracker.abandonFile()
+        assertEquals(20L, tracker.latest().bytesTransferred)
+        assertEquals("b.bin", tracker.latest().currentRelativePath)
+        assertEquals(listOf("b.bin"), tracker.activeTransfers().map { it.relativePath })
+
+        assertTrue(tracker.abandonTransfer(b))
+        assertEquals(0L, tracker.latest().bytesTransferred)
+        assertNull(tracker.latest().currentRelativePath)
+        assertTrue(tracker.activeTransfers().isEmpty())
+        assertFalse(tracker.abandonTransfer(b))
+        assertFalse(tracker.completeTransfer(b))
+        assertFalse(tracker.failTransfer(b))
+        assertEquals(0, tracker.latest().filesCompleted ?: 0)
+        assertEquals(0, tracker.latest().errors)
+    }
+
+    @Test
+    fun activeTransferOverflowRejectsNewJobWithoutEvictingOrLosingCounters() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(TransferProgressTracker.MAX_ACTIVE_TRANSFERS + 2, null)
+        val max = TransferProgressTracker.MAX_ACTIVE_TRANSFERS
+        for (i in 0 until max) {
+            assertEquals(
+                "job-$i",
+                tracker.startTransfer(SyncPhase.UPLOADING, "f$i.bin", 10L, "job-$i"),
+            )
+        }
+        // 17th distinct start is rejected instead of evicting the oldest job.
+        assertEquals(
+            "",
+            tracker.startTransfer(SyncPhase.UPLOADING, "overflow.bin", 10L, "overflow"),
+        )
+        assertFalse(tracker.updateTransferBytes("overflow", 5L))
+        assertFalse(tracker.completeTransfer("overflow"))
+        assertFalse(tracker.failTransfer("overflow"))
+        assertFalse(tracker.abandonTransfer("overflow"))
+        assertEquals(max, tracker.activeTransfers().size)
+        assertEquals("f0.bin", tracker.activeTransfers().first().relativePath)
+        assertNull(tracker.activeTransfer("overflow"))
+
+        // The oldest retained job can still progress and complete accurately.
+        clock.now = 1_000L
+        assertTrue(tracker.updateTransferBytes("job-0", 4L))
+        assertTrue(tracker.completeTransfer("job-0"))
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(10L, tracker.latest().bytesTransferred)
+        assertTrue(tracker.updateTransferBytes("job-1", 3L))
+        assertTrue(tracker.failTransfer("job-1"))
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(1, tracker.latest().errors)
+        assertEquals(13L, tracker.latest().bytesTransferred)
+        assertEquals(max - 2, tracker.activeTransfers().size)
+
+        // Freed capacity accepts new jobs until the bound is full again.
+        assertEquals(
+            "job-new",
+            tracker.startTransfer(SyncPhase.UPLOADING, "new.bin", 10L, "job-new"),
+        )
+        assertEquals(max - 1, tracker.activeTransfers().size)
+        assertEquals(
+            "fill",
+            tracker.startTransfer(SyncPhase.UPLOADING, "fill.bin", 10L, "fill"),
+        )
+        assertEquals(max, tracker.activeTransfers().size)
+
+        // Reusing an already-active id is allowed even at capacity and commits
+        // the replaced job's partial bytes (monotonic, no eviction).
+        clock.now = 2_000L
+        assertTrue(tracker.updateTransferBytes("job-2", 5L))
+        assertEquals(
+            "job-2",
+            tracker.startTransfer(SyncPhase.UPLOADING, "f2-new.bin", 10L, "job-2"),
+        )
+        assertEquals(max, tracker.activeTransfers().size)
+        assertEquals(0L, tracker.activeTransfer("job-2")?.bytesTransferred)
+        assertEquals(18L, tracker.latest().bytesTransferred)
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(1, tracker.latest().errors)
+    }
+
+    @Test
+    fun missingJobAndNoOpAbandonDoNotEmitOrMutateSnapshot() {
+        val clock = FakeClock(0L)
+        val emitted = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { clock.now },
+            minUpdateIntervalMs = 0L,
+            listener = { emitted += it },
+        )
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(1, 100L)
+        emitted.clear()
+        val before = tracker.latest()
+
+        assertFalse(tracker.updateTransferBytes("missing", 10L))
+        assertFalse(tracker.completeTransfer("missing"))
+        assertFalse(tracker.failTransfer("missing"))
+        assertFalse(tracker.abandonTransfer("missing"))
+        tracker.abandonFile()
+        assertTrue("no-op forced mutations must not emit", emitted.isEmpty())
+        assertEquals(before, tracker.latest())
+
+        // First abandon of a real active job changes snapshot and emits; the
+        // second absent abandon is a no-op with no forced emission.
+        val id = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", 10L, "a")
+        emitted.clear()
+        assertTrue(tracker.abandonTransfer(id))
+        assertEquals(1, emitted.size)
+        assertFalse(tracker.abandonTransfer(id))
+        assertTrue("repeat abandon must not emit", emitted.size == 1)
     }
 }

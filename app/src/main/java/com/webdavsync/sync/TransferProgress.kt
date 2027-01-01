@@ -198,6 +198,15 @@ class TransferProgressTracker(
         activeJobs.values.minByOrNull { it.sequence }
 
     private fun applyPrimaryFieldsLocked(current: SyncProgressSnapshot): SyncProgressSnapshot {
+        // A paused snapshot never exposes an active-file indicator while the
+        // active jobs themselves are retained across pause/resume.
+        if (current.phase == SyncPhase.PAUSED) {
+            return current.copy(
+                currentRelativePath = null,
+                currentFileBytes = 0L,
+                currentFileTotal = null,
+            )
+        }
         val primary = primaryActiveLocked()
         return current.copy(
             currentRelativePath = primary?.relativePath,
@@ -210,19 +219,14 @@ class TransferProgressTracker(
 
     private fun nextJobIdLocked(): String = "job-${nextJobNumber++}"
 
-    private fun addActiveLocked(job: ActiveJob) {
-        activeJobs.remove(job.jobId)
-        activeJobs[job.jobId] = job
-        while (activeJobs.size > MAX_ACTIVE_TRANSFERS) {
-            val oldest = activeJobs.entries.iterator().next()
-            activeJobs.remove(oldest.key)
-            // Preserve aggregate byte accounting when the bounded active list
-            // overflows; the evicted job's bytes are committed rather than lost.
-            bytesCommitted = safeAdd(
-                bytesCommitted,
-                oldest.value.bytesTransferred.coerceAtLeast(0L),
-            )
+    private fun addActiveLocked(job: ActiveJob): Boolean {
+        if (job.jobId !in activeJobs && activeJobs.size >= MAX_ACTIVE_TRANSFERS) {
+            // Reject overflow instead of silently evicting an active job:
+            // eviction would lose its later completion/error accounting.
+            return false
         }
+        activeJobs[job.jobId] = job
+        return true
     }
 
     /** Starts a new run with [rulesTotal] eligible rules queued. */
@@ -409,8 +413,13 @@ class TransferProgressTracker(
 
     /**
      * Starts a named active transfer for concurrent/multi-file work. Returns
-     * [jobId] (auto-generated when not supplied). Legacy [startFile] methods
-     * remain the sequential single-current-file API.
+     * [jobId] (auto-generated when not supplied), or an empty string when the
+     * [MAX_ACTIVE_TRANSFERS] bound is full and a new job was rejected (existing
+     * active jobs are never silently evicted). Reusing an already-active
+     * [jobId] replaces that job and commits its partial bytes. Legacy
+     * [startFile] methods remain the sequential single-current-file API and
+     * bridge safely with named jobs: legacy updates/completions target the
+     * legacy job if present, otherwise the primary (oldest) named job.
      */
     fun startTransfer(
         phase: SyncPhase?,
@@ -421,25 +430,34 @@ class TransferProgressTracker(
         val now = clock()
         val total = totalBytes?.takeIf { it >= 0L }
         val id = jobId.ifBlank { nextJobId() }
+        var accepted = false
         mutate(force = false) { current ->
+            val existing = activeJobs[id]
+            if (existing == null && activeJobs.size >= MAX_ACTIVE_TRANSFERS) {
+                return@mutate current
+            }
             if (speedStartMs == null) speedStartMs = now
-            val existing = activeJobs.remove(id)
             if (existing != null) {
+                activeJobs.remove(id)
                 bytesCommitted = safeAdd(
                     bytesCommitted,
                     existing.bytesTransferred.coerceAtLeast(0L),
                 )
             }
-            addActiveLocked(
-                ActiveJob(
-                    jobId = id,
-                    relativePath = relativePath,
-                    phase = phase,
-                    totalBytes = total,
-                    bytesTransferred = 0L,
-                    sequence = nextActiveSequence++,
-                ),
-            )
+            if (!addActiveLocked(
+                    ActiveJob(
+                        jobId = id,
+                        relativePath = relativePath,
+                        phase = phase,
+                        totalBytes = total,
+                        bytesTransferred = 0L,
+                        sequence = nextActiveSequence++,
+                    ),
+                )
+            ) {
+                return@mutate current
+            }
+            accepted = true
             val primary = primaryActiveLocked()
             current.copy(
                 phase = phase ?: current.phase,
@@ -452,21 +470,27 @@ class TransferProgressTracker(
                 updatedAtMs = now,
             )
         }
-        return id
+        return if (accepted) id else ""
     }
 
-    /** Reports cumulative bytes transferred for the current legacy file. */
+    /**
+     * Reports cumulative bytes transferred for the current legacy file. If a
+     * named job is currently primary (no legacy job), updates that primary job
+     * in place instead of creating a duplicate shadow job.
+     */
     fun updateCurrentFileBytes(bytes: Long) {
         val now = clock()
         mutate(force = false) { current ->
-            val job = activeJobs[LEGACY_JOB_ID] ?: ActiveJob(
-                jobId = LEGACY_JOB_ID,
-                relativePath = current.currentRelativePath,
-                phase = null,
-                totalBytes = current.currentFileTotal,
-                bytesTransferred = current.currentFileBytes.coerceAtLeast(0L),
-                sequence = nextActiveSequence++,
-            ).also { activeJobs[LEGACY_JOB_ID] = it }
+            val job = activeJobs[LEGACY_JOB_ID]
+                ?: primaryActiveLocked()
+                ?: ActiveJob(
+                    jobId = LEGACY_JOB_ID,
+                    relativePath = current.currentRelativePath,
+                    phase = null,
+                    totalBytes = current.currentFileTotal,
+                    bytesTransferred = current.currentFileBytes.coerceAtLeast(0L),
+                    sequence = nextActiveSequence++,
+                ).also { activeJobs[LEGACY_JOB_ID] = it }
             applyUpdatedBytesLocked(current, job, bytes, now)
         }
     }
@@ -478,14 +502,10 @@ class TransferProgressTracker(
      */
     fun updateTransferBytes(jobId: String, bytes: Long): Boolean {
         val now = clock()
-        synchronized(lock) {
-            if (jobId !in activeJobs) return false
-        }
         var updated = false
         mutate(force = false) { current ->
             val job = activeJobs[jobId]
             if (job == null) {
-                updated = false
                 current
             } else {
                 updated = true
@@ -523,11 +543,19 @@ class TransferProgressTracker(
         )
     }
 
+    /** Removes the legacy job, or the primary named job when legacy is absent. */
+    private fun removeCurrentJobLocked(): ActiveJob? {
+        activeJobs.remove(LEGACY_JOB_ID)?.let { return it }
+        val primary = primaryActiveLocked() ?: return null
+        activeJobs.remove(primary.jobId)
+        return primary
+    }
+
     /** Completes the current file; [actualBytes] is used when no total was known. */
     fun completeFile(actualBytes: Long? = null) {
         val now = clock()
         mutate(force = false) { current ->
-            val job = activeJobs.remove(LEGACY_JOB_ID)
+            val job = removeCurrentJobLocked()
             val total = job?.totalBytes ?: current.currentFileTotal
             val currentBytes = job?.bytesTransferred ?: current.currentFileBytes.coerceAtLeast(0L)
             val added = total
@@ -554,14 +582,10 @@ class TransferProgressTracker(
      */
     fun completeTransfer(jobId: String, actualBytes: Long? = null): Boolean {
         val now = clock()
-        synchronized(lock) {
-            if (jobId !in activeJobs) return false
-        }
         var completed = false
         mutate(force = false) { current ->
             val job = activeJobs.remove(jobId)
             if (job == null) {
-                completed = false
                 current
             } else {
                 completed = true
@@ -601,7 +625,7 @@ class TransferProgressTracker(
     fun abandonFile() {
         val now = clock()
         mutate(force = true) { current ->
-            activeJobs.remove(LEGACY_JOB_ID)
+            removeCurrentJobLocked() ?: return@mutate current
             applyPrimaryFieldsLocked(
                 current.copy(
                     bytesTransferred = clampToPlannedTotal(
@@ -617,14 +641,10 @@ class TransferProgressTracker(
     /** Abandons a named active job without committing its bytes. */
     fun abandonTransfer(jobId: String): Boolean {
         val now = clock()
-        synchronized(lock) {
-            if (jobId !in activeJobs) return false
-        }
         var abandoned = false
         mutate(force = true) { current ->
             val removed = activeJobs.remove(jobId)
             if (removed == null) {
-                abandoned = false
                 current
             } else {
                 abandoned = true
@@ -646,7 +666,7 @@ class TransferProgressTracker(
     fun failFile() {
         val now = clock()
         mutate(force = false) { current ->
-            val job = activeJobs.remove(LEGACY_JOB_ID)
+            val job = removeCurrentJobLocked()
             val currentBytes = job?.bytesTransferred ?: current.currentFileBytes.coerceAtLeast(0L)
             bytesCommitted = safeAdd(bytesCommitted, currentBytes)
             applyPrimaryFieldsLocked(
@@ -667,14 +687,10 @@ class TransferProgressTracker(
     /** Marks a named active job as failed (commits transferred bytes, errors++). */
     fun failTransfer(jobId: String): Boolean {
         val now = clock()
-        synchronized(lock) {
-            if (jobId !in activeJobs) return false
-        }
         var failed = false
         mutate(force = false) { current ->
             val job = activeJobs.remove(jobId)
             if (job == null) {
-                failed = false
                 current
             } else {
                 failed = true
@@ -720,15 +736,16 @@ class TransferProgressTracker(
     }
 
     /**
-     * Pauses progress without losing completed counts/bytes; emits immediately.
-     * Clears any active-file indicator so a paused snapshot never shows a stale
-     * current file (the engine stops at file boundaries; this is defensive for
-     * abandoned pre-mutation guards and direct tracker use).
+     * Pauses progress without losing completed counts/bytes or active partial
+     * bytes; emits immediately. Active jobs are retained internally (with
+     * their paused-time speed excluded on resume) while the snapshot hides any
+     * active-file indicator so a paused snapshot never shows a stale current
+     * file. Resume restores the primary active-file fields and keeps the
+     * aggregate byte total monotonic across updates/completions.
      */
     fun markPaused() {
         val now = clock()
         mutate(force = true) { current ->
-            activeJobs.clear()
             if (current.phase == SyncPhase.PAUSED || current.phase == SyncPhase.CANCELLED) {
                 current.copy(
                     currentRelativePath = null,
@@ -764,9 +781,11 @@ class TransferProgressTracker(
                 pausedAtMs = null
             }
             if (current.phase != SyncPhase.PAUSED) current.copy(updatedAtMs = now)
-            else current.copy(
-                phase = phaseBeforePause ?: SyncPhase.SCANNING,
-                updatedAtMs = now,
+            else applyPrimaryFieldsLocked(
+                current.copy(
+                    phase = phaseBeforePause ?: SyncPhase.SCANNING,
+                    updatedAtMs = now,
+                ),
             )
         }
     }
@@ -820,6 +839,9 @@ class TransferProgressTracker(
         mutate(force = true) { current ->
             speedStartMs = null
             pausedAtMs = null
+            // Preserve still-active partial bytes as committed so the aggregate
+            // stays monotonic even if the tracker is reused for another job.
+            bytesCommitted = safeAdd(bytesCommitted, activeSumLocked())
             activeJobs.clear()
             current.copy(
                 phase = SyncPhase.CANCELLED,
@@ -852,6 +874,7 @@ class TransferProgressTracker(
             speedStartMs = null
             pausedAtMs = null
             phaseBeforePause = null
+            bytesCommitted = safeAdd(bytesCommitted, activeSumLocked())
             activeJobs.clear()
             current.copy(
                 phase = SyncPhase.DONE,
@@ -911,11 +934,14 @@ class TransferProgressTracker(
         val now = clock()
         var emitted: SyncProgressSnapshot? = null
         synchronized(lock) {
-            val updated = recompute(transform(snapshot).copy(updatedAtMs = now), now)
-            snapshot = updated
-            if (shouldEmit(now, force)) {
-                lastEmitAtMs = now
-                emitted = updated
+            val next = transform(snapshot)
+            if (next != snapshot) {
+                val updated = recompute(next.copy(updatedAtMs = now), now)
+                snapshot = updated
+                if (shouldEmit(now, force)) {
+                    lastEmitAtMs = now
+                    emitted = updated
+                }
             }
         }
         emitted?.let { notifyListener(it) }

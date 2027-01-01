@@ -28,10 +28,19 @@ package com.webdavsync.sync
  *   Releasing/consuming the same reservation twice is a no-op.
  * - [updateRemainingBytes] learns a fresh server value (lazy late-conflict
  *   quota fetch); `null`/negative makes the budget unknown again (fail-open).
+ *   Open reservations stay bound to this budget and are reconciled against
+ *   the fresh value: the returned available bytes always subtract their
+ *   still-open reserved amounts, so a fresh fetch cannot over-authorize new
+ *   work while earlier reservations are in flight. Settling an open
+ *   reservation afterwards adjusts only the actual delta (no double credit or
+ *   debit).
  *
  * All operations are synchronized on a single lock so multiple concurrent
  * callers (future B2 upload jobs/conflict copies) can safely check/reserve/
- * spend/refund without double-spending a known budget. Pure JVM, no Android.
+ * spend/refund without double-spending a known budget. Handles are bound to
+ * the owning budget instance: settling a handle through another budget is a
+ * no-op that never mutates either budget or closes the original handle. Pure
+ * JVM, no Android.
  */
 class QuotaBudget(initialRemainingBytes: Long? = null) {
     /**
@@ -42,6 +51,7 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
         val amountBytes: Long?,
         val granted: Boolean,
         val tracked: Boolean,
+        internal val owner: Any,
     ) {
         @Volatile
         internal var open: Boolean = tracked && granted
@@ -51,20 +61,40 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
     }
 
     private val lock = Any()
-    private var remaining: Long? = Quota.normalizeBytes(initialRemainingBytes)
+    private val owner = Any()
+    /** Remaining bytes before subtracting still-open reservations. */
+    private var baseRemaining: Long? = Quota.normalizeBytes(initialRemainingBytes)
+    private val openReservations = HashSet<QuotaReservation>()
 
-    /** Current known remaining bytes, or null when quota is unknown (fail-open). */
-    fun remainingBytes(): Long? = synchronized(lock) { remaining }
+    private fun availableLocked(): Long? {
+        val base = baseRemaining ?: return null
+        var reserved = 0L
+        for (reservation in openReservations) {
+            val amount = reservation.amountBytes?.takeIf { it > 0L } ?: continue
+            reserved = saturatingAdd(reserved, amount)
+            if (reserved >= base) return 0L
+        }
+        return if (reserved >= base) 0L else base - reserved
+    }
+
+    /**
+     * Current known available remaining bytes (excluding bytes held by open
+     * reservations), or null when quota is unknown (fail-open).
+     */
+    fun remainingBytes(): Long? = synchronized(lock) { availableLocked() }
 
     fun isKnown(): Boolean = remainingBytes() != null
 
     /**
      * Replaces the known remaining budget (fresh quota fetch). Null or negative
      * values mean unknown/unsupported -> fail-open. Existing open reservations
-     * keep their handle; settling/refunding them while unknown is a no-op.
+     * remain valid and are reconciled against the fresh value: their reserved
+     * bytes are subtracted from [remainingBytes] until settled, and consume/
+     * refund later apply only the actual delta. Settling while unknown marks
+     * the handle closed without changing the unknown budget.
      */
     fun updateRemainingBytes(bytes: Long?) {
-        synchronized(lock) { remaining = Quota.normalizeBytes(bytes) }
+        synchronized(lock) { baseRemaining = Quota.normalizeBytes(bytes) }
     }
 
     /**
@@ -75,8 +105,8 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
     fun spend(amountBytes: Long?) {
         val amount = normalizeAmount(amountBytes) ?: return
         synchronized(lock) {
-            val current = remaining ?: return
-            remaining = if (amount >= current) 0L else current - amount
+            val current = baseRemaining ?: return
+            baseRemaining = if (amount >= current) 0L else current - amount
         }
     }
 
@@ -87,15 +117,31 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
     fun reserve(amountBytes: Long?): QuotaReservation {
         val amount = normalizeAmount(amountBytes)
         synchronized(lock) {
-            val current = remaining
-            if (current == null || amount == null) {
-                return QuotaReservation(amountBytes = amount, granted = true, tracked = false)
+            if (baseRemaining == null || amount == null) {
+                return QuotaReservation(
+                    amountBytes = amount,
+                    granted = true,
+                    tracked = false,
+                    owner = owner,
+                )
             }
-            if (amount <= current) {
-                remaining = current - amount
-                return QuotaReservation(amountBytes = amount, granted = true, tracked = true)
+            val available = availableLocked()
+            if (available != null && amount <= available) {
+                val reservation = QuotaReservation(
+                    amountBytes = amount,
+                    granted = true,
+                    tracked = true,
+                    owner = owner,
+                )
+                openReservations += reservation
+                return reservation
             }
-            return QuotaReservation(amountBytes = amount, granted = false, tracked = false)
+            return QuotaReservation(
+                amountBytes = amount,
+                granted = false,
+                tracked = false,
+                owner = owner,
+            )
         }
     }
 
@@ -107,19 +153,13 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
         reservation: QuotaReservation,
         actualBytes: Long? = reservation.amountBytes,
     ): Boolean = synchronized(lock) {
+        if (reservation.owner !== owner) return false
         if (!reservation.open || !reservation.tracked || !reservation.granted) return false
         reservation.open = false
-        val reserved = reservation.amountBytes ?: 0L
+        openReservations.remove(reservation)
         val actual = normalizeAmount(actualBytes) ?: 0L
-        val current = remaining ?: return true
-        remaining = when {
-            actual < reserved -> saturatingAdd(current, reserved - actual)
-            actual > reserved -> {
-                val extra = actual - reserved
-                if (extra >= current) 0L else current - extra
-            }
-            else -> current
-        }
+        val current = baseRemaining ?: return true
+        baseRemaining = if (actual >= current) 0L else current - actual
         true
     }
 
@@ -128,11 +168,12 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
      * true only when this call actually refunded an open tracked reservation.
      */
     fun refund(reservation: QuotaReservation): Boolean = synchronized(lock) {
+        if (reservation.owner !== owner) return false
         if (!reservation.open || !reservation.tracked || !reservation.granted) return false
         reservation.open = false
-        val reserved = reservation.amountBytes ?: 0L
-        val current = remaining ?: return true
-        remaining = saturatingAdd(current, reserved)
+        openReservations.remove(reservation)
+        // Releasing a reservation leaves baseRemaining untouched: the reserved
+        // bytes were never deducted from base, so availability rises naturally.
         true
     }
 
@@ -140,8 +181,8 @@ class QuotaBudget(initialRemainingBytes: Long? = null) {
     fun refundBytes(amountBytes: Long?) {
         val amount = normalizeAmount(amountBytes) ?: return
         synchronized(lock) {
-            val current = remaining ?: return
-            remaining = saturatingAdd(current, amount)
+            val current = baseRemaining ?: return
+            baseRemaining = saturatingAdd(current, amount)
         }
     }
 

@@ -44,7 +44,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 
@@ -81,6 +80,69 @@ data class RunSummary(
 )
 
 /**
+ * Thread-safe mutable list optimized for repeated sequential appends: unlike
+ * CopyOnWriteArrayList each add is O(1) under a short synchronized lock, while
+ * iteration returns an immutable snapshot so callers never observe concurrent
+ * modification or hold the lock across downstream work.
+ */
+private class ConflictPathList : AbstractMutableList<String>() {
+    private val lock = Any()
+    private val items = ArrayList<String>()
+
+    override val size: Int get() = synchronized(lock) { items.size }
+
+    override fun get(index: Int): String = synchronized(lock) { items[index] }
+
+    override fun add(index: Int, element: String) {
+        synchronized(lock) { items.add(index, element) }
+    }
+
+    override fun add(element: String): Boolean = synchronized(lock) {
+        items.add(element)
+        true
+    }
+
+    override fun addAll(elements: Collection<String>): Boolean = synchronized(lock) {
+        if (elements.isEmpty()) false else items.addAll(elements)
+    }
+
+    override fun removeAt(index: Int): String = synchronized(lock) { items.removeAt(index) }
+
+    override fun set(index: Int, element: String): String =
+        synchronized(lock) { items.set(index, element) }
+
+    override fun clear() {
+        synchronized(lock) { items.clear() }
+    }
+
+    override fun contains(element: String): Boolean = synchronized(lock) { items.contains(element) }
+
+    override fun containsAll(elements: Collection<String>): Boolean =
+        synchronized(lock) { items.containsAll(elements) }
+
+    override fun iterator(): MutableIterator<String> {
+        val snapshot = synchronized(lock) { items.toList() }
+        val iterator = snapshot.iterator()
+        return object : MutableIterator<String> {
+            override fun hasNext(): Boolean = iterator.hasNext()
+            override fun next(): String = iterator.next()
+            override fun remove() = throw UnsupportedOperationException("snapshot iterator")
+        }
+    }
+
+    override fun toString(): String = synchronized(lock) { items.toString() }
+
+    override fun hashCode(): Int = synchronized(lock) { items.hashCode() }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is List<*>) return false
+        val snapshot = synchronized(lock) { items.toList() }
+        return snapshot == other
+    }
+}
+
+/**
  * Thread-safe mutable per-rule-run counters so partial work survives
  * cancellation/exceptions and future B2 parallel stages can update counters
  * without lost increments. Conflict paths keep insertion order/duplicates in a
@@ -93,7 +155,7 @@ private class RuleRunStats {
     private val deletedExpiredCount = AtomicInteger()
     private val quotaBlockedUploadCountValue = AtomicInteger()
     private val quotaBlockedConflictCopyCountValue = AtomicInteger()
-    val unresolvedConflicts: MutableList<String> = CopyOnWriteArrayList()
+    val unresolvedConflicts: MutableList<String> = ConflictPathList()
 
     val uploaded: Int get() = uploadedCount.get()
     val downloaded: Int get() = downloadedCount.get()
@@ -355,7 +417,9 @@ class SyncEngine(
     /**
      * ARCH-03 B1: per-parent local trash serialization so concurrent future
      * deletes in the same directory cannot race unique name selection/rename.
-     * Sequential runs are unaffected.
+     * Sequential runs are unaffected. Cleared after each run/resolution (all
+     * holders run under [runMutex]) so the map stays bounded to the active
+     * operation instead of growing for every parent directory ever touched.
      */
     private val localTrashMutexes = ConcurrentHashMap<String, Mutex>()
     /**
@@ -567,6 +631,7 @@ class SyncEngine(
             }
             total
         } finally {
+            localTrashMutexes.clear()
             runMutex.unlock()
         }
     }
@@ -910,6 +975,7 @@ class SyncEngine(
                 Result.failure(e)
             }
         } finally {
+            localTrashMutexes.clear()
             runMutex.unlock()
         }
     }

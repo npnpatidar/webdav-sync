@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -76,13 +77,15 @@ class HashCacheSessionTest {
         persist: FakePersist,
         enabled: Boolean = true,
         initial: List<LocalHashCacheEntry> = emptyList(),
+        nowMs: () -> Long = { 100L },
+        monotonicNowMs: () -> Long = { 1_000L },
     ) = HashCacheSession(
         ruleId = "r1",
         scope = scope,
         enabled = enabled,
         initialEntries = initial,
-        nowMs = { 100L },
-        monotonicNowMs = { 1_000L },
+        nowMs = nowMs,
+        monotonicNowMs = monotonicNowMs,
         persist = { upserts, removals -> persist.persist(upserts, removals) },
     )
 
@@ -283,7 +286,6 @@ class HashCacheSessionTest {
         }
         assertEquals(listOf("a"), persist.calls.first().first)
         assertEquals(hashA2, persist.upsertsByPath["a"]?.hash)
-        assertEquals(hashA2, persist.upsertsByPath["a"]?.hash)
         assertEquals(hashC, persist.upsertsByPath["c"]?.hash)
         assertTrue(persist.removedPaths.contains("b"))
     }
@@ -304,5 +306,249 @@ class HashCacheSessionTest {
         assertEquals(total, persist.upsertsByPath.size)
         assertTrue(persist.upsertsByPath.containsKey("f${total - 1}.txt"))
         assertNull(persist.upsertsByPath["missing"])
+    }
+
+    @Test
+    fun wrongRuleInitialEntriesAreIgnoredAndRecomputed() {
+        val persist = FakePersist("r1", scope)
+        val wrongRule = LocalHashCache.entryFor(
+            ruleId = "other-rule",
+            scope = scope,
+            relativePath = "a",
+            fileSize = 5L,
+            lastModifiedMs = 500L,
+            hash = hash("wrong-rule"),
+            updatedAtEpochMs = 100L,
+        )!!
+        val session = session(persist, initial = listOf(wrongRule))
+        var computes = 0
+        runBlocking {
+            assertEquals(hash("a"), session.cachedOrHash("a", 5L, 500L) {
+                computes++
+                hash("a")
+            })
+            assertEquals(1, computes)
+            // Reuses the freshly computed staged entry, not the wrong-rule one.
+            assertEquals(hash("a"), session.cachedOrHash("a", 5L, 500L) {
+                computes++
+                hash("never")
+            })
+            assertEquals(1, computes)
+            session.flush()
+        }
+        assertEquals(hash("a"), persist.upsertsByPath["a"]?.hash)
+        assertEquals(1, persist.calls.size)
+    }
+
+    @Test
+    fun adaptiveCheckpointThresholdDoublesAndTimeIntervalTriggers() {
+        var monotonic = 1_000L
+        val persist = FakePersist("r1", scope)
+        val session = session(persist, monotonicNowMs = { monotonic })
+        var index = 0
+        fun addEntries(count: Int) {
+            repeat(count) {
+                val path = "f${index++}.txt"
+                runBlocking { session.recordKnown(path, 5L, 500L, hash(path)) }
+            }
+        }
+        addEntries(LocalHashCache.CHECKPOINT_ENTRY_INTERVAL)
+        assertEquals(1, persist.calls.size)
+        // First successful entry checkpoint doubled the threshold to 400.
+        addEntries(399)
+        assertEquals(1, persist.calls.size)
+        addEntries(1)
+        assertEquals(2, persist.calls.size)
+        // Second successful entry checkpoint doubled it to 800.
+        addEntries(799)
+        assertEquals(2, persist.calls.size)
+        addEntries(1)
+        assertEquals(3, persist.calls.size)
+        // Persisted batches match the growing thresholds.
+        assertEquals(200, persist.calls[0].first.size)
+        assertEquals(400, persist.calls[1].first.size)
+        assertEquals(800, persist.calls[2].first.size)
+        assertEquals(1_400, persist.upsertsByPath.size)
+
+        // Slow path: a single pending entry flushes once the time interval elapses.
+        var time = 1_000L
+        val timedPersist = FakePersist("r1", scope)
+        val timed = session(timedPersist, monotonicNowMs = { time })
+        runBlocking {
+            timed.recordKnown("t1", 5L, 500L, hash("t1"))
+            assertEquals(0, timedPersist.calls.size)
+            time += LocalHashCache.CHECKPOINT_TIME_INTERVAL_MS - 1L
+            timed.recordKnown("t2", 5L, 500L, hash("t2"))
+            assertEquals(0, timedPersist.calls.size)
+            time += 1L
+            timed.recordKnown("t3", 5L, 500L, hash("t3"))
+        }
+        assertEquals(1, timedPersist.calls.size)
+        assertEquals(setOf("t1", "t2", "t3"), timedPersist.upsertsByPath.keys)
+
+        // Helper edges: near-Long.MAX with now == last is not due; adaptive
+        // interval saturates at its cap.
+        assertFalse(
+            LocalHashCache.shouldCheckpoint(
+                pendingCount = 1,
+                lastCheckpointMs = Long.MAX_VALUE - 5L,
+                nowMs = Long.MAX_VALUE - 5L,
+                entryInterval = 0,
+                timeIntervalMs = 10L,
+            ),
+        )
+        assertTrue(
+            LocalHashCache.shouldCheckpoint(
+                1,
+                lastCheckpointMs = Long.MAX_VALUE - 15L,
+                nowMs = Long.MAX_VALUE - 5L,
+                entryInterval = 0,
+                timeIntervalMs = 10L,
+            ),
+        )
+        assertTrue(
+            LocalHashCache.shouldCheckpoint(
+                1,
+                lastCheckpointMs = Long.MIN_VALUE,
+                nowMs = 0L,
+                entryInterval = 0,
+                timeIntervalMs = 10L,
+            ),
+        )
+        assertEquals(LocalHashCache.CHECKPOINT_ENTRY_INTERVAL, LocalHashCache.nextCheckpointEntryInterval(0))
+        assertEquals(400, LocalHashCache.nextCheckpointEntryInterval(200))
+        assertEquals(800, LocalHashCache.nextCheckpointEntryInterval(400))
+        assertEquals(1_600, LocalHashCache.nextCheckpointEntryInterval(800))
+        assertEquals(3_200, LocalHashCache.nextCheckpointEntryInterval(1_600))
+        assertEquals(4_000, LocalHashCache.nextCheckpointEntryInterval(3_200))
+        assertEquals(4_000, LocalHashCache.nextCheckpointEntryInterval(4_000))
+        assertEquals(300, LocalHashCache.nextCheckpointEntryInterval(200, maxInterval = 300))
+    }
+
+    @Test
+    fun invalidateDuringInFlightComputePreventsStaleCacheResurrection() = runBlocking {
+        val persist = FakePersist("r1", scope)
+        val session = session(persist)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        var computes = 0
+        val job = async(Dispatchers.Default) {
+            session.cachedOrHash("a", 5L, 500L) {
+                computes++
+                started.complete(Unit)
+                gate.await()
+                hash("a-old")
+            }
+        }
+        started.await()
+        session.invalidate("a")
+        gate.complete(Unit)
+        assertEquals(hash("a-old"), job.await())
+        assertEquals(1, computes)
+
+        // Stale compute must not stage an upsert after the invalidation; only
+        // the staged removal is persisted.
+        assertTrue(session.checkpoint())
+        assertEquals(1, persist.calls.size)
+        assertTrue(persist.calls[0].first.isEmpty())
+        assertEquals(setOf("a"), persist.calls[0].second)
+        assertFalse(persist.upsertsByPath.containsKey("a"))
+
+        // A later lookup recomputes instead of hitting a resurrected value.
+        assertEquals(hash("a-new"), session.cachedOrHash("a", 5L, 500L) {
+            computes++
+            hash("a-new")
+        })
+        assertEquals(2, computes)
+        session.flush()
+        assertEquals(hash("a-new"), persist.upsertsByPath["a"]?.hash)
+    }
+
+    @Test
+    fun retainDuringInFlightComputeCancelsStaleStagingForRemovedPaths() = runBlocking {
+        val persist = FakePersist("r1", scope)
+        val session = session(persist, initial = listOf(entry("a", size = 5L, mtime = 500L)))
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        var computes = 0
+        val job = async(Dispatchers.Default) {
+            session.cachedOrHash("a", 6L, 500L) {
+                computes++
+                started.complete(Unit)
+                gate.await()
+                hash("a-old")
+            }
+        }
+        started.await()
+        session.retainLocalPaths(emptySet())
+        gate.complete(Unit)
+        assertEquals(hash("a-old"), job.await())
+        assertEquals(1, computes)
+        assertTrue(session.checkpoint())
+        assertEquals(1, persist.calls.size)
+        assertTrue(persist.calls[0].first.isEmpty())
+        assertEquals(setOf("a"), persist.calls[0].second)
+        assertFalse(persist.upsertsByPath.containsKey("a"))
+
+        assertEquals(hash("a-new"), session.cachedOrHash("a", 6L, 500L) {
+            computes++
+            hash("a-new")
+        })
+        assertEquals(2, computes)
+
+        // Even a path that was never committed (absent from entries) has its
+        // in-flight compute canceled when retain prunes it from the listing.
+        val freshPersist = FakePersist("r1", scope)
+        val fresh = session(freshPersist)
+        val freshStarted = CompletableDeferred<Unit>()
+        val freshGate = CompletableDeferred<Unit>()
+        var freshComputes = 0
+        val freshJob = async(Dispatchers.Default) {
+            fresh.cachedOrHash("new-path", 5L, 500L) {
+                freshComputes++
+                freshStarted.complete(Unit)
+                freshGate.await()
+                hash("new-old")
+            }
+        }
+        freshStarted.await()
+        fresh.retainLocalPaths(emptySet())
+        freshGate.complete(Unit)
+        assertEquals(hash("new-old"), freshJob.await())
+        assertTrue(fresh.checkpoint())
+        assertTrue(freshPersist.calls.isEmpty())
+        assertEquals(hash("new-new"), fresh.cachedOrHash("new-path", 5L, 500L) {
+            freshComputes++
+            hash("new-new")
+        })
+        assertEquals(2, freshComputes)
+    }
+
+    @Test
+    fun newerRecordKnownDuringInFlightComputeWinsOverStaleStage() = runBlocking {
+        val persist = FakePersist("r1", scope)
+        val session = session(persist)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val job = async(Dispatchers.Default) {
+            session.cachedOrHash("a", 5L, 500L) {
+                started.complete(Unit)
+                gate.await()
+                hash("old")
+            }
+        }
+        started.await()
+        session.recordKnown("a", 5L, 500L, hash("new"))
+        gate.complete(Unit)
+        assertEquals(hash("old"), job.await())
+
+        var computes = 0
+        assertEquals(hash("new"), session.cachedOrHash("a", 5L, 500L) {
+            computes++
+            hash("never")
+        })
+        assertEquals(0, computes)
+        session.flush()
+        assertEquals(hash("new"), persist.upsertsByPath["a"]?.hash)
     }
 }
