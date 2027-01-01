@@ -283,9 +283,9 @@ object ServerSettingsUi {
         val reportLines = buildList {
             add(
                 "sync-collection: " + if (caps.syncCollectionSupported) {
-                    "Supported"
+                    "Supported (${SyncCollectionUi.CAPABILITY_ADVERTISED_NOTE})"
                 } else {
-                    "Not advertised (full listings will be used)"
+                    "Not advertised (${SyncCollectionUi.CAPABILITY_NOT_ADVERTISED_NOTE})"
                 },
             )
             add(
@@ -457,8 +457,9 @@ object ServerSettingsUi {
         }
         if (!caps.syncCollectionSupported) {
             add(
-                "The server does not advertise sync-collection. Sync uses full folder listings; " +
-                    "this is supported but can be slower on large folders.",
+                "The server does not advertise sync-collection. Sync always uses full folder listings " +
+                    "(per-rule Incremental sync falls back to full listings); this is supported but can " +
+                    "be slower on large folders.",
             )
         }
         if (!caps.lockSupported) {

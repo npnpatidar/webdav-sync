@@ -55,6 +55,46 @@ class SyncPresentationTest {
     }
 
     @Test
+    fun syncCollectionOptInDoesNotChangeRuleHealthCardOrInspectorPresentation() {
+        val nowMs = 10_000_000L
+        val settings = AppSettings(scheduleHours = 1)
+        val logs = listOf(log("1", LogOutcome.SUCCESS, "r1", timestamp = nowMs - 60_000L))
+        val off = rule("r1")
+        val on = off.copy(useSyncCollection = true)
+
+        assertEquals(
+            SyncPresentation.health(off, logs.single(), busy = false),
+            SyncPresentation.health(on, logs.single(), busy = false),
+        )
+        assertEquals(
+            SyncPresentation.health(off, null, busy = true),
+            SyncPresentation.health(on, null, busy = true),
+        )
+        val offSummary = SyncPresentation.ruleHealthSummary(
+            rule = off,
+            logs = logs,
+            syncedFiles = emptyList(),
+            busy = false,
+            nowMs = nowMs,
+            settings = settings,
+        )
+        val onSummary = SyncPresentation.ruleHealthSummary(
+            rule = on,
+            logs = logs,
+            syncedFiles = emptyList(),
+            busy = false,
+            nowMs = nowMs,
+            settings = settings,
+        )
+        assertEquals(offSummary, onSummary)
+        assertEquals(
+            SyncPresentation.whyDidntRun(off, offSummary, logs.single()),
+            SyncPresentation.whyDidntRun(on, onSummary, logs.single()),
+        )
+        assertNull(SyncPresentation.whyDidntRun(on, onSummary, logs.single()))
+    }
+
+    @Test
     fun latestLogIgnoresEntriesOfOtherRulesAndLegacyUnattributedLogsAndUsesMaxTimestamp() {
         val logs = listOf(
             log("a", LogOutcome.SUCCESS, ruleId = "r2", timestamp = 300L),

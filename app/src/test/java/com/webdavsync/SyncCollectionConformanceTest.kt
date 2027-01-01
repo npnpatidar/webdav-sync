@@ -5,7 +5,10 @@ import com.webdavsync.sync.IfHeader
 import com.webdavsync.sync.SyncCollection
 import com.webdavsync.sync.SyncCollectionErrorCode
 import com.webdavsync.sync.SyncCollectionHttpErrorKind
+import com.webdavsync.sync.SyncCollectionReportResult
 import com.webdavsync.sync.SyncLevel
+import com.webdavsync.sync.SyncCollectionLimits
+import com.webdavsync.sync.WebDavClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,20 +31,24 @@ import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
- * QA-03 protocol conformance for RFC 6578 sync-collection primitives.
+ * QA-03 protocol conformance for RFC 6578 sync-collection primitives (DAV-02
+ * S1), kept alongside the later S4 transport and S6 web wording.
  *
- * WebDavClient intentionally has no REPORT transport yet (DAV-02 S1 is pure
- * protocol only), so REPORT request/response wire shapes are exercised by
- * sending the exact body produced by [SyncCollection.buildReportBody] over a
- * raw OkHttp call to MockWebServer and feeding the recorded response through
- * [SyncCollection.parse] / [SyncCollection.parseErrorBody]. The spec examples
- * below are quoted from RFC 6578 (March 2012), sections 3.8-3.13, with
- * `DAV:resourcetype` added to 2xx propstats where this client's own request
- * always asks for it (RFC 4918 §9.1); a literal §3.8 example is also tested
- * separately to document the fail-closed `MISSING_RESOURCETYPE` behaviour.
- * This is parser/request-builder conformance only: no DAV-02 engine or REPORT
- * transport (S2/S4/S5) exists yet, so removal reporting is parser-level only
- * and no remote DELETE behaviour is exercised.
+ * Most tests below pair the exact body produced by
+ * [SyncCollection.buildReportBody] with a raw OkHttp REPORT to MockWebServer
+ * so RFC 6578 wire shapes are verified independently of the client helper;
+ * [webDavClientReportTransportConformsAndNeverSynthesisesRemoteDelete] also
+ * checks [WebDavClient.reportSyncCollection] end to end for the same
+ * RFC 6578 §3.8/§3.9 wire shapes. The full MockWebServer/retry/pagination/
+ * fallback transport matrix lives in SyncCollectionClientTest, and the S5
+ * engine opt-in/removal-confirmation/fallback/atomic-commit matrix lives in
+ * SyncCollectionEngineTest. The spec examples below are quoted from RFC 6578
+ * (March 2012), sections 3.8-3.13, with `DAV:resourcetype` added to 2xx
+ * propstats where this client's own request always asks for it (RFC 4918
+ * §9.1); a literal §3.8 example is also tested separately to document the
+ * fail-closed `MISSING_RESOURCETYPE` behaviour. Removal reporting here is
+ * parser/transport-level only: REPORT never synthesises a remote DELETE (S5
+ * confirms removals with a full listing before any local propagation).
  */
 class SyncCollectionConformanceTest {
 
@@ -385,10 +392,10 @@ class SyncCollectionConformanceTest {
         assertEquals("\"00002-abcd2\"", parsed.changed[1].etag)
         assertEquals(listOf("test.doc"), parsed.removed.map { it.relativePath })
 
-        // At parser level, removed member URLs are reported only; the parser
-        // never synthesises a remote DELETE. This pure protocol layer has no
-        // engine/REPORT transport, so the raw roundtrip issued only the single
-        // REPORT and no extra HTTP request.
+        // At protocol/transport level, removed member URLs are reported only;
+        // the parser/transport never synthesises a remote DELETE. S5 engine
+        // removal confirmation is covered in SyncCollectionEngineTest; this
+        // raw roundtrip issued only the single REPORT and no extra request.
         assertEquals(1, server.requestCount)
 
         // RFC 6578 §3.4: an initial (empty-token) synchronization must never
@@ -703,6 +710,94 @@ class SyncCollectionConformanceTest {
         assertTrue(SyncCollection.parseErrorBody(403, bodyHtml).malformed)
 
         assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun webDavClientReportTransportConformsAndNeverSynthesisesRemoteDelete() {
+        // S4 transport check: the real client sends the RFC 6578 body/headers
+        // for the §3.8 initial shape and the §3.9 removed-member shape, reports
+        // removals only and never issues DELETE (S5 confirms removals with a
+        // full listing before any local propagation).
+        val client = WebDavClient(server.url("/dav/root/").toString(), "alice", "s3cret")
+        val initialXml = """
+            <?xml version="1.0" encoding="utf-8" ?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/root/test.doc</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:resourcetype/>
+                    <D:getetag>"00001-abcd1"</D:getetag>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:sync-token>http://example.com/ns/sync/1234</D:sync-token>
+            </D:multistatus>
+        """.trimIndent()
+        server.enqueue(
+            MockResponse().setResponseCode(207)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setBody(initialXml),
+        )
+        val initialBody = SyncCollection.buildReportBody(null, SyncLevel.ONE)
+        val initialResult = client.reportSyncCollection(
+            remoteRelativePath = "",
+            syncToken = null,
+            syncLevel = SyncLevel.ONE,
+            limit = null,
+            initialSync = true,
+            limits = SyncCollectionLimits(),
+            origin = null,
+        )
+        assertTrue(initialResult is SyncCollectionReportResult.Multistatus)
+        val initial = (initialResult as SyncCollectionReportResult.Multistatus).response
+        assertTrue(initial.ok)
+        assertTrue(initial.complete)
+        assertEquals("http://example.com/ns/sync/1234", initial.nextSyncToken)
+        assertEquals(listOf("test.doc"), initial.changed.map { it.relativePath })
+        val initialRequest = takeRequest()
+        assertEquals("REPORT", initialRequest.method)
+        assertEquals("/dav/root/", initialRequest.path)
+        assertEquals("0", initialRequest.getHeader("Depth"))
+        assertEquals(SyncCollection.CONTENT_TYPE, initialRequest.getHeader("Content-Type"))
+        assertEquals(initialBody, initialRequest.body.readUtf8())
+
+        val incrementalXml = """
+            <?xml version="1.0" encoding="utf-8" ?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/dav/root/test.doc</D:href>
+                <D:status>HTTP/1.1 404 Not Found</D:status></D:response>
+              <D:sync-token>http://example.com/ns/sync/1238</D:sync-token>
+            </D:multistatus>
+        """.trimIndent()
+        server.enqueue(
+            MockResponse().setResponseCode(207)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setBody(incrementalXml),
+        )
+        val incremental = client.reportSyncCollection(
+            remoteRelativePath = "",
+            syncToken = "http://example.com/ns/sync/1234",
+            syncLevel = SyncLevel.ONE,
+            limit = null,
+            initialSync = false,
+            limits = SyncCollectionLimits(),
+            origin = null,
+        ) as SyncCollectionReportResult.Multistatus
+        assertTrue(incremental.response.ok)
+        assertEquals("http://example.com/ns/sync/1238", incremental.response.nextSyncToken)
+        assertEquals(listOf("test.doc"), incremental.response.removed.map { it.relativePath })
+        assertTrue(incremental.response.changed.isEmpty())
+        val incrementalRequest = takeRequest()
+        assertEquals("REPORT", incrementalRequest.method)
+        assertEquals("/dav/root/", incrementalRequest.path)
+        assertEquals(
+            SyncCollection.buildReportBody("http://example.com/ns/sync/1234", SyncLevel.ONE),
+            incrementalRequest.body.readUtf8(),
+        )
+        // Exactly two requests (two REPORTs); no DELETE or other call.
+        assertEquals(2, server.requestCount)
     }
 
     @Test
