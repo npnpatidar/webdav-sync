@@ -5443,6 +5443,7 @@ internal object FormPreservation {
         val meteredUploadLimitText: String = "0",
         val meteredDownloadLimitText: String = "0",
         val localHashCacheEnabled: Boolean = false,
+        val verifyRemoteContent: Boolean = false,
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -5468,6 +5469,7 @@ internal object FormPreservation {
         meteredUploadLimitText = settings.meteredUploadLimitKiBps.toString(),
         meteredDownloadLimitText = settings.meteredDownloadLimitKiBps.toString(),
         localHashCacheEnabled = settings.localHashCacheEnabled,
+        verifyRemoteContent = settings.verifyRemoteContent,
     )
 
     /**
@@ -5517,7 +5519,8 @@ internal object FormPreservation {
             state.downloadLimitText.trim() != baseline.downloadLimitKiBps.toString() ||
             state.meteredUploadLimitText.trim() != baseline.meteredUploadLimitKiBps.toString() ||
             state.meteredDownloadLimitText.trim() != baseline.meteredDownloadLimitKiBps.toString() ||
-            state.localHashCacheEnabled != baseline.localHashCacheEnabled
+            state.localHashCacheEnabled != baseline.localHashCacheEnabled ||
+            state.verifyRemoteContent != baseline.verifyRemoteContent
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -5667,6 +5670,7 @@ internal object FormPreservation {
         meteredUploadLimitKiBps: Int = existing.meteredUploadLimitKiBps,
         meteredDownloadLimitKiBps: Int = existing.meteredDownloadLimitKiBps,
         localHashCacheEnabled: Boolean = existing.localHashCacheEnabled,
+        verifyRemoteContent: Boolean = existing.verifyRemoteContent,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -5694,6 +5698,7 @@ internal object FormPreservation {
         meteredUploadLimitKiBps = meteredUploadLimitKiBps,
         meteredDownloadLimitKiBps = meteredDownloadLimitKiBps,
         localHashCacheEnabled = localHashCacheEnabled,
+        verifyRemoteContent = verifyRemoteContent,
     )
 
     /**
@@ -9179,6 +9184,9 @@ private fun SettingsScreen(
     var localHashCacheEnabled by rememberSaveable {
         mutableStateOf(settings.localHashCacheEnabled)
     }
+    var verifyRemoteContent by rememberSaveable {
+        mutableStateOf(settings.verifyRemoteContent)
+    }
     var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
     val screenLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(screenLifecycleOwner, context) {
@@ -9259,6 +9267,7 @@ private fun SettingsScreen(
             meteredUploadLimitText = meteredUploadLimitText,
             meteredDownloadLimitText = meteredDownloadLimitText,
             localHashCacheEnabled = localHashCacheEnabled,
+            verifyRemoteContent = verifyRemoteContent,
         ),
         baselineSettings,
     )
@@ -9296,6 +9305,7 @@ private fun SettingsScreen(
             meteredDownloadLimitKiBps = bandwidthValidation.meteredDownloadKiBps
                 ?: settings.meteredDownloadLimitKiBps,
             localHashCacheEnabled = localHashCacheEnabled,
+            verifyRemoteContent = verifyRemoteContent,
         )
     } else {
         null
@@ -9410,6 +9420,7 @@ private fun SettingsScreen(
         meteredUploadLimitText = canonical.meteredUploadLimitText
         meteredDownloadLimitText = canonical.meteredDownloadLimitText
         localHashCacheEnabled = canonical.localHashCacheEnabled
+        verifyRemoteContent = canonical.verifyRemoteContent
     }
 
     fun resetDraft() {
@@ -9436,6 +9447,7 @@ private fun SettingsScreen(
         meteredUploadLimitText = base.meteredUploadLimitKiBps.toString()
         meteredDownloadLimitText = base.meteredDownloadLimitKiBps.toString()
         localHashCacheEnabled = base.localHashCacheEnabled
+        verifyRemoteContent = base.verifyRemoteContent
     }
 
     LaunchedEffect(settings) {
@@ -10467,6 +10479,42 @@ private fun SettingsScreen(
                 }
             }
 
+            // SYNC-02 remote content verification card (opt-in default off)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        RemoteVerifyUi.TITLE,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SwitchRow(
+                        title = RemoteVerifyUi.TOGGLE_TITLE,
+                        subtitle = RemoteVerifyUi.TOGGLE_SUBTITLE,
+                        checked = verifyRemoteContent,
+                        enabled = !saving,
+                        onCheckedChange = { verifyRemoteContent = it },
+                    )
+                    Text(
+                        RemoteVerifyUi.summary(verifyRemoteContent),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        RemoteVerifyUi.HELP_TEXT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    WarningCard(RemoteVerifyUi.TRUST_WARNING, isError = false)
+                }
+            }
+
             // Background reliability card
             val powerManager = remember(context) {
                 runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
@@ -10645,6 +10693,10 @@ private fun SettingsScreen(
                         SettingsSummaryRow(
                             "Local hash cache",
                             HashCacheUi.toggleSummary(c.localHashCacheEnabled),
+                        )
+                        SettingsSummaryRow(
+                            "Remote content verification",
+                            RemoteVerifyUi.toggleSummary(c.verifyRemoteContent),
                         )
                     }
                     Text(

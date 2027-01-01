@@ -337,13 +337,16 @@ private data class ArchiveCipher(
  * [AppSettings.localHashCacheEnabled] setting is a normal strict-boolean
  * setting and is included/validated like every other setting; cache entries
  * themselves are never exported and production import clears the local cache
- * atomically so no stale pre-import hash can be reused.
+ * atomically so no stale pre-import hash can be reused. Likewise the SYNC-02
+ * [AppSettings.verifyRemoteContent] opt-in is a normal strict-boolean setting
+ * (old archives without it decode to default false; non-boolean archive
+ * values are rejected as malformed payloads).
  *
  * Forward-compatibility limitation (SYNC-01/ARCH-04): [PAYLOAD_SCHEMA_VERSION]
  * intentionally stays 1, matching the existing pattern where every new
  * [AppSettings] field is emitted by `encodeDefaults=true`. Consequently
- * archives exported by this version always include `localHashCacheEnabled`,
- * and older strict readers (`ignoreUnknownKeys=false`) treat those newer
+ * archives exported by this version always include `localHashCacheEnabled`
+ * and `verifyRemoteContent`, and older strict readers (`ignoreUnknownKeys=false`) treat those newer
  * archives as malformed. Backward compatibility is preserved: old archives
  * without the field decode with the safe default (disabled). Bumping the
  * schema version was deliberately avoided to keep the archive format and

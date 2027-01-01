@@ -310,6 +310,27 @@ class TransferProgressTracker(
         drainPendingEmission()
     }
 
+    /**
+     * Abandons the current file without counting it as completed or failed and
+     * without committing any in-progress bytes. Used when pause/cancel stops at
+     * a pre-mutation verification guard before the mutation starts: clears the
+     * active path/file fields, leaves filesCompleted and bytesTransferred (the
+     * last committed value) unchanged, and emits promptly so a paused run never
+     * shows a stale active file.
+     */
+    fun abandonFile() {
+        val now = clock()
+        mutate(force = true) { current ->
+            current.copy(
+                bytesTransferred = clampToPlannedTotal(current, bytesCommitted),
+                currentRelativePath = null,
+                currentFileBytes = 0L,
+                currentFileTotal = null,
+                updatedAtMs = now,
+            )
+        }
+    }
+
     /** Marks the current file as failed: counts the processed file and increments errors. */
     fun failFile() {
         val now = clock()
@@ -350,17 +371,30 @@ class TransferProgressTracker(
         }
     }
 
-    /** Pauses progress without losing counts/bytes; emits immediately. */
+    /**
+     * Pauses progress without losing completed counts/bytes; emits immediately.
+     * Clears any active-file indicator so a paused snapshot never shows a stale
+     * current file (the engine stops at file boundaries; this is defensive for
+     * abandoned pre-mutation guards and direct tracker use).
+     */
     fun markPaused() {
         val now = clock()
         mutate(force = true) { current ->
             if (current.phase == SyncPhase.PAUSED || current.phase == SyncPhase.CANCELLED) {
-                current.copy(updatedAtMs = now)
+                current.copy(
+                    currentRelativePath = null,
+                    currentFileBytes = 0L,
+                    currentFileTotal = null,
+                    updatedAtMs = now,
+                )
             } else {
                 phaseBeforePause = current.phase
                 pausedAtMs = now
                 current.copy(
                     phase = SyncPhase.PAUSED,
+                    currentRelativePath = null,
+                    currentFileBytes = 0L,
+                    currentFileTotal = null,
                     hashing = false,
                     hashFilesCompleted = null,
                     hashFilesTotal = null,

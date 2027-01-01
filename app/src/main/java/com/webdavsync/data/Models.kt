@@ -481,6 +481,55 @@ data class AppSettings(
      * (old archives without the field remain readable with default false).
      */
     val localHashCacheEnabled: Boolean = false,
+    /**
+     * SYNC-02 opt-in remote content verification. Default false preserves all
+     * existing behavior and never adds network reads. When true the engine
+     * proves remote bytes match local/recorded content before:
+     * - creating a BASELINE record for an unrecorded both-sides pair;
+     * - promoting a resumed download (post-resume verification);
+     * - accepting an ambiguous PUT recovery;
+     * - destructive operations (remote delete/replace propagation, local
+     *   delete propagation, replace-download local overwrite and expiry local
+     *   deletion).
+     * Server checksums may avoid a body download only for plain content with
+     * a listing checksum (DAV-09 property) and a comparable local digest
+     * (SHA-256 directly, or MD5/SHA-512 hashed freshly from the local file); a
+     * response `Digest` header arrives only with a GET and is verified over
+     * the streamed bytes instead of avoiding the download. Otherwise bounded
+     * streaming GET hashing is used without temp files. Encrypted
+     * rules always stream and decrypt (also verifying offered wire checksums
+     * over ciphertext when present), and plain destructive guards with only
+     * MD5/SHA-512 server checksums may stream because no fresh local digest is
+     * available for the recorded baseline. A mismatch or failed/unavailable
+     * verification never silently baselines, promotes, deletes or overwrites:
+     * the affected path is protected and surfaced as a conflict/error.
+     * Baseline verification mismatches are unresolved protected conflicts
+     * resolved via explicit conflict resolution; they do not create keep-both
+     * conflict copies or enter the CONFLICT transfer phase. Explicit
+     * user-directed conflict resolution and trash-retention sweeps
+     * intentionally bypass remote content verification; keep-both conflict
+     * copies are new files and only use verification for ambiguous PUT
+     * recovery. Local hashes used as proof are always read freshly (the local
+     * hash cache is not trusted for verification).
+     *
+     * Stored baseline hashes are canonical lowercase SHA-256. With verification
+     * enabled, comparisons use constant-time case-insensitive hex comparison
+     * (tolerating legacy uppercase records); with verification disabled,
+     * expiry preserves the historical exact-string comparison. Verification
+     * GETs use the configured bandwidth limiter, do not advance file progress
+     * or transfer diagnostics/metrics, and have no separate engine
+     * retry/backoff loop beyond the shared client's normal GET transport.
+     * Pause/cancel is observed at file boundaries: an in-progress verification
+     * GET/hash/decrypt completes before stopping (hard cancellation remains
+     * cooperative per read). Global app setting only (no per-rule override).
+     * Not part of RuleIdentity, so toggling keeps synced records.
+     *
+     * Archive note: emitted with the existing config archive schema version
+     * (1) like other settings; old archives without this field decode with
+     * default false, and corrupt persisted values in StateCodec fail closed to
+     * false while preserving other settings.
+     */
+    val verifyRemoteContent: Boolean = false,
 )
 
 /**

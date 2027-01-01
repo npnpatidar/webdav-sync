@@ -419,6 +419,46 @@ class TransferProgressTest {
     }
 
     @Test
+    fun abandonFileAndPauseClearActiveFileWithoutFalseCompletionOrBytes() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(2, 1_000L)
+        tracker.startFile(SyncPhase.UPLOADING, "done.bin", 400L)
+        clock.now = 1_000L
+        tracker.updateCurrentFileBytes(400L)
+        tracker.completeFile()
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(400L, tracker.latest().bytesTransferred)
+
+        // Abandoning a pre-mutation active file clears it and commits no bytes.
+        tracker.startFile(SyncPhase.UPLOADING, "guarded.bin", 600L)
+        clock.now = 2_000L
+        tracker.updateCurrentFileBytes(100L)
+        tracker.abandonFile()
+        val abandoned = tracker.latest()
+        assertEquals(1, abandoned.filesCompleted)
+        assertEquals(400L, abandoned.bytesTransferred)
+        assertNull(abandoned.currentRelativePath)
+        assertEquals(0L, abandoned.currentFileBytes)
+        assertNull(abandoned.currentFileTotal)
+        assertEquals(0, abandoned.errors)
+
+        // markPaused also never leaves a stale active file indicator.
+        tracker.startFile(SyncPhase.UPLOADING, "paused.bin", 600L)
+        tracker.markPaused()
+        val paused = tracker.latest()
+        assertEquals(SyncPhase.PAUSED, paused.phase)
+        assertEquals(1, paused.filesCompleted)
+        assertEquals(400L, paused.bytesTransferred)
+        assertNull(paused.currentRelativePath)
+        assertEquals(0L, paused.currentFileBytes)
+        assertNull(paused.currentFileTotal)
+        assertNull(paused.etaSeconds)
+    }
+
+    @Test
     fun deletionPhaseIsTrackedDistinctlyFromUploadAndDownload() {
         val tracker = TransferProgressTracker(clock = { 0L })
         tracker.startRun(1)

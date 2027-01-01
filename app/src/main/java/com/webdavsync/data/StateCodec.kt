@@ -482,6 +482,20 @@ object StateCodec {
             }
         }
 
+        // SYNC-02 remote content verification opt-in: corrupt/non-boolean
+        // values fail closed to false (disabled) preserving every other setting.
+        val verifyRemoteKey = "verifyRemoteContent"
+        val verifyRemoteRaw = copy[verifyRemoteKey]
+        if (verifyRemoteRaw != null) {
+            val primitive = verifyRemoteRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[verifyRemoteKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
         // SYNC-11 safety thresholds: corrupt/missing/out-of-range persisted
         // values normalize to safe defaults instead of failing the whole blob.
         fun normalizeSafetyInt(key: String, default: Int, valid: (Int?) -> Boolean) {

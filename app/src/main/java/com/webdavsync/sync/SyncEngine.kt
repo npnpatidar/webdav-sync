@@ -18,6 +18,7 @@ import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.TransferDiagnosticEntry
 import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -206,8 +207,12 @@ data class EngineDeps(
  * Excluded by design: opt-in trash-retention sweeps (bounded/configured
  * retention, cleanup only) and explicit per-path conflict resolution
  * ([resolveConflicts], which requires separate user confirmation and guards
- * each path/root target individually). A safety-blocked rule stops later
- * rules in the same run; earlier rules may already have completed.
+ * each path/root target individually). SYNC-02 remote content verification
+ * likewise does not guard those two explicitly user-directed/retention paths,
+ * nor keep-both conflict-copy uploads beyond normal ambiguous-PUT recovery
+ * (a conflict copy is a new file with no prior remote baseline). A
+ * safety-blocked rule stops later rules in the same run; earlier rules may
+ * already have completed.
  */
 private fun productionDeps(context: Context, store: Store): EngineDeps {
     val secretCrypto = SecretCrypto { encoded, context ->
@@ -532,6 +537,11 @@ class SyncEngine(
      * filtered-out file from a stale conflict log). [meteredNetwork] selects
      * the rule's effective bandwidth profile (sampled once by the caller; the
      * UI passes the current network state).
+     *
+     * Explicit user-directed resolution intentionally bypasses opt-in remote
+     * content verification ([AppSettings.verifyRemoteContent]) even when it
+     * is enabled: the user explicitly chooses which side to preserve, so no
+     * verification GET or baseline proof runs before the trash move.
      */
     suspend fun resolveConflicts(
         ruleId: String,
@@ -1246,6 +1256,7 @@ class SyncEngine(
         if (shouldStopAtBoundary()) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
 
         val effectiveBandwidth = Bandwidth.resolve(rule, state.settings, meteredNetwork)
+        val verifyRemoteContent = state.settings.verifyRemoteContent
         val client = deps.remotes.create(
             profile,
             password,
@@ -1668,6 +1679,13 @@ class SyncEngine(
         // unrecorded after a fail-closed upload recovery). Without this they
         // would stay unrecorded forever and same-size edits would be invisible.
         val remoteByPathEntry = remotes.associateBy { it.relativePath }
+        val normalizedRuleRootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        val remoteFullPathByPath = remotes.associate { entry ->
+            entry.relativePath to WebDavPaths.joinRelativePath(
+                normalizedRuleRootRemote,
+                listing.remotePaths[entry.relativePath] ?: entry.relativePath,
+            )
+        }
         val plannedPaths = buildSet {
             addAll(plan.uploads)
             addAll(plan.downloads)
@@ -1682,6 +1700,7 @@ class SyncEngine(
             locals = locals,
             inactivePaths = inactivePaths,
             remoteByPathEntry = remoteByPathEntry,
+            remoteFullPathByPath = remoteFullPathByPath,
             recordByPath = recordByPath,
             plannedPaths = plannedPaths,
             protectedPaths = protectedPaths,
@@ -1690,9 +1709,41 @@ class SyncEngine(
             progress = progress,
             now = now,
             checkStop = { shouldStopAtBoundary() },
+            client = client,
+            passphrase = passphrase,
+            verifyRemoteContent = verifyRemoteContent,
         )
+        if (baseline.stopped) {
+            // Preserve every verification result already collected before the
+            // stop boundary (mismatches/errors/notices) in the stopped summary
+            // and log without creating baseline records or running later
+            // transfers, conflict copies, expiry or trash sweeps.
+            protectedPaths += baseline.failedPaths
+            protectedPaths += baseline.conflicts
+            protectedPaths += plannedPaths
+            stats.errors += baseline.errors
+            messages += baseline.notices
+            stats.unresolvedConflicts += baseline.conflicts
+            val stoppedConflicts = stats.unresolvedConflicts
+            for (relativePath in stoppedConflicts) {
+                messages += "${rule.name}: conflict (kept both sides) $relativePath"
+            }
+            return finishRuleRunSummary(
+                rule = rule,
+                stats = stats,
+                stopReason = stopReason,
+                unresolvedConflicts = stoppedConflicts,
+                localByPath = localByPath,
+                remoteByPath = remoteByPath,
+                messages = messages,
+            )
+        }
         newRecords += baseline.records
-        if (baseline.stopped) return earlyStoppedRuleSummary(rule, stopReason!!, messages)
+        protectedPaths += baseline.failedPaths
+        protectedPaths += baseline.conflicts
+        stats.errors += baseline.errors
+        messages += baseline.notices
+        stats.unresolvedConflicts += baseline.conflicts
         val unresolvedConflicts = stats.unresolvedConflicts
         val quotaBlockedConflictPaths = mutableSetOf<String>()
         // Progress plan totals (XFER-03): uploads/replace uploads use known local
@@ -1750,6 +1801,7 @@ class SyncEngine(
                     listing, remoteDirCache, ensuredDirs,
                     disableDepth0Stat = profile.disableDepth0Stat,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                    verifyRemoteContent = verifyRemoteContent,
                 )
                 val uploadRetries = transferRetriesSince(client, retriesBefore)
                 collector.record(
@@ -1826,6 +1878,7 @@ class SyncEngine(
             profile = profile,
             root = root,
             paths = plan.downloads,
+            verifyRemoteContent = verifyRemoteContent,
             remoteByPath = remoteByPath,
             remoteModifiedByPath = remoteModifiedByPath,
             remoteEtagByPath = remoteEtagByPath,
@@ -1846,108 +1899,37 @@ class SyncEngine(
         )
         shouldStopAtBoundary()
 
-        for (relativePath in plan.replaceUploads) {
-            if (shouldStopAtBoundary()) break
-            currentCoroutineContext().ensureActive()
-            if (relativePath in quotaBlockedPaths) continue
-            val replaceLocal = localByPath[relativePath]
-            progress?.startFile(
-                SyncPhase.UPLOADING, relativePath, replaceLocal?.size?.takeIf { it >= 0L },
-            )
-            val transferStartedMs = deps.monotonicClockMs()
-            val retriesBefore = client.requestRetryCount()
-            try {
-                val local = replaceLocal ?: throw IOException("local file disappeared")
-                val rel = remotePathFor(
-                    rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
-                )
-                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                SafetyPaths.validateRemoteTarget(WebDavPaths.normalizeRemotePath(rule.remotePath), full)
-                    ?.let { throw IOException("unsafe remote replacement target blocked (${it.name})") }
-                val etag = strongEtagOrNull(remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath])
-                if (etag == null) {
-                    // No strong ETag baseline available: safe fallback is to
-                    // move the old remote copy into trash, then create-only PUT.
-                    val check = verifyRemoteUnchangedBeforeMutation(
-                        client, full,
-                        expectedSize = remoteByPath[relativePath],
-                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
-                        expectedEtag = remoteEtagByPath[relativePath],
-                        action = "replace upload",
-                        disableDepth0Stat = profile.disableDepth0Stat,
-                    )
-                    enforceRemoteUnchangedBeforeMutation(
-                        check, rule, full, "replace upload", messages, profile,
-                    )
-                    moveRemoteToTrash(
-                        client, rule, full, relativePath.substringAfterLast('/'),
-                        fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
-                    )
-                }
-                val outcome = uploadFile(
-                    client, rule, local, passphrase, fileNameKey, folderNameKey,
-                    listing, remoteDirCache, ensuredDirs,
-                    replaceEtag = etag,
-                    disableDepth0Stat = profile.disableDepth0Stat,
-                    onProgress = { progress?.updateCurrentFileBytes(it) },
-                )
-                collector.record(
-                    successDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.UPLOAD,
-                        localBytes = local.size,
-                        wireBytes = outcome.remoteSize,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
-                        checksumVerified = outcome.checksumVerified,
-                        ambiguousRecovery = outcome.ambiguousRecovery,
-                    ),
-                )
-                newRecords += SyncedFileRecord(
-                    localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
-                    syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
-                    localSize = outcome.localSize, localModified = outcome.localModified,
-                    remoteSize = outcome.remoteSize, tombstone = false,
-                    remoteModified = outcome.remoteModified ?: 0L,
-                    remoteEtag = outcome.remoteEtag,
-                    localHash = outcome.localHash,
-                )
-                if (outcome.paddingSkipped) {
-                    messages += "${rule.name}: size padding skipped for $relativePath " +
-                        "(unknown or too large size); uploaded unpadded"
-                }
-                hashCache.recordKnown(relativePath, outcome.localSize, outcome.localModified, outcome.localHash)
-                spendQuota(outcome.remoteSize)
-                stats.uploaded++
-                progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
-                messages += "${rule.name}: edit propagated to server $relativePath"
-            } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
-                collector.record(
-                    failureDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.UPLOAD,
-                        localBytes = replaceLocal?.size ?: -1L,
-                        wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
-                        error = e,
-                    ),
-                )
-                if (e is UploadIntegrityException) {
-                    spendQuota(e.remoteSize)
-                    integrityMarkerRecord(
-                        rule, relativePath, replaceLocal, recordByPath[relativePath], e.remoteSize, now,
-                    )?.let { newRecords += it }
-                    messages += "${rule.name}: upload integrity marker saved for $relativePath; " +
-                        "resolve the conflict before it can be treated as synced"
-                }
-                messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
-            }
-        }
+        processReplaceUploads(
+            client = client,
+            rule = rule,
+            profile = profile,
+            listing = listing,
+            fileNameKey = fileNameKey,
+            folderNameKey = folderNameKey,
+            remoteDirCache = remoteDirCache,
+            ensuredDirs = ensuredDirs,
+            replaceUploads = plan.replaceUploads,
+            quotaBlockedPaths = quotaBlockedPaths,
+            localByPath = localByPath,
+            remoteByPath = remoteByPath,
+            remoteModifiedByPath = remoteModifiedByPath,
+            remoteEtagByPath = remoteEtagByPath,
+            recordEtagByPath = recordEtagByPath,
+            remotePathEntry = remoteByPathEntry,
+            recordByPath = recordByPath,
+            passphrase = passphrase,
+            now = now,
+            progress = progress,
+            stats = stats,
+            protectedPaths = protectedPaths,
+            newRecords = newRecords,
+            hashCache = hashCache,
+            collector = collector,
+            messages = messages,
+            spendQuota = { spendQuota(it) },
+            verifyRemoteContent = verifyRemoteContent,
+            shouldStopAtBoundary = { shouldStopAtBoundary() },
+        )
         shouldStopAtBoundary()
         for (relativePath in plan.replaceDownloads) {
             if (shouldStopAtBoundary()) break
@@ -1961,16 +1943,33 @@ class SyncEngine(
                 val local = localByPath[relativePath] ?: throw IOException("local file disappeared")
                 hashCache.invalidate(relativePath)
                 val existingRecord = recordByPath[relativePath]
+                // One fresh pre-GET local hash serves both the verification
+                // guard and expectedLocalHash (the download snapshot guard
+                // re-hashes only after the GET to catch races mid-download).
                 val currentHash = hashNode(local.node)
-                val effectiveBaselineHash = existingRecord?.localHash ?: migratedLocalHashes[relativePath]
-                if (effectiveBaselineHash != null &&
-                    (currentHash == null || currentHash != effectiveBaselineHash)
-                ) {
-                    progress?.completeFile(0L)
-                    protectedPaths += relativePath
-                    lateConflicts += relativePath
-                    messages += "${rule.name}: local file $relativePath changed since sync"
-                    continue
+                if (verifyRemoteContent) {
+                    val baselineHash = normalizedSha256(existingRecord?.localHash)
+                    val baselineMatches = baselineHash != null && currentHash != null &&
+                        constantTimeHexEquals(baselineHash, currentHash)
+                    if (!baselineMatches) {
+                        progress?.completeFile(0L)
+                        protectedPaths += relativePath
+                        lateConflicts += relativePath
+                        messages += "${rule.name}: remote content verification failed for $relativePath " +
+                            "(replace download): local baseline hash missing, unreadable or mismatched — kept both sides"
+                        continue
+                    }
+                } else {
+                    val effectiveBaselineHash = existingRecord?.localHash ?: migratedLocalHashes[relativePath]
+                    if (effectiveBaselineHash != null &&
+                        (currentHash == null || currentHash != effectiveBaselineHash)
+                    ) {
+                        progress?.completeFile(0L)
+                        protectedPaths += relativePath
+                        lateConflicts += relativePath
+                        messages += "${rule.name}: local file $relativePath changed since sync"
+                        continue
+                    }
                 }
                 val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
                 val result = downloadFile(
@@ -1990,6 +1989,7 @@ class SyncEngine(
                     messages = messages,
                     allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                    verifyRemoteContent = verifyRemoteContent,
                     onRetry = { replaceDownloadRetries++ },
                 )
                 collector.record(
@@ -2037,458 +2037,82 @@ class SyncEngine(
             }
         }
         shouldStopAtBoundary()
-        for (relativePath in plan.deleteRemotes) {
-            if (shouldStopAtBoundary()) break
-            currentCoroutineContext().ensureActive()
-            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
-            val transferStartedMs = deps.monotonicClockMs()
-            val retriesBefore = client.requestRetryCount()
-            try {
-                if (recordByPath[relativePath] == null) {
-                    throw IOException("refusing to delete remote path with no baseline record (untracked)")
-                }
-                SafetyPaths.validateRelativePath(relativePath)
-                    ?.let { throw IOException("unsafe remote deletion target blocked (${it.name})") }
-                val rel = remotePathFor(
-                    rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
-                )
-                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
-                SafetyPaths.validateRemoteTarget(WebDavPaths.normalizeRemotePath(rule.remotePath), full)
-                    ?.let { throw IOException("unsafe remote deletion target blocked (${it.name})") }
-                val etagCandidate = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
-                val strongEtag = strongEtagOrNull(etagCandidate)
-                if (strongEtag == null) {
-                    val check = verifyRemoteUnchangedBeforeMutation(
-                        client, full,
-                        expectedSize = remoteByPath[relativePath],
-                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
-                        expectedEtag = remoteEtagByPath[relativePath],
-                        action = "delete remote",
-                        disableDepth0Stat = profile.disableDepth0Stat,
-                    )
-                    enforceRemoteUnchangedBeforeMutation(
-                        check, rule, full, "delete remote", messages, profile,
-                    )
-                }
-                moveRemoteToTrash(
-                    client, rule, full, relativePath.substringAfterLast('/'),
-                    fileNameKey, strongEtag, ensuredDirs, now,
-                )
-                collector.record(
-                    successDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DELETE,
-                        localBytes = 0L,
-                        wireBytes = 0L,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
-                    ),
-                )
-                removedRelativePaths += relativePath
-                messages += "${rule.name}: local deletion propagated to server $relativePath"
-                progress?.completeFile(0L)
-            } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
-                collector.record(
-                    failureDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DELETE,
-                        localBytes = 0L,
-                        wireBytes = 0L,
-                        startedMs = transferStartedMs,
-                        retries = transferRetriesSince(client, retriesBefore),
-                        error = e,
-                    ),
-                )
-                messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
-            }
-        }
-        shouldStopAtBoundary()
-        for (relativePath in plan.deleteLocals) {
-            if (shouldStopAtBoundary()) break
-            currentCoroutineContext().ensureActive()
-            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
-            val transferStartedMs = deps.monotonicClockMs()
-            try {
-                val local = localByPath[relativePath]
-                if (local == null) {
-                    progress?.completeFile(0L)
-                    continue
-                }
-                hashCache.invalidate(relativePath)
-                val record = recordByPath[relativePath]
-                    ?: throw IOException("refusing to delete local path with no baseline record (untracked)")
-                val effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]
-                if (effectiveBaselineHash != null) {
-                    val currentHash = hashNode(local.node)
-                    if (currentHash == null || currentHash != effectiveBaselineHash) {
-                        progress?.completeFile(0L)
-                        removedRelativePaths += relativePath
-                        protectedPaths += relativePath
-                        messages += "${rule.name}: local file content changed since sync; " +
-                            "kept local and skipped deletion propagation: $relativePath"
-                        continue
-                    }
-                }
-                val parent = local.parent ?: findLocalParent(root, relativePath)
-                    ?: throw IOException("local folder is missing")
-                moveLocalToTrash(
-                    parent, local.node, relativePath.substringAfterLast('/'), now,
-                    root = root,
-                )
-                collector.record(
-                    successDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DELETE,
-                        localBytes = 0L,
-                        wireBytes = 0L,
-                        startedMs = transferStartedMs,
-                        retries = 0,
-                    ),
-                )
-                removedRelativePaths += relativePath
-                messages += "${rule.name}: remote deletion propagated to phone $relativePath"
-                progress?.completeFile(0L)
-            } catch (e: CancellationException) { throw e } catch (e: Exception) {
-                progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
-                collector.record(
-                    failureDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DELETE,
-                        localBytes = 0L,
-                        wireBytes = 0L,
-                        startedMs = transferStartedMs,
-                        retries = 0,
-                        error = e,
-                    ),
-                )
-                messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
-            }
-        }
-        shouldStopAtBoundary()
+        processDeletePropagation(
+            client = client,
+            rule = rule,
+            profile = profile,
+            root = root,
+            passphrase = passphrase,
+            fileNameKey = fileNameKey,
+            folderNameKey = folderNameKey,
+            listing = listing,
+            remoteDirCache = remoteDirCache,
+            ensuredDirs = ensuredDirs,
+            deleteRemotes = plan.deleteRemotes,
+            deleteLocals = plan.deleteLocals,
+            remoteByPath = remoteByPath,
+            remoteModifiedByPath = remoteModifiedByPath,
+            remoteEtagByPath = remoteEtagByPath,
+            recordEtagByPath = recordEtagByPath,
+            remoteByPathEntry = remoteByPathEntry,
+            recordByPath = recordByPath,
+            localByPath = localByPath,
+            migratedLocalHashes = migratedLocalHashes,
+            hashCache = hashCache,
+            progress = progress,
+            stats = stats,
+            protectedPaths = protectedPaths,
+            removedRelativePaths = removedRelativePaths,
+            collector = collector,
+            messages = messages,
+            now = now,
+            verifyRemoteContent = verifyRemoteContent,
+            shouldStopAtBoundary = { shouldStopAtBoundary() },
+        )
 
         val conflictPaths = (plan.conflicts + lateConflicts).distinct().sorted()
         if (conflictPaths.isNotEmpty()) progress?.enterPhase(SyncPhase.CONFLICT)
-        for (relativePath in conflictPaths) {
-            if (shouldStopAtBoundary()) break
-            val plannedConflict = relativePath in plan.conflicts
-            val integrityMarker = recordByPath[relativePath]?.integrityMismatch == true
-            handledConflictPaths += relativePath
-            if (integrityMarker) {
-                // Never copy/restore a remote object flagged as corrupt by a
-                // prior upload checksum mismatch; keep both sides untouched
-                // until the user resolves the conflict explicitly.
-                if (plannedConflict) {
-                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
-                    progress?.completeFile(0L)
-                }
-                unresolvedConflicts += relativePath
-                messages += "${rule.name}: upload integrity mismatch for $relativePath is unresolved — " +
-                    "kept both sides; resolve the conflict (keep phone copy trashes the remote and " +
-                    "re-uploads; keep server copy trashes the local file and re-downloads)"
-                continue
-            }
-            if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
-                if (plannedConflict) {
-                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
-                    progress?.completeFile(0L)
-                }
-                unresolvedConflicts += relativePath
-                continue
-            }
-            currentCoroutineContext().ensureActive()
-            try {
-                val local = localByPath[relativePath]
-                if (local == null) {
-                    unresolvedConflicts += relativePath
-                    continue
-                }
-                val conflictLocalHash = hashCache.cachedOrHash(local)
-                val dirPart = relativePath.substringBeforeLast('/', "")
-                val baseName = relativePath.substringAfterLast('/')
-                val dot = baseName.lastIndexOf('.')
-                val stem = if (dot > 0) baseName.substring(0, dot) else baseName
-                val ext = if (dot > 0) baseName.substring(dot) else ""
-                val stamp = java.time.Instant.ofEpochMilli(now)
-                    .atZone(java.time.ZoneOffset.UTC)
-                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-                var copyRel = WebDavPaths.joinRelativePath(dirPart, "$stem.conflict-phone-$stamp$ext")
-                if (localByPath.containsKey(copyRel)) copyRel = "$copyRel-" + randomHex(3)
-                // Conflict copies are new logical files and must satisfy the
-                // rule's current filters too (encrypted rules evaluate local
-                // metadata; the copy has the local file's size and creation
-                // mtime `now`). If excluded, leave the conflict unresolved
-                // without creating/uploading/recording a copy.
-                val copyPathAllowed = filter.matchesPath(copyRel)
-                val copyMetadataAllowed = !filter.hasMetadataFilter ||
-                    filter.matchesMetadata(local.size, now)
-                if (!copyPathAllowed || !copyMetadataAllowed) {
-                    messages += "${rule.name}: conflict copy for $relativePath skipped by current filters"
-                    unresolvedConflicts += relativePath
-                    continue
-                }
-                // Conflict-copy quota check: planned conflicts were covered by
-                // the upfront preflight, but late conflicts discovered during a
-                // replace download were not. Re-check the budgeted remaining
-                // quota (lazily fetching once when no upload preflight ran) and
-                // fail open with a note when quota/size is unknown.
-                var conflictCopyQuotaBlocked = quotaBlockedConflictCopies
-                var conflictCopyQuotaMessage = quotaBlockedMsg
-                if (!conflictCopyQuotaBlocked) {
-                    if (!quotaFetchAttempted && quotaFetchAllowed) {
-                        val lateQuota = fetchQuotaForRun()
-                        if (lateQuota != null && !lateQuota.supported && relativePath !in plan.conflicts) {
-                            messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
-                                (lateQuota.error ?: "server does not report quota")
-                        }
-                    }
-                    val copyWireSize = Quota.uploadWireBytes(
-                        local.size, rule.encryptionEnabled, rule.padEncryptedSizes,
-                    )
-                    val remaining = quotaRemainingBytes
-                    if (remaining != null && copyWireSize != null && copyWireSize > remaining) {
-                        conflictCopyQuotaBlocked = true
-                        conflictCopyQuotaMessage = Quota.blockedMessage(remaining, copyWireSize)
-                    } else if (relativePath !in plan.conflicts &&
-                        (remaining == null || copyWireSize == null)
-                    ) {
-                        messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
-                            (if (copyWireSize == null) "local upload size unknown" else "quota remaining unknown")
-                    }
-                }
-                if (conflictCopyQuotaBlocked) {
-                    if (plannedConflict) {
-                        progress?.startFile(SyncPhase.UPLOADING, relativePath, local.size.takeIf { it >= 0L })
-                        progress?.failFile()
-                    }
-                    stats.errors++
-                    stats.quotaBlockedConflictCopyCount++
-                    protectedPaths += relativePath
-                    unresolvedConflicts += relativePath
-                    quotaBlockedConflictPaths += relativePath
-                    collector.record(
-                        TransferDiagnosticEntry(
-                            timestampEpochMs = deps.clock.now(),
-                            ruleId = rule.id,
-                            relativePath = relativePath,
-                            direction = TransferDirection.CONFLICT,
-                            localBytes = local.size,
-                            wireBytes = if (remoteByPath[relativePath] != null) {
-                                remoteByPath[relativePath]!!
-                            } else {
-                                -1L
-                            },
-                            durationMs = 0L,
-                            attempts = 1,
-                            retries = 0,
-                            outcome = TransferOutcome.FAILURE,
-                            errorClass = TransferErrorClass.QUOTA_BLOCKED,
-                            quotaBlocked = true,
-                            encrypted = rule.encryptionEnabled,
-                        ),
-                    )
-                    messages += "${rule.name}: conflict copy $relativePath failed: " +
-                        (conflictCopyQuotaMessage ?: "Upload blocked: server quota insufficient")
-                    continue
-                }
-                val copyName = copyRel.substringAfterLast('/')
-                val parent = ensureLocalDir(root, dirPart, dirCache)
-                val copyNode = deps.fs.createFile(parent, MimeTypes.of(copyName), copyName)
-                    ?: throw IOException("Cannot create conflict copy $copyRel")
-                if (copyNode.name != null && copyNode.name != copyName) {
-                    runCatching { deps.fs.delete(copyNode) }
-                    throw IOException("Provider renamed conflict copy $copyRel")
-                }
-                val copyStartedMs = deps.monotonicClockMs()
-                val copyRetriesBefore = client.requestRetryCount()
-                try {
-                    val input = deps.fs.openInput(local.node) ?: throw IOException("Cannot read $relativePath")
-                    input.use { inp ->
-                        val output = deps.fs.openOutput(copyNode, "wt")
-                            ?: throw IOException("Cannot write $copyRel")
-                        output.use { out -> inp.copyTo(out) }
-                    }
-                    val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified, parent)
-                    if (plannedConflict) {
-                        progress?.startFile(SyncPhase.UPLOADING, copyRel, copyLocal.size.takeIf { it >= 0L })
-                    }
-                    val outcome = uploadFile(
-                        client, rule, copyLocal, passphrase, fileNameKey, folderNameKey,
-                        listing, remoteDirCache, ensuredDirs,
-                        disableDepth0Stat = profile.disableDepth0Stat,
-                        onProgress = if (plannedConflict) {
-                            { progress?.updateCurrentFileBytes(it) }
-                        } else null,
-                    )
-                    collector.record(
-                        successDiagnostic(
-                            rule = rule,
-                            relativePath = copyRel,
-                            direction = TransferDirection.UPLOAD,
-                            localBytes = copyLocal.size,
-                            wireBytes = outcome.remoteSize,
-                            startedMs = copyStartedMs,
-                            retries = transferRetriesSince(client, copyRetriesBefore),
-                            checksumVerified = outcome.checksumVerified,
-                            ambiguousRecovery = outcome.ambiguousRecovery,
-                        ),
-                    )
-                    newRecords += SyncedFileRecord(
-                        localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
-                        syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
-                        localSize = outcome.localSize, localModified = outcome.localModified,
-                        remoteSize = outcome.remoteSize, tombstone = false,
-                        remoteModified = outcome.remoteModified ?: 0L,
-                        remoteEtag = outcome.remoteEtag,
-                        localHash = outcome.localHash,
-                    )
-                    if (outcome.paddingSkipped) {
-                        messages += "${rule.name}: size padding skipped for $copyRel " +
-                            "(unknown or too large size); uploaded unpadded"
-                    }
-                    hashCache.recordKnown(copyRel, outcome.localSize, outcome.localModified, outcome.localHash)
-                    spendQuota(outcome.remoteSize)
-                    stats.uploaded++
-                    if (plannedConflict) {
-                        progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
-                    }
-                } catch (e: CancellationException) {
-                    hashCache.invalidate(copyRel)
-                    runCatching { deps.fs.delete(copyNode) }
-                    throw e
-                } catch (e: Exception) {
-                    hashCache.invalidate(copyRel)
-                    collector.record(
-                        failureDiagnostic(
-                            rule = rule,
-                            relativePath = copyRel,
-                            direction = TransferDirection.UPLOAD,
-                            localBytes = copyNode.size,
-                            wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
-                            startedMs = copyStartedMs,
-                            retries = transferRetriesSince(client, copyRetriesBefore),
-                            error = e,
-                        ),
-                    )
-                    if (e is UploadIntegrityException) {
-                        spendQuota(e.remoteSize)
-                        val copyLocal = LocalFile(
-                            copyRel, copyNode, copyNode.size, copyNode.lastModified, parent,
-                        )
-                        integrityMarkerRecord(
-                            rule, copyRel, copyLocal, recordByPath[copyRel], e.remoteSize, now,
-                        )?.let { newRecords += it }
-                        messages += "${rule.name}: conflict copy integrity marker saved for $copyRel"
-                    }
-                    runCatching { deps.fs.delete(copyNode) }
-                    throw e
-                }
-                // Safe boundary between uploading the conflict copy and
-                // restoring the canonical remote version locally.
-                if (shouldStopAtBoundary()) {
-                    unresolvedConflicts += relativePath
-                    messages += "${rule.name}: conflict copy saved; restoring server version deferred for $relativePath"
-                    continue
-                }
-                // Restore remote canonical at the original path, keeping the phone
-                // edit in the conflict copy and backing up the old local file
-                // until the replacement is verified.
-                val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
-                if (plannedConflict) {
-                    progress?.startFile(
-                        SyncPhase.DOWNLOADING, relativePath, remoteByPath[relativePath]?.takeIf { it >= 0L },
-                    )
-                }
-                val restoreStartedMs = deps.monotonicClockMs()
-                val restoreRetriesBefore = client.requestRetryCount()
-                var restoreDownloadRetries = 0
-                hashCache.invalidate(relativePath)
-                val result = try {
-                    downloadFile(
-                        client, rule, profile, root, relativePath, passphrase,
-                        fileNameKey = fileNameKey,
-                        folderNameKey = folderNameKey,
-                        listing = listing,
-                        expectedRemoteSize = remoteByPath[relativePath],
-                        dirCache = dirCache,
-                        remoteDirCache = remoteDirCache,
-                        replaceExisting = true,
-                        ifMatchEtag = strongEtag,
-                        resumeEtag = strongEtag,
-                        expectedLocalSize = local.size,
-                        expectedLocalModified = local.lastModified,
-                        expectedLocalHash = conflictLocalHash,
-                        messages = messages,
-                        allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
-                        onProgress = if (plannedConflict) {
-                            { progress?.updateCurrentFileBytes(it) }
-                        } else null,
-                        onRetry = { restoreDownloadRetries++ },
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    collector.record(
-                        failureDiagnostic(
-                            rule = rule,
-                            relativePath = relativePath,
-                            direction = TransferDirection.DOWNLOAD,
-                            localBytes = local.size,
-                            wireBytes = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: -1L,
-                            startedMs = restoreStartedMs,
-                            retries = transferRetriesSince(client, restoreRetriesBefore) +
-                                restoreDownloadRetries,
-                            error = e,
-                        ),
-                    )
-                    throw e
-                }
-                collector.record(
-                    successDiagnostic(
-                        rule = rule,
-                        relativePath = relativePath,
-                        direction = TransferDirection.DOWNLOAD,
-                        localBytes = result.localSize,
-                        wireBytes = result.wireBytes,
-                        startedMs = restoreStartedMs,
-                        retries = transferRetriesSince(client, restoreRetriesBefore) +
-                            restoreDownloadRetries,
-                        checksumVerified = result.checksumVerified,
-                        resumeUsed = result.resumeUsed,
-                    ),
-                )
-                newRecords += SyncedFileRecord(
-                    localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
-                    syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
-                    localSize = result.localSize, localModified = result.localModified,
-                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
-                    tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
-                    remoteEtag = remoteEtagByPath[relativePath],
-                    localHash = result.localHash,
-                )
-                hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
-                stats.downloaded++
-                if (plannedConflict) {
-                    progress?.completeFile(
-                        remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
-                    )
-                }
-                messages += "${rule.name}: conflict kept both — phone copy saved as $copyRel"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (plannedConflict) progress?.failFile()
-                stats.errors++
-                messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
-                unresolvedConflicts += relativePath
-            }
-        }
+        processConflictCopies(
+            client = client,
+            rule = rule,
+            profile = profile,
+            root = root,
+            passphrase = passphrase,
+            fileNameKey = fileNameKey,
+            folderNameKey = folderNameKey,
+            listing = listing,
+            dirCache = dirCache,
+            remoteDirCache = remoteDirCache,
+            ensuredDirs = ensuredDirs,
+            planConflicts = plan.conflicts,
+            conflictPaths = conflictPaths,
+            handledConflictPaths = handledConflictPaths,
+            unresolvedConflicts = unresolvedConflicts,
+            recordByPath = recordByPath,
+            localByPath = localByPath,
+            remoteByPath = remoteByPath,
+            remoteModifiedByPath = remoteModifiedByPath,
+            remoteEtagByPath = remoteEtagByPath,
+            filter = filter,
+            now = now,
+            hashCache = hashCache,
+            progress = progress,
+            stats = stats,
+            protectedPaths = protectedPaths,
+            newRecords = newRecords,
+            collector = collector,
+            messages = messages,
+            quotaBlockedConflictCopies = quotaBlockedConflictCopies,
+            quotaBlockedMsg = quotaBlockedMsg,
+            quotaFetchAllowed = quotaFetchAllowed,
+            quotaFetchAttemptedInitial = quotaFetchAttempted,
+            fetchLateQuota = { fetchQuotaForRun() },
+            remainingQuota = { quotaRemainingBytes },
+            quotaBlockedConflictPaths = quotaBlockedConflictPaths,
+            spendQuota = { spendQuota(it) },
+            verifyRemoteContent = verifyRemoteContent,
+            shouldStopAtBoundary = { shouldStopAtBoundary() },
+        )
         shouldStopAtBoundary()
         } catch (e: CancellationException) {
             // Persist completed transfers/removals once on cancellation so
@@ -2569,6 +2193,7 @@ class SyncEngine(
                 expiryState = safetySnapshot,
                 plannedExpiryPaths = plannedExpiryTargets.mapTo(mutableSetOf()) { it.relativePath },
                 hashCache = hashCache,
+                verifyRemoteContent = verifyRemoteContent,
             )
         }
         stats.errors += expiry.failed
@@ -2680,6 +2305,741 @@ class SyncEngine(
     }
 
     /**
+     * Executes deletion propagation loops (remote then local). Extracted from
+     * [runRuleInternal] to keep that method's bytecode bounded; behavior is
+     * identical to the previous inline loops, with the SYNC-02 pre-deletion
+     * remote/local baseline verification when enabled.
+     */
+    private suspend fun processDeletePropagation(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        root: FsNode,
+        passphrase: String,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        listing: RemoteListing,
+        remoteDirCache: MutableMap<String, String>,
+        ensuredDirs: MutableSet<String>,
+        deleteRemotes: List<String>,
+        deleteLocals: List<String>,
+        remoteByPath: Map<String, Long>,
+        remoteModifiedByPath: Map<String, Long>,
+        remoteEtagByPath: Map<String, String?>,
+        recordEtagByPath: Map<String, String?>,
+        remoteByPathEntry: Map<String, RemoteEntry>,
+        recordByPath: Map<String, SyncedFileRecord>,
+        localByPath: Map<String, LocalFile>,
+        migratedLocalHashes: Map<String, String>,
+        hashCache: HashCacheSession,
+        progress: TransferProgressTracker?,
+        stats: RuleRunStats,
+        protectedPaths: MutableSet<String>,
+        removedRelativePaths: MutableSet<String>,
+        collector: TransferDiagnosticsCollector,
+        messages: MutableList<String>,
+        now: Long,
+        verifyRemoteContent: Boolean,
+        shouldStopAtBoundary: () -> Boolean,
+    ) {
+        for (relativePath in deleteRemotes) {
+            if (shouldStopAtBoundary()) break
+            currentCoroutineContext().ensureActive()
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
+            val transferStartedMs = deps.monotonicClockMs()
+            var retriesBefore = client.requestRetryCount()
+            var verificationDone = !verifyRemoteContent
+            try {
+                if (recordByPath[relativePath] == null) {
+                    throw IOException("refusing to delete remote path with no baseline record (untracked)")
+                }
+                SafetyPaths.validateRelativePath(relativePath)
+                    ?.let { throw IOException("unsafe remote deletion target blocked (${it.name})") }
+                val rel = remotePathFor(
+                    rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
+                )
+                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                SafetyPaths.validateRemoteTarget(WebDavPaths.normalizeRemotePath(rule.remotePath), full)
+                    ?.let { throw IOException("unsafe remote deletion target blocked (${it.name})") }
+                if (verifyRemoteContent) {
+                    verifyRemoteBeforeRemoteMutation(
+                        client, rule, passphrase, relativePath, full,
+                        remoteByPathEntry[relativePath], recordByPath[relativePath],
+                        "delete remote",
+                    )
+                    verificationDone = true
+                    // Count only mutation attempts in diagnostics: exclude
+                    // retries performed by the verification GET itself.
+                    retriesBefore = client.requestRetryCount()
+                    if (shouldStopAtBoundary()) {
+                        progress?.abandonFile()
+                        break
+                    }
+                }
+                val etagCandidate = remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath]
+                val strongEtag = strongEtagOrNull(etagCandidate)
+                if (strongEtag == null) {
+                    val check = verifyRemoteUnchangedBeforeMutation(
+                        client, full,
+                        expectedSize = remoteByPath[relativePath],
+                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
+                        expectedEtag = remoteEtagByPath[relativePath],
+                        action = "delete remote",
+                        disableDepth0Stat = profile.disableDepth0Stat,
+                    )
+                    enforceRemoteUnchangedBeforeMutation(
+                        check, rule, full, "delete remote", messages, profile,
+                    )
+                }
+                moveRemoteToTrash(
+                    client, rule, full, relativePath.substringAfterLast('/'),
+                    fileNameKey, strongEtag, ensuredDirs, now,
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                    ),
+                )
+                removedRelativePaths += relativePath
+                messages += "${rule.name}: local deletion propagated to server $relativePath"
+                progress?.completeFile(0L)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
+                stats.errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = if (verificationDone) {
+                            transferRetriesSince(client, retriesBefore)
+                        } else {
+                            0
+                        },
+                        error = e,
+                    ),
+                )
+                messages += "${rule.name}: delete remote $relativePath failed: ${e.message}"
+            }
+        }
+        shouldStopAtBoundary()
+        for (relativePath in deleteLocals) {
+            if (shouldStopAtBoundary()) break
+            currentCoroutineContext().ensureActive()
+            progress?.startFile(SyncPhase.DELETING, relativePath, 0L)
+            val transferStartedMs = deps.monotonicClockMs()
+            try {
+                val local = localByPath[relativePath]
+                if (local == null) {
+                    progress?.completeFile(0L)
+                    continue
+                }
+                hashCache.invalidate(relativePath)
+                val record = recordByPath[relativePath]
+                    ?: throw IOException("refusing to delete local path with no baseline record (untracked)")
+                val effectiveBaselineHash = record.localHash ?: migratedLocalHashes[relativePath]
+                if (verifyRemoteContent) {
+                    when (checkLocalBaselineHash(local.node, record.localHash)) {
+                        LocalBaselineCheck.Match -> Unit
+                        else -> throw IOException(
+                            "remote content verification failed for $relativePath " +
+                                "(delete local): local baseline hash missing, unreadable or mismatched; " +
+                                "kept local and record unchanged",
+                        )
+                    }
+                } else if (effectiveBaselineHash != null) {
+                    val currentHash = hashNode(local.node)
+                    if (currentHash == null || currentHash != effectiveBaselineHash) {
+                        progress?.completeFile(0L)
+                        removedRelativePaths += relativePath
+                        protectedPaths += relativePath
+                        messages += "${rule.name}: local file content changed since sync; " +
+                            "kept local and skipped deletion propagation: $relativePath"
+                        continue
+                    }
+                }
+                val parent = local.parent ?: findLocalParent(root, relativePath)
+                    ?: throw IOException("local folder is missing")
+                moveLocalToTrash(
+                    parent, local.node, relativePath.substringAfterLast('/'), now,
+                    root = root,
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = 0,
+                    ),
+                )
+                removedRelativePaths += relativePath
+                messages += "${rule.name}: remote deletion propagated to phone $relativePath"
+                progress?.completeFile(0L)
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
+                stats.errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DELETE,
+                        localBytes = 0L,
+                        wireBytes = 0L,
+                        startedMs = transferStartedMs,
+                        retries = 0,
+                        error = e,
+                    ),
+                )
+                messages += "${rule.name}: delete local $relativePath failed: ${e.message}"
+            }
+        }
+        shouldStopAtBoundary()
+
+    }
+
+    /**
+     * Executes replace-upload propagation. Extracted from [runRuleInternal]
+     * to keep that method's bytecode bounded; behavior is unchanged apart from
+     * the SYNC-02 remote-baseline verification when enabled.
+     */
+    private suspend fun processReplaceUploads(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        listing: RemoteListing,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        remoteDirCache: MutableMap<String, String>,
+        ensuredDirs: MutableSet<String>,
+        replaceUploads: List<String>,
+        quotaBlockedPaths: Set<String>,
+        localByPath: Map<String, LocalFile>,
+        remoteByPath: Map<String, Long>,
+        remoteModifiedByPath: Map<String, Long>,
+        remoteEtagByPath: Map<String, String?>,
+        recordEtagByPath: Map<String, String?>,
+        remotePathEntry: Map<String, RemoteEntry>,
+        recordByPath: Map<String, SyncedFileRecord>,
+        passphrase: String,
+        now: Long,
+        progress: TransferProgressTracker?,
+        stats: RuleRunStats,
+        protectedPaths: MutableSet<String>,
+        newRecords: MutableList<SyncedFileRecord>,
+        hashCache: HashCacheSession,
+        collector: TransferDiagnosticsCollector,
+        messages: MutableList<String>,
+        spendQuota: (Long?) -> Unit,
+        verifyRemoteContent: Boolean,
+        shouldStopAtBoundary: () -> Boolean,
+    ) {
+        for (relativePath in replaceUploads) {
+            if (shouldStopAtBoundary()) break
+            currentCoroutineContext().ensureActive()
+            if (relativePath in quotaBlockedPaths) continue
+            val replaceLocal = localByPath[relativePath]
+            progress?.startFile(
+                SyncPhase.UPLOADING, relativePath, replaceLocal?.size?.takeIf { it >= 0L },
+            )
+            val transferStartedMs = deps.monotonicClockMs()
+            var retriesBefore = client.requestRetryCount()
+            var verificationDone = !verifyRemoteContent
+            try {
+                val local = replaceLocal ?: throw IOException("local file disappeared")
+                val rel = remotePathFor(
+                    rule, listing, relativePath, fileNameKey, folderNameKey, remoteDirCache,
+                )
+                val full = WebDavPaths.joinRelativePath(WebDavPaths.normalizeRemotePath(rule.remotePath), rel)
+                SafetyPaths.validateRemoteTarget(WebDavPaths.normalizeRemotePath(rule.remotePath), full)
+                    ?.let { throw IOException("unsafe remote replacement target blocked (${it.name})") }
+                if (verifyRemoteContent) {
+                    verifyRemoteBeforeRemoteMutation(
+                        client, rule, passphrase, relativePath, full,
+                        remotePathEntry[relativePath], recordByPath[relativePath],
+                        "replace upload",
+                    )
+                    verificationDone = true
+                    // Exclude verification GET retries from upload diagnostics.
+                    retriesBefore = client.requestRetryCount()
+                    if (shouldStopAtBoundary()) {
+                        progress?.abandonFile()
+                        break
+                    }
+                }
+                val etag = strongEtagOrNull(remoteEtagByPath[relativePath] ?: recordEtagByPath[relativePath])
+                if (etag == null) {
+                    // No strong ETag baseline available: safe fallback is to
+                    // move the old remote copy into trash, then create-only PUT.
+                    val check = verifyRemoteUnchangedBeforeMutation(
+                        client, full,
+                        expectedSize = remoteByPath[relativePath],
+                        expectedModifiedMs = remoteModifiedByPath[relativePath] ?: 0L,
+                        expectedEtag = remoteEtagByPath[relativePath],
+                        action = "replace upload",
+                        disableDepth0Stat = profile.disableDepth0Stat,
+                    )
+                    enforceRemoteUnchangedBeforeMutation(
+                        check, rule, full, "replace upload", messages, profile,
+                    )
+                    moveRemoteToTrash(
+                        client, rule, full, relativePath.substringAfterLast('/'),
+                        fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
+                    )
+                }
+                val outcome = uploadFile(
+                    client, rule, local, passphrase, fileNameKey, folderNameKey,
+                    listing, remoteDirCache, ensuredDirs,
+                    replaceEtag = etag,
+                    disableDepth0Stat = profile.disableDepth0Stat,
+                    onProgress = { progress?.updateCurrentFileBytes(it) },
+                    verifyRemoteContent = verifyRemoteContent,
+                )
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = local.size,
+                        wireBytes = outcome.remoteSize,
+                        startedMs = transferStartedMs,
+                        retries = transferRetriesSince(client, retriesBefore),
+                        checksumVerified = outcome.checksumVerified,
+                        ambiguousRecovery = outcome.ambiguousRecovery,
+                    ),
+                )
+                newRecords += SyncedFileRecord(
+                    localUri = local.node.uri, ruleId = rule.id, relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
+                    localSize = outcome.localSize, localModified = outcome.localModified,
+                    remoteSize = outcome.remoteSize, tombstone = false,
+                    remoteModified = outcome.remoteModified ?: 0L,
+                    remoteEtag = outcome.remoteEtag,
+                    localHash = outcome.localHash,
+                )
+                if (outcome.paddingSkipped) {
+                    messages += "${rule.name}: size padding skipped for $relativePath " +
+                        "(unknown or too large size); uploaded unpadded"
+                }
+                hashCache.recordKnown(relativePath, outcome.localSize, outcome.localModified, outcome.localHash)
+                spendQuota(outcome.remoteSize)
+                stats.uploaded++
+                progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
+                messages += "${rule.name}: edit propagated to server $relativePath"
+            } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                progress?.failFile()
+                stats.errors++; protectedPaths += relativePath
+                collector.record(
+                    failureDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.UPLOAD,
+                        localBytes = replaceLocal?.size ?: -1L,
+                        wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
+                        startedMs = transferStartedMs,
+                        retries = if (verificationDone) {
+                            transferRetriesSince(client, retriesBefore)
+                        } else {
+                            0
+                        },
+                        error = e,
+                    ),
+                )
+                if (e is UploadIntegrityException) {
+                    spendQuota(e.remoteSize)
+                    integrityMarkerRecord(
+                        rule, relativePath, replaceLocal, recordByPath[relativePath], e.remoteSize, now,
+                    )?.let { newRecords += it }
+                    messages += "${rule.name}: upload integrity marker saved for $relativePath; " +
+                        "resolve the conflict before it can be treated as synced"
+                }
+                messages += "${rule.name}: propagate upload $relativePath failed: ${e.message}"
+            }
+        }
+    }
+
+    /**
+     * Executes conflict-copy handling (keep-both / integrity-marker conflicts).
+     * Extracted from [runRuleInternal] to keep that method's bytecode bounded;
+     * behavior is identical apart from SYNC-02 verification hooks.
+     */
+    private suspend fun processConflictCopies(
+        client: RemoteApi,
+        rule: FolderRule,
+        profile: ServerProfile,
+        root: FsNode,
+        passphrase: String,
+        fileNameKey: SecretKey?,
+        folderNameKey: SecretKey?,
+        listing: RemoteListing,
+        dirCache: MutableMap<String, FsNode>,
+        remoteDirCache: MutableMap<String, String>,
+        ensuredDirs: MutableSet<String>,
+        planConflicts: List<String>,
+        conflictPaths: List<String>,
+        handledConflictPaths: MutableSet<String>,
+        unresolvedConflicts: MutableList<String>,
+        recordByPath: Map<String, SyncedFileRecord>,
+        localByPath: Map<String, LocalFile>,
+        remoteByPath: Map<String, Long>,
+        remoteModifiedByPath: Map<String, Long>,
+        remoteEtagByPath: Map<String, String?>,
+        filter: FileFilter,
+        now: Long,
+        hashCache: HashCacheSession,
+        progress: TransferProgressTracker?,
+        stats: RuleRunStats,
+        protectedPaths: MutableSet<String>,
+        newRecords: MutableList<SyncedFileRecord>,
+        collector: TransferDiagnosticsCollector,
+        messages: MutableList<String>,
+        quotaBlockedConflictCopies: Boolean,
+        quotaBlockedMsg: String?,
+        quotaFetchAllowed: Boolean,
+        quotaFetchAttemptedInitial: Boolean,
+        fetchLateQuota: () -> QuotaResult?,
+        remainingQuota: () -> Long?,
+        quotaBlockedConflictPaths: MutableSet<String>,
+        spendQuota: (Long?) -> Unit,
+        verifyRemoteContent: Boolean,
+        shouldStopAtBoundary: () -> Boolean,
+    ) {
+        var quotaFetchAttempted = quotaFetchAttemptedInitial
+        for (relativePath in conflictPaths) {
+            if (shouldStopAtBoundary()) break
+            val plannedConflict = relativePath in planConflicts
+            val integrityMarker = recordByPath[relativePath]?.integrityMismatch == true
+            handledConflictPaths += relativePath
+            if (integrityMarker) {
+                // Never copy/restore a remote object flagged as corrupt by a
+                // prior upload checksum mismatch; keep both sides untouched
+                // until the user resolves the conflict explicitly.
+                if (plannedConflict) {
+                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
+                    progress?.completeFile(0L)
+                }
+                unresolvedConflicts += relativePath
+                messages += "${rule.name}: upload integrity mismatch for $relativePath is unresolved — " +
+                    "kept both sides; resolve the conflict (keep phone copy trashes the remote and " +
+                    "re-uploads; keep server copy trashes the local file and re-downloads)"
+                continue
+            }
+            if (!rule.keepBothConflictCopies || rule.mode != SyncMode.TWO_WAY) {
+                if (plannedConflict) {
+                    progress?.startFile(SyncPhase.CONFLICT, relativePath, 0L)
+                    progress?.completeFile(0L)
+                }
+                unresolvedConflicts += relativePath
+                continue
+            }
+            currentCoroutineContext().ensureActive()
+            try {
+                val local = localByPath[relativePath]
+                if (local == null) {
+                    unresolvedConflicts += relativePath
+                    continue
+                }
+                val conflictLocalHash = if (verifyRemoteContent) {
+                    freshLocalSha256Required(local.node, relativePath, "conflict restore")
+                } else {
+                    hashCache.cachedOrHash(local)
+                }
+                val dirPart = relativePath.substringBeforeLast('/', "")
+                val baseName = relativePath.substringAfterLast('/')
+                val dot = baseName.lastIndexOf('.')
+                val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+                val ext = if (dot > 0) baseName.substring(dot) else ""
+                val stamp = java.time.Instant.ofEpochMilli(now)
+                    .atZone(java.time.ZoneOffset.UTC)
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                var copyRel = WebDavPaths.joinRelativePath(dirPart, "$stem.conflict-phone-$stamp$ext")
+                if (localByPath.containsKey(copyRel)) copyRel = "$copyRel-" + randomHex(3)
+                // Conflict copies are new logical files and must satisfy the
+                // rule's current filters too (encrypted rules evaluate local
+                // metadata; the copy has the local file's size and creation
+                // mtime `now`). If excluded, leave the conflict unresolved
+                // without creating/uploading/recording a copy.
+                val copyPathAllowed = filter.matchesPath(copyRel)
+                val copyMetadataAllowed = !filter.hasMetadataFilter ||
+                    filter.matchesMetadata(local.size, now)
+                if (!copyPathAllowed || !copyMetadataAllowed) {
+                    messages += "${rule.name}: conflict copy for $relativePath skipped by current filters"
+                    unresolvedConflicts += relativePath
+                    continue
+                }
+                // Conflict-copy quota check: planned conflicts were covered by
+                // the upfront preflight, but late conflicts discovered during a
+                // replace download were not. Re-check the budgeted remaining
+                // quota (lazily fetching once when no upload preflight ran) and
+                // fail open with a note when quota/size is unknown.
+                var conflictCopyQuotaBlocked = quotaBlockedConflictCopies
+                var conflictCopyQuotaMessage = quotaBlockedMsg
+                if (!conflictCopyQuotaBlocked) {
+                    if (!quotaFetchAttempted && quotaFetchAllowed) {
+                        quotaFetchAttempted = true
+                        val lateQuota = fetchLateQuota()
+                        if (lateQuota != null && !lateQuota.supported && relativePath !in planConflicts) {
+                            messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
+                                (lateQuota.error ?: "server does not report quota")
+                        }
+                    }
+                    val copyWireSize = Quota.uploadWireBytes(
+                        local.size, rule.encryptionEnabled, rule.padEncryptedSizes,
+                    )
+                    val remaining = remainingQuota()
+                    if (remaining != null && copyWireSize != null && copyWireSize > remaining) {
+                        conflictCopyQuotaBlocked = true
+                        conflictCopyQuotaMessage = Quota.blockedMessage(remaining, copyWireSize)
+                    } else if (relativePath !in planConflicts &&
+                        (remaining == null || copyWireSize == null)
+                    ) {
+                        messages += "${rule.name}: conflict copy $relativePath quota preflight skipped: " +
+                            (if (copyWireSize == null) "local upload size unknown" else "quota remaining unknown")
+                    }
+                }
+                if (conflictCopyQuotaBlocked) {
+                    if (plannedConflict) {
+                        progress?.startFile(SyncPhase.UPLOADING, relativePath, local.size.takeIf { it >= 0L })
+                        progress?.failFile()
+                    }
+                    stats.errors++
+                    stats.quotaBlockedConflictCopyCount++
+                    protectedPaths += relativePath
+                    unresolvedConflicts += relativePath
+                    quotaBlockedConflictPaths += relativePath
+                    collector.record(
+                        TransferDiagnosticEntry(
+                            timestampEpochMs = deps.clock.now(),
+                            ruleId = rule.id,
+                            relativePath = relativePath,
+                            direction = TransferDirection.CONFLICT,
+                            localBytes = local.size,
+                            wireBytes = if (remoteByPath[relativePath] != null) {
+                                remoteByPath[relativePath]!!
+                            } else {
+                                -1L
+                            },
+                            durationMs = 0L,
+                            attempts = 1,
+                            retries = 0,
+                            outcome = TransferOutcome.FAILURE,
+                            errorClass = TransferErrorClass.QUOTA_BLOCKED,
+                            quotaBlocked = true,
+                            encrypted = rule.encryptionEnabled,
+                        ),
+                    )
+                    messages += "${rule.name}: conflict copy $relativePath failed: " +
+                        (conflictCopyQuotaMessage ?: "Upload blocked: server quota insufficient")
+                    continue
+                }
+                val copyName = copyRel.substringAfterLast('/')
+                val parent = ensureLocalDir(root, dirPart, dirCache)
+                val copyNode = deps.fs.createFile(parent, MimeTypes.of(copyName), copyName)
+                    ?: throw IOException("Cannot create conflict copy $copyRel")
+                if (copyNode.name != null && copyNode.name != copyName) {
+                    runCatching { deps.fs.delete(copyNode) }
+                    throw IOException("Provider renamed conflict copy $copyRel")
+                }
+                val copyStartedMs = deps.monotonicClockMs()
+                val copyRetriesBefore = client.requestRetryCount()
+                try {
+                    val input = deps.fs.openInput(local.node) ?: throw IOException("Cannot read $relativePath")
+                    input.use { inp ->
+                        val output = deps.fs.openOutput(copyNode, "wt")
+                            ?: throw IOException("Cannot write $copyRel")
+                        output.use { out -> inp.copyTo(out) }
+                    }
+                    val copyLocal = LocalFile(copyRel, copyNode, copyNode.size, copyNode.lastModified, parent)
+                    if (plannedConflict) {
+                        progress?.startFile(SyncPhase.UPLOADING, copyRel, copyLocal.size.takeIf { it >= 0L })
+                    }
+                    val outcome = uploadFile(
+                        client, rule, copyLocal, passphrase, fileNameKey, folderNameKey,
+                        listing, remoteDirCache, ensuredDirs,
+                        disableDepth0Stat = profile.disableDepth0Stat,
+                        onProgress = if (plannedConflict) {
+                            { progress?.updateCurrentFileBytes(it) }
+                        } else null,
+                        verifyRemoteContent = verifyRemoteContent,
+                    )
+                    collector.record(
+                        successDiagnostic(
+                            rule = rule,
+                            relativePath = copyRel,
+                            direction = TransferDirection.UPLOAD,
+                            localBytes = copyLocal.size,
+                            wireBytes = outcome.remoteSize,
+                            startedMs = copyStartedMs,
+                            retries = transferRetriesSince(client, copyRetriesBefore),
+                            checksumVerified = outcome.checksumVerified,
+                            ambiguousRecovery = outcome.ambiguousRecovery,
+                        ),
+                    )
+                    newRecords += SyncedFileRecord(
+                        localUri = copyNode.uri, ruleId = rule.id, relativePath = copyRel,
+                        syncedAtEpochMs = deps.clock.now(), direction = "UPLOAD",
+                        localSize = outcome.localSize, localModified = outcome.localModified,
+                        remoteSize = outcome.remoteSize, tombstone = false,
+                        remoteModified = outcome.remoteModified ?: 0L,
+                        remoteEtag = outcome.remoteEtag,
+                        localHash = outcome.localHash,
+                    )
+                    if (outcome.paddingSkipped) {
+                        messages += "${rule.name}: size padding skipped for $copyRel " +
+                            "(unknown or too large size); uploaded unpadded"
+                    }
+                    hashCache.recordKnown(copyRel, outcome.localSize, outcome.localModified, outcome.localHash)
+                    spendQuota(outcome.remoteSize)
+                    stats.uploaded++
+                    if (plannedConflict) {
+                        progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
+                    }
+                } catch (e: CancellationException) {
+                    hashCache.invalidate(copyRel)
+                    runCatching { deps.fs.delete(copyNode) }
+                    throw e
+                } catch (e: Exception) {
+                    hashCache.invalidate(copyRel)
+                    collector.record(
+                        failureDiagnostic(
+                            rule = rule,
+                            relativePath = copyRel,
+                            direction = TransferDirection.UPLOAD,
+                            localBytes = copyNode.size,
+                            wireBytes = if (e is UploadIntegrityException) e.remoteSize ?: -1L else -1L,
+                            startedMs = copyStartedMs,
+                            retries = transferRetriesSince(client, copyRetriesBefore),
+                            error = e,
+                        ),
+                    )
+                    if (e is UploadIntegrityException) {
+                        spendQuota(e.remoteSize)
+                        val copyLocal = LocalFile(
+                            copyRel, copyNode, copyNode.size, copyNode.lastModified, parent,
+                        )
+                        integrityMarkerRecord(
+                            rule, copyRel, copyLocal, recordByPath[copyRel], e.remoteSize, now,
+                        )?.let { newRecords += it }
+                        messages += "${rule.name}: conflict copy integrity marker saved for $copyRel"
+                    }
+                    runCatching { deps.fs.delete(copyNode) }
+                    throw e
+                }
+                // Safe boundary between uploading the conflict copy and
+                // restoring the canonical remote version locally.
+                if (shouldStopAtBoundary()) {
+                    unresolvedConflicts += relativePath
+                    messages += "${rule.name}: conflict copy saved; restoring server version deferred for $relativePath"
+                    continue
+                }
+                // Restore remote canonical at the original path, keeping the phone
+                // edit in the conflict copy and backing up the old local file
+                // until the replacement is verified.
+                val strongEtag = strongEtagOrNull(remoteEtagByPath[relativePath])
+                if (plannedConflict) {
+                    progress?.startFile(
+                        SyncPhase.DOWNLOADING, relativePath, remoteByPath[relativePath]?.takeIf { it >= 0L },
+                    )
+                }
+                val restoreStartedMs = deps.monotonicClockMs()
+                val restoreRetriesBefore = client.requestRetryCount()
+                var restoreDownloadRetries = 0
+                hashCache.invalidate(relativePath)
+                val result = try {
+                    downloadFile(
+                        client, rule, profile, root, relativePath, passphrase,
+                        fileNameKey = fileNameKey,
+                        folderNameKey = folderNameKey,
+                        listing = listing,
+                        expectedRemoteSize = remoteByPath[relativePath],
+                        dirCache = dirCache,
+                        remoteDirCache = remoteDirCache,
+                        replaceExisting = true,
+                        ifMatchEtag = strongEtag,
+                        resumeEtag = strongEtag,
+                        expectedLocalSize = local.size,
+                        expectedLocalModified = local.lastModified,
+                        expectedLocalHash = conflictLocalHash,
+                        messages = messages,
+                        allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
+                        onProgress = if (plannedConflict) {
+                            { progress?.updateCurrentFileBytes(it) }
+                        } else null,
+                        verifyRemoteContent = verifyRemoteContent,
+                        onRetry = { restoreDownloadRetries++ },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    collector.record(
+                        failureDiagnostic(
+                            rule = rule,
+                            relativePath = relativePath,
+                            direction = TransferDirection.DOWNLOAD,
+                            localBytes = local.size,
+                            wireBytes = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: -1L,
+                            startedMs = restoreStartedMs,
+                            retries = transferRetriesSince(client, restoreRetriesBefore) +
+                                restoreDownloadRetries,
+                            error = e,
+                        ),
+                    )
+                    throw e
+                }
+                collector.record(
+                    successDiagnostic(
+                        rule = rule,
+                        relativePath = relativePath,
+                        direction = TransferDirection.DOWNLOAD,
+                        localBytes = result.localSize,
+                        wireBytes = result.wireBytes,
+                        startedMs = restoreStartedMs,
+                        retries = transferRetriesSince(client, restoreRetriesBefore) +
+                            restoreDownloadRetries,
+                        checksumVerified = result.checksumVerified,
+                        resumeUsed = result.resumeUsed,
+                    ),
+                )
+                newRecords += SyncedFileRecord(
+                    localUri = result.uri, ruleId = rule.id, relativePath = relativePath,
+                    syncedAtEpochMs = deps.clock.now(), direction = "DOWNLOAD",
+                    localSize = result.localSize, localModified = result.localModified,
+                    remoteSize = remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
+                    tombstone = false, remoteModified = remoteModifiedByPath[relativePath] ?: 0L,
+                    remoteEtag = remoteEtagByPath[relativePath],
+                    localHash = result.localHash,
+                )
+                hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
+                stats.downloaded++
+                if (plannedConflict) {
+                    progress?.completeFile(
+                        remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
+                    )
+                }
+                messages += "${rule.name}: conflict kept both — phone copy saved as $copyRel"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (plannedConflict) progress?.failFile()
+                stats.errors++
+                messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
+                unresolvedConflicts += relativePath
+            }
+        }
+    }
+
+    /**
      * Executes planned downloads for one rule. Extracted from
      * [runRuleInternal] to keep that method's bytecode below the JVM method
      * size limit; behavior is unchanged.
@@ -2707,6 +3067,7 @@ class SyncEngine(
         messages: MutableList<String>,
         hashCache: HashCacheSession,
         checkStop: () -> Boolean,
+        verifyRemoteContent: Boolean = false,
     ) {
         for (relativePath in paths) {
             if (checkStop()) break
@@ -2729,6 +3090,7 @@ class SyncEngine(
                     resumeEtag = strongEtagOrNull(remoteEtagByPath[relativePath]),
                     allowWeakServerEtags = rule.allowWeakServerEtags || profile.allowWeakServerEtags,
                     onProgress = { progress?.updateCurrentFileBytes(it) },
+                    verifyRemoteContent = verifyRemoteContent,
                     onRetry = { downloadRetries++ },
                 )
                 collector.record(
@@ -3326,7 +3688,7 @@ class SyncEngine(
         val ambiguousRecovery: Boolean = false,
     )
 
-    private fun putWithRecovery(
+    private suspend fun putWithRecovery(
         client: RemoteApi,
         remotePath: String,
         body: RequestBody,
@@ -3335,6 +3697,7 @@ class SyncEngine(
         uploadedHash: () -> String?,
         onProgress: ((Long) -> Unit)? = null,
         wireChecksumLookup: (ChecksumAlgorithm) -> String? = { null },
+        verifyRemoteContent: Boolean = false,
     ): PutAttemptOutcome {
         try {
             val checksum = if (onProgress != null) {
@@ -3360,6 +3723,19 @@ class SyncEngine(
                 }
                 if (uploadedHash() == null) {
                     throw IOException("cannot confirm uploaded content hash after recovery: $baseName")
+                }
+                if (verifyRemoteContent) {
+                    currentCoroutineContext().ensureActive()
+                    verifyRemoteContentMatchesWireHash(
+                        client = client,
+                        remotePath = remotePath,
+                        label = baseName,
+                        expectedWireSha256Raw = wireChecksumLookup(ChecksumAlgorithm.SHA256),
+                        expectedRemoteSize = expectedRemoteSize,
+                        expectedEtag = null,
+                        checksums = emptyList(),
+                        action = "ambiguous PUT recovery",
+                    )
                 }
                 return PutAttemptOutcome(null, checksumVerified = false, ambiguousRecovery = true)
             }
@@ -3414,7 +3790,7 @@ class SyncEngine(
         }
     }
 
-    private fun uploadFile(
+    private suspend fun uploadFile(
         client: RemoteApi,
         rule: FolderRule,
         local: LocalFile,
@@ -3427,6 +3803,7 @@ class SyncEngine(
         replaceEtag: String? = null,
         disableDepth0Stat: Boolean = false,
         onProgress: ((Long) -> Unit)? = null,
+        verifyRemoteContent: Boolean = false,
     ): UploadOutcome {
         val dirPart = local.relativePath.substringBeforeLast('/', "")
         val baseName = local.relativePath.substringAfterLast('/')
@@ -3520,6 +3897,7 @@ class SyncEngine(
                         uploadedHash = { uploadedHash },
                         onProgress = progressSink,
                         wireChecksumLookup = wireChecksumLookup,
+                        verifyRemoteContent = verifyRemoteContent,
                     )
                     responseChecksum = putOutcome.checksum
                     ambiguousRecovery = putOutcome.ambiguousRecovery
@@ -3586,6 +3964,7 @@ class SyncEngine(
                     uploadedHash = { bodyHash },
                     onProgress = onProgress,
                     wireChecksumLookup = wireChecksumLookup,
+                    verifyRemoteContent = verifyRemoteContent,
                 )
                 responseChecksum = putOutcome.checksum
                 ambiguousRecovery = putOutcome.ambiguousRecovery
@@ -4048,6 +4427,10 @@ class SyncEngine(
     private class BaselineResult(
         val records: List<SyncedFileRecord>,
         val stopped: Boolean,
+        val conflicts: List<String> = emptyList(),
+        val failedPaths: Set<String> = emptySet(),
+        val errors: Int = 0,
+        val notices: List<String> = emptyList(),
     )
 
     /**
@@ -4218,12 +4601,21 @@ class SyncEngine(
      * SYNC-01 BASELINE record creation for already-matching unrecorded pairs.
      * Progress/cache-enabled runs check pause/cancel between files and use the
      * opt-in cache; cache-off behavior matches the historical single pass.
+     *
+     * With remote content verification enabled, a mismatch is reported as an
+     * unresolved protected conflict (and a verification failure as an error);
+     * neither creates a baseline record or mutates either side. Baseline
+     * mismatches are resolved explicitly via [resolveConflicts] and do not
+     * create keep-both conflict copies or enter the CONFLICT transfer phase.
+     * On pause/cancel, results collected before the stop boundary are returned
+     * so the caller can surface them in the stopped summary/log.
      */
     private suspend fun buildBaselineRecords(
         rule: FolderRule,
         locals: List<LocalFile>,
         inactivePaths: Set<String>,
         remoteByPathEntry: Map<String, RemoteEntry>,
+        remoteFullPathByPath: Map<String, String>,
         recordByPath: Map<String, SyncedFileRecord>,
         plannedPaths: Set<String>,
         protectedPaths: Set<String>,
@@ -4232,8 +4624,15 @@ class SyncEngine(
         progress: TransferProgressTracker?,
         now: Long,
         checkStop: () -> Boolean,
+        client: RemoteApi,
+        passphrase: String,
+        verifyRemoteContent: Boolean,
     ): BaselineResult {
         val records = mutableListOf<SyncedFileRecord>()
+        val verificationConflicts = mutableListOf<String>()
+        val verificationFailedPaths = mutableSetOf<String>()
+        val verificationNotices = mutableListOf<String>()
+        var verificationErrors = 0
         val candidates = if (hashCache.enabled) {
             locals.count { local ->
                 val path = local.relativePath
@@ -4256,20 +4655,119 @@ class SyncEngine(
                 if (hashCache.enabled) {
                     currentCoroutineContext().ensureActive()
                     if (checkStop()) {
-                        return BaselineResult(records, stopped = true)
+                        return BaselineResult(
+                            records, stopped = true, conflicts = verificationConflicts,
+                            failedPaths = verificationFailedPaths, errors = verificationErrors,
+                            notices = verificationNotices,
+                        )
                     }
                 }
                 val remote = remoteByPathEntry[path] ?: continue
                 if (path in recordByPath || path in plannedPaths || path in protectedPaths) continue
                 val prehashed = localContentHashes.containsKey(path)
-                val localHash = if (prehashed) {
-                    localContentHashes[path]
+                var localHash: String?
+                if (verifyRemoteContent) {
+                    if (hashCache.enabled && !prehashed) {
+                        done++
+                        progress?.updateHashing(done, candidates, path)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (checkStop()) {
+                        return BaselineResult(
+                            records, stopped = true, conflicts = verificationConflicts,
+                            failedPaths = verificationFailedPaths, errors = verificationErrors,
+                            notices = verificationNotices,
+                        )
+                    }
+                    val proofHash = try {
+                        hashNode(local.node)
+                            ?: throw IOException("cannot read local file")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        verificationFailedPaths += path
+                        verificationErrors++
+                        verificationNotices += "${rule.name}: remote content verification failed for $path " +
+                            "(baseline): ${e.message ?: "cannot read local file"} — kept both sides and " +
+                            "did not create a baseline record"
+                        continue
+                    }
+                    if (checkStop()) {
+                        return BaselineResult(
+                            records, stopped = true, conflicts = verificationConflicts,
+                            failedPaths = verificationFailedPaths, errors = verificationErrors,
+                            notices = verificationNotices,
+                        )
+                    }
+                    val fullRemotePath = remoteFullPathByPath[path]
+                    if (fullRemotePath == null) {
+                        verificationFailedPaths += path
+                        verificationErrors++
+                        verificationNotices += "${rule.name}: remote content verification failed for $path " +
+                            "(baseline): remote path unavailable — kept both sides and did not create a baseline record"
+                        continue
+                    }
+                    try {
+                        verifyRemoteContentMatchesPlaintext(
+                            client = client,
+                            rule = rule,
+                            passphrase = passphrase,
+                            remotePath = fullRemotePath,
+                            label = path,
+                            remoteEntry = remote,
+                            expectedPlainSha256Raw = proofHash,
+                            expectedRemoteSize = remote.size.takeIf { it >= 0L }
+                                ?: if (!rule.encryptionEnabled) local.size.takeIf { it >= 0L } else null,
+                            expectedEtag = remote.etag,
+                            localNodeForDigest = local.node,
+                            action = "baseline",
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (checkStop()) {
+                            return BaselineResult(
+                                records, stopped = true, conflicts = verificationConflicts,
+                                failedPaths = verificationFailedPaths, errors = verificationErrors,
+                                notices = verificationNotices,
+                            )
+                        }
+                        verificationFailedPaths += path
+                        if (e is RemoteContentMismatchException) {
+                            verificationConflicts += path
+                            val detail = e.message
+                                ?.substringAfter("): ", missingDelimiterValue = e.message ?: "")
+                                ?.takeIf { it.isNotBlank() }
+                            verificationNotices += "${rule.name}: remote content verification mismatch for $path — " +
+                                "kept both sides and did not create a baseline record" +
+                                (detail?.let { " ($it)" } ?: "")
+                        } else {
+                            verificationErrors++
+                            verificationNotices += "${rule.name}: remote content verification failed for $path — " +
+                                "kept both sides and did not create a baseline record " +
+                                "(${e.message ?: "verification unavailable"})"
+                        }
+                        continue
+                    }
+                    if (checkStop()) {
+                        return BaselineResult(
+                            records, stopped = true, conflicts = verificationConflicts,
+                            failedPaths = verificationFailedPaths, errors = verificationErrors,
+                            notices = verificationNotices,
+                        )
+                    }
+                    localHash = proofHash
+                    hashCache.recordKnown(path, local.size, local.lastModified, proofHash)
                 } else {
-                    hashCache.cachedOrHash(local)
-                }
-                if (hashCache.enabled && !prehashed) {
-                    done++
-                    progress?.updateHashing(done, candidates, path)
+                    localHash = if (prehashed) {
+                        localContentHashes[path]
+                    } else {
+                        hashCache.cachedOrHash(local)
+                    }
+                    if (hashCache.enabled && !prehashed) {
+                        done++
+                        progress?.updateHashing(done, candidates, path)
+                    }
                 }
                 if (localHash == null) continue
                 records += SyncedFileRecord(
@@ -4290,7 +4788,541 @@ class SyncEngine(
         } finally {
             if (candidates > 0) progress?.finishHashing()
         }
-        return BaselineResult(records, stopped = false)
+        return BaselineResult(
+            records = records,
+            stopped = false,
+            conflicts = verificationConflicts,
+            failedPaths = verificationFailedPaths,
+            errors = verificationErrors,
+            notices = verificationNotices,
+        )
+    }
+
+    // -- SYNC-02 remote content verification ------------------------------
+
+    /** Remote bytes/checksum did not match the expected local/baseline content. */
+    private class RemoteContentMismatchException(message: String) : IOException(message)
+
+    private data class StreamedRemoteContent(
+        val wireSize: Long,
+        val wireSha256: String,
+        val wireHex: Map<ChecksumAlgorithm, String>,
+        val plainSha256: String?,
+    )
+
+    /** Streams response bytes through all [digests] with a hard byte cap and cancellation checks. */
+    private class WireDigestingInputStream(
+        private val inner: InputStream,
+        private val digests: Map<ChecksumAlgorithm, MessageDigest>,
+        private val maxBytes: Long,
+        private val context: CoroutineContext,
+        private val overflow: () -> IOException,
+    ) : InputStream() {
+        var bytesRead: Long = 0L
+            private set
+
+        private fun account(n: Int) {
+            if (n <= 0) return
+            bytesRead += n
+            if (bytesRead > maxBytes) throw overflow()
+        }
+
+        override fun read(): Int {
+            context.ensureActive()
+            val b = inner.read()
+            if (b >= 0) {
+                val one = byteArrayOf(b.toByte())
+                for (md in digests.values) md.update(one, 0, 1)
+                account(1)
+            }
+            context.ensureActive()
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            context.ensureActive()
+            val n = inner.read(b, off, len)
+            if (n > 0) {
+                for (md in digests.values) md.update(b, off, n)
+                account(n)
+            }
+            context.ensureActive()
+            return n
+        }
+
+        override fun close() = inner.close()
+    }
+
+    /** Discards plaintext while hashing it (bounded memory, no temp file). */
+    private class PlainHashingOutputStream(private val digest: MessageDigest) : OutputStream() {
+        override fun write(b: Int) {
+            digest.update(b.toByte())
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len > 0) digest.update(b, off, len)
+        }
+
+        override fun flush() = Unit
+        override fun close() = Unit
+    }
+
+    private fun normalizedSha256(raw: String?): String? {
+        val value = raw?.trim()?.lowercase(Locale.US) ?: return null
+        if (value.length != 64) return null
+        return value.takeIf { hex -> hex.all { it in '0'..'9' || it in 'a'..'f' } }
+    }
+
+    private fun constantTimeHexEquals(expected: String, actual: String): Boolean =
+        MessageDigest.isEqual(
+            expected.lowercase(Locale.US).toByteArray(Charsets.US_ASCII),
+            actual.lowercase(Locale.US).toByteArray(Charsets.US_ASCII),
+        )
+
+    /**
+     * Fresh streaming local digest in [algorithm] (never uses the local hash
+     * cache). Returns null on any open/read failure (including a provider
+     * exception from openInput) so callers fail closed with their standard
+     * verification-failure message instead of leaking a raw provider error.
+     */
+    private suspend fun hashLocalNodeFresh(node: FsNode, algorithm: ChecksumAlgorithm): String? {
+        val context = currentCoroutineContext()
+        return try {
+            val input = deps.fs.openInput(node) ?: return null
+            input.use { inp ->
+                val md = MessageDigest.getInstance(algorithm.jcaName)
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                while (true) {
+                    context.ensureActive()
+                    val n = inp.read(buffer)
+                    if (n < 0) break
+                    if (n > 0) md.update(buffer, 0, n)
+                }
+                ContentHash.hex(md.digest())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IOException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Bounded streaming GET verification helper. Reads the remote wire bytes
+     * once into fixed-size hashers (and, for encrypted rules, streaming-decrypts
+     * straight into a plaintext SHA-256 hasher with no temp file), verifies
+     * response/listing checksums over the wire bytes, enforces the configured
+     * size cap and optional expected size/ETag, and propagates cancellation.
+     *
+     * Contradictory duplicate checksums for the same algorithm (for example a
+     * listing checksum and a response `Digest` that disagree) fail closed as
+     * a mismatch instead of silently dropping one value.
+     *
+     * Verification GETs use the shared client's normal GET transport only:
+     * there is no separate engine retry/backoff loop around verification.
+     * Pause/cancel is observed at file boundaries, so an in-progress
+     * verification GET/hash/decrypt completes before stopping; coroutine
+     * cancellation is still checked cooperatively per read in
+     * [WireDigestingInputStream].
+     */
+    private suspend fun streamRemoteContentForVerification(
+        client: RemoteApi,
+        passphrase: String,
+        remotePath: String,
+        label: String,
+        expectedRemoteSize: Long?,
+        expectedEtag: String?,
+        checksums: List<ServerChecksum>,
+        decryptPlaintext: Boolean,
+        action: String,
+    ): StreamedRemoteContent {
+        val expectedTag = expectedEtag?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedTag != null && !isWellFormedEtag(expectedTag)) {
+            throw IOException(
+                "remote content verification failed for $label ($action): malformed remote ETag",
+            )
+        }
+        val expectedSize = expectedRemoteSize?.takeIf { it >= 0L }
+        if (expectedSize != null && expectedSize > MAX_REMOTE_DOWNLOAD_BYTES) {
+            throw IOException(
+                "remote content verification failed for $label ($action): remote file exceeds verification limit",
+            )
+        }
+        val cap = expectedSize ?: MAX_UNKNOWN_REMOTE_BYTES
+        val result = try {
+            client.openGetRange(remotePath, 0L, null, null, expectedTag)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RemoteContentMismatchException) {
+            throw e
+        } catch (e: InvalidResponseException) {
+            throw RemoteContentMismatchException(
+                "remote content verification mismatch for $label ($action): " +
+                    (e.message ?: "remote changed during verification"),
+            )
+        } catch (e: IOException) {
+            throw IOException(
+                "remote content verification failed for $label ($action): ${e.message ?: "network error"}",
+                e,
+            )
+        }
+        val body = when (result) {
+            is RangeGetResult.Full -> result.body
+            is RangeGetResult.PreconditionFailed -> throw RemoteContentMismatchException(
+                "remote content verification mismatch for $label ($action): remote file changed since listing",
+            )
+            is RangeGetResult.Unsatisfiable -> throw IOException(
+                "remote content verification failed for $label ($action): remote response was unsatisfiable",
+            )
+            is RangeGetResult.Partial -> {
+                runCatching { result.body.close() }
+                throw IOException(
+                    "remote content verification failed for $label ($action): unexpected partial response",
+                )
+            }
+        }
+        try {
+            val normalizedChecksums = (checksums + listOfNotNull(result.checksum))
+                .mapNotNull { Checksum.normalize(it) }
+            val checksumByAlgorithm = LinkedHashMap<ChecksumAlgorithm, ServerChecksum>()
+            for (checksum in normalizedChecksums) {
+                val existing = checksumByAlgorithm[checksum.algorithm]
+                if (existing != null &&
+                    !constantTimeHexEquals(existing.hexDigest, checksum.hexDigest)
+                ) {
+                    throw RemoteContentMismatchException(
+                        "remote content verification mismatch for $label ($action): " +
+                            "contradictory server checksum metadata (${checksum.algorithm.id})",
+                    )
+                }
+                if (existing == null) checksumByAlgorithm[checksum.algorithm] = checksum
+            }
+            val validChecksums = checksumByAlgorithm.values.toList()
+            val algorithms = LinkedHashSet<ChecksumAlgorithm>()
+            algorithms += ChecksumAlgorithm.SHA256
+            for (checksum in validChecksums) algorithms += checksum.algorithm
+            val digests = algorithms.associateWith { MessageDigest.getInstance(it.jcaName) }
+            val contentLength = body.contentLength()
+            if (contentLength >= 0L) {
+                if (expectedSize != null && contentLength != expectedSize) {
+                    throw RemoteContentMismatchException(
+                        "remote content verification mismatch for $label ($action): " +
+                            "size mismatch (server $contentLength, expected $expectedSize)",
+                    )
+                }
+                if (contentLength > cap) {
+                    throw IOException(
+                        "remote content verification failed for $label ($action): remote file exceeds verification limit",
+                    )
+                }
+            }
+            val context = currentCoroutineContext()
+            val wireInput = WireDigestingInputStream(
+                inner = body.byteStream(),
+                digests = digests,
+                maxBytes = cap,
+                context = context,
+                overflow = {
+                    if (expectedSize != null) {
+                        RemoteContentMismatchException(
+                            "remote content verification mismatch for $label ($action): " +
+                                "remote file exceeds expected size $expectedSize bytes",
+                        )
+                    } else {
+                        IOException(
+                            "remote content verification failed for $label ($action): " +
+                                "remote file exceeds verification limit $cap bytes",
+                        )
+                    }
+                },
+            )
+            var plainSha256: String? = null
+            try {
+                if (decryptPlaintext) {
+                    val plainDigest = MessageDigest.getInstance("SHA-256")
+                    val plainOut = PlainHashingOutputStream(plainDigest)
+                    try {
+                        FileCrypto.decrypt(wireInput, plainOut, passphrase)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        if (e.message?.startsWith("remote content verification") == true) throw e
+                        throw IOException(
+                            "remote content verification failed for $label ($action): cannot decrypt remote content",
+                            e,
+                        )
+                    }
+                    plainSha256 = ContentHash.hex(plainDigest.digest())
+                } else {
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    try {
+                        while (true) {
+                            val n = wireInput.read(buffer)
+                            if (n < 0) break
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        if (e.message?.startsWith("remote content verification") == true) throw e
+                        throw IOException(
+                            "remote content verification failed for $label ($action): ${e.message ?: "read error"}",
+                            e,
+                        )
+                    }
+                }
+            } finally {
+                runCatching { wireInput.close() }
+            }
+            val wireSize = wireInput.bytesRead
+            if (expectedSize != null && wireSize != expectedSize) {
+                throw RemoteContentMismatchException(
+                    "remote content verification mismatch for $label ($action): " +
+                        "size mismatch (got $wireSize, expected $expectedSize)",
+                )
+            }
+            val wireHex = digests.mapValues { ContentHash.hex(it.value.digest()) }
+            for (checksum in validChecksums) {
+                val actual = wireHex.getValue(checksum.algorithm)
+                if (!constantTimeHexEquals(checksum.hexDigest, actual)) {
+                    throw RemoteContentMismatchException(
+                        "remote content verification mismatch for $label ($action): " +
+                            "server checksum mismatch (${checksum.algorithm.id})",
+                    )
+                }
+            }
+            return StreamedRemoteContent(
+                wireSize = wireSize,
+                wireSha256 = wireHex.getValue(ChecksumAlgorithm.SHA256),
+                wireHex = wireHex,
+                plainSha256 = plainSha256,
+            )
+        } finally {
+            runCatching { body.close() }
+        }
+    }
+
+    /**
+     * Verifies remote content against [expectedPlainSha256] (local plaintext
+     * SHA-256, freshly computed for baselines or recorded baseline hash for
+     * destructive operations). Plain rules prefer a comparable server checksum
+     * (SHA-256 directly, or MD5/SHA-512 hashed freshly from [localNodeForDigest])
+     * and otherwise stream/hash the remote wire bytes. Encrypted rules always
+     * stream and streaming-decrypt to plaintext while verifying any wire
+     * checksum (listing/Digest) over the ciphertext. Throws
+     * [RemoteContentMismatchException] on content mismatch and IOException on
+     * unreadable/malformed/unavailable verification (both fail safe).
+     */
+    private suspend fun verifyRemoteContentMatchesPlaintext(
+        client: RemoteApi,
+        rule: FolderRule,
+        passphrase: String,
+        remotePath: String,
+        label: String,
+        remoteEntry: RemoteEntry?,
+        expectedPlainSha256Raw: String?,
+        expectedRemoteSize: Long?,
+        expectedEtag: String?,
+        localNodeForDigest: FsNode?,
+        action: String,
+    ) {
+        val expected = normalizedSha256(expectedPlainSha256Raw)
+            ?: throw IOException(
+                "remote content verification failed for $label ($action): baseline content hash unavailable",
+            )
+        val listed = Checksum.normalize(remoteEntry?.checksum)
+        val checksums = listOfNotNull(listed)
+        if (!rule.encryptionEnabled) {
+            if (listed != null) {
+                val expectedForAlgorithm = if (listed.algorithm == ChecksumAlgorithm.SHA256) {
+                    expected
+                } else if (localNodeForDigest != null) {
+                    hashLocalNodeFresh(localNodeForDigest, listed.algorithm)
+                        ?: throw IOException(
+                            "remote content verification failed for $label ($action): cannot read local file",
+                        )
+                } else {
+                    null
+                }
+                if (expectedForAlgorithm != null) {
+                    if (!constantTimeHexEquals(listed.hexDigest, expectedForAlgorithm)) {
+                        throw RemoteContentMismatchException(
+                            "remote content verification mismatch for $label ($action): " +
+                                "server checksum does not match local content (${listed.algorithm.id})",
+                        )
+                    }
+                    return
+                }
+            }
+            val streamed = streamRemoteContentForVerification(
+                client = client,
+                passphrase = "",
+                remotePath = remotePath,
+                label = label,
+                expectedRemoteSize = expectedRemoteSize,
+                expectedEtag = expectedEtag,
+                checksums = checksums,
+                decryptPlaintext = false,
+                action = action,
+            )
+            if (!constantTimeHexEquals(expected, streamed.wireSha256)) {
+                throw RemoteContentMismatchException(
+                    "remote content verification mismatch for $label ($action): " +
+                        "remote bytes differ from local content",
+                )
+            }
+        } else {
+            val streamed = streamRemoteContentForVerification(
+                client = client,
+                passphrase = passphrase,
+                remotePath = remotePath,
+                label = label,
+                expectedRemoteSize = expectedRemoteSize,
+                expectedEtag = expectedEtag,
+                checksums = checksums,
+                decryptPlaintext = true,
+                action = action,
+            )
+            val plain = streamed.plainSha256
+                ?: throw IOException(
+                    "remote content verification failed for $label ($action): decrypted content unavailable",
+                )
+            if (!constantTimeHexEquals(expected, plain)) {
+                throw RemoteContentMismatchException(
+                    "remote content verification mismatch for $label ($action): " +
+                        "decrypted remote content differs from local content",
+                )
+            }
+        }
+    }
+
+    /**
+     * Destructive remote pre-mutation guard: proves the remote object still
+     * matches the recorded plaintext baseline hash before a remote trash-move/
+     * replace. Requires a recorded baseline hash (legacy records without one
+     * fail closed).
+     */
+    private suspend fun verifyRemoteBeforeRemoteMutation(
+        client: RemoteApi,
+        rule: FolderRule,
+        passphrase: String,
+        relativePath: String,
+        fullRemotePath: String,
+        entry: RemoteEntry?,
+        record: SyncedFileRecord?,
+        action: String,
+    ) {
+        val baselineHash = normalizedSha256(record?.localHash)
+            ?: throw IOException(
+                "remote content verification failed for $relativePath ($action): " +
+                    "baseline content hash unavailable; remote and record kept",
+            )
+        verifyRemoteContentMatchesPlaintext(
+            client = client,
+            rule = rule,
+            passphrase = passphrase,
+            remotePath = fullRemotePath,
+            label = relativePath,
+            remoteEntry = entry,
+            expectedPlainSha256Raw = baselineHash,
+            expectedRemoteSize = entry?.size?.takeIf { it >= 0L }
+                ?: record?.remoteSize?.takeIf { it >= 0L },
+            expectedEtag = entry?.etag ?: record?.remoteEtag,
+            localNodeForDigest = null,
+            action = action,
+        )
+    }
+
+    private sealed interface LocalBaselineCheck {
+        data object Match : LocalBaselineCheck
+        data object Missing : LocalBaselineCheck
+        data object Mismatch : LocalBaselineCheck
+        data object Unreadable : LocalBaselineCheck
+    }
+
+    /** Fresh local hash check against a recorded baseline hash (no cache). */
+    private suspend fun checkLocalBaselineHash(node: FsNode, baselineRaw: String?): LocalBaselineCheck {
+        val baseline = normalizedSha256(baselineRaw) ?: return LocalBaselineCheck.Missing
+        val current = hashNode(node) ?: return LocalBaselineCheck.Unreadable
+        return if (constantTimeHexEquals(baseline, current)) {
+            LocalBaselineCheck.Match
+        } else {
+            LocalBaselineCheck.Mismatch
+        }
+    }
+
+    private suspend fun freshLocalSha256Required(node: FsNode, label: String, action: String): String =
+        hashNode(node) ?: throw IOException(
+            "remote content verification failed for $label ($action): cannot read local content hash",
+        )
+
+    /** Verifies remote wire bytes match an expected uploaded-wire SHA-256 (ambiguous PUT recovery). */
+    private suspend fun verifyRemoteContentMatchesWireHash(
+        client: RemoteApi,
+        remotePath: String,
+        label: String,
+        expectedWireSha256Raw: String?,
+        expectedRemoteSize: Long?,
+        expectedEtag: String?,
+        checksums: List<ServerChecksum>,
+        action: String,
+    ) {
+        val expected = normalizedSha256(expectedWireSha256Raw)
+            ?: throw IOException(
+                "remote content verification failed for $label ($action): uploaded content hash unavailable",
+            )
+        val streamed = streamRemoteContentForVerification(
+            client = client,
+            passphrase = "",
+            remotePath = remotePath,
+            label = label,
+            expectedRemoteSize = expectedRemoteSize,
+            expectedEtag = expectedEtag,
+            checksums = checksums,
+            decryptPlaintext = false,
+            action = action,
+        )
+        if (!constantTimeHexEquals(expected, streamed.wireSha256)) {
+            throw RemoteContentMismatchException(
+                "remote content verification mismatch for $label ($action): " +
+                    "remote bytes differ from uploaded content",
+            )
+        }
+    }
+
+    /** Post-resume verification: streaming remote wire bytes must match the assembled temp wire bytes. */
+    private suspend fun verifyRemoteWireMatchesTemp(
+        client: RemoteApi,
+        remotePath: String,
+        label: String,
+        temp: FsNode,
+        expectedWireSize: Long?,
+        expectedEtag: String?,
+        action: String,
+    ) {
+        val tempHash = hashLocalNodeFresh(temp, ChecksumAlgorithm.SHA256)
+            ?: throw IOException(
+                "remote content verification failed for $label ($action): cannot read assembled temp file",
+            )
+        val streamed = streamRemoteContentForVerification(
+            client = client,
+            passphrase = "",
+            remotePath = remotePath,
+            label = label,
+            expectedRemoteSize = expectedWireSize,
+            expectedEtag = expectedEtag,
+            checksums = emptyList(),
+            decryptPlaintext = false,
+            action = action,
+        )
+        if (!constantTimeHexEquals(tempHash, streamed.wireSha256)) {
+            throw RemoteContentMismatchException(
+                "remote content verification mismatch for $label ($action): " +
+                    "remote bytes differ from assembled download content",
+            )
+        }
     }
 
     /** Opaque quoted tag for RFC 9110 weak comparison (strips optional W/), or null. */
@@ -4471,6 +5503,7 @@ class SyncEngine(
         messages: MutableList<String>? = null,
         allowWeakServerEtags: Boolean = rule.allowWeakServerEtags,
         onProgress: ((Long) -> Unit)? = null,
+        verifyRemoteContent: Boolean = false,
         onRetry: (() -> Unit)? = null,
     ): DownloadedFile {
         val dirPart = relativePath.substringBeforeLast('/', "")
@@ -5565,6 +6598,26 @@ class SyncEngine(
             }
             checksumVerified = checksumsToVerify.isNotEmpty()
 
+            // SYNC-02 post-resume verification: after a resumed assembly the
+            // raw temp must be proven against the current remote content before
+            // any decryption/promotion. Server checksum verification above is
+            // preferred (no extra body download); otherwise stream the remote
+            // bytes once in bounded memory and compare the wire SHA-256 with
+            // the assembled temp. Failure discards temp/sidecar and promotes
+            // nothing (outer cleanup leaves old local file/record untouched).
+            if (verifyRemoteContent && resumeUsed && !checksumVerified) {
+                currentCoroutineContext().ensureActive()
+                verifyRemoteWireMatchesTemp(
+                    client = client,
+                    remotePath = remotePath,
+                    label = baseName,
+                    temp = temp,
+                    expectedWireSize = wireSize,
+                    expectedEtag = expectedResponseEtag ?: strongResumeEtag,
+                    action = "resumed download",
+                )
+            }
+
             var plaintextSize: Long? = null
             if (rule.encryptionEnabled) {
                 // Decrypt the complete ciphertext temp into a separate plain
@@ -6121,7 +7174,8 @@ class SyncEngine(
      * Retention sweep for both trashes. Re-checks the fresh rule (enabled,
      * same identity, same profile account) before touching anything; shares the
      * retention limit with sibling rules on the same local tree/remote root;
-     * never sweeps remote trash for download-only rules.
+     * never sweeps remote trash for download-only rules. Trash-retention
+     * sweeps intentionally bypass opt-in remote content verification.
      */
     private suspend fun sweepTrash(
         rule: FolderRule,
@@ -6384,6 +7438,7 @@ class SyncEngine(
         expiryState: AppState,
         plannedExpiryPaths: Set<String>,
         hashCache: HashCacheSession? = null,
+        verifyRemoteContent: Boolean = false,
     ): ExpiryOutcome {
         if (rule.deleteAfterDays <= 0) return ExpiryOutcome(0, emptySet(), emptySet(), 0)
 
@@ -6527,12 +7582,36 @@ class SyncEngine(
                     }
                     val effectiveBaselineHash =
                         record.localHash ?: migratedLocalHashes[record.relativePath]
-                    val hashConfirmed = effectiveBaselineHash?.let { expected ->
-                        val actual = hashNode(doc)
-                        actual != null && actual == expected
-                    } ?: true
+                    // Disabled mode preserves the historical exact-string
+                    // comparison against the effective baseline hash (only a
+                    // non-canonical legacy hash could differ). Enabled
+                    // verification requires a canonical recorded SHA-256 and
+                    // compares it constant-time/case-insensitively.
+                    val hashConfirmed = if (verifyRemoteContent) {
+                        val expected = normalizedSha256(record.localHash)
+                        if (expected == null) {
+                            false
+                        } else {
+                            val actual = hashNode(doc)
+                            actual != null && constantTimeHexEquals(expected, actual)
+                        }
+                    } else {
+                        effectiveBaselineHash?.let { expected ->
+                            val actual = hashNode(doc)
+                            actual != null && actual == expected
+                        } ?: true
+                    }
                     if (!hashConfirmed) {
-                        messages += "${rule.name}: kept ${record.relativePath} (content changed since sync)"
+                        if (verifyRemoteContent) {
+                            failed++
+                            protectedPaths += record.relativePath
+                        }
+                        messages += if (verifyRemoteContent && normalizedSha256(record.localHash) == null) {
+                            "${rule.name}: kept ${record.relativePath} " +
+                                "(baseline content hash unavailable for verification)"
+                        } else {
+                            "${rule.name}: kept ${record.relativePath} (content changed since sync)"
+                        }
                         // Keep the record untouched (no tombstone/removal).
                         hashCache?.invalidate(record.relativePath)
                     } else if (shouldStop()) {
