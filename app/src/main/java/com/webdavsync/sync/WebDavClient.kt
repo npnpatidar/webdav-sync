@@ -297,17 +297,19 @@ class WebDavClient(
         // Global 429 cooldown is outermost so it observes the final response
         // of a request (including after per-request retries) and applies the
         // cooldown before every subsequent request on this client.
-        // Report-only hard-cancel predicate hook: lets a predicate flip abort
-        // REPORT retry/backoff and global-cooldown waits between slices without
-        // changing the existing cancellation behavior of other methods.
-        val reportCancelCheck: (Request) -> Boolean = { request ->
-            request.method == SyncCollection.REPORT_METHOD && bandwidthCancelled()
+        // Sync-collection-only hard-cancel predicate hook: lets a predicate
+        // flip abort REPORT and Depth-0 sync-token PROPFIND retry/backoff and
+        // global-cooldown waits between slices without changing the existing
+        // cancellation behavior of other methods.
+        val syncCollectionCancelCheck: (Request) -> Boolean = { request ->
+            (request.method == SyncCollection.REPORT_METHOD ||
+                request.tag(SyncTokenProbeTag::class.java) != null) && bandwidthCancelled()
         }
-        addInterceptor(GlobalBackoffInterceptor(retryTracker, reportCancelCheck))
+        addInterceptor(GlobalBackoffInterceptor(retryTracker, syncCollectionCancelCheck))
         if (effectiveRetries > 0) {
             addInterceptor(RetryInterceptor(effectiveRetries, retryTracker, {
                 requestRetries.incrementAndGet()
-            }, reportCancelCheck))
+            }, syncCollectionCancelCheck))
         }
         // DAV-05: proxy routing and Basic 407 proxy auth (applies to every request).
         ProxyConfig.apply(this, proxyType, proxyHost, proxyPort, proxyUsername, proxyPassword)
@@ -758,11 +760,20 @@ class WebDavClient(
      * - 404 (missing collection/root), 400/403/405/409/415/422/501 (property
      *   or Depth-0 rejected), malformed/HTML/oversize/ambiguous 207, missing
      *   or invalid token property -> [SyncTokenFetchResult.Unavailable]
-     *   (caller performs the normal full listing without persisting state;
-     *   a real 403 auth error will still surface from that listing).
+     *   (caller performs the normal full listing without persisting state).
+     *   In particular, unlike `REPORT sync-collection` (where 403 without
+     *   `DAV:valid-sync-token` is a hard [HttpStatusException]), a 403 on
+     *   this token Depth-0 PROPFIND is classified as
+     *   [SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED] for parity with
+     *   servers/proxies that reject the extra token property request; the
+     *   subsequent authoritative full PROPFIND still authenticates and
+     *   surfaces a real 403 auth error as a normal hard failure.
      * - 401, 429, other 5xx, redirects (never followed), body read I/O
-     *   errors and network failures throw [HttpStatusException]/`IOException`
-     *   /`CancellationException` (never masked).
+     *   errors and network failures throw [HttpStatusException] or
+     *   `IOException`; hard cancellation (call cancel, thread interrupt or
+     *   the client hard-cancel predicate) during the request/retry/cooldown
+     *   or the 207 body read throws [CancellationException] (never masked or
+     *   downgraded to an unavailable result/IO error).
      */
     override fun fetchSyncToken(
         remoteRelativePath: String,
@@ -791,6 +802,7 @@ class WebDavClient(
             ),
         ).newBuilder()
             .header("Depth", "0")
+            .tag(SyncTokenProbeTag::class.java, SyncTokenProbeTag)
             .build()
         val call = client.newCall(req)
         val resp = try {
@@ -809,6 +821,7 @@ class WebDavClient(
                 }
                 val text = readReportBodyBounded(response, effectiveLimits.maxXmlBytes, call)
                     ?: return SyncTokenFetchResult.Unavailable(SyncTokenUnavailableReason.MALFORMED, 207)
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
                 val parsed = SyncCollection.parseSyncTokenPropfind(
                     text, requestPath, origin, effectiveLimits,
                 )
@@ -854,18 +867,31 @@ class WebDavClient(
         if (body.contentLength() > maxBytes) return null
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8 * 1024)
-        body.byteStream().use { input ->
-            while (true) {
-                if (isReportCancelled(call)) throw CancellationException("Canceled")
-                val remaining = maxBytes - out.size()
-                val want = minOf(buffer.size, remaining + 1)
-                if (want <= 0) return null
-                val read = input.read(buffer, 0, want)
-                if (read < 0) break
-                if (read == 0) return null
-                if (read > remaining) return null
-                out.write(buffer, 0, read)
+        try {
+            ReportCancellationInputStream(body.byteStream()) {
+                isReportCancelled(call)
+            }.use { input ->
+                while (true) {
+                    if (isReportCancelled(call)) throw CancellationException("Canceled")
+                    val remaining = maxBytes - out.size()
+                    val want = minOf(buffer.size, remaining + 1)
+                    if (want <= 0) return null
+                    val read = input.read(buffer, 0, want)
+                    if (read < 0) break
+                    if (read == 0) return null
+                    if (read > remaining) return null
+                    out.write(buffer, 0, read)
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            // A blocking body read aborted by call cancel, thread interrupt or
+            // the hard-cancel predicate surfaces as IOException; translate it
+            // to CancellationException exactly like the REPORT 207 path so the
+            // engine cancels the run instead of recording a sync error.
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            throw e
         }
         return decodeReportUtf8Strict(out.toByteArray())
     }
@@ -934,6 +960,9 @@ class WebDavClient(
      * [SyncCollection.parse] only maps IOException to INPUT_READ_ERROR, so
      * cancellation is thrown as CancellationException to propagate unchanged.
      */
+    /** Request tag marking the DAV-02 S5 Depth-0 sync-token PROPFIND for the sync-collection cancel hook. */
+    private object SyncTokenProbeTag
+
     private class ReportCancellationInputStream(
         private val delegate: InputStream,
         private val cancelled: () -> Boolean,

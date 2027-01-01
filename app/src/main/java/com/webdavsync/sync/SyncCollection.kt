@@ -264,6 +264,11 @@ data class SyncTokenPropfindResult(
     val error: SyncCollectionError? = null,
 ) {
     val ok: Boolean get() = token != null && error == null
+
+    /** Redacted: never includes the raw token or server paths. */
+    override fun toString(): String =
+        "SyncTokenPropfindResult(ok=$ok, tokenPresent=${token != null}, " +
+            "errorCode=${error?.code?.name ?: "null"})"
 }
 
 /**
@@ -749,6 +754,12 @@ object SyncCollection {
                                 )
                             }
                             val rawToken = prop.rawTextValue()
+                            if (rawToken.length > eff.maxPropertyTextChars) {
+                                fail(
+                                    SyncCollectionErrorCode.TEXT_TOO_LARGE,
+                                    "DAV:sync-token property exceeds text limit",
+                                )
+                            }
                             if (rawToken != rawToken.trim() || !isValidSyncToken(rawToken)) {
                                 fail(
                                     SyncCollectionErrorCode.INVALID_SYNC_TOKEN,

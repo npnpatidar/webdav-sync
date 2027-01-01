@@ -102,7 +102,13 @@ enum class SyncTokenUnavailableReason {
     MALFORMED,
     /** 207 parsed but the DAV:sync-token property is missing/404 or invalid. */
     INVALID_TOKEN,
-    /** Depth-0 PROPFIND for the property was rejected as unsupported (400/403/405/etc.). */
+    /**
+     * Depth-0 PROPFIND for the property was rejected as unsupported
+     * (400/403/405/409/415/422/501). Unlike `REPORT sync-collection` (where
+     * 403 without `DAV:valid-sync-token` is a hard error), token-fetch 403
+     * is graceful here; the following authoritative full PROPFIND still
+     * surfaces a real 403 auth failure as a normal hard error.
+     */
     PROPERTY_UNSUPPORTED,
 }
 
@@ -110,10 +116,15 @@ enum class SyncTokenUnavailableReason {
  * Result of the optional DAV-02 S5 token-first baseline fetch
  * ([RemoteApi.fetchSyncToken]): a Depth-0 `PROPFIND` requesting only
  * `DAV:sync-token` before the authoritative full listing. A [Unavailable]
- * result is a graceful fallback (full listing runs without persisting a
- * token/state); hard auth/network/429/5xx failures throw normal
- * `HttpStatusException`/`IOException`/`CancellationException` instead. Both
- * variants redact `toString` (never includes tokens/paths).
+ * result is a graceful fallback (full listing runs without persisting a new
+ * token/state; an existing state is retained) for 400/403/404/405/409/415/
+ * 422/501 or malformed/oversize/missing/invalid-token 207 responses.
+ * 401, 429, other 5xx, redirects, network/body-read I/O failures and
+ * cancellation throw normal `HttpStatusException`/`IOException`/
+ * `CancellationException` instead. Token-fetch 403 is deliberately graceful
+ * (REPORT 403 is hard unless `DAV:valid-sync-token`); a real auth 403 still
+ * surfaces from the subsequent full listing. Both variants redact `toString`
+ * (never includes tokens/paths).
  */
 sealed class SyncTokenFetchResult {
     data class Available(val token: String) : SyncTokenFetchResult() {

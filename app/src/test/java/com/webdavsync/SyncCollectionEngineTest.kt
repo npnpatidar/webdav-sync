@@ -46,14 +46,25 @@ import com.webdavsync.sync.baselineFromFullListing
 import com.webdavsync.sync.toConfigState
 import com.webdavsync.ui.FormPreservation
 import com.webdavsync.ui.RuleTemplatesUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -69,6 +80,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * DAV-02 S5: per-rule opt-in RFC 6578 `REPORT sync-collection` engine flow,
@@ -569,17 +581,20 @@ class SyncCollectionEngineTest {
             val notFound = client().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable
             assertEquals(SyncTokenUnavailableReason.NOT_FOUND, notFound.reason)
             assertEquals(404, notFound.httpStatus)
-            // Rejected property/Depth -> graceful unsupported.
-            enqueue(405, "")
-            assertEquals(
-                SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED,
-                (client().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable).reason,
-            )
-            enqueue(400, "")
-            assertEquals(
-                SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED,
-                (client().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable).reason,
-            )
+            // Rejected property/Depth/Forbidden -> graceful unsupported. Token
+            // PROPFIND 403 is graceful (unlike REPORT 403); the subsequent
+            // authoritative full listing surfaces a real auth 403.
+            for (status in listOf(400, 403, 405, 409, 415, 422, 501)) {
+                enqueue(status, "")
+                val unavailable = client().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable
+                assertEquals(
+                    "status $status",
+                    SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED,
+                    unavailable.reason,
+                )
+                assertEquals(status, unavailable.httpStatus)
+                server.takeRequest(2, TimeUnit.SECONDS)!!
+            }
 
             // Hard auth/429/5xx propagate (never masked).
             for (status in listOf(401, 429, 500)) {
@@ -589,7 +604,262 @@ class SyncCollectionEngineTest {
                 }
                 assertEquals(status, err.code)
                 assertFalse(err.message.orEmpty().contains(token1))
+                server.takeRequest(2, TimeUnit.SECONDS)!!
             }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun webDavClientFetchSyncTokenCancellationRetryRedirectOversizeAndMalformed() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            fun makeClient(
+                retries: Int = 0,
+                http: OkHttpClient = OkHttpClient.Builder().build(),
+                cancel: (() -> Boolean)? = null,
+            ) = WebDavClient(
+                baseUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "s3cret",
+                http = http,
+                retries = retries,
+                backoffClockMs = { System.nanoTime() / 1_000_000L },
+                backoffWallClockMs = { System.currentTimeMillis() },
+                backoffSleepMs = { },
+                bandwidthCancelled = cancel ?: { false },
+            )
+            fun enqueueXml(code: Int, body: String, chunked: Boolean = false) {
+                val response = MockResponse()
+                    .setResponseCode(code)
+                    .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                if (chunked) response.setChunkedBody(body, 8) else response.setBody(body)
+                server.enqueue(response)
+            }
+
+            // 429 retry eventually yields a token (Retry-After 0 avoids sleep).
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "0"))
+            enqueueXml(207, tokenPropfindXml())
+            val retryClient = makeClient(retries = 2)
+            val retried = retryClient.fetchSyncToken("root")
+            assertTrue(retried is SyncTokenFetchResult.Available)
+            assertEquals(token1, (retried as SyncTokenFetchResult.Available).token)
+            assertEquals(2, server.requestCount)
+            assertEquals(1L, retryClient.requestRetryCount())
+            repeat(2) {
+                val req = server.takeRequest(2, TimeUnit.SECONDS)!!
+                assertEquals("PROPFIND", req.method)
+                assertEquals(SyncCollection.SYNC_TOKEN_PROPFIND_BODY, req.body.readUtf8())
+            }
+
+            // Redirect is never followed and maps to a static hard error.
+            val beforeRedirect = server.requestCount
+            server.enqueue(
+                MockResponse().setResponseCode(302).setHeader("Location", "https://other.example/dav/root/"),
+            )
+            val redirect = assertThrows(HttpStatusException::class.java) {
+                makeClient().fetchSyncToken("root")
+            }
+            assertEquals(302, redirect.code)
+            assertTrue(redirect.message.orEmpty().contains("redirects are not followed"))
+            assertFalse(redirect.message.orEmpty().contains(token1))
+            assertEquals(beforeRedirect + 1, server.requestCount)
+            assertEquals("PROPFIND", server.takeRequest(2, TimeUnit.SECONDS)!!.method)
+
+            // Declared-length and chunked streaming oversize bodies fail closed.
+            val beforeOversize = server.requestCount
+            enqueueXml(207, tokenPropfindXml())
+            val declared = makeClient().fetchSyncToken(
+                "root", SyncCollectionLimits(maxXmlBytes = 64),
+            ) as SyncTokenFetchResult.Unavailable
+            assertEquals(SyncTokenUnavailableReason.MALFORMED, declared.reason)
+            assertEquals(207, declared.httpStatus)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
+
+            enqueueXml(207, tokenPropfindXml(), chunked = true)
+            val chunked = makeClient().fetchSyncToken(
+                "root", SyncCollectionLimits(maxXmlBytes = 64),
+            ) as SyncTokenFetchResult.Unavailable
+            assertEquals(SyncTokenUnavailableReason.MALFORMED, chunked.reason)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals(beforeOversize + 2, server.requestCount)
+
+            // Malformed UTF-8 and DTD/entity bodies fail closed as MALFORMED.
+            server.enqueue(
+                MockResponse().setResponseCode(207)
+                    .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                    .setBody(Buffer().write(byteArrayOf(0x3C, 0xC3.toByte(), 0x28))),
+            )
+            val badUtf8 = makeClient().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable
+            assertEquals(SyncTokenUnavailableReason.MALFORMED, badUtf8.reason)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
+
+            enqueueXml(
+                207,
+                "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>" +
+                    "<D:multistatus xmlns:D=\"DAV:\"/>",
+            )
+            val dtd = makeClient().fetchSyncToken("root") as SyncTokenFetchResult.Unavailable
+            assertEquals(SyncTokenUnavailableReason.MALFORMED, dtd.reason)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
+
+            // Predicate already set: cancels before any request.
+            val countBeforePredicate = server.requestCount
+            val predicateCancel = assertThrows(CancellationException::class.java) {
+                makeClient(cancel = { true }).fetchSyncToken("root")
+            }
+            assertNotNull(predicateCancel)
+            assertEquals(countBeforePredicate, server.requestCount)
+
+            // Thread interrupt before the call propagates as CancellationException.
+            val interrupted = try {
+                Thread.currentThread().interrupt()
+                makeClient().fetchSyncToken("root")
+                null
+            } catch (e: Throwable) {
+                e
+            } finally {
+                Thread.interrupted()
+            }
+            assertTrue("expected CancellationException, got $interrupted", interrupted is CancellationException)
+
+            // Cancellation during 207 body read maps to CancellationException
+            // (never IOException -> RuleRunFailure).
+            val stopBody = AtomicBoolean(false)
+            val bodyHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val resp = chain.proceed(chain.request())
+                    val delegate = resp.body
+                    if (delegate == null) {
+                        resp
+                    } else {
+                        val wrapped = object : ResponseBody() {
+                            override fun contentType() = delegate.contentType()
+                            override fun contentLength() = delegate.contentLength()
+                            override fun source(): BufferedSource {
+                                val raw = delegate.source()
+                                val source = object : Source {
+                                    override fun read(sink: Buffer, byteCount: Long): Long {
+                                        val n = raw.read(sink, byteCount)
+                                        if (n > 0L) stopBody.set(true)
+                                        return n
+                                    }
+
+                                    override fun timeout(): Timeout = raw.timeout()
+                                    override fun close() = raw.close()
+                                }
+                                return source.buffer()
+                            }
+                        }
+                        resp.newBuilder().body(wrapped).build()
+                    }
+                }
+                .build()
+            enqueueXml(207, tokenPropfindXml())
+            val bodyCancelled = assertThrows(CancellationException::class.java) {
+                makeClient(http = bodyHttp, cancel = { stopBody.get() }).fetchSyncToken("root")
+            }
+            assertNotNull(bodyCancelled)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
+
+            // A body read aborted by cancellation/interrupt that surfaces as
+            // IOException from the underlying stream is translated to
+            // CancellationException (never leaks as IOException/RuleRunFailure).
+            run {
+                val stopRead = AtomicBoolean(false)
+                val syntheticHttp = OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val body = object : ResponseBody() {
+                            override fun contentType() = SyncCollection.CONTENT_TYPE.toMediaType()
+                            override fun contentLength() = 128L
+                            override fun source(): BufferedSource {
+                                val source = object : Source {
+                                    override fun read(sink: Buffer, byteCount: Long): Long {
+                                        stopRead.set(true)
+                                        throw IOException("socket closed")
+                                    }
+
+                                    override fun timeout(): Timeout = Timeout()
+                                    override fun close() = Unit
+                                }
+                                return source.buffer()
+                            }
+                        }
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(body)
+                            .build()
+                    }
+                    .build()
+                val translated = assertThrows(CancellationException::class.java) {
+                    makeClient(http = syntheticHttp, cancel = { stopRead.get() }).fetchSyncToken("root")
+                }
+                assertNotNull(translated)
+            }
+            run {
+                val syntheticHttp = OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val body = object : ResponseBody() {
+                            override fun contentType() = SyncCollection.CONTENT_TYPE.toMediaType()
+                            override fun contentLength() = 128L
+                            override fun source(): BufferedSource {
+                                val source = object : Source {
+                                    override fun read(sink: Buffer, byteCount: Long): Long {
+                                        Thread.currentThread().interrupt()
+                                        throw IOException("interrupted")
+                                    }
+
+                                    override fun timeout(): Timeout = Timeout()
+                                    override fun close() = Unit
+                                }
+                                return source.buffer()
+                            }
+                        }
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(207)
+                            .message("Multi-Status")
+                            .body(body)
+                            .build()
+                    }
+                    .build()
+                val thrown = try {
+                    makeClient(http = syntheticHttp).fetchSyncToken("root")
+                    null
+                } catch (e: Throwable) {
+                    e
+                } finally {
+                    Thread.interrupted()
+                }
+                assertTrue("expected CancellationException, got $thrown", thrown is CancellationException)
+            }
+
+            // Cancellation during retry/backoff uses the token PROPFIND cancel
+            // hook (not REPORT-only): no retry request is sent.
+            val stopRetry = AtomicBoolean(false)
+            val retryHttp = OkHttpClient.Builder()
+                .addNetworkInterceptor { chain ->
+                    val resp = chain.proceed(chain.request())
+                    if (resp.code == 503) stopRetry.set(true)
+                    resp
+                }
+                .build()
+            server.enqueue(MockResponse().setResponseCode(503))
+            enqueueXml(207, tokenPropfindXml())
+            val countBeforeRetryCancel = server.requestCount
+            val retryCancelled = assertThrows(CancellationException::class.java) {
+                makeClient(retries = 2, http = retryHttp, cancel = { stopRetry.get() })
+                    .fetchSyncToken("root")
+            }
+            assertNotNull(retryCancelled)
+            assertEquals(countBeforeRetryCancel + 1, server.requestCount)
+            server.takeRequest(2, TimeUnit.SECONDS)!!
         } finally {
             server.shutdown()
         }
@@ -794,16 +1064,35 @@ class SyncCollectionEngineTest {
                 listOf("report:sync", "token:sync", "list:sync"),
                 nonTrashRequestOrder(f),
             )
-            // Fallback/confirmation retains old state/token so changes replay.
+            // Clean confirmed removal advances the token/snapshot atomically so
+            // the next run can resume incrementally.
             val state = storedState(f)!!
-            assertEquals(token1, state.syncToken)
+            assertEquals(token2, state.syncToken)
             assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+            assertEquals(0, state.incrementalReportsSinceFull)
+            assertEquals(f.now, state.lastFullReconcileAtMs)
+            assertEquals(f.now, state.tokenUpdatedAtMs)
             assertTrue(
                 f.store.state.logs.single().message.contains("removed members"),
             )
+
+            // Next run: incremental REPORT from the freshly confirmed token; no full PROPFIND.
+            f.remote.listCalls.clear()
+            f.remote.reportCalls.clear()
+            f.remote.syncTokenCalls.clear()
+            f.remote.requestOrder.clear()
+            f.remote.onFetchSyncToken = { error("next incremental run must not fetch a token") }
+            f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token3) }
+            val next = sync(f.engine)
+            assertEquals(0, next.errors)
+            assertEquals(1, f.remote.reportCalls.size)
+            assertEquals(token2, f.remote.reportCalls.single().syncToken)
+            assertTrue(rootListCalls(f).isEmpty())
+            assertTrue(f.remote.syncTokenCalls.isEmpty())
+            assertEquals(token3, storedState(f)!!.syncToken)
         }
         // Case 2: remote really absent; confirmation full listing drops it from
-        // the current listing without any remote delete, old token retained.
+        // the current listing without any remote delete, advancing the token.
         run {
             val f = EngineFixture()
             f.tree()
@@ -828,8 +1117,25 @@ class SyncCollectionEngineTest {
                 nonTrashRequestOrder(f),
             )
             val state = storedState(f)!!
-            assertEquals(token1, state.syncToken)
-            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+            assertEquals(token2, state.syncToken)
+            assertTrue(state.entries.isEmpty())
+            assertEquals(0, state.incrementalReportsSinceFull)
+            assertEquals(f.now, state.lastFullReconcileAtMs)
+            assertEquals(f.now, state.tokenUpdatedAtMs)
+
+            // Next run resumes incrementally with the confirmed token.
+            f.remote.listCalls.clear()
+            f.remote.reportCalls.clear()
+            f.remote.syncTokenCalls.clear()
+            f.remote.requestOrder.clear()
+            f.remote.onFetchSyncToken = { error("next incremental run must not fetch a token") }
+            f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token3) }
+            assertEquals(0, sync(f.engine).errors)
+            assertEquals(1, f.remote.reportCalls.size)
+            assertEquals(token2, f.remote.reportCalls.single().syncToken)
+            assertTrue(rootListCalls(f).isEmpty())
+            assertTrue(f.remote.syncTokenCalls.isEmpty())
+            assertEquals(token3, storedState(f)!!.syncToken)
         }
     }
 
@@ -869,7 +1175,8 @@ class SyncCollectionEngineTest {
             assertEquals(1, state.incrementalReportsSinceFull)
             assertEquals(setOf("a.txt", "b.txt"), state.entries.map { it.relativePath }.toSet())
         }
-        // Second page fallback: discard partial merge, full listing old state kept.
+        // Second page fallback: discard partial merge, authoritative full
+        // listing reseeds a fresh token-first baseline.
         run {
             val f = EngineFixture()
             f.tree()
@@ -894,10 +1201,15 @@ class SyncCollectionEngineTest {
             assertEquals(0, summary.errors)
             assertTrue(f.remote.listCalls.isNotEmpty())
             val state = storedState(f)!!
-            assertEquals(token1, state.syncToken)
+            assertEquals(token3, state.syncToken)
             assertTrue(state.entries.isEmpty())
+            assertEquals(0, state.incrementalReportsSinceFull)
+            assertEquals(f.now, state.lastFullReconcileAtMs)
+            assertEquals(f.now, state.tokenUpdatedAtMs)
+            val message = f.store.state.logs.single().message
+            assertTrue(message.contains("UNSUPPORTED_PROTOCOL"))
         }
-        // Repeated/visited token loop stops bounded and falls back.
+        // Repeated/visited token loop stops bounded and rereads a fresh baseline.
         run {
             val f = EngineFixture()
             f.tree()
@@ -918,7 +1230,8 @@ class SyncCollectionEngineTest {
             assertEquals(0, summary.errors)
             assertEquals(2, f.remote.reportCalls.size)
             assertTrue(f.remote.listCalls.isNotEmpty())
-            assertEquals(token1, storedState(f)!!.syncToken)
+            assertEquals(token3, storedState(f)!!.syncToken)
+            assertTrue(storedState(f)!!.entries.isEmpty())
         }
     }
 
@@ -928,7 +1241,7 @@ class SyncCollectionEngineTest {
             "TOKEN_EXPIRED" to { _ -> fallback(SyncCollectionFallbackReason.TOKEN_EXPIRED, 403) },
             "LIMIT_EXCEEDED" to { _ -> fallback(SyncCollectionFallbackReason.LIMIT_EXCEEDED, 507) },
             "UNSUPPORTED_PROTOCOL" to { _ -> fallback(SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL, 405) },
-            "RESPONSE_REQUIRES_FALLBACK" to {
+            "MALFORMED_XML" to {
                 SyncCollectionReportResult.Multistatus(
                     SyncCollectionResponse(error = SyncCollectionError(SyncCollectionErrorCode.MALFORMED_XML, "bad")),
                 )
@@ -936,7 +1249,7 @@ class SyncCollectionEngineTest {
             "UNSUPPORTED_TRAVERSAL" to { rule ->
                 reportResult(rule, listOf(child403ResponseXml(rule, "sub")), token2)
             },
-            "MISSING_RESOURCETYPE" to {
+            "PROPS_UNAVAILABLE" to {
                 // propsUnavailable changed entry (404-only propstat) fails closed in S2.
                 SyncCollectionReportResult.Multistatus(
                     SyncCollectionResponse(
@@ -972,21 +1285,41 @@ class SyncCollectionEngineTest {
             assertTrue(callOrder.first() == "report:sync")
             assertTrue("token fetched before full list: $callOrder", callOrder.contains("token:sync"))
             assertTrue(callOrder.indexOf("token:sync") < callOrder.indexOf("list:sync"))
-            // Fallback retains old state/token so changes replay next run.
+            // Clean fallback reseeds an authoritative token-first baseline at the
+            // normal atomic commit point; the next run resumes incrementally.
             val state = storedState(f)!!
-            assertEquals(token1, state.syncToken)
+            assertEquals(token3, state.syncToken)
+            assertTrue(state.entries.isEmpty())
+            assertEquals(0, state.incrementalReportsSinceFull)
+            assertEquals(f.now, state.lastFullReconcileAtMs)
+            assertEquals(f.now, state.tokenUpdatedAtMs)
             val message = f.store.state.logs.single().message
             assertTrue("expected sanitized fallback note for $expectedReason in: $message", message.contains("sync-collection"))
-            assertTrue(message.contains(expectedReason) || message.contains("used full listing"))
+            assertTrue("expected scenario-specific reason $expectedReason in: $message", message.contains(expectedReason))
             assertFalse(message.contains(token1))
             assertFalse(message.contains(token2))
             assertFalse(message.contains(token3))
             assertFalse(message.contains("https://sync.example"))
+
+            // Next run incremental REPORT from the reseeded token; no full PROPFIND/token.
+            f.remote.listCalls.clear()
+            f.remote.reportCalls.clear()
+            f.remote.syncTokenCalls.clear()
+            f.remote.requestOrder.clear()
+            f.remote.onFetchSyncToken = { error("next incremental run must not fetch a token") }
+            f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token2) }
+            val next = sync(f.engine)
+            assertEquals(0, next.errors)
+            assertEquals(1, f.remote.reportCalls.size)
+            assertEquals(token3, f.remote.reportCalls.single().syncToken)
+            assertTrue(rootListCalls(f).isEmpty())
+            assertTrue(f.remote.syncTokenCalls.isEmpty())
+            assertEquals(token2, storedState(f)!!.syncToken)
         }
     }
 
     @Test
-    fun projectionFailureFallsBackToFullListingWithoutPersistingState() {
+    fun projectionFailureFallsBackAndReseedsBaseline() {
         val f = EngineFixture()
         f.tree()
         val rule = f.rule(
@@ -1009,10 +1342,27 @@ class SyncCollectionEngineTest {
         assertEquals(1, f.remote.reportCalls.size)
         assertTrue(f.remote.listCalls.contains("vault"))
         assertTrue(f.remote.requestOrder.indexOf("token:vault") < f.remote.requestOrder.indexOf("list:vault"))
-        assertEquals(token1, storedState(f)!!.syncToken)
+        // Clean fallback reseeds from the authoritative full listing/token.
+        val state = storedState(f)!!
+        assertEquals(token3, state.syncToken)
+        assertTrue(state.entries.isEmpty())
+        assertEquals(0, state.incrementalReportsSinceFull)
         val message = f.store.state.logs.single().message
         assertTrue(message.contains("PROJECTION_FAILED"))
         assertFalse(message.contains(token1))
+
+        // Next run resumes incrementally with the reseeded baseline.
+        f.remote.listCalls.clear()
+        f.remote.reportCalls.clear()
+        f.remote.syncTokenCalls.clear()
+        f.remote.requestOrder.clear()
+        f.remote.onFetchSyncToken = { error("next incremental run must not fetch a token") }
+        f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token2) }
+        assertEquals(0, sync(f.engine).errors)
+        assertEquals(1, f.remote.reportCalls.size)
+        assertEquals(token3, f.remote.reportCalls.single().syncToken)
+        assertTrue(rootListCalls(f, "vault").isEmpty())
+        assertTrue(f.remote.syncTokenCalls.isEmpty())
     }
 
     // ---- projection parity ---------------------------------------------------
@@ -1218,6 +1568,7 @@ class SyncCollectionEngineTest {
             val advanceNow: Long = 0L,
             val override: ((SyncListingState) -> SyncListingState)? = null,
             val seedLevel: SyncLevel? = null,
+            val expectCommit: Boolean = true,
         )
         val scenarios = listOf(
             Scenario(
@@ -1239,6 +1590,7 @@ class SyncCollectionEngineTest {
             Scenario(
                 "clock-rollback", "CLOCK_ROLLBACK",
                 override = { it.copy(lastFullReconcileAtMs = it.lastFullReconcileAtMs + 60_000L) },
+                expectCommit = false,
             ),
             Scenario("level-mismatch", "SYNC_LEVEL_MISMATCH", seedLevel = SyncLevel.ONE),
         )
@@ -1251,14 +1603,18 @@ class SyncCollectionEngineTest {
             val profile = capsProfile(f)
             f.setState(listOf(rule), profile = profile)
             val stateNow = f.now
-            seedState(
-                f, rule, profile, listOf(fileEntry("a.txt")), token = token1, nowMs = stateNow,
-                stateOverride = scenario.override,
-            )
-            // For level mismatch the baseline seed must use level 1.
-            if (scenario.seedLevel != null) {
-                val (_, enc) = encodedState(rule, profile, listOf(fileEntry("a.txt")), token1, stateNow, scenario.seedLevel)
+            val seeded = if (scenario.seedLevel != null) {
+                // For level mismatch the baseline seed must use level 1.
+                val (state, enc) = encodedState(
+                    rule, profile, listOf(fileEntry("a.txt")), token1, stateNow, scenario.seedLevel,
+                )
                 f.store.state = f.store.state.copy(syncListingStates = mapOf(rule.id to enc))
+                state
+            } else {
+                seedState(
+                    f, rule, profile, listOf(fileEntry("a.txt")), token = token1, nowMs = stateNow,
+                    stateOverride = scenario.override,
+                )
             }
             f.now = stateNow + 1_000L + scenario.advanceNow
             f.remote.addFile("sync/a.txt", "hello".toByteArray())
@@ -1276,14 +1632,558 @@ class SyncCollectionEngineTest {
                 nonTrashRequestOrder(f),
             )
             val state = storedState(f)!!
-            assertEquals(token2, state.syncToken)
-            assertEquals(0, state.incrementalReportsSinceFull)
-            assertEquals(f.now, state.lastFullReconcileAtMs)
-            assertEquals(f.now, state.tokenUpdatedAtMs)
-            assertEquals(SyncLevel.INFINITE.value, state.syncLevel)
-            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
             val message = f.store.state.logs.single().message
             assertTrue("expected ${scenario.expectedReason} note in: $message", message.contains(scenario.expectedReason))
+            if (scenario.expectCommit) {
+                assertEquals(token2, state.syncToken)
+                assertEquals(0, state.incrementalReportsSinceFull)
+                assertEquals(f.now, state.lastFullReconcileAtMs)
+                assertEquals(f.now, state.tokenUpdatedAtMs)
+                assertEquals(SyncLevel.INFINITE.value, state.syncLevel)
+                assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+            } else {
+                // Clock rollback fails closed in finishFullReconcile: old
+                // state/token/timestamps are retained instead of resetting to
+                // the earlier clock, and no new baseline is persisted.
+                assertEquals(token1, state.syncToken)
+                assertEquals(seeded.lastFullReconcileAtMs, state.lastFullReconcileAtMs)
+                assertEquals(seeded.tokenUpdatedAtMs, state.tokenUpdatedAtMs)
+                assertEquals(seeded.incrementalReportsSinceFull, state.incrementalReportsSinceFull)
+                assertEquals(seeded.entries, state.entries)
+                assertTrue(message.contains("baseline state not saved (CLOCK_ROLLBACK)"))
+            }
+        }
+    }
+
+    @Test
+    fun nonRecursiveSyncLevelOneBaselineAndIncrementalCall() {
+        // Initial non-recursive baseline records sync-level 1.
+        run {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(
+                mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", recursive = false, useSyncCollection = true,
+            )
+            f.setState(listOf(rule), profile = capsProfile(f))
+            f.remote.addFile("sync/a.txt", "hello".toByteArray())
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+            assertEquals(0, sync(f.engine).errors)
+            assertEquals(listOf("token:sync", "list:sync"), nonTrashRequestOrder(f))
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            assertEquals(SyncLevel.ONE.value, state.syncLevel)
+            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+        }
+        // Incremental REPORT for a non-recursive rule requests sync-level: 1.
+        run {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(
+                mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", recursive = false, useSyncCollection = true,
+            )
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            seedState(f, rule, profile, listOf(fileEntry("a.txt")), token = token1, nowMs = f.now - 1_000L)
+            f.now += 1_000L
+            f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token2) }
+            val summary = sync(f.engine)
+            assertEquals(0, summary.errors)
+            assertEquals(1, f.remote.reportCalls.size)
+            assertEquals(SyncLevel.ONE, f.remote.reportCalls.single().syncLevel)
+            assertTrue(rootListCalls(f).isEmpty())
+            val state = storedState(f)!!
+            assertEquals(token2, state.syncToken)
+            assertEquals(SyncLevel.ONE.value, state.syncLevel)
+            assertEquals(1, state.incrementalReportsSinceFull)
+        }
+    }
+
+    @Test
+    fun reservedRemoteNamesSnapshotParityDeltaAndRemovalDoNotConflictOrChurn() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+        val profile = capsProfile(f)
+        f.setState(listOf(rule), profile = profile)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray())
+        f.remote.addFile("sync/.wds-part-abc", "temp".toByteArray())
+        f.remote.addFile("sync/.wds-trash/junk.txt", "junk".toByteArray())
+        f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+
+        // Initial token-first baseline captures raw reserved root entries too
+        // (protocol parity) while projection excludes them from planning.
+        val first = sync(f.engine)
+        assertEquals(0, first.errors)
+        val initialState = storedState(f)!!
+        assertEquals(token1, initialState.syncToken)
+        assertEquals(
+            setOf("a.txt", ".wds-part-abc", ".wds-trash"),
+            initialState.entries.map { it.relativePath }.toSet(),
+        )
+        assertTrue(relativeFileMap(f, root).isEmpty())
+
+        // Reserved-path REPORT delta merges cleanly into the snapshot (parent
+        // reserved collection exists) without HIERARCHY_CONFLICT or fallback,
+        // and projection stays unchanged.
+        f.now += 1_000L
+        f.remote.onReportSyncCollection = {
+            reportResult(
+                rule,
+                listOf(
+                    changedResponseXml(rule, ".wds-part-abc", size = 4L, etag = "\"new-temp\""),
+                    changedResponseXml(rule, ".wds-trash/junk.txt", size = 4L, etag = "\"junk\""),
+                ),
+                token2,
+            )
+        }
+        val second = sync(f.engine)
+        assertEquals(0, second.errors)
+        assertEquals(1, f.remote.reportCalls.size)
+        assertEquals(1, rootListCalls(f).size)
+        val afterDelta = storedState(f)!!
+        assertEquals(token2, afterDelta.syncToken)
+        assertEquals(
+            setOf("a.txt", ".wds-part-abc", ".wds-trash", ".wds-trash/junk.txt"),
+            afterDelta.entries.map { it.relativePath }.toSet(),
+        )
+        assertEquals(4L, afterDelta.entries.single { it.relativePath == ".wds-part-abc" }.size)
+        assertEquals(
+            setOf("a.txt", ".wds-part-abc", ".wds-trash", ".wds-trash/junk.txt").size,
+            afterDelta.entries.size,
+        )
+        val deltaMessage = f.store.state.logs.last().message
+        assertFalse(deltaMessage.contains("HIERARCHY_CONFLICT"))
+        assertFalse(deltaMessage.contains("used full listing"))
+        assertTrue(relativeFileMap(f, root).isEmpty())
+
+        // Reserved-path removals confirm via full listing (no synthesized
+        // delete), drop absent reserved descendants, and advance the token
+        // without conflicts/churn; projection remains unchanged.
+        var remoteDeletes = 0
+        f.remote.beforeDeleteRemote = { remoteDeletes++ }
+        f.remote.files.remove("sync/.wds-part-abc")
+        f.remote.listCalls.clear()
+        f.remote.reportCalls.clear()
+        f.remote.syncTokenCalls.clear()
+        f.remote.requestOrder.clear()
+        f.now += 1_000L
+        f.remote.onReportSyncCollection = {
+            reportResult(
+                rule,
+                listOf(
+                    removedResponseXml(rule, ".wds-part-abc"),
+                    removedResponseXml(rule, ".wds-trash/junk.txt"),
+                ),
+                token3,
+            )
+        }
+        f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token3) }
+        val third = sync(f.engine)
+        assertEquals(0, third.errors)
+        assertEquals(0, remoteDeletes)
+        assertEquals(
+            listOf("report:sync", "token:sync", "list:sync"),
+            nonTrashRequestOrder(f),
+        )
+        assertTrue(f.remote.files.containsKey("sync/.wds-trash/junk.txt"))
+        val afterRemoval = storedState(f)!!
+        assertEquals(token3, afterRemoval.syncToken)
+        assertEquals(
+            setOf("a.txt", ".wds-trash"),
+            afterRemoval.entries.map { it.relativePath }.toSet(),
+        )
+        val removalMessage = f.store.state.logs.last().message
+        assertFalse(removalMessage.contains("HIERARCHY_CONFLICT"))
+        assertTrue(relativeFileMap(f, root).isEmpty())
+    }
+
+    @Test
+    fun baselineRawSnapshotCapturesHiddenReservedEncryptedAndChecksumEntries() {
+        // Plain rule: raw baseline captures hidden/reserved/checksum entries
+        // before local projection; listing/planning still excludes hidden and
+        // reserved names.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            f.remote.addFile("sync/visible.txt", "visible".toByteArray(), modifiedMs = 100L)
+            f.remote.etags["sync/visible.txt"] = "\"v1\""
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("visible".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+            val checksum = com.webdavsync.sync.ServerChecksum(
+                com.webdavsync.sync.ChecksumAlgorithm.SHA256,
+                digest,
+            )
+            f.remote.checksums["sync/visible.txt"] = checksum
+            f.remote.addFile("sync/.hidden.txt", "hidden".toByteArray(), modifiedMs = 200L)
+            f.remote.addFile("sync/.hiddenDir/secret.txt", "secret".toByteArray(), modifiedMs = 300L)
+            f.remote.addFile("sync/.wds-part-temp", "temp".toByteArray(), modifiedMs = 400L)
+            f.remote.addFile("sync/.wds-resume-side", "side".toByteArray(), modifiedMs = 500L)
+            f.remote.addFile("sync/.wds-trash/junk.txt", "junk".toByteArray(), modifiedMs = 600L)
+            f.remote.addFile("sync/badsum.txt", "badsum".toByteArray(), modifiedMs = 700L)
+            f.remote.malformedChecksumPaths += "sync/badsum.txt"
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+
+            val summary = sync(f.engine)
+            assertEquals(0, summary.errors)
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            val byPath = state.entries.associateBy { it.relativePath }
+            assertEquals(
+                setOf(
+                    "visible.txt", ".hidden.txt", ".hiddenDir",
+                    ".wds-part-temp", ".wds-resume-side", ".wds-trash", "badsum.txt",
+                ),
+                byPath.keys,
+            )
+            val visible = byPath.getValue("visible.txt")
+            assertEquals("\"v1\"", visible.etag)
+            assertEquals(visible.checksum?.toServerChecksum(), checksum)
+            assertTrue(byPath.getValue("badsum.txt").checksumMalformed)
+            val local = relativeFileMap(f, root)
+            assertEquals(setOf("visible.txt", "badsum.txt"), local.keys)
+            assertTrue(local.keys.none { it.startsWith(".") || it.startsWith(".wds-") })
+        }
+        // Encrypted rule: raw snapshot stores actual encrypted server names
+        // (plus ignored plaintext/reserved entries) while projection decrypts
+        // and downloads the logical files only.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.DOWNLOAD_ONLY, remotePath = "vault",
+                encryption = true, encryptFilenames = true, encryptFolderNames = true,
+                passphrase = pass, useSyncCollection = true,
+            )
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            fun encrypt(plain: ByteArray): ByteArray {
+                val out = ByteArrayOutputStream()
+                FileCrypto.encrypt(ByteArrayInputStream(plain), out, pass)
+                return out.toByteArray()
+            }
+            val fileKey = testFileKey(pass)
+            val folderToken = EncryptedNames.encryptFolderName("docs", testFolderKey(pass))
+            val nameA = EncryptedNames.encryptFileName("a.txt", fileKey) + ".enc"
+            val nameB = EncryptedNames.encryptFileName("b.txt", fileKey) + ".enc"
+            val encA = encrypt("aaa".toByteArray())
+            val encB = encrypt("bbbb".toByteArray())
+            f.remote.addFile("vault/$nameA", encA, modifiedMs = 500L)
+            f.remote.addFile("vault/$folderToken/$nameB", encB, modifiedMs = 600L)
+            f.remote.addFile("vault/plain.txt", "plain".toByteArray(), modifiedMs = 700L)
+            f.remote.addFile("vault/.wds-trash/junk.txt", "junk".toByteArray(), modifiedMs = 800L)
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(encA)
+                .joinToString("") { "%02x".format(it) }
+            f.remote.checksums["vault/$nameA"] = com.webdavsync.sync.ServerChecksum(
+                com.webdavsync.sync.ChecksumAlgorithm.SHA256,
+                digest,
+            )
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+
+            val summary = sync(f.engine)
+            assertEquals(0, summary.errors)
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            assertEquals(
+                setOf(nameA, folderToken, "$folderToken/$nameB", "plain.txt", ".wds-trash"),
+                state.entries.map { it.relativePath }.toSet(),
+            )
+            assertNotNull(state.entries.single { it.relativePath == nameA }.checksum)
+            val local = relativeFileMap(f, root)
+            assertEquals(setOf("a.txt", "docs/b.txt"), local.keys)
+            assertArrayEquals("aaa".toByteArray(), local.getValue("a.txt"))
+            assertArrayEquals("bbbb".toByteArray(), local.getValue("docs/b.txt"))
+        }
+    }
+
+    @Test
+    fun baselineSizeCapLogsSanitizedNoteWhileProjectionSafetyPathFallsBack() {
+        // Baseline state that exceeds the encoded size cap is not persisted;
+        // a static SNAPSHOT_TOO_LARGE note is logged without token leakage.
+        run {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            f.setState(listOf(rule), profile = capsProfile(f))
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+            val etag = "\"" + "e".repeat(1018) + "\""
+            for (i in 0 until 1700) {
+                val name = i.toString().padStart(5, '0') + "a".repeat(3950)
+                val path = "sync/$name"
+                f.remote.addFile(path, ByteArray(0), modifiedMs = 1_000L)
+                f.remote.etags[path] = etag
+            }
+            val summary = sync(f.engine)
+            assertEquals(0, summary.errors)
+            assertNull(storedState(f))
+            val message = f.store.state.logs.joinToString("\n") { it.message }
+            assertTrue(
+                "expected SNAPSHOT_TOO_LARGE note in: $message",
+                message.contains("baseline state not saved (SNAPSHOT_TOO_LARGE)"),
+            )
+            assertFalse(message.contains(token1))
+        }
+        // Projection SafetyPathException (encrypted name decoding to a blank
+        // logical segment) falls back to the authoritative full listing.
+        run {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(
+                mode = SyncMode.UPLOAD_ONLY, remotePath = "vault",
+                encryption = true, encryptFilenames = true, passphrase = pass,
+                useSyncCollection = true,
+            )
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            val unsafeEncryptedName =
+                EncryptedNames.encryptFileName("   ", testFileKey(pass)) + ".enc"
+            seedState(
+                f, rule, profile, listOf(fileEntry(unsafeEncryptedName, size = 1L)),
+                token = token1, nowMs = f.now - 1_000L,
+            )
+            f.remote.onReportSyncCollection = { reportResult(rule, emptyList(), token2) }
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token3) }
+
+            val summary = sync(f.engine)
+            assertEquals(0, summary.errors)
+            assertEquals(1, f.remote.reportCalls.size)
+            assertTrue(f.remote.listCalls.contains("vault"))
+            assertTrue(f.remote.requestOrder.indexOf("token:vault") < f.remote.requestOrder.indexOf("list:vault"))
+            val state = storedState(f)!!
+            assertEquals(token3, state.syncToken)
+            assertTrue(state.entries.isEmpty())
+            val message = f.store.state.logs.single().message
+            assertTrue(message.contains("PROJECTION_REJECTED"))
+            assertFalse(message.contains(token1))
+            assertFalse(message.contains(unsafeEncryptedName))
+        }
+    }
+
+    @Test
+    fun tokenFetchHardFailuresAndUnavailableDuringFallbackAndConfirmationRetainOldState() {
+        fun fixture(confirm: Boolean): Pair<EngineFixture, FolderRule> {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            seedState(
+                f, rule, profile, listOf(fileEntry("a.txt", size = 5L)),
+                token = token1, nowMs = f.now - 1_000L,
+            )
+            f.remote.addFile("sync/a.txt", "hello".toByteArray())
+            f.remote.etags["sync/a.txt"] = "\"e-a.txt\""
+            f.remote.onReportSyncCollection = {
+                if (confirm) {
+                    reportResult(rule, listOf(removedResponseXml(rule, "a.txt")), token2)
+                } else {
+                    fallback(SyncCollectionFallbackReason.TOKEN_EXPIRED, 403)
+                }
+            }
+            return f to rule
+        }
+
+        // Transient token-only failures during fallback/confirmation must not
+        // abort the authoritative full listing; old state/token remains and a
+        // sanitized note is logged.
+        for (confirm in listOf(false, true)) {
+            for (tokenError in listOf(
+                IOException("secret /path network down"),
+                HttpStatusException(503, "secret /path HTTP 503"),
+                HttpStatusException(429, "HTTP 429"),
+            )) {
+                val (f, _) = fixture(confirm)
+                f.remote.onFetchSyncToken = { throw tokenError }
+                val summary = sync(f.engine)
+                assertEquals(0, summary.errors)
+                assertTrue(f.remote.listCalls.contains("sync"))
+                assertEquals(
+                    listOf("report:sync", "token:sync", "list:sync"),
+                    nonTrashRequestOrder(f),
+                )
+                val state = storedState(f)!!
+                assertEquals(token1, state.syncToken)
+                assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+                val message = f.store.state.logs.single().message
+                assertTrue(message.contains("sync token fetch failed"))
+                assertTrue(message.contains("previous listing state retained"))
+                assertFalse(message.contains("secret"))
+                assertFalse(message.contains(token1))
+            }
+        }
+
+        // Unavailable token fetch with an existing state: full listing still
+        // runs, old state/token retained, sanitized note.
+        for ((reason, status) in listOf(
+            SyncTokenUnavailableReason.UNSUPPORTED to null,
+            SyncTokenUnavailableReason.NOT_FOUND to 404,
+            SyncTokenUnavailableReason.MALFORMED to 207,
+            SyncTokenUnavailableReason.INVALID_TOKEN to 207,
+            SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED to 403,
+        )) {
+            for (confirm in listOf(false, true)) {
+                val (f, _) = fixture(confirm)
+                f.remote.onFetchSyncToken = {
+                    if (status == null) {
+                        SyncTokenFetchResult.Unavailable(reason)
+                    } else {
+                        SyncTokenFetchResult.Unavailable(reason, status)
+                    }
+                }
+                val summary = sync(f.engine)
+                assertEquals(0, summary.errors)
+                assertTrue(f.remote.listCalls.contains("sync"))
+                val state = storedState(f)!!
+                assertEquals(token1, state.syncToken)
+                assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+                val message = f.store.state.logs.single().message
+                assertTrue(message.contains("sync-collection sync token unavailable"))
+                assertTrue(message.contains("previous listing state retained"))
+                assertFalse(message.contains(token1))
+            }
+        }
+
+        // Auth failures from the token fetch propagate immediately (full
+        // listing is not started) and leave old state/token untouched.
+        for (code in listOf(401, 403)) {
+            val (f, _) = fixture(false)
+            f.remote.onFetchSyncToken = { throw HttpStatusException(code, "HTTP $code") }
+            val summary = sync(f.engine)
+            assertEquals(1, summary.errors)
+            assertTrue(f.remote.listCalls.isEmpty())
+            assertEquals(listOf("report:sync", "token:sync"), f.remote.requestOrder)
+            assertEquals(token1, storedState(f)!!.syncToken)
+            val logs = f.store.state.logs.joinToString("\n") { it.title + "\n" + it.message }
+            assertTrue(logs.contains("HTTP $code"))
+            assertFalse(logs.contains(token1))
+        }
+
+        // WebDavClient token-fetch 403 is graceful (Unavailable), and a real
+        // auth 403 from the subsequent full listing surfaces as a rule error.
+        run {
+            val (f, _) = fixture(false)
+            f.remote.onFetchSyncToken = {
+                SyncTokenFetchResult.Unavailable(SyncTokenUnavailableReason.PROPERTY_UNSUPPORTED, 403)
+            }
+            f.remote.listErrors["sync"] = HttpStatusException(403, "PROPFIND sync: forbidden (403)")
+            val summary = sync(f.engine)
+            assertEquals(1, summary.errors)
+            assertEquals(
+                listOf("report:sync", "token:sync", "list:sync"),
+                nonTrashRequestOrder(f),
+            )
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+            val logs = f.store.state.logs.joinToString("\n") { it.title + "\n" + it.message }
+            assertTrue(logs.contains("403"))
+        }
+
+        // Initial opt-in baseline hard token-fetch failure still propagates
+        // token-first: no full listing and no state persisted.
+        run {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            f.setState(listOf(rule), profile = capsProfile(f))
+            f.remote.addFile("sync/a.txt", "hello".toByteArray())
+            f.remote.onFetchSyncToken = { throw IOException("token endpoint down") }
+            val summary = sync(f.engine)
+            assertEquals(1, summary.errors)
+            assertTrue(f.remote.listCalls.isEmpty())
+            assertEquals(listOf("token:sync"), f.remote.requestOrder)
+            assertNull(storedState(f))
+        }
+    }
+
+    @Test
+    fun cancellationDuringTokenFetchAndListingCancelsRunWithoutErrorOrStateChange() {
+        fun seeded(ruleName: String): Triple<EngineFixture, FolderRule, ServerProfile> {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            val profile = capsProfile(f)
+            f.setState(listOf(rule), profile = profile)
+            seedState(
+                f, rule, profile, listOf(fileEntry("a.txt", size = 5L)),
+                token = token1, nowMs = f.now - 1_000L,
+            )
+            f.remote.onReportSyncCollection = {
+                fallback(SyncCollectionFallbackReason.TOKEN_EXPIRED, 403)
+            }
+            return Triple(f, rule, profile)
+        }
+
+        // Hard cancellation while reading the token response propagates as
+        // CancellationException (not a sync error/RuleRunFailure) and keeps
+        // old state/token untouched.
+        run {
+            val (f, _, _) = seeded("token-cancel")
+            f.remote.onFetchSyncToken = { throw CancellationException("Canceled") }
+            val thrown = assertThrows(CancellationException::class.java) {
+                runBlocking { f.engine.runAll() }
+            }
+            assertNotNull(thrown)
+            assertEquals(listOf("report:sync", "token:sync"), f.remote.requestOrder)
+            assertTrue(f.remote.listCalls.isEmpty())
+            assertTrue(f.store.state.logs.none { it.title.startsWith("Sync failed") })
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+        }
+
+        // Hard cancellation during the full listing phase also cancels the run
+        // cleanly and retains the old state/token.
+        run {
+            val (f, _, _) = seeded("list-cancel")
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token2) }
+            f.remote.onList = { throw CancellationException("Canceled") }
+            val thrown = assertThrows(CancellationException::class.java) {
+                runBlocking { f.engine.runAll() }
+            }
+            assertNotNull(thrown)
+            assertEquals(
+                listOf("report:sync", "token:sync", "list:sync"),
+                nonTrashRequestOrder(f),
+            )
+            assertTrue(f.store.state.logs.none { it.title.startsWith("Sync failed") })
+            val state = storedState(f)!!
+            assertEquals(token1, state.syncToken)
+            assertEquals(setOf("a.txt"), state.entries.map { it.relativePath }.toSet())
+        }
+
+        // Cooperative cancel requested during token fetch/listing stops at the
+        // post-listing boundary with no commit and no records.
+        for (phase in listOf("token", "list")) {
+            val f = EngineFixture()
+            f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", useSyncCollection = true)
+            f.setState(listOf(rule), profile = capsProfile(f))
+            f.remote.addFile("sync/a.txt", "hello".toByteArray())
+            val control = TransferControl()
+            if (phase == "token") {
+                f.remote.onFetchSyncToken = {
+                    control.requestCancel()
+                    SyncTokenFetchResult.Available(token1)
+                }
+            } else {
+                f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+                f.remote.onList = { control.requestCancel() }
+            }
+            val summary = runBlocking {
+                com.webdavsync.sync.SyncEngine(
+                    f.deps, TransferProgressTracker(clock = { f.now }), control,
+                ).runAll()
+            }
+            assertTrue("phase $phase cancelled", summary.cancelled)
+            assertEquals(0, summary.errors)
+            assertNull(storedState(f))
+            assertTrue(f.store.state.syncedFiles.isEmpty())
+            assertEquals(listOf("token:sync", "list:sync"), nonTrashRequestOrder(f))
         }
     }
 
@@ -1446,6 +2346,45 @@ class SyncCollectionEngineTest {
         assertEquals(0, state.incrementalReportsSinceFull)
         assertEquals(synced, f.store.state.syncedFiles)
         for (i in 1..5) assertTrue(f.remote.files.containsKey("sync/f$i.txt"))
+
+        // Fallback/confirmation full listing also stays uncommitted when the
+        // safety brake blocks the run: old state/token and records untouched.
+        run {
+            val fb = EngineFixture()
+            val fbRoot = fb.tree()
+            val fbRule = fb.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", propagateDeletions = true,
+                useSyncCollection = true,
+            )
+            fb.setState(listOf(fbRule), profile = capsProfile(fb))
+            val fbFiles = (1..5).map { fileEntry("f$it.txt", size = 4L) }
+            seedState(fb, fbRule, capsProfile(fb), fbFiles, token = token1, nowMs = fb.now - 1_000L)
+            val fbNodes = (1..5).map { i ->
+                fb.fs.addFile(fbRoot, "f$i.txt", "data".toByteArray(), modified = 500L)
+            }
+            val fbSynced = fbNodes.mapIndexed { index, node ->
+                fb.record(fbRule, node, relativePath = "f${index + 1}.txt", remoteSize = 4L, localSize = 4L)
+            }
+            fbNodes.forEach { it.existsFlag = false }
+            fb.store.state = fb.store.state.copy(syncedFiles = fbSynced)
+            for (i in 1..5) fb.remote.addFile("sync/f$i.txt", "data".toByteArray())
+            fb.remote.onReportSyncCollection = {
+                fallback(SyncCollectionFallbackReason.TOKEN_EXPIRED, 403)
+            }
+            fb.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token2) }
+
+            val blocked = sync(fb.engine)
+            assertTrue("expected fallback safety block", blocked.safetyBlocked)
+            assertEquals(
+                listOf("report:sync", "token:sync", "list:sync"),
+                nonTrashRequestOrder(fb),
+            )
+            val kept = storedState(fb)!!
+            assertEquals(token1, kept.syncToken)
+            assertEquals(0, kept.incrementalReportsSinceFull)
+            assertEquals(fbSynced, fb.store.state.syncedFiles)
+            for (i in 1..5) assertTrue(fb.remote.files.containsKey("sync/f$i.txt"))
+        }
     }
 
     @Test
@@ -1506,7 +2445,7 @@ class SyncCollectionEngineTest {
     }
 
     @Test
-    fun concurrentRuleDeleteDisableOrToggleOffRejectsAtomicCommit() {
+    fun concurrentRuleDeleteDisableToggleIdentityOrProfileChangeRejectsAtomicCommit() {
         val mutations: List<Pair<String, (EngineFixture, FolderRule, ServerProfile) -> Unit>> = listOf(
             "delete" to { f, _, _ ->
                 f.store.state = f.store.state.copy(rules = emptyList())
@@ -1516,6 +2455,14 @@ class SyncCollectionEngineTest {
             },
             "toggle-off" to { f, rule, _ ->
                 f.store.state = f.store.state.copy(rules = listOf(rule.copy(useSyncCollection = false)))
+            },
+            "identity-change" to { f, rule, _ ->
+                f.store.state = f.store.state.copy(rules = listOf(rule.copy(remotePath = "moved")))
+            },
+            "profile-change" to { f, _, profile ->
+                f.store.state = f.store.state.copy(
+                    profiles = listOf(profile.copy(baseUrl = "https://other.example.com/dav")),
+                )
             },
         )
         for ((name, mutate) in mutations) {

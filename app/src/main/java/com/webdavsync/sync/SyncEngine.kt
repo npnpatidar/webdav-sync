@@ -2358,8 +2358,11 @@ class SyncEngine(
 
         // DAV-02 S5: advance the listing state/token only on a clean,
         // non-paused/cancelled/error run and commit it atomically with the
-        // synced-record merge below. Safety-blocked/early-returned runs never
-        // reach here; fallback/confirmation runs carry no state commit.
+        // synced-record merge below. This applies equally to incremental
+        // REPORT updates and freshly reconciled full-listing baselines
+        // (initial/staleness/fallback/confirmed-removal runs). Safety-blocked/
+        // early-returned/error/paused/cancelled runs keep the old state/token
+        // so changes replay next run.
         val allowListingCommit = listingStateCommit != null &&
             stopReason == null &&
             stats.errors == 0 &&
@@ -3631,15 +3634,15 @@ class SyncEngine(
                             "rename or remove it on the server (path/root safety cannot be confirmed or bypassed)",
                     )
                 }
-                // Reserved engine names (trash + temp/backup prefixes) are
-                // never synced, even with includeHidden, and are filtered
-                // before any name decryption or directory traversal.
-                if (isReservedRemoteName(rawName)) continue
-                // DAV-02 S5 token-first baseline snapshot: capture the raw
-                // server-relative entry (actual/encrypted names, before local
-                // hidden/filter/decryption projection, after reserved-name
-                // rejection). Projection on later REPORT merges applies the
-                // exact same transform as this full listing.
+                // DAV-02 S5 token-first baseline snapshot: capture EVERY raw
+                // server-relative entry the full PROPFIND reports, including
+                // reserved engine names (trash/temp/backup) and hidden or
+                // encrypted names, BEFORE local hidden/filter/decryption
+                // projection. S2 merges REPORT entries by raw server path, so
+                // reserved-name deltas/removals must find the same parent
+                // hierarchy here instead of causing HIERARCHY_CONFLICT or
+                // churn. The engine projection still filters reserved names
+                // (isReservedRemoteName) before planning exactly as below.
                 if (rawEntriesOut != null) {
                     val rawRelative = WebDavPaths.joinRelativePath(actualDir, rawName)
                     if (rawRelative.isNotEmpty()) {
@@ -3655,6 +3658,10 @@ class SyncEngine(
                         )
                     }
                 }
+                // Reserved engine names (trash + temp/backup prefixes) are
+                // never synced, even with includeHidden, and are filtered
+                // before any name decryption or directory traversal.
+                if (isReservedRemoteName(rawName)) continue
                 if (rawName.startsWith(".") && !rule.includeHidden) continue
                 if (entry.isCollection) {
                     val logicalName = when {
@@ -3804,12 +3811,28 @@ class SyncEngine(
      *   token-first full PROPFIND baseline (token fetched BEFORE listing);
      * - current valid state: bounded incremental REPORT via the S2 pager,
      *   projected to the identical engine [RemoteListing] shape;
-     * - any REPORT fallback, malformed/truncated-page failure, unsupported
-     *   traversal, projection failure or removal confirmation: authoritative
-     *   full PROPFIND for this run with the old state/token retained so
-     *   changes replay next run (never persisting a partial/ambiguous delta);
-     * - hard HTTP/network/auth errors propagate as normal rule errors.
+     * - any REPORT fallback (token-expired/limit/protocol/malformed/
+     *   truncated/unsupported traversal), projection failure or removal
+     *   confirmation: authoritative full PROPFIND for this run. On a clean,
+     *   successful run a fresh token is captured token-first and the
+     *   reconciled listing is built through the S2 helpers
+     *   ([finishFullReconcile]/[confirmRemovalsWithFullListing] with the
+     *   previous state, or [baselineFromFullListing] when no valid previous
+     *   state exists) and committed atomically with the synced records at the
+     *   normal commit point so the next run resumes incrementally. The old
+     *   snapshot/token is retained when the run is aborted/paused/cancelled/
+     *   error/safety-blocked, when the token fetch is unavailable/fails
+     *   transiently, or when the fresh rule/identity/profile commit check
+     *   rejects (changes replay next run);
+     * - hard HTTP/network/auth errors propagate as normal rule errors, except
+     *   that on a reconcile with an existing valid state a transient
+     *   token-only failure lets the authoritative full listing proceed with
+     *   the old state retained (auth failures 401/403 and cancellation
+     *   still propagate; see [fullListingResolution]).
      * Notes are static/sanitized (never tokens or server paths).
+     * A server profile that explicitly advertised `sync-collection` as
+     * unsupported keeps the existing full listing path and old state/token
+     * (no token/REPORT request is made).
      */
     private suspend fun resolveRemoteListing(
         client: RemoteApi,
@@ -3881,7 +3904,8 @@ class SyncEngine(
                         fileNameKey = fileNameKey,
                         folderNameKey = folderNameKey,
                         expectedIdentity = expectedIdentity,
-                        persistBaseline = false,
+                        previousState = state,
+                        confirmRemovals = false,
                         extraNote = note,
                     )
                 }
@@ -3895,7 +3919,8 @@ class SyncEngine(
                         fileNameKey = fileNameKey,
                         folderNameKey = folderNameKey,
                         expectedIdentity = expectedIdentity,
-                        persistBaseline = false,
+                        previousState = state,
+                        confirmRemovals = false,
                         extraNote = note,
                     )
                 }
@@ -3908,7 +3933,8 @@ class SyncEngine(
                         fileNameKey = fileNameKey,
                         folderNameKey = folderNameKey,
                         expectedIdentity = expectedIdentity,
-                        persistBaseline = false,
+                        previousState = state,
+                        confirmRemovals = true,
                         extraNote = note,
                     )
                 }
@@ -3927,7 +3953,8 @@ class SyncEngine(
             fileNameKey = fileNameKey,
             folderNameKey = folderNameKey,
             expectedIdentity = expectedIdentity,
-            persistBaseline = true,
+            previousState = state,
+            confirmRemovals = false,
             extraNote = note,
         )
     }
@@ -4043,12 +4070,33 @@ class SyncEngine(
      * baselines, periodic/staleness/rollback/level/identity reconciliation and
      * REPORT fallbacks/removal confirmations. The sync token is fetched BEFORE
      * the recursive listing so concurrent changes after token capture replay
-     * on the next incremental report. A new baseline state is committed only
-     * when [persistBaseline] is true, a valid token + identity are available
-     * and the S2 baseline validates/encodes; fallback/confirmation runs retain
-     * any previous state/token so changes replay next run. If the token is
-     * unavailable the existing full listing is still returned and a sanitized
-     * note is logged; no token/state is persisted.
+     * on the next incremental report.
+     *
+     * Persistence contract:
+     * - A token is fetched only when a new baseline can be persisted
+     *   ([expectedIdentity] non-null). A fresh token is required to persist;
+     *   if the fetch returns [SyncTokenFetchResult.Unavailable] (404/
+     *   400/403/405/... property/Depth rejected, malformed/oversize 207,
+     *   missing/invalid token) the full listing still runs, no new state is
+     *   persisted and a sanitized note is logged (an existing state/token is
+     *   retained so changes replay next run).
+     * - Hard token-fetch errors: on an initial baseline (no [previousState])
+     *   all HTTP/network/IO errors propagate (token-first). With an existing
+     *   valid [previousState] (fallback/confirmation/staleness reconcile), an
+     *   auth failure (401/403) or cancellation still propagates; any
+     *   other HTTP status (429/5xx/redirect/etc.) or IOException is treated as
+     *   a transient token-only failure so the authoritative full listing
+     *   proceeds with the old state retained and a sanitized note (if the
+     *   listing itself fails, that normal error surfaces).
+     * - On a fresh token + complete authoritative listing the new baseline is
+     *   built via [baselineFromFullListing] (no previous state) or
+     *   [finishFullReconcile]/[confirmRemovalsWithFullListing] (existing
+     *   state; resets counters, validates identity/level/token and fails
+     *   closed on clock rollback). It is only returned as an atomic
+     *   [ListingStateCommit.Replace] and the caller commits it together with
+     *   synced records at the normal commit point. Encoding/validation
+     *   failure or clock rollback leaves the old state/token intact and logs
+     *   a static note.
      */
     private suspend fun fullListingResolution(
         client: RemoteApi,
@@ -4057,31 +4105,58 @@ class SyncEngine(
         fileNameKey: SecretKey?,
         folderNameKey: SecretKey?,
         expectedIdentity: SyncListingIdentity?,
-        persistBaseline: Boolean,
+        previousState: SyncListingState?,
+        confirmRemovals: Boolean,
         extraNote: String?,
     ): ListingResolution {
         val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
-        val token = (client.fetchSyncToken(rootRemote) as? SyncTokenFetchResult.Available)?.token
+        val notes = ArrayList<String>()
+        if (extraNote != null) notes += extraNote
+        val token = if (expectedIdentity != null) {
+            fetchTokenForFullListing(
+                client = client,
+                rootRemote = rootRemote,
+                ruleName = rule.name,
+                hasPreviousState = previousState != null,
+                notes = notes,
+            )
+        } else {
+            null
+        }
         val rawEntries = LinkedHashMap<String, SyncListingEntry>()
         val listing = listRemoteFiles(
             client, rule, fileNameKey, folderNameKey, profile, rawEntriesOut = rawEntries,
         )
-        val notes = ArrayList<String>()
-        if (extraNote != null) notes += extraNote
-        if (token == null) {
-            notes += "${rule.name}: sync-collection sync token unavailable; full listing used"
-        }
         var commit: ListingStateCommit? = null
-        if (persistBaseline && token != null && expectedIdentity != null) {
-            val baseline = baselineFromFullListing(
-                identity = expectedIdentity,
-                fullListing = rawEntries.values.toList(),
-                syncToken = token,
-                nowMs = deps.clock.now(),
-                syncLevel = SyncLevel.forRecursive(rule.recursive),
-            )
-            val state = baseline.state
-            if (baseline.commitAllowed && state != null) {
+        if (token != null && expectedIdentity != null) {
+            val fullListing = rawEntries.values.toList()
+            val nowMs = deps.clock.now()
+            val result = when {
+                previousState != null && confirmRemovals -> confirmRemovalsWithFullListing(
+                    previous = previousState,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    expectedIdentity = expectedIdentity,
+                )
+                previousState != null -> finishFullReconcile(
+                    previous = previousState,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    expectedIdentity = expectedIdentity,
+                    syncLevel = SyncLevel.forRecursive(rule.recursive),
+                )
+                else -> baselineFromFullListing(
+                    identity = expectedIdentity,
+                    fullListing = fullListing,
+                    syncToken = token,
+                    nowMs = nowMs,
+                    syncLevel = SyncLevel.forRecursive(rule.recursive),
+                )
+            }
+            val state = result.state
+            if (result.commitAllowed && state != null) {
                 val encoded = SyncListingCodec.encode(state)
                 if (encoded != null) {
                     commit = ListingStateCommit.Replace(state, encoded)
@@ -4089,7 +4164,7 @@ class SyncEngine(
                     notes += "${rule.name}: sync-collection baseline state not saved (SNAPSHOT_TOO_LARGE)"
                 }
             } else {
-                val code = baseline.error?.code?.name ?: "INVALID_STATE"
+                val code = result.error?.code?.name ?: "INVALID_STATE"
                 notes += "${rule.name}: sync-collection baseline state not saved ($code)"
             }
         }
@@ -4098,6 +4173,53 @@ class SyncEngine(
             stateCommit = commit,
             expectedIdentity = expectedIdentity,
         )
+    }
+
+    /**
+     * Fetches the token-first baseline token for [fullListingResolution].
+     * Unavailable results and (only when an existing valid state can be
+     * retained) transient token-only IOException/HTTP failures are recorded
+     * as static sanitized notes and return null; auth failures (401/403),
+     * cancellation and initial-baseline hard failures propagate.
+     */
+    private suspend fun fetchTokenForFullListing(
+        client: RemoteApi,
+        rootRemote: String,
+        ruleName: String,
+        hasPreviousState: Boolean,
+        notes: MutableList<String>,
+    ): String? {
+        val result = try {
+            client.fetchSyncToken(rootRemote)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HttpStatusException) {
+            if (hasPreviousState && e.code !in TOKEN_FETCH_AUTH_HTTP_CODES) {
+                notes += "${ruleName}: sync-collection sync token fetch failed (HTTP ${e.code}); " +
+                    "previous listing state retained and full listing used"
+                return null
+            }
+            throw e
+        } catch (e: IOException) {
+            if (hasPreviousState) {
+                notes += "${ruleName}: sync-collection sync token fetch failed; " +
+                    "previous listing state retained and full listing used"
+                return null
+            }
+            throw e
+        }
+        return when (result) {
+            is SyncTokenFetchResult.Available -> result.token
+            is SyncTokenFetchResult.Unavailable -> {
+                notes += if (hasPreviousState) {
+                    "${ruleName}: sync-collection sync token unavailable (${result.reason.name}); " +
+                        "previous listing state retained and full listing used"
+                } else {
+                    "${ruleName}: sync-collection sync token unavailable; full listing used"
+                }
+                null
+            }
+        }
     }
 
     /**
@@ -8288,6 +8410,8 @@ class SyncEngine(
         private const val COPY_BUFFER_SIZE = 64 * 1024
         private const val DOWNLOAD_RETRY_BACKOFF_MS = 100L
         private val RETRYABLE_DOWNLOAD_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)
+        /** Token-fetch failures that must surface immediately instead of allowing a fallback full listing. */
+        private val TOKEN_FETCH_AUTH_HTTP_CODES = setOf(401, 403)
         private const val LOG_MESSAGE_LIMIT = 8
         private const val MAX_REMOTE_FILES = 100_000
         private const val MAX_REMOTE_DEPTH = 32
