@@ -25,6 +25,10 @@ import okio.Timeout
 import okio.buffer
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CancellationException
@@ -293,11 +297,17 @@ class WebDavClient(
         // Global 429 cooldown is outermost so it observes the final response
         // of a request (including after per-request retries) and applies the
         // cooldown before every subsequent request on this client.
-        addInterceptor(GlobalBackoffInterceptor(retryTracker))
+        // Report-only hard-cancel predicate hook: lets a predicate flip abort
+        // REPORT retry/backoff and global-cooldown waits between slices without
+        // changing the existing cancellation behavior of other methods.
+        val reportCancelCheck: (Request) -> Boolean = { request ->
+            request.method == SyncCollection.REPORT_METHOD && bandwidthCancelled()
+        }
+        addInterceptor(GlobalBackoffInterceptor(retryTracker, reportCancelCheck))
         if (effectiveRetries > 0) {
-            addInterceptor(RetryInterceptor(effectiveRetries, retryTracker) {
+            addInterceptor(RetryInterceptor(effectiveRetries, retryTracker, {
                 requestRetries.incrementAndGet()
-            })
+            }, reportCancelCheck))
         }
         // DAV-05: proxy routing and Basic 407 proxy auth (applies to every request).
         ProxyConfig.apply(this, proxyType, proxyHost, proxyPort, proxyUsername, proxyPassword)
@@ -539,6 +549,362 @@ class WebDavClient(
             }
             return entries
         }
+    }
+
+    /**
+     * DAV-02 S4: RFC 6578 `REPORT sync-collection` for the collection at
+     * [remoteRelativePath] (relative to the Base URL; empty or "/" = Base URL
+     * collection). The request-URI is the encoded collection URL with a
+     * trailing slash; `Depth: 0`, `Content-Type: application/xml;
+     * charset=utf-8` and the exact XML body from
+     * [SyncCollection.buildReportBody] are sent via REPORT. Auth, TLS, proxy,
+     * timeouts, redirect non-following, global 429 backoff and retry
+     * semantics are the same as other control requests; REPORT is
+     * idempotent/read-only and retried on transient 429/502/503/504/network
+     * errors by [RetryInterceptor], never on protocol/parse failures.
+     *
+     * Path safety: traversal/dot segments, NUL/control characters and
+     * backslashes are rejected before any network request (static error, no
+     * path/token echoed). Both the decoded request path and the percent-encoded
+     * wire path must fit within [SyncCollectionLimits.maxHrefChars] (clamped
+     * to 4096), so encoding expansion (e.g. non-ASCII names) cannot produce an
+     * overlong request path. The expected origin for absolute response hrefs is
+     * derived from the Base URL scheme/host/port (default ports equivalent).
+     * [origin] is a caller-trusted, test/canonicalisation-only override (for
+     * example RFC example hosts); it is validated strictly before any network
+     * request as an `http`/`https` origin with a host/effective port and no
+     * userinfo, query, fragment or non-root path (invalid values throw a static
+     * [IllegalArgumentException] with zero requests sent). Production callers
+     * MUST pass null so the origin always derives from the authenticated Base
+     * URL; never pass untrusted or server-controlled input as [origin].
+     *
+     * Response handling:
+     * - 207: the body is streamed directly into [SyncCollection.parse] (no
+     *   intermediate copy) and read at most `maxXmlBytes + 1` bytes, where
+     *   `maxXmlBytes` is [SyncCollectionLimits.maxXmlBytes] clamped to 8 MiB;
+     *   a declared Content-Length over the cap fails closed before reading.
+     *   Malformed, empty, hostile/DTD/XXE, wrong-namespace,
+     *   duplicate/contradictory, out-of-root, invalid-UTF-8 or oversize bodies
+     *   return a [SyncCollectionReportResult.Multistatus] with
+     *   `response.error != null` / `requiresFallback` (fail closed, no partial
+     *   entries or token). Body read I/O errors fail closed as
+     *   `INPUT_READ_ERROR`; cancellation propagates as [CancellationException].
+     *   Child-403 traversal failures and request-URI 207+507 truncation are
+     *   preserved exactly from the parser.
+     * - 403/507: the error body is read bounded to the clamped `maxXmlBytes`
+     *   (Content-Length precheck plus streaming cap), decoded as strict UTF-8
+     *   (invalid bytes fail closed) and parsed once with
+     *   [SyncCollection.parseErrorBody]. Only `DAV:valid-sync-token` (403) and
+     *   `DAV:number-of-matches-within-limits` (507) return
+     *   [SyncCollectionReportResult.Fallback] carrying that single parsed
+     *   [SyncCollectionErrorBody]; empty/oversized/invalid-UTF-8/malformed/
+     *   DTD/wrong-namespace/HTML or generic 403/507 bodies are never masked as
+     *   fallback and throw [HttpStatusException]. The raw error body is never
+     *   retained.
+     * - 400/405/409/415/422/501 return
+     *   [SyncCollectionReportResult.Fallback] with
+     *   [SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL].
+     * - 401, non-token 403, 404, 429, other 5xx, redirects (never followed)
+     *   and non-207 2xx responses (including 200/204/206) throw
+     *   [HttpStatusException] preserving the HTTP status and Retry-After
+     *   seconds. In particular, HTTP 404 is always a hard
+     *   [HttpStatusException] with `code == 404` (never a fallback or empty
+     *   delta), so S5 can drive its existing missing-root flow from it.
+     *   Exception messages are static and never include the sync token,
+     *   response body, member href or collection path.
+     * - Cancellation: thread interruption, OkHttp call cancellation and the
+     *   client's hard-cancel predicate propagate as [CancellationException].
+     *   For REPORT the predicate is also checked before each retry attempt,
+     *   each retry/backoff sleep slice, each global-cooldown slice and before
+     *   every response body read. Limitation: flipping only the predicate
+     *   cannot interrupt a blocking TCP connect or an in-flight socket read
+     *   mid-call (no watcher thread is created); that flip is observed when
+     *   the socket operation returns or the configured connect/read timeout
+     *   fires. Use OkHttp call cancellation or thread interruption to abort an
+     *   in-flight connect/read promptly.
+     *
+     * Existing client methods and capability probing are unchanged; this
+     * method performs no persistence and never deletes remote resources
+     * (removed-member 404 entries are reported only).
+     */
+    override fun reportSyncCollection(
+        remoteRelativePath: String,
+        syncToken: String?,
+        syncLevel: SyncLevel,
+        limit: Int?,
+        initialSync: Boolean,
+        limits: SyncCollectionLimits,
+        origin: String?,
+    ): SyncCollectionReportResult {
+        if (isReportCancelled(null)) throw CancellationException("Canceled")
+        val effectiveLimits = limits.clamped()
+        val normalizedPath = normalizeSyncCollectionPath(remoteRelativePath, effectiveLimits)
+        val requestPath = decodedServerPath(normalizedPath)
+        if (requestPath.length > effectiveLimits.maxHrefChars) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        val url = WebDavPaths.joinUrl(normalizedBase, normalizedPath).trimEnd('/') + "/"
+        val wirePathLength = url.toHttpUrlOrNull()?.encodedPath?.length ?: url.length
+        if (wirePathLength > effectiveLimits.maxHrefChars) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        val expectedOrigin = origin?.also {
+            validateReportOrigin(it, effectiveLimits, initialSync)
+        } ?: syncCollectionExpectedOrigin()
+            ?: throw IllegalArgumentException("REPORT sync-collection: invalid Base URL")
+        val bodyText = try {
+            SyncCollection.buildReportBody(syncToken, syncLevel, limit)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("REPORT sync-collection: ${e.message ?: "invalid request"}")
+        }
+        val req = request(
+            url,
+            SyncCollection.REPORT_METHOD,
+            bodyText.toRequestBody(SyncCollection.CONTENT_TYPE.toMediaType()),
+        ).newBuilder()
+            .header("Depth", SyncCollection.REPORT_DEPTH)
+            .build()
+        val call = client.newCall(req)
+        val resp = try {
+            call.execute()
+        } catch (e: IOException) {
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            throw e
+        }
+        resp.use { response ->
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            val code = response.code
+            if (code == 207) {
+                val body = response.body
+                if (body != null && body.contentLength() > effectiveLimits.maxXmlBytes) {
+                    return SyncCollectionReportResult.Multistatus(
+                        SyncCollectionResponse(
+                            error = SyncCollectionError(
+                                SyncCollectionErrorCode.INPUT_TOO_LARGE,
+                                "response body exceeds size limit",
+                            ),
+                        ),
+                    )
+                }
+                val parsed = try {
+                    if (body == null) {
+                        SyncCollection.parse(
+                            "",
+                            requestPath,
+                            expectedOrigin,
+                            effectiveLimits,
+                            initialSync,
+                        )
+                    } else {
+                        ReportCancellationInputStream(body.byteStream()) {
+                            isReportCancelled(call)
+                        }.use { input ->
+                            SyncCollection.parse(
+                                input,
+                                requestPath,
+                                expectedOrigin,
+                                effectiveLimits,
+                                initialSync,
+                            )
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    if (isReportCancelled(call)) throw CancellationException("Canceled")
+                    throw e
+                }
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
+                return SyncCollectionReportResult.Multistatus(parsed)
+            }
+            if (code == 403 || code == 507) {
+                val errorText = readReportErrorBody(response, effectiveLimits.maxXmlBytes, call)
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
+                val errorBody = SyncCollection.parseErrorBody(code, errorText, effectiveLimits)
+                val reason = SyncCollectionClient.classifyParsedHttpFallback(code, errorBody)
+                if (reason != null) {
+                    return SyncCollectionReportResult.Fallback(
+                        reason = reason,
+                        httpStatus = code,
+                        errorBody = errorBody,
+                    )
+                }
+                throw reportHttpFailure(code, retryAfter(response))
+            }
+            if (code in setOf(400, 405, 409, 415, 422, 501)) {
+                // Drain a bounded amount so small error bodies do not prevent
+                // connection reuse; classification never inspects these.
+                readReportErrorBody(response, MAX_REPORT_ERROR_DRAIN_BYTES, call)
+                if (isReportCancelled(call)) throw CancellationException("Canceled")
+                return SyncCollectionReportResult.Fallback(
+                    reason = SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL,
+                    httpStatus = code,
+                )
+            }
+            throw reportHttpFailure(code, retryAfter(response))
+        }
+    }
+
+    /**
+     * Validates an explicit REPORT origin override before any network request
+     * (and before building/sending the request body). Reuses
+     * [SyncCollection.parse]'s strict expected-origin validation (http/https
+     * scheme, host, effective port, no userinfo/query/fragment/path) with a
+     * known-valid dummy path so only origin validity can fail. Invalid values
+     * throw a static [IllegalArgumentException] that never echoes the value.
+     */
+    private fun validateReportOrigin(
+        origin: String,
+        limits: SyncCollectionLimits,
+        initialSync: Boolean,
+    ) {
+        val probe = SyncCollection.parse("", "/", origin, limits, initialSync)
+        if (probe.error?.code == SyncCollectionErrorCode.INVALID_EXPECTED_ORIGIN) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid expected origin")
+        }
+    }
+
+    private fun normalizeSyncCollectionPath(
+        remoteRelativePath: String,
+        limits: SyncCollectionLimits,
+    ): String {
+        if (remoteRelativePath.length > limits.maxHrefChars) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        if (remoteRelativePath.any { it == '\u0000' || it == '\\' || it.isISOControl() }) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        if (remoteRelativePath.split('/').any { it == "." || it == ".." }) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        val normalized = WebDavPaths.normalizeRelativePath(remoteRelativePath)
+        if (normalized.length > limits.maxHrefChars) {
+            throw IllegalArgumentException("REPORT sync-collection: invalid collection path")
+        }
+        return normalized
+    }
+
+    /** Base URL origin (scheme/host/effective port) used to validate absolute REPORT hrefs. */
+    private fun syncCollectionExpectedOrigin(): String? {
+        val base = parsedBase ?: return null
+        val scheme = base.scheme
+        if (scheme != "http" && scheme != "https") return null
+        if (base.username.isNotEmpty() || base.password.isNotEmpty()) return null
+        return base.newBuilder()
+            .encodedPath("/")
+            .query(null)
+            .fragment(null)
+            .build()
+            .toString()
+            .trimEnd('/')
+    }
+
+    private fun isReportCancelled(call: okhttp3.Call?): Boolean =
+        call?.isCanceled() == true || Thread.currentThread().isInterrupted || bandwidthCancelled()
+
+    /**
+     * Wraps a REPORT 207 response body stream so each read observes hard
+     * cancellation (call cancel, thread interrupt or the client predicate) and
+     * translates a cancelled network IOException into [CancellationException].
+     * [SyncCollection.parse] only maps IOException to INPUT_READ_ERROR, so
+     * cancellation is thrown as CancellationException to propagate unchanged.
+     */
+    private class ReportCancellationInputStream(
+        private val delegate: InputStream,
+        private val cancelled: () -> Boolean,
+    ) : InputStream() {
+        private fun checkCancelled() {
+            if (cancelled()) throw CancellationException("Canceled")
+        }
+
+        override fun read(): Int {
+            checkCancelled()
+            return try {
+                delegate.read()
+            } catch (e: IOException) {
+                if (cancelled()) throw CancellationException("Canceled")
+                throw e
+            }
+        }
+
+        override fun read(b: ByteArray): Int = read(b, 0, b.size)
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkCancelled()
+            return try {
+                delegate.read(b, off, len)
+            } catch (e: IOException) {
+                if (cancelled()) throw CancellationException("Canceled")
+                throw e
+            }
+        }
+
+        override fun close() = delegate.close()
+    }
+
+    /**
+     * Reads a bounded error body for 403/507 classification (or bounded drain
+     * for unsupported-protocol statuses), at most [maxBytes] bytes including a
+     * declared Content-Length precheck. Decodes strict UTF-8 (invalid bytes
+     * fail closed as null). Returns null on oversize/read failure/invalid
+     * encoding so a generic error is never misclassified as a DAV precondition;
+     * cancellation propagates as [CancellationException].
+     */
+    private fun readReportErrorBody(
+        resp: Response,
+        maxBytes: Int,
+        call: okhttp3.Call,
+    ): String? {
+        val body = resp.body ?: return null
+        if (body.contentLength() > maxBytes) return null
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        try {
+            body.byteStream().use { input ->
+                while (true) {
+                    if (isReportCancelled(call)) throw CancellationException("Canceled")
+                    val remaining = maxBytes - out.size()
+                    val want = minOf(buffer.size, remaining + 1)
+                    if (want <= 0) return null
+                    val read = input.read(buffer, 0, want)
+                    if (read < 0) break
+                    if (read == 0) return null
+                    if (read > remaining) return null
+                    out.write(buffer, 0, read)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            if (isReportCancelled(call)) throw CancellationException("Canceled")
+            return null
+        }
+        return decodeReportUtf8Strict(out.toByteArray())
+    }
+
+    /** Strict UTF-8 decode; returns null on malformed/unmappable bytes. */
+    private fun decodeReportUtf8Strict(bytes: ByteArray): String? {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    /** Static, bounded REPORT error mapping; never includes token/body/href/path. */
+    private fun reportHttpFailure(code: Int, retryAfter: String?): HttpStatusException {
+        if (code in REDIRECT_CODES) {
+            return HttpStatusException(
+                code = code,
+                message = "REPORT sync-collection: server redirects (HTTP $code) — redirects are not followed; " +
+                    "use the final Base URL.",
+                retryAfterSeconds = RetryAfter.parseSeconds(retryAfter),
+            )
+        }
+        return httpFailure("REPORT", "sync-collection", code, retryAfter)
     }
 
     /**
@@ -1491,6 +1857,8 @@ class WebDavClient(
         const val MAX_MULTISTATUS_FAILURES = 10
         /** Maximum detail text length for 207 failures in one exception message. */
         const val MAX_MULTISTATUS_DETAIL_CHARS = 4096
+        /** Bounded drain for unsupported-protocol REPORT error bodies. */
+        private const val MAX_REPORT_ERROR_DRAIN_BYTES = 64 * 1024
 
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
@@ -1849,11 +2217,16 @@ class WebDavClient(
      * from Retry-After (or the bounded fallback) for subsequent requests on
      * this client. Per-request retry sleeps remain capped at 2 s.
      */
-    private class GlobalBackoffInterceptor(private val tracker: RetryAfterTracker) : Interceptor {
+    private class GlobalBackoffInterceptor(
+        private val tracker: RetryAfterTracker,
+        private val extraCancel: (Request) -> Boolean = { false },
+    ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val call = chain.call()
-            tracker.awaitCooldown { call.isCanceled() }
-            val response = chain.proceed(chain.request())
+            val request = chain.request()
+            tracker.awaitCooldown { call.isCanceled() || extraCancel(request) }
+            if (extraCancel(request)) throw IOException("Canceled")
+            val response = chain.proceed(request)
             tracker.onHttpResponse(response.code, response.header("Retry-After"))
             return response
         }
@@ -1872,15 +2245,18 @@ class WebDavClient(
         private val maxAttempts: Int,
         private val retryTracker: RetryAfterTracker,
         private val onRetry: () -> Unit = {},
+        private val extraCancel: (Request) -> Boolean = { false },
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val method = request.method
             val idempotent = method == "GET" || method == "HEAD" || method == "PROPFIND" ||
-                method == "DELETE" || method == "MKCOL" || method == "OPTIONS"
+                method == "REPORT" || method == "DELETE" || method == "MKCOL" ||
+                method == "OPTIONS"
             if (!idempotent || maxAttempts <= 1) return chain.proceed(request)
             var attempt = 1
             while (true) {
+                if (extraCancel(request)) throw IOException("Canceled")
                 var response: Response? = null
                 try {
                     response = chain.proceed(request)
@@ -1897,27 +2273,31 @@ class WebDavClient(
                         ?.let { minOf(it, 2L) * 1_000L }
                         ?: (300L * attempt)
                     response.close()
+                    if (isCancelled(chain, request)) throw IOException("Canceled")
                     onRetry()
-                    sleepCancellable(chain, delay)
+                    sleepCancellable(chain, request, delay)
                     attempt++
                 } catch (e: IOException) {
                     response?.close()
-                    if (attempt >= maxAttempts || chain.call().isCanceled() ||
+                    if (attempt >= maxAttempts || isCancelled(chain, request) ||
                         Thread.currentThread().isInterrupted
                     ) {
                         throw e
                     }
                     onRetry()
-                    sleepCancellable(chain, 300L * attempt)
+                    sleepCancellable(chain, request, 300L * attempt)
                     attempt++
                 }
             }
         }
 
-        private fun sleepCancellable(chain: Interceptor.Chain, delayMs: Long) {
+        private fun isCancelled(chain: Interceptor.Chain, request: Request): Boolean =
+            chain.call().isCanceled() || extraCancel(request)
+
+        private fun sleepCancellable(chain: Interceptor.Chain, request: Request, delayMs: Long) {
             var remaining = delayMs
             while (remaining > 0L) {
-                if (chain.call().isCanceled()) throw IOException("Canceled")
+                if (isCancelled(chain, request)) throw IOException("Canceled")
                 val chunk = minOf(remaining, RetryAfterTracker.WAIT_CHUNK_MS)
                 try {
                     Thread.sleep(chunk)
@@ -1927,7 +2307,7 @@ class WebDavClient(
                 }
                 remaining -= chunk
             }
-            if (chain.call().isCanceled()) throw IOException("Canceled")
+            if (isCancelled(chain, request)) throw IOException("Canceled")
         }
     }
 }
@@ -2198,6 +2578,50 @@ interface RemoteApi {
      * the before/after delta per transfer.
      */
     fun requestRetryCount(): Long = 0L
+
+    /**
+     * Optional DAV-02 S4 RFC 6578 `REPORT sync-collection` transport.
+     * Default returns a fail-closed unsupported-protocol fallback (no
+     * request, no delta/token) so existing remote fakes/implementations keep
+     * compiling and callers fall back to full PROPFIND. [WebDavClient]
+     * overrides this with the real transport.
+     */
+    fun reportSyncCollection(
+        remoteRelativePath: String,
+        syncToken: String?,
+        syncLevel: SyncLevel,
+        limit: Int? = null,
+        initialSync: Boolean = false,
+        limits: SyncCollectionLimits = SyncCollectionLimits(),
+        origin: String? = null,
+    ): SyncCollectionReportResult = SyncCollectionReportResult.Fallback(
+        reason = SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL,
+        httpStatus = null,
+    )
+
+    /**
+     * Convenience overload selecting `sync-level: infinite` when [recursive]
+     * is true and `1` otherwise (RFC 6578 §3.3/§3.5.1). Default delegates to
+     * the [SyncLevel] overload; existing fakes override neither and get the
+     * fail-closed unsupported fallback.
+     */
+    fun reportSyncCollection(
+        remoteRelativePath: String,
+        syncToken: String?,
+        recursive: Boolean,
+        limit: Int? = null,
+        initialSync: Boolean = false,
+        limits: SyncCollectionLimits = SyncCollectionLimits(),
+        origin: String? = null,
+    ): SyncCollectionReportResult = reportSyncCollection(
+        remoteRelativePath,
+        syncToken,
+        SyncCollection.syncLevelFor(recursive),
+        limit,
+        initialSync,
+        limits,
+        origin,
+    )
 
     /**
      * Optional capability probe (DAV-01). Default null keeps existing remote
