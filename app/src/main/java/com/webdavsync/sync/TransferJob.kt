@@ -1,5 +1,6 @@
 package com.webdavsync.sync
 
+import com.webdavsync.data.SyncMode
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -30,14 +31,29 @@ import java.util.Locale
  *   Within each phase paths are sorted deterministically; duplicate paths
  *   (within or across phases) and duplicate dedupe keys are rejected.
  * - Composite operations are represented as a single [AtomicJobGroup] with
- *   an ordered stage list, e.g. conflict keep-both = copy local + upload
- *   conflict copy + verify + restore canonical (backup/temp/verify/promote)+
- *   commit; replace upload = trash + upload + verify + commit; replace
- *   download = backup + temp download + verify + promote + commit. Scheduler
- *   execution holds path locks and stage sequencing for the whole group.
+ *   an ordered stage list whose boundaries match the engine's real atomic
+ *   spans: conflict keep-both = copy local + upload conflict copy + verify +
+ *   commit copy record (intermediate safe boundary, copy committed even if
+ *   restore is deferred) + download canonical temp + verify + local backup +
+ *   promote + commit canonical; replace upload = trash + upload + verify +
+ *   commit (no stop between trash and replacement PUT/verify); replace
+ *   download = preflight + download temp + verify + local backup + promote +
+ *   commit; delete-during-expiry requires an approved baseline record.
+ *   Each [StageSpec] declares whether stopping before it is safe
+ *   ([StageSpec.stoppableBefore]) and whether completing it is a durable
+ *   commit boundary ([StageSpec.commitBoundary]). Scheduler execution holds
+ *   path locks and stage sequencing for the whole group, and checks stop
+ *   requests only at `stoppableBefore` boundaries (finishing any atomic span
+ *   through its required commit).
+ * - [JobPlanInput] mirrors the current engine contract: conflict keep-both
+ *   eligibility requires two-way mode, `keepBothConflictCopies = true` and no
+ *   integrity-mismatch marker on the baseline. Deleting remote/local paths or
+ *   expiring a local path requires a baseline record in `baselines`.
  * - `JobStage` is the per-job lifecycle state machine (distinct from the
  *   executable [StageSpec] steps in a group). Transitions are strictly
- *   validated by [JobStateMachine].
+ *   validated by [JobStateMachine]; the scheduler carries a lightweight
+ *   [JobLifecycle] per group and reports the terminal lifecycle stage in its
+ *   result.
  */
 enum class JobPhase(val order: Int) {
     UPLOADS(1),
@@ -96,8 +112,8 @@ enum class JobStage {
 object JobStateMachine {
     private val allowed: Map<JobStage, Set<JobStage>> = mapOf(
         JobStage.DISCOVERED to setOf(
-            JobStage.PREFLIGHT, JobStage.READY, JobStage.SKIPPED,
-            JobStage.CANCELLED, JobStage.BLOCKED,
+            JobStage.PREFLIGHT, JobStage.READY, JobStage.FAILED,
+            JobStage.SKIPPED, JobStage.CANCELLED, JobStage.BLOCKED,
         ),
         JobStage.PREFLIGHT to setOf(
             JobStage.READY, JobStage.FAILED, JobStage.SKIPPED,
@@ -143,6 +159,16 @@ object JobStateMachine {
         transition(from, to).getOrThrow()
 }
 
+/** Lightweight validated lifecycle tracker used by the scheduler per group. */
+class JobLifecycle {
+    var stage: JobStage = JobStage.DISCOVERED
+        private set
+
+    fun transition(to: JobStage) {
+        stage = JobStateMachine.requireTransition(stage, to)
+    }
+}
+
 class JobTransitionException(val from: JobStage, val to: JobStage) :
     IllegalStateException("Illegal job stage transition: $from -> $to")
 
@@ -159,56 +185,80 @@ enum class StageKind {
     TRASH_LOCAL,
     DELETE_LOCAL,
     VERIFY_BASELINE,
+    COMMIT_COPY,
     COMMIT,
 }
 
-/** One executable stage inside an [AtomicJobGroup]'s ordered stage list. */
+/**
+ * One executable stage inside an [AtomicJobGroup]'s ordered stage list.
+ *
+ * [stoppableBefore] declares a safe scheduler boundary before the stage:
+ * `false` is used once a mutating span has started so a stop request can never
+ * strand a destructive change (e.g. between remote trash and replacement
+ * PUT/verify, or between local backup and promote/commit). [commitBoundary]
+ * marks a durable commit (the terminal [StageKind.COMMIT] and the conflict
+ * copy's intermediate [StageKind.COMMIT_COPY]): once completed it is reported
+ * in `GroupResult.committedStages` and must never be lost by a later stop.
+ */
 data class StageSpec(
     val kind: StageKind,
     val label: String? = null,
+    val stoppableBefore: Boolean = true,
+    val commitBoundary: Boolean = false,
 )
 
 /** Canonical bounded stage plans per job kind (composite groups stay atomic). */
 object JobStages {
-    private fun pre() = StageSpec(StageKind.PREFLIGHT)
-    private fun commit() = StageSpec(StageKind.COMMIT)
+    private fun pre() = StageSpec(StageKind.PREFLIGHT, stoppableBefore = true)
+    private fun safe(kind: StageKind) = StageSpec(kind, stoppableBefore = true)
+    private fun atomic(kind: StageKind) = StageSpec(kind, stoppableBefore = false)
+    private fun commit(kind: StageKind = StageKind.COMMIT) =
+        StageSpec(kind, stoppableBefore = false, commitBoundary = true)
 
     fun forKind(kind: JobKind): List<StageSpec> = when (kind) {
         JobKind.UPLOAD -> listOf(
-            pre(), StageSpec(StageKind.UPLOAD), StageSpec(StageKind.VERIFY_UPLOAD), commit(),
+            pre(), safe(StageKind.UPLOAD), atomic(StageKind.VERIFY_UPLOAD),
+            commit(),
         )
         JobKind.DOWNLOAD -> listOf(
-            pre(), StageSpec(StageKind.DOWNLOAD), StageSpec(StageKind.VERIFY_DOWNLOAD), commit(),
+            pre(), safe(StageKind.DOWNLOAD), atomic(StageKind.VERIFY_DOWNLOAD),
+            commit(),
         )
+        // Once the remote copy is trashed, the replacement PUT + verify +
+        // commit is one non-stoppable span: never stop between trash and upload.
         JobKind.REPLACE_UPLOAD -> listOf(
-            pre(), StageSpec(StageKind.TRASH_REMOTE), StageSpec(StageKind.UPLOAD),
-            StageSpec(StageKind.VERIFY_UPLOAD), commit(),
+            pre(), safe(StageKind.TRASH_REMOTE), atomic(StageKind.UPLOAD),
+            atomic(StageKind.VERIFY_UPLOAD), commit(),
         )
+        // Engine order: verify snapshot -> download/verify temp -> back up
+        // existing local only after temp is verified -> promote -> commit.
+        // Backup + promote + commit form one non-stoppable span.
         JobKind.REPLACE_DOWNLOAD -> listOf(
-            pre(), StageSpec(StageKind.BACKUP_LOCAL), StageSpec(StageKind.DOWNLOAD),
-            StageSpec(StageKind.VERIFY_DOWNLOAD), StageSpec(StageKind.PROMOTE_LOCAL), commit(),
+            pre(), safe(StageKind.DOWNLOAD), atomic(StageKind.VERIFY_DOWNLOAD),
+            safe(StageKind.BACKUP_LOCAL), atomic(StageKind.PROMOTE_LOCAL), commit(),
         )
         JobKind.DELETE_REMOTE -> listOf(
-            pre(), StageSpec(StageKind.VERIFY_BASELINE), StageSpec(StageKind.TRASH_REMOTE), commit(),
+            pre(), safe(StageKind.VERIFY_BASELINE), safe(StageKind.TRASH_REMOTE), commit(),
         )
         JobKind.DELETE_LOCAL -> listOf(
-            pre(), StageSpec(StageKind.VERIFY_BASELINE), StageSpec(StageKind.TRASH_LOCAL), commit(),
+            pre(), safe(StageKind.VERIFY_BASELINE), safe(StageKind.TRASH_LOCAL), commit(),
         )
-        // Keep-both conflict: copy local conflict copy, upload it, verify, then
-        // backup/download-temp/verify/promote the canonical remote copy, then
-        // commit atomically as one group.
+        // Keep-both conflict matches the engine's real safe boundary: copy
+        // local + upload copy + verify + commit copy record (copy committed
+        // even if restore is deferred), then restore canonical remote:
+        // download/verify temp -> backup old local -> promote -> commit.
         JobKind.CONFLICT_COPY -> listOf(
-            pre(), StageSpec(StageKind.COPY_LOCAL), StageSpec(StageKind.UPLOAD),
-            StageSpec(StageKind.VERIFY_UPLOAD), StageSpec(StageKind.BACKUP_LOCAL),
-            StageSpec(StageKind.DOWNLOAD), StageSpec(StageKind.VERIFY_DOWNLOAD),
-            StageSpec(StageKind.PROMOTE_LOCAL), commit(),
+            pre(), safe(StageKind.COPY_LOCAL), atomic(StageKind.UPLOAD),
+            atomic(StageKind.VERIFY_UPLOAD), commit(StageKind.COMMIT_COPY),
+            safe(StageKind.DOWNLOAD), atomic(StageKind.VERIFY_DOWNLOAD),
+            safe(StageKind.BACKUP_LOCAL), atomic(StageKind.PROMOTE_LOCAL), commit(),
         )
         JobKind.EXPIRE_LOCAL -> listOf(
-            pre(), StageSpec(StageKind.VERIFY_BASELINE), StageSpec(StageKind.DELETE_LOCAL), commit(),
+            pre(), safe(StageKind.VERIFY_BASELINE), safe(StageKind.DELETE_LOCAL), commit(),
         )
     }
 
-    fun validate(stages: List<StageSpec>): List<JobValidationError> {
+    private fun validateCommon(stages: List<StageSpec>): List<JobValidationError> {
         val errors = mutableListOf<JobValidationError>()
         if (stages.isEmpty()) {
             errors += JobValidationError(
@@ -234,6 +284,22 @@ object JobStages {
                     "stage[$index] label is blank or exceeds bounds/control characters",
                 )
             }
+            if (stage.commitBoundary &&
+                stage.kind != StageKind.COMMIT && stage.kind != StageKind.COMMIT_COPY
+            ) {
+                errors += JobValidationError(
+                    JobValidationCode.INVALID_STAGE_LIST,
+                    "stage[$index] ${stage.kind.name} cannot be a commit boundary",
+                )
+            }
+            if ((stage.kind == StageKind.COMMIT || stage.kind == StageKind.COMMIT_COPY) &&
+                (!stage.commitBoundary || stage.stoppableBefore)
+            ) {
+                errors += JobValidationError(
+                    JobValidationCode.INVALID_STAGE_LIST,
+                    "stage[$index] ${stage.kind.name} must be a non-stoppable commit boundary",
+                )
+            }
         }
         val preflights = stages.count { it.kind == StageKind.PREFLIGHT }
         if (preflights != 1 || stages.first().kind != StageKind.PREFLIGHT) {
@@ -247,6 +313,54 @@ object JobStages {
             errors += JobValidationError(
                 JobValidationCode.INVALID_STAGE_LIST,
                 "stage list must end with exactly one COMMIT stage",
+            )
+        } else if (!stages.last().commitBoundary || stages.last().stoppableBefore) {
+            errors += JobValidationError(
+                JobValidationCode.INVALID_STAGE_LIST,
+                "terminal COMMIT stage must be a non-stoppable commit boundary",
+            )
+        }
+        val copyCommits = stages.withIndex().filter { it.value.kind == StageKind.COMMIT_COPY }
+        if (copyCommits.size > 1) {
+            errors += JobValidationError(
+                JobValidationCode.INVALID_STAGE_LIST,
+                "stage list may contain at most one COMMIT_COPY stage",
+            )
+        }
+        copyCommits.forEach { (index, stage) ->
+            if (index == stages.lastIndex) {
+                errors += JobValidationError(
+                    JobValidationCode.INVALID_STAGE_LIST,
+                    "COMMIT_COPY must be an intermediate commit before the terminal COMMIT",
+                )
+            }
+        }
+        return errors
+    }
+
+    /** Structural validation without a job kind (generic invariants only). */
+    fun validate(stages: List<StageSpec>): List<JobValidationError> = validateCommon(stages)
+
+    /**
+     * Canonical per-kind validation: stage kinds, order, stoppable boundaries
+     * and commit boundaries must match [forKind] exactly (labels may vary).
+     * Malformed custom stage lists are rejected rather than executed unsafely.
+     */
+    fun validate(kind: JobKind, stages: List<StageSpec>): List<JobValidationError> {
+        val errors = validateCommon(stages).toMutableList()
+        val canonical = forKind(kind)
+        val matches = stages.size == canonical.size && stages.indices.all { index ->
+            val actual = stages[index]
+            val expected = canonical[index]
+            actual.kind == expected.kind &&
+                actual.stoppableBefore == expected.stoppableBefore &&
+                actual.commitBoundary == expected.commitBoundary
+        }
+        if (!matches) {
+            errors += JobValidationError(
+                JobValidationCode.INVALID_STAGE_LIST,
+                "stage list must match the canonical ${kind.name} plan " +
+                    "(kinds, safe boundaries and commit boundaries)",
             )
         }
         return errors
@@ -282,6 +396,7 @@ enum class JobValidationCode {
     INVALID_BASELINE_TIME,
     INVALID_BASELINE_ETAG,
     INVALID_BASELINE_HASH,
+    MISSING_BASELINE_RECORD,
     INVALID_STAGE_LIST,
     INVALID_STAGE_LABEL,
     INVALID_PHASE,
@@ -320,8 +435,10 @@ data class JobValidationError(
     )
 }
 
-class JobValidationException(val errors: List<JobValidationError>) :
+class JobValidationException(errors: List<JobValidationError>) :
     IllegalArgumentException(formatErrors(errors)) {
+    /** Defensive copy: mutating the caller's list cannot change thrown errors. */
+    val errors: List<JobValidationError> = errors.toList()
     val codes: List<JobValidationCode> get() = errors.map { it.code }
 
     companion object {
@@ -493,8 +610,65 @@ object JobKeys {
      */
     fun accountBinding(accountIdentity: String): String = sha256Hex(accountIdentity)
 
+    /**
+     * Normalizes only the URL scheme and host for account binding (plus drops
+     * the default http/https port and trailing slashes); the path (including
+     * its case) is preserved because WebDAV base paths are case-sensitive
+     * (`/Dav` and `/dav` are different collections).
+     */
+    fun normalizeBaseUrlForBinding(baseUrl: String): String {
+        val trimmed = baseUrl.trim()
+        val sep = trimmed.indexOf("://")
+        if (sep <= 0) return trimmed.trimEnd('/')
+        val scheme = trimmed.substring(0, sep).lowercase(Locale.ROOT)
+        val rest = trimmed.substring(sep + 3)
+        val authEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (authEnd < 0) rest else rest.substring(0, authEnd)
+        val tail = if (authEnd < 0) "" else rest.substring(authEnd)
+        val at = authority.lastIndexOf('@')
+        val userInfo = if (at >= 0) authority.substring(0, at + 1) else ""
+        val hostPort = if (at >= 0) authority.substring(at + 1) else authority
+        val host: String
+        val port: String?
+        if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close >= 0) {
+                host = hostPort.substring(0, close + 1)
+                port = if (close + 1 < hostPort.length && hostPort[close + 1] == ':') {
+                    hostPort.substring(close + 2)
+                } else {
+                    null
+                }
+            } else {
+                host = hostPort
+                port = null
+            }
+        } else {
+            val colon = hostPort.lastIndexOf(':')
+            if (colon >= 0 && hostPort.indexOf(':') == colon) {
+                host = hostPort.substring(0, colon)
+                port = hostPort.substring(colon + 1)
+            } else {
+                host = hostPort
+                port = null
+            }
+        }
+        val lowerHost = host.lowercase(Locale.ROOT)
+        val defaultPort = when (scheme) {
+            "http" -> "80"
+            "https" -> "443"
+            else -> null
+        }
+        val keptPort = port?.takeIf { it.isNotEmpty() && it != defaultPort }
+        val normalizedAuthority = userInfo + lowerHost + (keptPort?.let { ":$it" } ?: "")
+        val queryIdx = tail.indexOfFirst { it == '?' || it == '#' }
+        val pathPart = if (queryIdx < 0) tail else tail.substring(0, queryIdx)
+        val suffix = if (queryIdx < 0) "" else tail.substring(queryIdx)
+        return "$scheme://$normalizedAuthority${pathPart.trimEnd('/')}$suffix"
+    }
+
     fun accountBinding(baseUrl: String, username: String): String {
-        val canonicalBase = baseUrl.trim().trimEnd('/').lowercase(Locale.ROOT)
+        val canonicalBase = normalizeBaseUrlForBinding(baseUrl)
         val canonicalUser = username.trim()
         return sha256Hex("$canonicalBase\n$canonicalUser")
     }
@@ -658,7 +832,7 @@ data class JobBaseline(
 }
 
 /** One path operation. Stage lists live on the enclosing [AtomicJobGroup]. */
-data class TransferJob(
+class TransferJob(
     val id: String,
     val kind: JobKind,
     val pathKey: PathKey,
@@ -666,8 +840,26 @@ data class TransferJob(
     val destructive: Boolean = kind.destructive,
     val dedupeKey: String? = null,
     val baseline: JobBaseline = JobBaseline(),
-    val dependencies: List<String> = emptyList(),
+    dependencies: List<String> = emptyList(),
 ) {
+    /** Defensive copy: mutating the caller's list cannot desync the job. */
+    val dependencies: List<String> = dependencies.toList()
+
+    fun copy(
+        id: String = this.id,
+        kind: JobKind = this.kind,
+        pathKey: PathKey = this.pathKey,
+        phaseGroup: JobPhase = this.phaseGroup,
+        destructive: Boolean = this.destructive,
+        dedupeKey: String? = this.dedupeKey,
+        baseline: JobBaseline = this.baseline,
+        dependencies: List<String> = this.dependencies,
+    ): TransferJob = TransferJob(
+        id = id, kind = kind, pathKey = pathKey, phaseGroup = phaseGroup,
+        destructive = destructive, dedupeKey = dedupeKey, baseline = baseline,
+        dependencies = dependencies,
+    )
+
     fun validate(): List<JobValidationError> {
         val errors = mutableListOf<JobValidationError>()
         JobPaths.validateId(id, group = false)?.let { errors += it.withContext(jobId = id) }
@@ -695,6 +887,7 @@ data class TransferJob(
             )
         }
         val seen = HashSet<String>()
+        var selfReported = false
         for (dep in dependencies) {
             if (JobPaths.validateId(dep, group = false) != null) {
                 errors += JobValidationError(
@@ -704,11 +897,15 @@ data class TransferJob(
                 )
             }
             if (dep == id) {
-                errors += JobValidationError(
-                    JobValidationCode.SELF_DEPENDENCY,
-                    "job must not depend on itself",
-                    jobId = id,
-                )
+                if (!selfReported) {
+                    selfReported = true
+                    errors += JobValidationError(
+                        JobValidationCode.SELF_DEPENDENCY,
+                        "job must not depend on itself",
+                        jobId = id,
+                    )
+                }
+                continue
             }
             if (!seen.add(dep)) {
                 errors += JobValidationError(
@@ -720,6 +917,29 @@ data class TransferJob(
         }
         return errors
     }
+
+    override fun equals(other: Any?): Boolean =
+        other is TransferJob &&
+            id == other.id && kind == other.kind && pathKey == other.pathKey &&
+            phaseGroup == other.phaseGroup && destructive == other.destructive &&
+            dedupeKey == other.dedupeKey && baseline == other.baseline &&
+            dependencies == other.dependencies
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + pathKey.hashCode()
+        result = 31 * result + phaseGroup.hashCode()
+        result = 31 * result + destructive.hashCode()
+        result = 31 * result + (dedupeKey?.hashCode() ?: 0)
+        result = 31 * result + baseline.hashCode()
+        result = 31 * result + dependencies.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "TransferJob(id=$id, kind=$kind, pathKey=$pathKey, phaseGroup=$phaseGroup, " +
+            "destructive=$destructive, dedupeKey=$dedupeKey, dependencies=$dependencies)"
 }
 
 /**
@@ -727,23 +947,46 @@ data class TransferJob(
  * order without interleaving inside the group; path locks for [pathKeys] are
  * held for the entire group. A shared path group may contain multiple jobs
  * with the same [PathKey]; separate groups may not share a [PathKey].
+ * Caller collections are defensively copied so later mutation cannot desync
+ * validation/execution.
  */
-data class AtomicJobGroup(
+class AtomicJobGroup(
     val id: String,
     val kind: JobKind,
     val phaseGroup: JobPhase = kind.phaseGroup,
-    val jobs: List<TransferJob>,
-    val stages: List<StageSpec> = JobStages.forKind(kind),
+    jobs: List<TransferJob>,
+    stages: List<StageSpec> = JobStages.forKind(kind),
     val destructive: Boolean = kind.destructive,
     val dedupeKey: String? = null,
-    val dependencies: List<String> = emptyList(),
-    val extraPathKeys: List<PathKey> = emptyList(),
+    dependencies: List<String> = emptyList(),
+    extraPathKeys: List<PathKey> = emptyList(),
 ) {
+    val jobs: List<TransferJob> = jobs.toList()
+    val stages: List<StageSpec> = stages.toList()
+    val dependencies: List<String> = dependencies.toList()
+    val extraPathKeys: List<PathKey> = extraPathKeys.toList()
+
     /** Deterministic canonical sorted union of all paths touched by this group. */
-    val pathKeys: List<PathKey>
-        get() = (jobs.map { it.pathKey } + extraPathKeys).distinct().sorted()
+    val pathKeys: List<PathKey> =
+        (this.jobs.map { it.pathKey } + this.extraPathKeys).distinct().sorted()
 
     val primaryJob: TransferJob get() = jobs.first()
+
+    fun copy(
+        id: String = this.id,
+        kind: JobKind = this.kind,
+        phaseGroup: JobPhase = this.phaseGroup,
+        jobs: List<TransferJob> = this.jobs,
+        stages: List<StageSpec> = this.stages,
+        destructive: Boolean = this.destructive,
+        dedupeKey: String? = this.dedupeKey,
+        dependencies: List<String> = this.dependencies,
+        extraPathKeys: List<PathKey> = this.extraPathKeys,
+    ): AtomicJobGroup = AtomicJobGroup(
+        id = id, kind = kind, phaseGroup = phaseGroup, jobs = jobs, stages = stages,
+        destructive = destructive, dedupeKey = dedupeKey, dependencies = dependencies,
+        extraPathKeys = extraPathKeys,
+    )
 
     fun validate(): List<JobValidationError> {
         val errors = mutableListOf<JobValidationError>()
@@ -794,7 +1037,7 @@ data class AtomicJobGroup(
             )
         }
         jobs.forEach { errors += it.validate().map { e -> e.withContext(groupId = id) } }
-        JobStages.validate(stages).forEach {
+        JobStages.validate(kind, stages).forEach {
             errors += it.withContext(groupId = id, phaseGroup = phaseGroup)
         }
         JobPaths.validateDedupeKey(dedupeKey)?.let { errors += it.withContext(groupId = id) }
@@ -806,6 +1049,7 @@ data class AtomicJobGroup(
             )
         }
         val seenDeps = HashSet<String>()
+        var selfReported = false
         for (dep in dependencies) {
             if (JobPaths.validateId(dep, group = true) != null) {
                 errors += JobValidationError(
@@ -815,11 +1059,15 @@ data class AtomicJobGroup(
                 )
             }
             if (dep == id) {
-                errors += JobValidationError(
-                    JobValidationCode.SELF_DEPENDENCY,
-                    "group must not depend on itself",
-                    groupId = id,
-                )
+                if (!selfReported) {
+                    selfReported = true
+                    errors += JobValidationError(
+                        JobValidationCode.SELF_DEPENDENCY,
+                        "group must not depend on itself",
+                        groupId = id,
+                    )
+                }
+                continue
             }
             if (!seenDeps.add(dep)) {
                 errors += JobValidationError(
@@ -829,12 +1077,20 @@ data class AtomicJobGroup(
                 )
             }
         }
+        val jobPathKeys = jobs.map { it.pathKey }.toSet()
         if (extraPathKeys.size > TransferJobLimits.MAX_PATHS_PER_GROUP ||
             extraPathKeys.distinct().size != extraPathKeys.size
         ) {
             errors += JobValidationError(
                 JobValidationCode.INVALID_PATH_GROUP,
                 "extraPathKeys must be distinct and bounded by ${TransferJobLimits.MAX_PATHS_PER_GROUP}",
+                groupId = id, phaseGroup = phaseGroup,
+            )
+        }
+        if (extraPathKeys.any { it in jobPathKeys }) {
+            errors += JobValidationError(
+                JobValidationCode.INVALID_PATH_GROUP,
+                "extraPathKeys must not collide with the group's job path keys",
                 groupId = id, phaseGroup = phaseGroup,
             )
         }
@@ -847,17 +1103,92 @@ data class AtomicJobGroup(
         }
         return errors
     }
+
+    override fun equals(other: Any?): Boolean =
+        other is AtomicJobGroup &&
+            id == other.id && kind == other.kind && phaseGroup == other.phaseGroup &&
+            jobs == other.jobs && stages == other.stages &&
+            destructive == other.destructive && dedupeKey == other.dedupeKey &&
+            dependencies == other.dependencies && extraPathKeys == other.extraPathKeys
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + phaseGroup.hashCode()
+        result = 31 * result + jobs.hashCode()
+        result = 31 * result + stages.hashCode()
+        result = 31 * result + destructive.hashCode()
+        result = 31 * result + (dedupeKey?.hashCode() ?: 0)
+        result = 31 * result + dependencies.hashCode()
+        result = 31 * result + extraPathKeys.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "AtomicJobGroup(id=$id, kind=$kind, phaseGroup=$phaseGroup, jobs=$jobs, " +
+            "stages=$stages, destructive=$destructive, dedupeKey=$dedupeKey, " +
+            "dependencies=$dependencies, extraPathKeys=$extraPathKeys)"
 }
 
-/** Deterministic phase-ordered DAG of atomic job groups. */
-data class JobGraph(val groups: List<AtomicJobGroup> = emptyList()) {
+/** Iterative (depth-safe) cycle detector shared by graph/scheduler validation. */
+internal object JobDependencyValidation {
+    fun detectCycles(
+        nodes: List<String>,
+        edges: (String) -> List<String>,
+        onCycle: (String) -> Unit,
+    ) {
+        val state = HashMap<String, Int>() // 0 unvisited, 1 visiting, 2 done
+        val reported = HashSet<String>()
+        for (start in nodes) {
+            if ((state[start] ?: 0) != 0) continue
+            val stackNodes = ArrayList<String>()
+            val stackEdges = ArrayList<List<String>>()
+            val stackPos = ArrayList<Int>()
+            fun push(node: String) {
+                state[node] = 1
+                stackNodes.add(node)
+                stackEdges.add(edges(node))
+                stackPos.add(0)
+            }
+            push(start)
+            while (stackNodes.isNotEmpty()) {
+                val top = stackNodes.lastIndex
+                val node = stackNodes[top]
+                val adj = stackEdges[top]
+                val pos = stackPos[top]
+                if (pos < adj.size) {
+                    stackPos[top] = pos + 1
+                    val next = adj[pos]
+                    when (state[next] ?: 0) {
+                        0 -> push(next)
+                        1 -> if (reported.add(node)) onCycle(node)
+                        else -> Unit
+                    }
+                } else {
+                    state[node] = 2
+                    stackNodes.removeAt(top)
+                    stackEdges.removeAt(top)
+                    stackPos.removeAt(top)
+                }
+            }
+        }
+    }
+}
+
+/** Deterministic phase-ordered DAG of atomic job groups (defensive-copy list). */
+class JobGraph(groups: List<AtomicJobGroup> = emptyList()) {
+    val groups: List<AtomicJobGroup> = groups.toList()
+
     val groupIds: List<String> get() = groups.map { it.id }
+
+    fun copy(groups: List<AtomicJobGroup> = this.groups): JobGraph = JobGraph(groups)
 
     fun summary(): JobGraphSummary = JobGraphSummary(
         groupCount = groups.size,
         jobCount = groups.sumOf { it.jobs.size },
         destructiveGroupCount = groups.count { it.destructive },
-        phaseCounts = groups.groupingBy { it.phaseGroup }.eachCount().toSortedMap { a, b -> a.order - b.order },
+        phaseCounts = groups.groupingBy { it.phaseGroup }.eachCount()
+            .toSortedMap { a, b -> a.order - b.order },
     )
 
     fun validate(): List<JobValidationError> {
@@ -948,9 +1279,9 @@ data class JobGraph(val groups: List<AtomicJobGroup> = emptyList()) {
                 }
             }
         }
-        detectCycles(
-            nodes = groups.map { it.id },
-            edges = { id -> groupById[id]?.dependencies.orEmpty().filter { it in groupById } },
+        JobDependencyValidation.detectCycles(
+            nodes = groups.map { it.id }.distinct(),
+            edges = { id -> groupById[id]?.dependencies.orEmpty().distinct().filter { it in groupById && it != id } },
             onCycle = { id ->
                 errors += JobValidationError(
                     JobValidationCode.DEPENDENCY_CYCLE,
@@ -962,7 +1293,7 @@ data class JobGraph(val groups: List<AtomicJobGroup> = emptyList()) {
 
         // Job dependency validation (global job id namespace).
         val jobById = HashMap<String, TransferJob>()
-        for (group in groups) for (job in group.jobs) jobById[job.id] = job
+        for (group in groups) for (job in group.jobs) jobById.putIfAbsent(job.id, job)
         for (group in groups) {
             for (job in group.jobs) {
                 for (dep in job.dependencies) {
@@ -977,9 +1308,9 @@ data class JobGraph(val groups: List<AtomicJobGroup> = emptyList()) {
                 }
             }
         }
-        detectCycles(
+        JobDependencyValidation.detectCycles(
             nodes = jobById.keys.toList(),
-            edges = { id -> jobById[id]?.dependencies.orEmpty().filter { it in jobById } },
+            edges = { id -> jobById[id]?.dependencies.orEmpty().distinct().filter { it in jobById && it != id } },
             onCycle = { id ->
                 errors += JobValidationError(
                     JobValidationCode.DEPENDENCY_CYCLE,
@@ -991,63 +1322,139 @@ data class JobGraph(val groups: List<AtomicJobGroup> = emptyList()) {
         return errors
     }
 
-    companion object {
-        private fun detectCycles(
-            nodes: List<String>,
-            edges: (String) -> List<String>,
-            onCycle: (String) -> Unit,
-        ) {
-            val state = HashMap<String, Int>() // 0 unvisited, 1 visiting, 2 done
-            val reported = HashSet<String>()
-            fun visit(node: String) {
-                state[node] = 1
-                for (next in edges(node)) {
-                    when (state[next] ?: 0) {
-                        0 -> visit(next)
-                        1 -> if (reported.add(node)) onCycle(node)
-                    }
-                }
-                state[node] = 2
-            }
-            for (node in nodes) {
-                if ((state[node] ?: 0) == 0) visit(node)
-            }
-        }
-    }
+    override fun equals(other: Any?): Boolean = other is JobGraph && groups == other.groups
+    override fun hashCode(): Int = groups.hashCode()
+    override fun toString(): String = "JobGraph(groups=$groups)"
 }
 
-data class JobGraphSummary(
+class JobGraphSummary(
     val groupCount: Int,
     val jobCount: Int,
     val destructiveGroupCount: Int,
-    val phaseCounts: Map<JobPhase, Int>,
-)
+    phaseCounts: Map<JobPhase, Int>,
+) {
+    val phaseCounts: Map<JobPhase, Int> = phaseCounts.toMap()
+}
 
 /**
  * Pure DTO mirroring the current Planner/SyncPlan action lists plus the
- * engine's conflict/keep-both and expiry inputs. The engine maps its plan to
- * this DTO in Slice B; tests can construct it directly.
+ * engine's conflict/keep-both, rule mode and expiry inputs. The engine maps
+ * its plan to this DTO in Slice B; tests can construct it directly.
  *
- * `baselines` / `localIdentities` / `dedupeKeys` are keyed by logical
- * relative path. Unknown map keys are ignored. `conflicts` and
- * `lateConflicts` are combined and sorted (matching the engine); duplicate
- * paths across any phase list are rejected as a defense-in-depth contract.
+ * Contract aligned with the engine:
+ * - [syncMode] defaults to [SyncMode.TWO_WAY]. Conflict keep-both copies are
+ *   eligible only when `keepBothConflictCopies == true`, `syncMode ==
+ *   SyncMode.TWO_WAY` and the conflict path's baseline does not carry an
+ *   `integrityMismatch` marker. One-way rules and integrity-mismatch markers
+ *   still validate conflict paths (and duplicates) but emit no destructive
+ *   [JobKind.CONFLICT_COPY] group; Slice B must resolve them explicitly.
+ * - Deleting a remote/local path or expiring a local path requires an entry
+ *   in [baselines] for that path (baseline record), mirroring the engine's
+ *   refusal to delete untracked paths.
+ * - [conflictCopyPaths] optionally maps a conflict's logical relative path to
+ *   the deterministic/known conflict-copy relative path (the engine generates
+ *   `name.conflict-phone-<UTC-stamp>.ext` at action time). When supplied the
+ *   builder adds the copy's [PathKey] to `extraPathKeys` so the group locks
+ *   both keys and collisions are rejected. When omitted (dynamic timestamped
+ *   copy names unknown at build time), the group has no extra path key; Slice
+ *   B must use [JobGraphBuilder.conflictCopyPathKey] for the generated copy
+ *   path, reject collisions with graph paths, and acquire/lock it atomically
+ *   with the group.
+ * - `baselines` / `localIdentities` / `dedupeKeys` / `conflictCopyPaths` are
+ *   keyed by logical relative path. Unknown map keys are ignored. `conflicts`
+ *   and `lateConflicts` are combined and sorted (matching the engine);
+ *   duplicate paths across any phase list or copy mapping are rejected as a
+ *   defense-in-depth contract. All caller collections are defensively copied.
  */
-data class JobPlanInput(
-    val uploads: List<String> = emptyList(),
-    val downloads: List<String> = emptyList(),
-    val replaceUploads: List<String> = emptyList(),
-    val replaceDownloads: List<String> = emptyList(),
-    val deleteRemotes: List<String> = emptyList(),
-    val deleteLocals: List<String> = emptyList(),
-    val conflicts: List<String> = emptyList(),
-    val lateConflicts: List<String> = emptyList(),
-    val expiryPaths: List<String> = emptyList(),
+class JobPlanInput(
+    uploads: List<String> = emptyList(),
+    downloads: List<String> = emptyList(),
+    replaceUploads: List<String> = emptyList(),
+    replaceDownloads: List<String> = emptyList(),
+    deleteRemotes: List<String> = emptyList(),
+    deleteLocals: List<String> = emptyList(),
+    conflicts: List<String> = emptyList(),
+    lateConflicts: List<String> = emptyList(),
+    expiryPaths: List<String> = emptyList(),
     val keepBothConflictCopies: Boolean = false,
-    val baselines: Map<String, JobBaseline> = emptyMap(),
-    val localIdentities: Map<String, String> = emptyMap(),
-    val dedupeKeys: Map<String, String> = emptyMap(),
-)
+    val syncMode: SyncMode = SyncMode.TWO_WAY,
+    baselines: Map<String, JobBaseline> = emptyMap(),
+    localIdentities: Map<String, String> = emptyMap(),
+    dedupeKeys: Map<String, String> = emptyMap(),
+    conflictCopyPaths: Map<String, String> = emptyMap(),
+) {
+    val uploads: List<String> = uploads.toList()
+    val downloads: List<String> = downloads.toList()
+    val replaceUploads: List<String> = replaceUploads.toList()
+    val replaceDownloads: List<String> = replaceDownloads.toList()
+    val deleteRemotes: List<String> = deleteRemotes.toList()
+    val deleteLocals: List<String> = deleteLocals.toList()
+    val conflicts: List<String> = conflicts.toList()
+    val lateConflicts: List<String> = lateConflicts.toList()
+    val expiryPaths: List<String> = expiryPaths.toList()
+    val baselines: Map<String, JobBaseline> = baselines.toMap()
+    val localIdentities: Map<String, String> = localIdentities.toMap()
+    val dedupeKeys: Map<String, String> = dedupeKeys.toMap()
+    val conflictCopyPaths: Map<String, String> = conflictCopyPaths.toMap()
+
+    fun copy(
+        uploads: List<String> = this.uploads,
+        downloads: List<String> = this.downloads,
+        replaceUploads: List<String> = this.replaceUploads,
+        replaceDownloads: List<String> = this.replaceDownloads,
+        deleteRemotes: List<String> = this.deleteRemotes,
+        deleteLocals: List<String> = this.deleteLocals,
+        conflicts: List<String> = this.conflicts,
+        lateConflicts: List<String> = this.lateConflicts,
+        expiryPaths: List<String> = this.expiryPaths,
+        keepBothConflictCopies: Boolean = this.keepBothConflictCopies,
+        syncMode: SyncMode = this.syncMode,
+        baselines: Map<String, JobBaseline> = this.baselines,
+        localIdentities: Map<String, String> = this.localIdentities,
+        dedupeKeys: Map<String, String> = this.dedupeKeys,
+        conflictCopyPaths: Map<String, String> = this.conflictCopyPaths,
+    ): JobPlanInput = JobPlanInput(
+        uploads = uploads, downloads = downloads, replaceUploads = replaceUploads,
+        replaceDownloads = replaceDownloads, deleteRemotes = deleteRemotes,
+        deleteLocals = deleteLocals, conflicts = conflicts,
+        lateConflicts = lateConflicts, expiryPaths = expiryPaths,
+        keepBothConflictCopies = keepBothConflictCopies, syncMode = syncMode,
+        baselines = baselines, localIdentities = localIdentities,
+        dedupeKeys = dedupeKeys, conflictCopyPaths = conflictCopyPaths,
+    )
+
+    override fun equals(other: Any?): Boolean =
+        other is JobPlanInput &&
+            uploads == other.uploads && downloads == other.downloads &&
+            replaceUploads == other.replaceUploads &&
+            replaceDownloads == other.replaceDownloads &&
+            deleteRemotes == other.deleteRemotes && deleteLocals == other.deleteLocals &&
+            conflicts == other.conflicts && lateConflicts == other.lateConflicts &&
+            expiryPaths == other.expiryPaths &&
+            keepBothConflictCopies == other.keepBothConflictCopies &&
+            syncMode == other.syncMode && baselines == other.baselines &&
+            localIdentities == other.localIdentities && dedupeKeys == other.dedupeKeys &&
+            conflictCopyPaths == other.conflictCopyPaths
+
+    override fun hashCode(): Int {
+        var result = uploads.hashCode()
+        result = 31 * result + downloads.hashCode()
+        result = 31 * result + replaceUploads.hashCode()
+        result = 31 * result + replaceDownloads.hashCode()
+        result = 31 * result + deleteRemotes.hashCode()
+        result = 31 * result + deleteLocals.hashCode()
+        result = 31 * result + conflicts.hashCode()
+        result = 31 * result + lateConflicts.hashCode()
+        result = 31 * result + expiryPaths.hashCode()
+        result = 31 * result + keepBothConflictCopies.hashCode()
+        result = 31 * result + syncMode.hashCode()
+        result = 31 * result + baselines.hashCode()
+        result = 31 * result + localIdentities.hashCode()
+        result = 31 * result + dedupeKeys.hashCode()
+        result = 31 * result + conflictCopyPaths.hashCode()
+        return result
+    }
+}
 
 /**
  * Builds a validated, deterministic [JobGraph] from a [JobPlanInput].
@@ -1063,15 +1470,48 @@ data class JobPlanInput(
  *   keys, duplicate IDs and dependency errors are rejected, never silently
  *   merged (except conflicts+lateConflicts would be combined, but an
  *   overlapping path is rejected rather than deduped).
- * - `keepBothConflictCopies = false` validates conflict paths but emits no
- *   executable conflict group (current engine leaves them unresolved).
- * - Composite kinds carry their full stage list in one [AtomicJobGroup]
- *   with the canonical path key as its exclusion key.
+ * - Conflict keep-both groups require two-way mode, `keepBothConflictCopies`
+ *   and no baseline `integrityMismatch`; otherwise conflict paths are
+ *   validated but left unresolved (no executable conflict group).
+ * - Delete/expiry kinds require a baseline record in [JobPlanInput.baselines].
+ * - Composite kinds carry their full canonical stage list in one
+ *   [AtomicJobGroup] with the canonical path key (plus deterministic
+ *   conflict-copy path key when supplied) as exclusion keys.
  */
 object JobGraphBuilder {
     val phaseOrder: List<JobPhase> = JobPhase.entries.sortedBy { it.order }
 
     fun build(input: JobPlanInput, scope: JobScope): Result<JobGraph> = build(scope, input)
+
+    /** Pure helper for Slice B dynamic conflict copy path key creation. */
+    fun conflictCopyPathKey(
+        scope: JobScope,
+        copyRelativePath: String,
+        localIdentity: String? = scope.localIdentity,
+    ): Result<PathKey> {
+        val errors = mutableListOf<JobValidationError>()
+        JobPaths.validateAccountToken(scope.profileAccount)?.let { errors += it }
+        val canonicalRoot = JobPaths.normalizeRemoteRoot(scope.remoteRoot)
+        canonicalRoot.exceptionOrNull()?.let { ex ->
+            if (ex is JobValidationException) errors += ex.errors else errors += JobValidationError(
+                JobValidationCode.INVALID_REMOTE_ROOT, "remote root is invalid",
+            )
+        }
+        JobPaths.validateLocalIdentity(localIdentity)?.let { errors += it }
+        val normalized = JobPaths.normalizeRelativePath(copyRelativePath)
+        normalized.exceptionOrNull()?.let { ex ->
+            if (ex is JobValidationException) errors += ex.errors else errors += JobValidationError(
+                JobValidationCode.INVALID_RELATIVE_PATH, "conflict copy path is invalid",
+            )
+        }
+        if (errors.isNotEmpty()) return Result.failure(JobValidationException(errors))
+        return PathKey.create(
+            profileAccount = scope.profileAccount,
+            remoteRoot = canonicalRoot.getOrThrow(),
+            relativePath = normalized.getOrThrow(),
+            localIdentity = localIdentity,
+        )
+    }
 
     fun build(scope: JobScope, input: JobPlanInput): Result<JobGraph> {
         val errors = mutableListOf<JobValidationError>()
@@ -1095,6 +1535,8 @@ object JobGraphBuilder {
             val enabled: Boolean,
         )
 
+        val conflictKeepBothEligible =
+            input.keepBothConflictCopies && input.syncMode == SyncMode.TWO_WAY
         val specs = listOf(
             Spec(JobPhase.UPLOADS, JobKind.UPLOAD, input.uploads, enabled = true),
             Spec(JobPhase.DOWNLOADS, JobKind.DOWNLOAD, input.downloads, enabled = true),
@@ -1105,7 +1547,7 @@ object JobGraphBuilder {
             Spec(
                 JobPhase.CONFLICTS, JobKind.CONFLICT_COPY,
                 input.conflicts + input.lateConflicts,
-                enabled = input.keepBothConflictCopies,
+                enabled = conflictKeepBothEligible,
             ),
             Spec(JobPhase.EXPIRY, JobKind.EXPIRE_LOCAL, input.expiryPaths, enabled = true),
         )
@@ -1117,6 +1559,8 @@ object JobGraphBuilder {
             val pathKey: PathKey,
             val baseline: JobBaseline,
             val dedupeKey: String?,
+            val enabled: Boolean,
+            val extraPathKeys: List<PathKey>,
         )
 
         val entriesByPhase = LinkedHashMap<JobPhase, MutableList<Entry>>()
@@ -1141,7 +1585,7 @@ object JobGraphBuilder {
                 if (normalizedPath == null) return@forEachIndexed
 
                 // 2. Duplicate path detection across all phases and within a list.
-                val seenPhase = seenPaths[path]
+                val seenPhase = seenPaths[normalizedPath]
                 if (seenPhase != null) {
                     errors += JobValidationError(
                         JobValidationCode.DUPLICATE_PATH,
@@ -1150,23 +1594,35 @@ object JobGraphBuilder {
                     )
                     return@forEachIndexed
                 }
-                seenPaths[path] = spec.phase
+                seenPaths[normalizedPath] = spec.phase
 
-                // 3. Baseline validation.
-                val baseline = input.baselines[path] ?: JobBaseline()
+                // 3. Baseline validation. Delete/expiry actions require a
+                // baseline record (engine refuses untracked deletion).
+                val hasBaselineRecord = input.baselines.containsKey(normalizedPath)
+                val baseline = input.baselines[normalizedPath] ?: JobBaseline()
                 baseline.validate().forEach { e ->
                     errors += e.withContext(phaseGroup = spec.phase, index = index)
                 }
+                val requiresBaseline = spec.kind == JobKind.DELETE_REMOTE ||
+                    spec.kind == JobKind.DELETE_LOCAL ||
+                    spec.kind == JobKind.EXPIRE_LOCAL
+                if (requiresBaseline && !hasBaselineRecord) {
+                    errors += JobValidationError(
+                        JobValidationCode.MISSING_BASELINE_RECORD,
+                        "${spec.kind.name} path requires a baseline record in baselines",
+                        phaseGroup = spec.phase, index = index,
+                    )
+                }
 
                 // 4. Optional dedupe key validation.
-                val dedupeKey = input.dedupeKeys[path]
+                val dedupeKey = input.dedupeKeys[normalizedPath]
                 JobPaths.validateDedupeKey(dedupeKey)?.let { e ->
                     errors += e.withContext(phaseGroup = spec.phase, index = index)
                 }
 
                 // 5. Canonical PathKey.
-                val localIdentity = if (input.localIdentities.containsKey(path)) {
-                    input.localIdentities[path]
+                val localIdentity = if (input.localIdentities.containsKey(normalizedPath)) {
+                    input.localIdentities[normalizedPath]
                 } else {
                     scope.localIdentity
                 }
@@ -1189,6 +1645,71 @@ object JobGraphBuilder {
                 }
                 if (pathKey == null) return@forEachIndexed
 
+                // 6. Conflict-copy eligibility + optional deterministic copy path key.
+                val entryEnabled = when (spec.kind) {
+                    JobKind.CONFLICT_COPY -> spec.enabled && !baseline.integrityMismatch
+                    else -> spec.enabled
+                }
+                var extraPathKeys: List<PathKey> = emptyList()
+                if (spec.kind == JobKind.CONFLICT_COPY && entryEnabled) {
+                    val copyRaw = input.conflictCopyPaths[normalizedPath]
+                    if (copyRaw != null) {
+                        val copyNormResult = JobPaths.normalizeRelativePath(copyRaw)
+                        val copyNorm = copyNormResult.getOrNull()
+                        if (copyNorm == null) {
+                            copyNormResult.exceptionOrNull()?.let { ex ->
+                                val copyErrors = if (ex is JobValidationException) ex.errors else listOf(
+                                    JobValidationError(
+                                        JobValidationCode.INVALID_RELATIVE_PATH,
+                                        "conflict copy path is invalid",
+                                    ),
+                                )
+                                copyErrors.forEach { e ->
+                                    errors += e.withContext(phaseGroup = spec.phase, index = index)
+                                }
+                            }
+                        } else {
+                            val existingCopyPhase = seenPaths[copyNorm]
+                            if (existingCopyPhase != null) {
+                                errors += JobValidationError(
+                                    JobValidationCode.DUPLICATE_PATH,
+                                    "conflict copy path collides with a path already in ${existingCopyPhase.name}",
+                                    phaseGroup = spec.phase, index = index,
+                                )
+                            } else {
+                                val copyLocalIdentity =
+                                    if (input.localIdentities.containsKey(copyNorm)) {
+                                        input.localIdentities[copyNorm]
+                                    } else {
+                                        scope.localIdentity
+                                    }
+                                val copyKeyResult = PathKey.create(
+                                    profileAccount = scope.profileAccount,
+                                    remoteRoot = root,
+                                    relativePath = copyNorm,
+                                    localIdentity = copyLocalIdentity,
+                                )
+                                val copyKey = copyKeyResult.getOrNull()
+                                copyKeyResult.exceptionOrNull()?.let { ex ->
+                                    val copyErrors = if (ex is JobValidationException) ex.errors else listOf(
+                                        JobValidationError(
+                                            JobValidationCode.INVALID_RELATIVE_PATH,
+                                            "conflict copy path key is invalid",
+                                        ),
+                                    )
+                                    copyErrors.forEach { e ->
+                                        errors += e.withContext(phaseGroup = spec.phase, index = index)
+                                    }
+                                }
+                                if (copyKey != null) {
+                                    seenPaths[copyNorm] = spec.phase
+                                    extraPathKeys = listOf(copyKey)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 entriesByPhase.getValue(spec.phase).add(
                     Entry(
                         phase = spec.phase,
@@ -1197,6 +1718,8 @@ object JobGraphBuilder {
                         pathKey = pathKey,
                         baseline = baseline,
                         dedupeKey = dedupeKey,
+                        enabled = entryEnabled,
+                        extraPathKeys = extraPathKeys,
                     ),
                 )
             }
@@ -1209,6 +1732,7 @@ object JobGraphBuilder {
             if (!spec.enabled) continue
             val sortedEntries = entriesByPhase.getValue(spec.phase).sortedBy { it.path }
             for (entry in sortedEntries) {
+                if (!entry.enabled) continue
                 val hash = JobKeys.sha256Hex(entry.pathKey.canonicalString()).take(24)
                 val kindTag = entry.kind.name.lowercase(Locale.ROOT)
                 val job = TransferJob(
@@ -1230,7 +1754,7 @@ object JobGraphBuilder {
                     destructive = entry.kind.destructive,
                     dedupeKey = entry.dedupeKey,
                     dependencies = emptyList(),
-                    extraPathKeys = emptyList(),
+                    extraPathKeys = entry.extraPathKeys,
                 )
             }
         }

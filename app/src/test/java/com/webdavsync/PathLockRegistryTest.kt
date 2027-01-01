@@ -4,6 +4,7 @@ import com.webdavsync.sync.PathKey
 import com.webdavsync.sync.PathLockRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -163,6 +164,33 @@ class PathLockRegistryTest {
         assertTrue(entered)
         assertTrue(registry.activeKeys().isEmpty())
         assertEquals(0, registry.snapshot().trackedKeys)
+    }
+
+    @Test
+    fun nonReentrantSameKeyTimesOutWithoutDeadlockOrStateLeak() = runBlocking {
+        val registry = PathLockRegistry()
+        val k = key("reentrant.txt")
+        var innerTimedOut = false
+        val outer = launch {
+            registry.withLock(k) {
+                val innerResult = runCatching {
+                    withTimeout(100) {
+                        registry.withLock(k) {
+                            throw AssertionError("non-reentrant lock must not re-enter")
+                        }
+                    }
+                }
+                innerTimedOut = innerResult.exceptionOrNull() is TimeoutCancellationException
+            }
+        }
+        withTimeout(5_000) { outer.join() }
+        assertTrue("nested acquisition should time out, not deadlock", innerTimedOut)
+        assertTrue(registry.activeKeys().isEmpty())
+        assertTrue(registry.waitingKeys().isEmpty())
+        assertEquals(0, registry.snapshot().trackedKeys)
+        var acquiredAfter = false
+        registry.withLock(k) { acquiredAfter = true }
+        assertTrue(acquiredAfter)
     }
 
     @Test

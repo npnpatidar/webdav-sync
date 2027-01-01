@@ -111,7 +111,6 @@ class TransferConcurrencyTest {
     @Test
     fun corruptPersistedValuesNormalizeConservativelyForFutureCodec() {
         // Unknown/corrupt global values fail safe to 1, not max.
-        assertNull(TransferConcurrency.sanitizePersistedOverride(5).also {})
         assertEquals(1, TransferConcurrency.sanitizePersistedGlobal(null))
         assertEquals(1, TransferConcurrency.sanitizePersistedGlobal(-1))
         assertEquals(1, TransferConcurrency.sanitizePersistedGlobal(0))

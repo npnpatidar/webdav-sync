@@ -3,12 +3,15 @@ package com.webdavsync
 import com.webdavsync.sync.AtomicJobGroup
 import com.webdavsync.sync.DuplicateActivePathException
 import com.webdavsync.sync.FailurePolicy
+import com.webdavsync.sync.GroupOutcome
 import com.webdavsync.sync.GroupResult
 import com.webdavsync.sync.GroupStatus
+import com.webdavsync.sync.HookKind
 import com.webdavsync.sync.JobGraphBuilder
 import com.webdavsync.sync.JobKind
 import com.webdavsync.sync.JobPlanInput
 import com.webdavsync.sync.JobScope
+import com.webdavsync.sync.JobStage
 import com.webdavsync.sync.JobStages
 import com.webdavsync.sync.JobValidationCode
 import com.webdavsync.sync.JobValidationException
@@ -17,6 +20,7 @@ import com.webdavsync.sync.PathKey
 import com.webdavsync.sync.PathLockRegistry
 import com.webdavsync.sync.ScheduleResult
 import com.webdavsync.sync.ScheduleStopReason
+import com.webdavsync.sync.SchedulerAdmissionTracker
 import com.webdavsync.sync.SchedulerControl
 import com.webdavsync.sync.SchedulerControlState
 import com.webdavsync.sync.SchedulerHooks
@@ -32,12 +36,15 @@ import com.webdavsync.sync.TransferJob
 import com.webdavsync.sync.MAX_SCHEDULER_QUEUE_CAPACITY
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -48,6 +55,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -64,6 +72,7 @@ class JobSchedulerTest {
         path: String,
         stages: List<StageSpec> = JobStages.forKind(kind),
         extraPathKeys: List<PathKey> = emptyList(),
+        dependencies: List<String> = emptyList(),
     ): AtomicJobGroup = AtomicJobGroup(
         id = id,
         kind = kind,
@@ -77,6 +86,7 @@ class JobSchedulerTest {
         ),
         stages = stages,
         destructive = kind.destructive,
+        dependencies = dependencies,
         extraPathKeys = extraPathKeys,
     )
 
@@ -107,7 +117,7 @@ class JobSchedulerTest {
 
     @Test
     fun concurrencyOneExecutesGroupsSequentiallyInExactGraphPhaseOrder() = runBlocking {
-        val graph = JobGraphBuilder.build(
+            val graph = JobGraphBuilder.build(
             scope,
             JobPlanInput(
                 uploads = listOf("u2.txt", "u1.txt"),
@@ -119,6 +129,11 @@ class JobSchedulerTest {
                 conflicts = listOf("c.txt"),
                 expiryPaths = listOf("e.txt"),
                 keepBothConflictCopies = true,
+                baselines = mapOf(
+                    "dr.txt" to com.webdavsync.sync.JobBaseline(),
+                    "dl.txt" to com.webdavsync.sync.JobBaseline(),
+                    "e.txt" to com.webdavsync.sync.JobBaseline(),
+                ),
             ),
         ).getOrThrow()
 
@@ -446,11 +461,15 @@ class JobSchedulerTest {
     fun queueIsBoundedAndAppliesBackpressure() = runBlocking {
         val groups = uploadGroups("q", 6)
         val firstStageStarted = CompletableDeferred<Unit>()
+        val secondStageStarted = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val started = Collections.synchronizedList(mutableListOf<String>())
 
         val executor = StageExecutor { ctx ->
-            if (ctx.stageIndex == 0) started += ctx.group.id
+            if (ctx.stageIndex == 0) {
+                started += ctx.group.id
+                if (ctx.groupIndex == 1) secondStageStarted.complete(Unit)
+            }
             if (ctx.groupIndex == 0 && ctx.stage.kind == StageKind.UPLOAD) {
                 firstStageStarted.complete(Unit)
                 release.await()
@@ -467,8 +486,8 @@ class JobSchedulerTest {
         )
         val run = async { scheduler.run(groups, executor) }
         withTimeout(5_000) { firstStageStarted.await() }
-        yield()
-        yield()
+        // Deterministic wait/no-start check instead of relying on yield count.
+        assertNull(withTimeoutOrNull(150) { secondStageStarted.await() })
         assertEquals(listOf(groups[0].id), started.toList())
         release.complete(Unit)
         val result = run.await()
@@ -480,8 +499,9 @@ class JobSchedulerTest {
     // ---- Pause / cancel at stage boundaries --------------------------------
 
     @Test
-    fun pauseAndCancelStopAtStageBoundaryWithoutAbortingActiveStage() = runBlocking {
-        // Pause mid-stage: current stage finishes, next stage does not start.
+    fun pauseAndCancelStopAtSafeStageBoundaryWithoutAbortingActiveSpan() = runBlocking {
+        // Pause mid-PREFLIGHT: preflight finishes, next safe boundary
+        // (before UPLOAD) stops; no mutating stage ran.
         run {
             val control = MutableControl()
             val groups = uploadGroups("p", 2)
@@ -489,7 +509,7 @@ class JobSchedulerTest {
             val afterStage = mutableListOf<StageHookResult>()
             val executor = StageExecutor { ctx ->
                 executed += "${ctx.group.id}#${ctx.stageIndex}"
-                if (ctx.groupIndex == 0 && ctx.stageIndex == 1) {
+                if (ctx.groupIndex == 0 && ctx.stageIndex == 0) {
                     control.current = SchedulerControlState.PAUSED
                 }
                 yield()
@@ -500,28 +520,31 @@ class JobSchedulerTest {
 
             assertEquals(ScheduleStopReason.PAUSED, result.stopReason)
             assertNull(result.firstFailure)
-            assertEquals(listOf("${groups[0].id}#0", "${groups[0].id}#1"), executed)
+            assertEquals(listOf("${groups[0].id}#0"), executed)
             val first = result.results[0]
             assertEquals(GroupStatus.CANCELLED, first.status)
-            assertEquals(2, first.completedStages)
+            assertEquals(1, first.completedStages)
+            assertEquals(GroupOutcome.STOPPED, first.outcome)
+            assertEquals(JobStage.CANCELLED, first.lifecycleStage)
             assertEquals(ScheduleStopReason.PAUSED, first.stopReason)
             val second = result.results[1]
             assertEquals(GroupStatus.SKIPPED, second.status)
             assertEquals(0, second.completedStages)
+            assertEquals(GroupOutcome.NONE, second.outcome)
             assertEquals(ScheduleStopReason.PAUSED, second.stopReason)
             // The in-flight stage completed normally (no mid-stage abort).
-            assertEquals(2, afterStage.size)
+            assertEquals(1, afterStage.size)
             assertTrue(afterStage.all { it.succeeded })
         }
 
-        // Cancel mid-stage: same boundary behavior, waiting groups CANCELLED.
+        // Cancel mid-PREFLIGHT: same safe boundary, waiting groups CANCELLED.
         run {
             val control = MutableControl()
             val groups = uploadGroups("c", 2)
             val executed = mutableListOf<String>()
             val executor = StageExecutor { ctx ->
                 executed += "${ctx.group.id}#${ctx.stageIndex}"
-                if (ctx.groupIndex == 0 && ctx.stageIndex == 1) {
+                if (ctx.groupIndex == 0 && ctx.stageIndex == 0) {
                     control.current = SchedulerControlState.CANCELLED
                 }
                 yield()
@@ -529,9 +552,9 @@ class JobSchedulerTest {
             val scheduler = JobScheduler(options = SchedulerOptions())
             val result = scheduler.run(groups, executor, control)
             assertEquals(ScheduleStopReason.CANCELLED, result.stopReason)
-            assertEquals(listOf("${groups[0].id}#0", "${groups[0].id}#1"), executed)
+            assertEquals(listOf("${groups[0].id}#0"), executed)
             assertEquals(GroupStatus.CANCELLED, result.results[0].status)
-            assertEquals(2, result.results[0].completedStages)
+            assertEquals(1, result.results[0].completedStages)
             assertEquals(ScheduleStopReason.CANCELLED, result.results[0].stopReason)
             assertEquals(GroupStatus.CANCELLED, result.results[1].status)
             assertEquals(ScheduleStopReason.CANCELLED, result.results[1].stopReason)
@@ -542,8 +565,8 @@ class JobSchedulerTest {
             assertEquals(2, result.cancelled + result.succeeded + result.failed + result.skipped)
         }
 
-        // Pause requested during the last (COMMIT) stage: group completes SUCCEEDED,
-        // later groups are skipped.
+        // Pause requested during the last (COMMIT) stage: group completes
+        // SUCCEEDED (commit done), later groups are skipped.
         run {
             val control = MutableControl()
             val groups = uploadGroups("last", 2)
@@ -557,24 +580,48 @@ class JobSchedulerTest {
             val scheduler = JobScheduler(options = SchedulerOptions())
             val result = scheduler.run(groups, executor, control)
             assertEquals(ScheduleStopReason.PAUSED, result.stopReason)
-            assertEquals(GroupStatus.SUCCEEDED, result.results[0].status)
-            assertEquals(4, result.results[0].completedStages)
+            val first = result.results[0]
+            assertEquals(GroupStatus.SUCCEEDED, first.status)
+            assertEquals(4, first.completedStages)
+            assertEquals(GroupOutcome.COMMITTED, first.outcome)
+            assertEquals(listOf(StageKind.COMMIT), first.committedStages)
+            assertEquals(JobStage.DONE, first.lifecycleStage)
             assertEquals(GroupStatus.SKIPPED, result.results[1].status)
             assertEquals(4, executed.count { it.startsWith(groups[0].id) })
             assertTrue(executed.none { it.startsWith(groups[1].id) })
         }
 
-        // Parallel active groups both reach their boundary after pause is set.
+        // Cancel requested during the final COMMIT stage: commit still
+        // completes and later groups are CANCELLED.
+        run {
+            val control = MutableControl()
+            val groups = uploadGroups("last-cancel", 2)
+            val executor = StageExecutor { ctx ->
+                if (ctx.groupIndex == 0 && ctx.stage.kind == StageKind.COMMIT) {
+                    control.current = SchedulerControlState.CANCELLED
+                }
+            }
+            val scheduler = JobScheduler(options = SchedulerOptions())
+            val result = scheduler.run(groups, executor, control)
+            assertEquals(ScheduleStopReason.CANCELLED, result.stopReason)
+            assertEquals(GroupStatus.SUCCEEDED, result.results[0].status)
+            assertEquals(4, result.results[0].completedStages)
+            assertEquals(GroupOutcome.COMMITTED, result.results[0].outcome)
+            assertEquals(GroupStatus.CANCELLED, result.results[1].status)
+            assertEquals(ScheduleStopReason.CANCELLED, result.results[1].stopReason)
+        }
+
+        // Parallel active groups both reach their safe boundary after pause is set.
         run {
             val control = MutableControl()
             val groups = uploadGroups("par", 2)
             val gate = CompletableDeferred<Unit>()
             val bothInStage = CompletableDeferred<Unit>()
             val enteredStage = AtomicInteger(0)
-            val executedStage2 = AtomicInteger(0)
+            val laterStageEntered = AtomicInteger(0)
             val executor = StageExecutor { ctx ->
-                if (ctx.stageIndex == 2) executedStage2.incrementAndGet()
-                if (ctx.stage.kind == StageKind.UPLOAD) {
+                if (ctx.stageIndex >= 1) laterStageEntered.incrementAndGet()
+                if (ctx.stage.kind == StageKind.PREFLIGHT) {
                     if (ctx.groupIndex == 0) {
                         bothInStage.await()
                     } else {
@@ -591,10 +638,11 @@ class JobSchedulerTest {
             gate.complete(Unit)
             val result = run.await()
             assertEquals(ScheduleStopReason.PAUSED, result.stopReason)
-            assertEquals(0, executedStage2.get())
+            assertEquals(0, laterStageEntered.get())
             for (r in result.results) {
                 assertEquals(GroupStatus.CANCELLED, r.status)
-                assertEquals(2, r.completedStages)
+                assertEquals(1, r.completedStages)
+                assertEquals(GroupOutcome.STOPPED, r.outcome)
                 assertEquals(ScheduleStopReason.PAUSED, r.stopReason)
             }
         }
@@ -719,13 +767,13 @@ class JobSchedulerTest {
     }
 
     @Test
-    fun failFastParallelLetsActiveStageFinishAtBoundaryAndDoesNotAbortMidStage() = runBlocking {
+    fun failFastParallelLetsActiveSafeSpanFinishThroughCommitAndSkipsQueued() = runBlocking {
         val groups = uploadGroups("ffp", 4)
         val bothInStage = CompletableDeferred<Unit>()
         val failSignal = CompletableDeferred<Unit>()
-        val stage2OrLater = AtomicInteger(0)
+        val executed = Collections.synchronizedList(mutableListOf<String>())
         val executor = StageExecutor { ctx ->
-            if (ctx.stageIndex >= 2) stage2OrLater.incrementAndGet()
+            executed += "${ctx.group.id}#${ctx.stageIndex}"
             if (ctx.stage.kind == StageKind.UPLOAD) {
                 if (ctx.groupIndex == 0) {
                     bothInStage.await()
@@ -734,7 +782,8 @@ class JobSchedulerTest {
                 } else if (ctx.groupIndex == 1) {
                     bothInStage.complete(Unit)
                     failSignal.await()
-                    // stage finishes normally; stop happens before stage 2
+                    // stage finishes normally; once past its safe boundary it
+                    // must finish the whole non-stoppable verify+commit span.
                 }
             }
         }
@@ -748,12 +797,15 @@ class JobSchedulerTest {
         val result = scheduler.run(groups, executor)
         assertEquals(ScheduleStopReason.FAIL_FAST, result.stopReason)
         assertEquals(GroupStatus.FAILED, result.results[0].status)
-        assertEquals(GroupStatus.CANCELLED, result.results[1].status)
-        assertEquals(2, result.results[1].completedStages)
-        assertEquals(ScheduleStopReason.FAIL_FAST, result.results[1].stopReason)
+        assertEquals(GroupStatus.SUCCEEDED, result.results[1].status)
+        assertEquals(4, result.results[1].completedStages)
+        assertEquals(GroupOutcome.COMMITTED, result.results[1].outcome)
         assertEquals(GroupStatus.SKIPPED, result.results[2].status)
         assertEquals(GroupStatus.SKIPPED, result.results[3].status)
-        assertEquals(0, stage2OrLater.get())
+        assertTrue(executed.none { it.startsWith(groups[2].id) || it.startsWith(groups[3].id) })
+        assertEquals(4, executed.count { it.startsWith(groups[1].id) })
+        // Failed group stops at its failed stage (stages 0 and 1 executed).
+        assertEquals(2, executed.count { it.startsWith(groups[0].id) })
         assertEquals(groups[0].id, result.firstFailure?.groupId)
     }
 
@@ -811,7 +863,6 @@ class JobSchedulerTest {
         assertFalse(neverRan)
         assertEquals(ScheduleStopReason.INVALID_INPUT, dupResult.stopReason)
         assertTrue(dupResult.validationErrors.any { it.code == JobValidationCode.DUPLICATE_GROUP_ID })
-        assertEquals(listOf(GroupStatus.SKIPPED, GroupStatus.SKIPPED), dupResult.results.map { it.status })
         assertEquals(listOf(GroupStatus.SKIPPED, GroupStatus.SKIPPED), dupResult.results.map { it.status })
 
         val invalidGroup = group(
@@ -1075,5 +1126,822 @@ class JobSchedulerTest {
         assertTrue(registry.activeKeys().isEmpty())
         // Serial barrier group runs after the parallel conflict group and in input order.
         assertEquals(listOf(conflictGroup.id, second.id), result.results.map { it.groupId })
+        assertEquals(GroupOutcome.COMMITTED, result.results[0].outcome)
+        assertEquals(listOf(StageKind.COMMIT_COPY, StageKind.COMMIT), result.results[0].committedStages)
+    }
+
+    // ---- Safe-boundary / atomic span / commit boundary semantics -----------
+
+    @Test
+    fun everyStageStopBoundaryIsSafeAcrossAllJobKinds() = runBlocking {
+        val modes = listOf(SchedulerControlState.PAUSED, SchedulerControlState.CANCELLED)
+        for (kind in JobKind.entries) {
+            val stages = JobStages.forKind(kind)
+            val path = "safe-${kind.name.lowercase()}.txt"
+            // Stop before the group starts.
+            for (mode in modes) {
+                val control = MutableControl(mode)
+                val executed = mutableListOf<Int>()
+                val executor = StageExecutor { ctx -> executed += ctx.stageIndex }
+                val result = JobScheduler().run(
+                    listOf(group("g-$kind-pre", kind, path)),
+                    executor,
+                    control,
+                )
+                val r = result.results.single()
+                assertTrue("$kind pre-start executed=$executed", executed.isEmpty())
+                val expectedStatus =
+                    if (mode == SchedulerControlState.CANCELLED) GroupStatus.CANCELLED else GroupStatus.SKIPPED
+                assertEquals(kind.name, expectedStatus, r.status)
+                assertEquals(kind.name, 0, r.completedStages)
+                assertEquals(kind.name, GroupOutcome.NONE, r.outcome)
+                assertTrue(kind.name, r.committedStages.isEmpty())
+                val expectedReason = if (mode == SchedulerControlState.CANCELLED) {
+                    ScheduleStopReason.CANCELLED
+                } else {
+                    ScheduleStopReason.PAUSED
+                }
+                assertEquals(kind.name, expectedReason, r.stopReason)
+            }
+            // Stop requested during every stage: the group must finish its
+            // current non-stoppable span and stop only at the next allowed
+            // boundary, or run all the way through COMMIT.
+            for (mode in modes) {
+                for (stageIndex in stages.indices) {
+                    val control = MutableControl()
+                    val executed = mutableListOf<Int>()
+                    val executor = StageExecutor { ctx ->
+                        executed += ctx.stageIndex
+                        if (ctx.stageIndex == stageIndex) control.current = mode
+                        yield()
+                    }
+                    val result = JobScheduler().run(
+                        listOf(group("g-$kind-$stageIndex", kind, path)),
+                        executor,
+                        control,
+                    )
+                    val r = result.results.single()
+                    val stopIndex = (stageIndex + 1 until stages.size)
+                        .firstOrNull { stages[it].stoppableBefore }
+                    val label = "$kind mode=$mode stage=$stageIndex stop=$stopIndex"
+                    if (stopIndex == null) {
+                        assertEquals(label, stages.indices.toList(), executed)
+                        assertEquals(label, GroupStatus.SUCCEEDED, r.status)
+                        assertEquals(label, stages.size, r.completedStages)
+                        assertEquals(label, GroupOutcome.COMMITTED, r.outcome)
+                        assertEquals(
+                            label,
+                            stages.filter { it.commitBoundary }.map { it.kind },
+                            r.committedStages,
+                        )
+                        assertEquals(label, JobStage.DONE, r.lifecycleStage)
+                        val expectedLateReason = if (mode == SchedulerControlState.CANCELLED) {
+                            ScheduleStopReason.CANCELLED
+                        } else {
+                            ScheduleStopReason.PAUSED
+                        }
+                        // A late stop request is observed for subsequent groups
+                        // even though this group completed its final commit.
+                        assertEquals(label, expectedLateReason, result.stopReason)
+                    } else {
+                        assertTrue(label, stages[stopIndex].stoppableBefore)
+                        assertEquals(label, (0 until stopIndex).toList(), executed)
+                        assertEquals(label, GroupStatus.CANCELLED, r.status)
+                        assertEquals(label, stopIndex, r.completedStages)
+                        val expectedReason = if (mode == SchedulerControlState.CANCELLED) {
+                            ScheduleStopReason.CANCELLED
+                        } else {
+                            ScheduleStopReason.PAUSED
+                        }
+                        assertEquals(label, expectedReason, r.stopReason)
+                        val expectedCommitted = stages.take(stopIndex)
+                            .filter { it.commitBoundary }.map { it.kind }
+                        assertEquals(label, expectedCommitted, r.committedStages)
+                        val expectedOutcome = when {
+                            expectedCommitted.isNotEmpty() -> GroupOutcome.PARTIAL_COMMIT
+                            stopIndex == 0 -> GroupOutcome.NONE
+                            else -> GroupOutcome.STOPPED
+                        }
+                        assertEquals(label, expectedOutcome, r.outcome)
+                        assertEquals(label, JobStage.CANCELLED, r.lifecycleStage)
+                    }
+                    // Data-safety invariants: once a destructive/mutating span
+                    // starts it must reach its commit or copy commit; no
+                    // destructive gap is ever left open by a stop.
+                    val executedKinds = executed.map { stages[it].kind }
+                    if (kind == JobKind.CONFLICT_COPY && StageKind.COPY_LOCAL in executedKinds) {
+                        assertTrue(label, StageKind.COMMIT_COPY in r.committedStages)
+                        if (StageKind.BACKUP_LOCAL in executedKinds) {
+                            assertEquals(label, GroupStatus.SUCCEEDED, r.status)
+                            assertTrue(label, StageKind.COMMIT in r.committedStages)
+                        }
+                    }
+                    if (kind == JobKind.REPLACE_UPLOAD && StageKind.TRASH_REMOTE in executedKinds) {
+                        assertEquals(label, GroupStatus.SUCCEEDED, r.status)
+                        assertEquals(label, stages.size, r.completedStages)
+                        assertTrue(label, StageKind.COMMIT in r.committedStages)
+                    }
+                    if (kind == JobKind.REPLACE_DOWNLOAD && StageKind.BACKUP_LOCAL in executedKinds) {
+                        assertEquals(label, GroupStatus.SUCCEEDED, r.status)
+                        assertEquals(label, stages.size, r.completedStages)
+                        assertTrue(label, StageKind.COMMIT in r.committedStages)
+                    }
+                    if ((kind == JobKind.DELETE_REMOTE || kind == JobKind.DELETE_LOCAL ||
+                            kind == JobKind.EXPIRE_LOCAL) &&
+                        (StageKind.TRASH_REMOTE in executedKinds ||
+                            StageKind.TRASH_LOCAL in executedKinds ||
+                            StageKind.DELETE_LOCAL in executedKinds)
+                    ) {
+                        assertEquals(label, GroupStatus.SUCCEEDED, r.status)
+                        assertTrue(label, StageKind.COMMIT in r.committedStages)
+                    }
+                    if (kind == JobKind.REPLACE_UPLOAD && StageKind.UPLOAD in executedKinds) {
+                        // Never stop between trash and replacement PUT/verify.
+                        assertTrue(label, StageKind.VERIFY_UPLOAD in executedKinds)
+                        assertTrue(label, StageKind.COMMIT in r.committedStages)
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Dependency ordering and failure blocking --------------------------
+
+    @Test
+    fun dependenciesRunBeforeDependentsRegardlessOfInputOrderAndLanes() = runBlocking {
+        for (options in listOf(
+            SchedulerOptions(),
+            SchedulerOptions(uploadWorkers = 2, downloadWorkers = 2),
+        )) {
+            val dependency = group("g-dep", JobKind.DOWNLOAD, "dep.txt")
+            val dependent = group(
+                "g-dependent",
+                JobKind.UPLOAD,
+                "dependent.txt",
+                dependencies = listOf("g-dep"),
+            )
+            val executed = Collections.synchronizedList(mutableListOf<String>())
+            val executor = StageExecutor { ctx ->
+                if (ctx.stageIndex == 0) executed += ctx.group.id
+                yield()
+            }
+            val result = JobScheduler(options = options).run(
+                listOf(dependent, dependency),
+                executor,
+            )
+            assertTrue(result.allSucceeded)
+            // Results preserve input order.
+            assertEquals(listOf(dependent.id, dependency.id), result.results.map { it.groupId })
+            // Dependency executes first even though it was listed later.
+            assertEquals(dependency.id, executed.first())
+            assertTrue(executed.indexOf(dependency.id) < executed.indexOf(dependent.id))
+        }
+
+        // Cross-group job dependencies are enforced too.
+        val jobDependencyGroup = AtomicJobGroup(
+            id = "g-job-dep",
+            kind = JobKind.UPLOAD,
+            jobs = listOf(
+                TransferJob(id = "j-job-dep", kind = JobKind.UPLOAD, pathKey = key("jd.txt")),
+            ),
+        )
+        val jobDependentGroup = AtomicJobGroup(
+            id = "g-job-dependent",
+            kind = JobKind.UPLOAD,
+            jobs = listOf(
+                TransferJob(
+                    id = "j-job-dependent",
+                    kind = JobKind.UPLOAD,
+                    pathKey = key("ja.txt"),
+                    dependencies = listOf("j-job-dep"),
+                ),
+            ),
+        )
+        val jobOrder = Collections.synchronizedList(mutableListOf<String>())
+        val jobResult = JobScheduler().run(
+            listOf(jobDependentGroup, jobDependencyGroup),
+            StageExecutor { ctx -> if (ctx.stageIndex == 0) jobOrder += ctx.group.id },
+        )
+        assertTrue(jobResult.allSucceeded)
+        assertEquals(
+            listOf(jobDependentGroup.id, jobDependencyGroup.id),
+            jobResult.results.map { it.groupId },
+        )
+        assertEquals(jobDependencyGroup.id, jobOrder.first())
+    }
+
+    @Test
+    fun dependencyFailureBlocksDependentsTransitivelyUnderContinue() = runBlocking {
+        val failing = group("g-fail", JobKind.UPLOAD, "fail.txt")
+        val blocked = group(
+            "g-blocked",
+            JobKind.UPLOAD,
+            "blocked.txt",
+            dependencies = listOf("g-fail"),
+        )
+        val blockedTransitive = group(
+            "g-blocked2",
+            JobKind.UPLOAD,
+            "blocked2.txt",
+            dependencies = listOf("g-blocked"),
+        )
+        val independent = group("g-ind", JobKind.UPLOAD, "ind.txt")
+        val executed = Collections.synchronizedList(mutableListOf<String>())
+        val executor = StageExecutor { ctx ->
+            if (ctx.stageIndex == 0) executed += ctx.group.id
+            if (ctx.group.id == "g-fail" && ctx.stage.kind == StageKind.UPLOAD) {
+                throw IllegalStateException("dependency failed")
+            }
+        }
+        val result = JobScheduler(
+            options = SchedulerOptions(uploadWorkers = 2, downloadWorkers = 1),
+        ).run(listOf(failing, blocked, blockedTransitive, independent), executor)
+
+        assertEquals(ScheduleStopReason.NONE, result.stopReason)
+        assertEquals(
+            listOf(
+                GroupStatus.FAILED,
+                GroupStatus.SKIPPED,
+                GroupStatus.SKIPPED,
+                GroupStatus.SUCCEEDED,
+            ),
+            result.results.map { it.status },
+        )
+        for (idx in listOf(1, 2)) {
+            val r = result.results[idx]
+            assertEquals(ScheduleStopReason.DEPENDENCY_FAILED, r.stopReason)
+            assertEquals(GroupOutcome.NONE, r.outcome)
+            assertEquals(JobStage.BLOCKED, r.lifecycleStage)
+            assertEquals(0, r.completedStages)
+        }
+        assertFalse(executed.contains(blocked.id))
+        assertFalse(executed.contains(blockedTransitive.id))
+        assertTrue(executed.contains(independent.id))
+        assertEquals(failing.id, result.firstFailure?.groupId)
+
+        // Missing dependency and cycles are structured validation errors.
+        val missing = group(
+            "g-missing-dep",
+            JobKind.UPLOAD,
+            "m.txt",
+            dependencies = listOf("does-not-exist"),
+        )
+        val missingErrors = JobScheduler().validateInput(listOf(missing))
+        assertTrue(missingErrors.any { it.code == JobValidationCode.MISSING_DEPENDENCY })
+        val cycleA = group(
+            "g-cycle-a", JobKind.UPLOAD, "ca.txt", dependencies = listOf("g-cycle-b"),
+        )
+        val cycleB = group(
+            "g-cycle-b", JobKind.UPLOAD, "cb.txt", dependencies = listOf("g-cycle-a"),
+        )
+        val cycleErrors = JobScheduler().validateInput(listOf(cycleA, cycleB))
+        assertTrue(cycleErrors.any { it.code == JobValidationCode.DEPENDENCY_CYCLE })
+        val cycleRun = JobScheduler().run(listOf(cycleA, cycleB), StageExecutor { fail("must not run") })
+        assertEquals(ScheduleStopReason.INVALID_INPUT, cycleRun.stopReason)
+    }
+
+    @Test
+    fun combinedGroupAndJobDependenciesCannotFormACycle() = runBlocking {
+        val groupA = AtomicJobGroup(
+            id = "g-combined-a",
+            kind = JobKind.UPLOAD,
+            jobs = listOf(
+                TransferJob(
+                    id = "j-combined-a",
+                    kind = JobKind.UPLOAD,
+                    pathKey = key("comb-a.txt"),
+                ),
+            ),
+            dependencies = listOf("g-combined-b"),
+        )
+        val groupB = AtomicJobGroup(
+            id = "g-combined-b",
+            kind = JobKind.UPLOAD,
+            jobs = listOf(
+                TransferJob(
+                    id = "j-combined-b",
+                    kind = JobKind.UPLOAD,
+                    pathKey = key("comb-b.txt"),
+                    dependencies = listOf("j-combined-a"),
+                ),
+            ),
+        )
+        val errors = JobScheduler().validateInput(listOf(groupA, groupB))
+        assertTrue(errors.any { it.code == JobValidationCode.DEPENDENCY_CYCLE })
+    }
+
+    @Test
+    fun serialBarrierSeparatesParallelSlicesAndRespectsDependencies() = runBlocking {
+        val u1 = group("g-bar-u1", JobKind.UPLOAD, "bu1.txt")
+        val d1 = group("g-bar-d1", JobKind.DOWNLOAD, "bd1.txt")
+        val serial = group("g-bar-s", JobKind.DELETE_REMOTE, "bs.txt")
+        val u2 = group(
+            "g-bar-u2", JobKind.UPLOAD, "bu2.txt", dependencies = listOf("g-bar-s"),
+        )
+        val d2 = group("g-bar-d2", JobKind.DOWNLOAD, "bd2.txt")
+        val groups = listOf(u1, d1, serial, u2, d2)
+        val firstIds = setOf(u1.id, d1.id)
+        val parallelStarted = AtomicInteger(0)
+        val bothFirstStarted = CompletableDeferred<Unit>()
+        val serialStarted = CompletableDeferred<Unit>()
+        val serialCommitted = AtomicBoolean(false)
+        val releaseFirst = CompletableDeferred<Unit>()
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val violations = Collections.synchronizedList(mutableListOf<String>())
+
+        val executor = StageExecutor { ctx ->
+            val id = ctx.group.id
+            if (ctx.stageIndex == 0) {
+                events += "start:$id"
+                when {
+                    id in firstIds -> {
+                        if (parallelStarted.incrementAndGet() == 2) bothFirstStarted.complete(Unit)
+                    }
+                    id == serial.id -> {
+                        if (parallelStarted.get() != 2) violations += "serial started before prior slice"
+                    }
+                    else -> {
+                        if (!serialCommitted.get()) violations += "later slice started before serial commit"
+                    }
+                }
+            }
+            if (id in firstIds && (ctx.stage.kind == StageKind.UPLOAD ||
+                    ctx.stage.kind == StageKind.DOWNLOAD)
+            ) {
+                releaseFirst.await()
+            }
+            yield()
+            if (ctx.stage.kind == StageKind.COMMIT) {
+                events += "commit:$id"
+                if (id == serial.id) serialCommitted.set(true)
+            }
+        }
+        val scheduler = JobScheduler(
+            options = SchedulerOptions(uploadWorkers = 2, downloadWorkers = 2),
+        )
+        val run = async { scheduler.run(groups, executor) }
+        withTimeout(5_000) { bothFirstStarted.await() }
+        assertNull(withTimeoutOrNull(150) { serialStarted.await() })
+        releaseFirst.complete(Unit)
+        val result = withTimeout(5_000) { run.await() }
+
+        assertTrue(violations.toString(), violations.isEmpty())
+        assertTrue(result.allSucceeded)
+        assertEquals(groups.map { it.id }, result.results.map { it.groupId })
+        assertTrue(events.indexOf("start:${serial.id}") > events.indexOf("commit:${u1.id}"))
+        assertTrue(events.indexOf("start:${serial.id}") > events.indexOf("commit:${d1.id}"))
+        assertTrue(events.indexOf("start:${u2.id}") > events.indexOf("commit:${serial.id}"))
+        assertTrue(events.indexOf("start:${d2.id}") > events.indexOf("commit:${serial.id}"))
+    }
+
+    // ---- Fair lane admission and queue stats --------------------------------
+
+    @Test
+    fun fairLaneAdmissionPreventsDownloadStarvationBehindLargeUploadBacklog() = runBlocking {
+        val uploadCount = 100
+        val uploads = uploadGroups("fair-u", uploadCount)
+        val downloads = downloadGroups("fair-d", 2)
+        val groups = uploads + downloads
+        val activeUploads = AtomicInteger(0)
+        val maxActiveUploads = AtomicInteger(0)
+        val uploadsInStage = AtomicInteger(0)
+        val uploadsWhenBothDownloadsStarted = AtomicInteger(-1)
+        val downloadsStarted = AtomicInteger(0)
+        val bothDownloadsStarted = CompletableDeferred<Unit>()
+
+        val executor = StageExecutor { ctx ->
+            when (ctx.stage.kind) {
+                StageKind.UPLOAD -> {
+                    uploadsInStage.incrementAndGet()
+                    val now = activeUploads.incrementAndGet()
+                    maxActiveUploads.accumulateAndGet(now, { a, b -> maxOf(a, b) })
+                    try {
+                        bothDownloadsStarted.await()
+                    } finally {
+                        activeUploads.decrementAndGet()
+                    }
+                }
+                StageKind.DOWNLOAD -> {
+                    val count = downloadsStarted.incrementAndGet()
+                    if (count == 2) {
+                        uploadsWhenBothDownloadsStarted.set(uploadsInStage.get())
+                        bothDownloadsStarted.complete(Unit)
+                    }
+                    yield()
+                }
+                else -> Unit
+            }
+        }
+        val scheduler = JobScheduler(
+            options = SchedulerOptions(
+                uploadWorkers = 2,
+                downloadWorkers = 1,
+                maxQueuedGroups = 4,
+            ),
+        )
+        val result = withTimeout(10_000) { scheduler.run(groups, executor) }
+        assertTrue(result.allSucceeded)
+        assertEquals(2, downloadsStarted.get())
+        assertEquals(groups.map { it.id }, result.results.map { it.groupId })
+        assertTrue(
+            "downloads must start before the upload backlog is admitted",
+            uploadsWhenBothDownloadsStarted.get() in 1..2,
+        )
+        assertTrue(maxActiveUploads.get() <= 2)
+        assertTrue(result.peakQueuedGroups <= 4)
+    }
+
+    @Test
+    fun admissionTrackerCancelledReservationNeverDecrementsQueuedBelowZero() {
+        val tracker = SchedulerAdmissionTracker(capacity = 1)
+        assertTrue(tracker.admission.tryReceive().isSuccess)
+        tracker.onReservationCancelled() // before any onEnqueued
+        assertEquals(0, tracker.queued())
+        assertEquals(0, tracker.peak())
+        assertTrue("cancelled reservation must return its token", tracker.admission.tryReceive().isSuccess)
+        tracker.onEnqueued()
+        assertEquals(1, tracker.queued())
+        assertEquals(1, tracker.peak())
+        tracker.onDequeued()
+        assertEquals(0, tracker.queued())
+        assertEquals(1, tracker.peak())
+        assertTrue("dequeue must return its token", tracker.admission.tryReceive().isSuccess)
+    }
+
+    // ---- Hook isolation / lifecycle consistency -----------------------------
+
+    @Test
+    fun hookExceptionsAreIsolatedAndRecordedWithoutChangingCommittedResults() = runBlocking {
+        // Ordinary exceptions from afterStage (including during COMMIT) and
+        // afterGroup must not change committed outcomes or abort other groups.
+        run {
+            val groups = uploadGroups("hk-iso", 2)
+            val hooks = SchedulerHooks(
+                afterStage = { result ->
+                    if (result.context.stage.kind == StageKind.COMMIT) {
+                        throw IllegalStateException("after-commit-hook-fail")
+                    }
+                    throw IllegalStateException("after-stage-hook-fail")
+                },
+                afterGroup = { throw IllegalStateException("after-group-hook-fail") },
+            )
+            val result = JobScheduler().run(groups, StageExecutor.NO_OP, hooks = hooks)
+            assertTrue(result.allSucceeded)
+            assertEquals(0, result.failed)
+            assertEquals(ScheduleStopReason.NONE, result.stopReason)
+            for (r in result.results) {
+                assertEquals(GroupStatus.SUCCEEDED, r.status)
+                assertEquals(GroupOutcome.COMMITTED, r.outcome)
+                assertEquals(listOf(StageKind.COMMIT), r.committedStages)
+                assertEquals(JobStage.DONE, r.lifecycleStage)
+                assertNull(r.failure)
+            }
+            val afterStageFailures = result.hookFailures.filter { it.hook == HookKind.AFTER_STAGE }
+            assertEquals(groups.size * 4, afterStageFailures.size)
+            assertTrue(afterStageFailures.any {
+                it.stageKind == StageKind.COMMIT && it.message.contains("after-commit-hook-fail")
+            })
+            assertEquals(
+                2,
+                result.hookFailures.count { it.hook == HookKind.AFTER_GROUP },
+            )
+        }
+
+        // Synthetic TimeoutCancellationException from hooks during an active
+        // run is isolated (not treated as caller cancellation).
+        run {
+            val groups = uploadGroups("hk-timeout", 2)
+            val hooks = SchedulerHooks(
+                afterStage = { result ->
+                    if (result.context.groupIndex == 0 && result.context.stage.kind == StageKind.COMMIT) {
+                        withTimeout(1) { delay(100) }
+                    }
+                },
+                afterGroup = { result ->
+                    if (result.groupIndex == 0) withTimeout(1) { delay(100) }
+                },
+            )
+            val result = JobScheduler().run(groups, StageExecutor.NO_OP, hooks = hooks)
+            assertTrue(result.allSucceeded)
+            assertEquals(ScheduleStopReason.NONE, result.stopReason)
+            assertTrue(
+                result.hookFailures.any {
+                    it.hook == HookKind.AFTER_STAGE &&
+                        it.error is TimeoutCancellationException
+                },
+            )
+            assertTrue(
+                result.hookFailures.any {
+                    it.hook == HookKind.AFTER_GROUP &&
+                        it.error is TimeoutCancellationException
+                },
+            )
+        }
+
+        // beforeStage TimeoutCancellationException while active fails only
+        // that stage/group and leaves later groups running.
+        run {
+            val groups = uploadGroups("hk-before", 2)
+            val hooks = SchedulerHooks(
+                beforeStage = { ctx ->
+                    if (ctx.groupIndex == 0 && ctx.stageIndex == 0) {
+                        withTimeout(1) { delay(100) }
+                    }
+                },
+            )
+            val result = JobScheduler().run(groups, StageExecutor.NO_OP, hooks = hooks)
+            assertEquals(GroupStatus.FAILED, result.results[0].status)
+            assertEquals(0, result.results[0].completedStages)
+            assertEquals("TimeoutCancellationException", result.results[0].failure?.errorClassName)
+            assertEquals(GroupStatus.SUCCEEDED, result.results[1].status)
+            assertEquals(ScheduleStopReason.NONE, result.stopReason)
+            assertTrue(
+                result.hookFailures.any {
+                    it.hook == HookKind.BEFORE_STAGE &&
+                        it.error is TimeoutCancellationException
+                },
+            )
+        }
+
+        // Real caller cancellation while an afterGroup hook is suspended still
+        // propagates out of run().
+        run {
+            val hookEntered = CompletableDeferred<Unit>()
+            val group = group("g-hook-cancel", JobKind.UPLOAD, "hook-cancel.txt")
+            val scheduler = JobScheduler()
+            val job = launch {
+                scheduler.run(
+                    listOf(group),
+                    StageExecutor.NO_OP,
+                    hooks = SchedulerHooks(
+                        afterGroup = {
+                            hookEntered.complete(Unit)
+                            awaitCancellation()
+                        },
+                    ),
+                )
+            }
+            withTimeout(5_000) { hookEntered.await() }
+            job.cancelAndJoin()
+            assertTrue(job.isCancelled)
+        }
+    }
+
+    @Test
+    fun afterGroupRunsExactlyOnceForEveryGroupIncludingImplicitAndInvalid() = runBlocking {
+        // Pause during first group leaves second group implicitly skipped.
+        run {
+            val control = MutableControl()
+            val groups = uploadGroups("ag-p", 2)
+            val reported = Collections.synchronizedList(mutableListOf<GroupResult>())
+            val hooks = SchedulerHooks(afterGroup = { reported += it })
+            val executor = StageExecutor { ctx ->
+                if (ctx.groupIndex == 0 && ctx.stageIndex == 0) {
+                    control.current = SchedulerControlState.PAUSED
+                }
+            }
+            val result = JobScheduler().run(groups, executor, control, hooks)
+            assertEquals(result.results, reported)
+            assertEquals(2, reported.size)
+            assertEquals(
+                listOf(GroupStatus.CANCELLED, GroupStatus.SKIPPED),
+                reported.map { it.status },
+            )
+        }
+        // Explicit cancel before start fills both implicitly as CANCELLED.
+        run {
+            val groups = uploadGroups("ag-c", 2)
+            val reported = Collections.synchronizedList(mutableListOf<GroupResult>())
+            val result = JobScheduler().run(
+                groups,
+                StageExecutor { fail("must not run") },
+                MutableControl(SchedulerControlState.CANCELLED),
+                SchedulerHooks(afterGroup = { reported += it }),
+            )
+            assertEquals(result.results, reported)
+            assertEquals(listOf(GroupStatus.CANCELLED, GroupStatus.CANCELLED), reported.map { it.status })
+        }
+        // Dependency-blocked group reports afterGroup too.
+        run {
+            val failing = group("ag-fail", JobKind.UPLOAD, "ag-f.txt")
+            val blocked = group(
+                "ag-blocked", JobKind.UPLOAD, "ag-b.txt", dependencies = listOf("ag-fail"),
+            )
+            val reported = Collections.synchronizedList(mutableListOf<GroupResult>())
+            val result = JobScheduler().run(
+                listOf(failing, blocked),
+                StageExecutor { ctx ->
+                    if (ctx.group.id == failing.id && ctx.stage.kind == StageKind.UPLOAD) {
+                        throw IllegalStateException("blocked dep")
+                    }
+                },
+                hooks = SchedulerHooks(afterGroup = { reported += it }),
+            )
+            assertEquals(result.results, reported)
+            assertEquals(
+                listOf(ScheduleStopReason.DEPENDENCY_FAILED),
+                reported.filter { it.status == GroupStatus.SKIPPED }.map { it.stopReason },
+            )
+        }
+        // Invalid input still invokes afterGroup once per skipped result.
+        run {
+            val duplicateIds = listOf(
+                group("same-hook-id", JobKind.UPLOAD, "h1.txt"),
+                group("same-hook-id", JobKind.UPLOAD, "h2.txt"),
+            )
+            val reported = Collections.synchronizedList(mutableListOf<GroupResult>())
+            val result = JobScheduler().run(
+                duplicateIds,
+                StageExecutor { fail("must not run") },
+                hooks = SchedulerHooks(afterGroup = { reported += it }),
+            )
+            assertEquals(ScheduleStopReason.INVALID_INPUT, result.stopReason)
+            assertEquals(result.results, reported)
+            assertEquals(2, reported.size)
+        }
+        // Unreachable caller-cancelled stop reason was removed (caller
+        // cancellation propagates as an exception).
+        assertTrue(ScheduleStopReason.entries.none { it.name == "CALLER_CANCELLED" })
+    }
+
+    // ---- Instance-level caps, determinism, failure isolation, scale ---------
+
+    @Test
+    fun instanceWorkerCapsApplyAcrossConcurrentRuns() = runBlocking {
+        // Upload cap shared across two concurrent run() calls.
+        run {
+            val active = AtomicInteger(0)
+            val maxActive = AtomicInteger(0)
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondEntered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val executor = StageExecutor { ctx ->
+                if (ctx.stage.kind == StageKind.UPLOAD) {
+                    val now = active.incrementAndGet()
+                    maxActive.accumulateAndGet(now, { a, b -> maxOf(a, b) })
+                    if (now == 1) firstStarted.complete(Unit)
+                    if (now >= 2) secondEntered.complete(Unit)
+                    try {
+                        gate.await()
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                }
+            }
+            val scheduler = JobScheduler(
+                options = SchedulerOptions(uploadWorkers = 1, downloadWorkers = 1),
+            )
+            val runA = async { scheduler.run(uploadGroups("ic-a", 1), executor) }
+            val runB = async { scheduler.run(uploadGroups("ic-b", 1), executor) }
+            withTimeout(5_000) { firstStarted.await() }
+            assertNull(withTimeoutOrNull(150) { secondEntered.await() })
+            gate.complete(Unit)
+            val resultA = withTimeout(5_000) { runA.await() }
+            val resultB = withTimeout(5_000) { runB.await() }
+            assertTrue(resultA.allSucceeded)
+            assertTrue(resultB.allSucceeded)
+            assertEquals(1, maxActive.get())
+        }
+        // Download cap shared across two concurrent run() calls.
+        run {
+            val active = AtomicInteger(0)
+            val maxActive = AtomicInteger(0)
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondEntered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val executor = StageExecutor { ctx ->
+                if (ctx.stage.kind == StageKind.DOWNLOAD) {
+                    val now = active.incrementAndGet()
+                    maxActive.accumulateAndGet(now, { a, b -> maxOf(a, b) })
+                    if (now == 1) firstStarted.complete(Unit)
+                    if (now >= 2) secondEntered.complete(Unit)
+                    try {
+                        gate.await()
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                }
+            }
+            val scheduler = JobScheduler(
+                options = SchedulerOptions(uploadWorkers = 1, downloadWorkers = 1),
+            )
+            val runA = async { scheduler.run(downloadGroups("ic-da", 1), executor) }
+            val runB = async { scheduler.run(downloadGroups("ic-db", 1), executor) }
+            withTimeout(5_000) { firstStarted.await() }
+            assertNull(withTimeoutOrNull(150) { secondEntered.await() })
+            gate.complete(Unit)
+            val resultA = withTimeout(5_000) { runA.await() }
+            val resultB = withTimeout(5_000) { runB.await() }
+            assertTrue(resultA.allSucceeded)
+            assertTrue(resultB.allSucceeded)
+            assertEquals(1, maxActive.get())
+        }
+    }
+
+    @Test
+    fun continueFirstFailureIsDeterministicByInputOrderAndParallelContinueIsolates() = runBlocking {
+        // Group 1 fails first chronologically; CONTINUE still reports the
+        // lowest input index failure deterministically; FAIL_FAST reports the
+        // failure that triggered the stop.
+        val continueGroups = uploadGroups("ffc", 2)
+        val group1Failed = CompletableDeferred<Unit>()
+        val continueExecutor = StageExecutor { ctx ->
+            if (ctx.stage.kind == StageKind.UPLOAD) {
+                if (ctx.groupIndex == 1) {
+                    try {
+                        throw IllegalStateException("fail-1")
+                    } finally {
+                        group1Failed.complete(Unit)
+                    }
+                } else if (ctx.groupIndex == 0) {
+                    group1Failed.await()
+                    delay(50)
+                    throw IllegalStateException("fail-0")
+                }
+            }
+        }
+        val continueResult = JobScheduler(
+            options = SchedulerOptions(uploadWorkers = 2, downloadWorkers = 1),
+        ).run(continueGroups, continueExecutor)
+        assertEquals(2, continueResult.failed)
+        assertEquals(ScheduleStopReason.NONE, continueResult.stopReason)
+        assertEquals(continueGroups[0].id, continueResult.firstFailure?.groupId)
+        assertEquals("fail-0", continueResult.firstFailure?.message)
+
+        val failFastGroups = uploadGroups("fff", 2)
+        val failFastGroup1Failed = CompletableDeferred<Unit>()
+        val failFastExecutor = StageExecutor { ctx ->
+            if (ctx.stage.kind == StageKind.UPLOAD) {
+                if (ctx.groupIndex == 1) {
+                    try {
+                        throw IllegalStateException("fail-fast-1")
+                    } finally {
+                        failFastGroup1Failed.complete(Unit)
+                    }
+                } else if (ctx.groupIndex == 0) {
+                    failFastGroup1Failed.await()
+                    delay(50)
+                    throw IllegalStateException("fail-fast-0")
+                }
+            }
+        }
+        val failFastResult = JobScheduler(
+            options = SchedulerOptions(
+                uploadWorkers = 2,
+                downloadWorkers = 1,
+                failurePolicy = FailurePolicy.FAIL_FAST,
+            ),
+        ).run(failFastGroups, failFastExecutor)
+        assertEquals(ScheduleStopReason.FAIL_FAST, failFastResult.stopReason)
+        assertEquals(failFastGroups[1].id, failFastResult.firstFailure?.groupId)
+        assertEquals("fail-fast-1", failFastResult.firstFailure?.message)
+
+        // Parallel CONTINUE isolates one failure without losing other work.
+        val uploads = uploadGroups("pc-u", 3)
+        val downloads = downloadGroups("pc-d", 2)
+        val parallelGroups = uploads + downloads
+        val parallelExecutor = StageExecutor { ctx ->
+            if (ctx.group.id == uploads[1].id && ctx.stage.kind == StageKind.UPLOAD) {
+                throw IllegalStateException("one parallel failure")
+            }
+            yield()
+        }
+        val parallelResult = JobScheduler(
+            options = SchedulerOptions(uploadWorkers = 2, downloadWorkers = 2),
+        ).run(parallelGroups, parallelExecutor)
+        assertEquals(ScheduleStopReason.NONE, parallelResult.stopReason)
+        assertEquals(1, parallelResult.failed)
+        assertEquals(4, parallelResult.succeeded)
+        assertEquals(GroupStatus.FAILED, parallelResult.results[1].status)
+        assertEquals(parallelGroups.map { it.id }, parallelResult.results.map { it.groupId })
+        assertEquals(uploads[1].id, parallelResult.firstFailure?.groupId)
+    }
+
+    @Test
+    fun schedulerHandlesTenThousandGroupsAndDeepValidationIteratively() = runBlocking {
+        val count = 10_000
+        val groups = (0 until count).map { index ->
+            group("g-scale-$index", JobKind.UPLOAD, "scale/f$index.txt")
+        }
+        val startNanos = System.nanoTime()
+        val result = JobScheduler(options = SchedulerOptions()).run(groups, StageExecutor.NO_OP)
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000
+        assertTrue(result.allSucceeded)
+        assertEquals(count, result.results.size)
+        assertEquals(groups.map { it.id }, result.results.map { it.groupId })
+        assertEquals(0, result.failed)
+        assertTrue("10k scheduler run took ${elapsedMs}ms", elapsedMs < 20_000)
+
+        val chainCount = 5_000
+        val chain = (0 until chainCount).map { index ->
+            group(
+                "g-chain-$index",
+                JobKind.UPLOAD,
+                "chain/f$index.txt",
+                dependencies = if (index == 0) emptyList() else listOf("g-chain-${index - 1}"),
+            )
+        }
+        val chainErrors = JobScheduler().validateInput(chain)
+        assertTrue(chainErrors.isEmpty())
     }
 }

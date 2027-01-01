@@ -1,9 +1,11 @@
 package com.webdavsync
 
+import com.webdavsync.data.SyncMode
 import com.webdavsync.sync.AtomicJobGroup
 import com.webdavsync.sync.JobBaseline
 import com.webdavsync.sync.JobGraph
 import com.webdavsync.sync.JobGraphBuilder
+import com.webdavsync.sync.JobLifecycle
 import com.webdavsync.sync.JobKind
 import com.webdavsync.sync.JobPhase
 import com.webdavsync.sync.JobPlanInput
@@ -187,6 +189,24 @@ class TransferJobGraphTest {
         assertTrue(h1.all { it in '0'..'9' || it in 'a'..'f' })
         assertNotEquals(h1, JobKeys.accountBinding("https://example.test/dav/", "bob"))
         assertNotEquals(h1, JobKeys.accountBinding("https://other.test/dav", "alice"))
+        // Path case is preserved (WebDAV base paths are case-sensitive); only
+        // scheme/host are normalized and default ports are dropped.
+        assertNotEquals(
+            JobKeys.accountBinding("https://example.test/Dav", "alice"),
+            JobKeys.accountBinding("https://example.test/dav", "alice"),
+        )
+        assertEquals(
+            JobKeys.accountBinding("HTTPS://EXAMPLE.TEST:443/Dav/", " alice "),
+            JobKeys.accountBinding("https://example.test/Dav", "alice"),
+        )
+        assertEquals(
+            JobKeys.accountBinding("HTTP://EXAMPLE.TEST:80/Dav/", "alice"),
+            JobKeys.accountBinding("http://example.test/Dav", "alice"),
+        )
+        assertNotEquals(
+            JobKeys.accountBinding("https://example.test:8443/Dav", "alice"),
+            JobKeys.accountBinding("https://example.test/Dav", "alice"),
+        )
         // Helper accepts opaque token in PathKey; rendered key has hash, not raw URL/user.
         val k = PathKey.create(PathKey.accountBinding("https://x.test"), "sync", "a.txt").getOrThrow()
         assertFalse(k.toString().contains("https://"))
@@ -219,9 +239,26 @@ class TransferJobGraphTest {
         assertTrue(JobStateMachine.canTransition(JobStage.RUNNING, JobStage.DONE))
         assertTrue(JobStateMachine.canTransition(JobStage.VERIFYING, JobStage.DONE))
         assertTrue(JobStateMachine.canTransition(JobStage.DISCOVERED, JobStage.BLOCKED))
+        assertTrue(JobStateMachine.canTransition(JobStage.DISCOVERED, JobStage.FAILED))
         assertTrue(JobStateMachine.canTransition(JobStage.PREFLIGHT, JobStage.BLOCKED))
         assertTrue(JobStateMachine.canTransition(JobStage.READY, JobStage.SKIPPED))
         assertTrue(JobStateMachine.canTransition(JobStage.RUNNING, JobStage.CANCELLED))
+
+        // Lightweight lifecycle tracker enforces the same transitions.
+        val tracker = JobLifecycle()
+        assertEquals(JobStage.DISCOVERED, tracker.stage)
+        tracker.transition(JobStage.PREFLIGHT)
+        tracker.transition(JobStage.READY)
+        tracker.transition(JobStage.RUNNING)
+        tracker.transition(JobStage.COMMITTING)
+        tracker.transition(JobStage.DONE)
+        assertEquals(JobStage.DONE, tracker.stage)
+        try {
+            tracker.transition(JobStage.RUNNING)
+            fail("expected JobTransitionException")
+        } catch (_: JobTransitionException) {
+            // expected
+        }
 
         val terminals = listOf(
             JobStage.DONE, JobStage.FAILED, JobStage.SKIPPED,
@@ -419,16 +456,49 @@ class TransferJobGraphTest {
             assertEquals(1, stages.count { it.kind == StageKind.COMMIT })
             assertTrue(stages.size <= 16)
         }
-        val conflict = JobStages.forKind(JobKind.CONFLICT_COPY).map { it.kind }
-        assertTrue(conflict.indexOf(StageKind.COPY_LOCAL) < conflict.indexOf(StageKind.UPLOAD))
-        assertTrue(conflict.indexOf(StageKind.UPLOAD) < conflict.indexOf(StageKind.VERIFY_UPLOAD))
-        assertTrue(conflict.indexOf(StageKind.VERIFY_UPLOAD) < conflict.indexOf(StageKind.BACKUP_LOCAL))
-        assertTrue(conflict.indexOf(StageKind.BACKUP_LOCAL) < conflict.indexOf(StageKind.DOWNLOAD))
-        assertTrue(conflict.indexOf(StageKind.DOWNLOAD) < conflict.indexOf(StageKind.VERIFY_DOWNLOAD))
-        assertTrue(conflict.indexOf(StageKind.VERIFY_DOWNLOAD) < conflict.indexOf(StageKind.PROMOTE_LOCAL))
-        assertTrue(conflict.indexOf(StageKind.PROMOTE_LOCAL) < conflict.indexOf(StageKind.COMMIT))
+        val conflict = JobStages.forKind(JobKind.CONFLICT_COPY)
+        for (kind in JobKind.entries) {
+            val stages = JobStages.forKind(kind)
+            assertEquals(emptyList<JobValidationError>(), JobStages.validate(kind, stages))
+            assertEquals(StageKind.PREFLIGHT, stages.first().kind)
+            assertTrue(stages.first().stoppableBefore)
+            assertEquals(StageKind.COMMIT, stages.last().kind)
+            assertTrue(stages.last().commitBoundary)
+            assertFalse(stages.last().stoppableBefore)
+            assertEquals(1, stages.count { it.kind == StageKind.COMMIT })
+            assertTrue(stages.size <= 16)
+            // Once the terminal commit boundary is reached, all later stages
+            // (none) would be part of the same non-stoppable span.
+            val expectedCopyCommits = if (kind == JobKind.CONFLICT_COPY) 1 else 0
+            assertEquals(expectedCopyCommits, stages.count {
+                it.kind == StageKind.COMMIT_COPY && it.commitBoundary
+            })
+            assertEquals(0, stages.count { it.kind == StageKind.COMMIT_COPY && it.stoppableBefore })
+        }
+        val conflictKinds = conflict.map { it.kind }
+        assertEquals(
+            listOf(
+                StageKind.PREFLIGHT, StageKind.COPY_LOCAL, StageKind.UPLOAD,
+                StageKind.VERIFY_UPLOAD, StageKind.COMMIT_COPY, StageKind.DOWNLOAD,
+                StageKind.VERIFY_DOWNLOAD, StageKind.BACKUP_LOCAL,
+                StageKind.PROMOTE_LOCAL, StageKind.COMMIT,
+            ),
+            conflictKinds,
+        )
+        // Copy record commit is an intermediate safe boundary before restore;
+        // once restore starts backup/promote/commit are non-stoppable.
+        val copyCommitIdx = conflictKinds.indexOf(StageKind.COMMIT_COPY)
+        assertTrue(conflict[copyCommitIdx].commitBoundary)
+        assertFalse(conflict[copyCommitIdx].stoppableBefore)
+        assertTrue(conflict[copyCommitIdx + 1].stoppableBefore)
+        assertFalse(conflict.first { it.kind == StageKind.UPLOAD }.stoppableBefore)
+        assertFalse(conflict.first { it.kind == StageKind.VERIFY_UPLOAD }.stoppableBefore)
+        assertFalse(conflict.first { it.kind == StageKind.VERIFY_DOWNLOAD }.stoppableBefore)
+        assertFalse(conflict.first { it.kind == StageKind.PROMOTE_LOCAL }.stoppableBefore)
+        assertTrue(conflict.first { it.kind == StageKind.BACKUP_LOCAL }.stoppableBefore)
 
-        val replaceUp = JobStages.forKind(JobKind.REPLACE_UPLOAD).map { it.kind }
+        val replaceUpStages = JobStages.forKind(JobKind.REPLACE_UPLOAD)
+        val replaceUp = replaceUpStages.map { it.kind }
         assertEquals(
             listOf(
                 StageKind.PREFLIGHT, StageKind.TRASH_REMOTE, StageKind.UPLOAD,
@@ -436,13 +506,75 @@ class TransferJobGraphTest {
             ),
             replaceUp,
         )
-        val replaceDown = JobStages.forKind(JobKind.REPLACE_DOWNLOAD).map { it.kind }
+        // Must NEVER stop between trash and replacement PUT/verify.
+        assertTrue(replaceUpStages.first { it.kind == StageKind.TRASH_REMOTE }.stoppableBefore)
+        assertFalse(replaceUpStages.first { it.kind == StageKind.UPLOAD }.stoppableBefore)
+        assertFalse(replaceUpStages.first { it.kind == StageKind.VERIFY_UPLOAD }.stoppableBefore)
+        assertFalse(replaceUpStages.last().stoppableBefore)
+
+        val replaceDownStages = JobStages.forKind(JobKind.REPLACE_DOWNLOAD)
+        val replaceDown = replaceDownStages.map { it.kind }
         assertEquals(
             listOf(
-                StageKind.PREFLIGHT, StageKind.BACKUP_LOCAL, StageKind.DOWNLOAD,
-                StageKind.VERIFY_DOWNLOAD, StageKind.PROMOTE_LOCAL, StageKind.COMMIT,
+                StageKind.PREFLIGHT, StageKind.DOWNLOAD, StageKind.VERIFY_DOWNLOAD,
+                StageKind.BACKUP_LOCAL, StageKind.PROMOTE_LOCAL, StageKind.COMMIT,
             ),
             replaceDown,
+        )
+        val verifyIdx = replaceDown.indexOf(StageKind.VERIFY_DOWNLOAD)
+        val backupIdx = replaceDown.indexOf(StageKind.BACKUP_LOCAL)
+        assertTrue("backup must follow verified temp download", verifyIdx < backupIdx)
+        assertFalse(replaceDownStages[verifyIdx].stoppableBefore)
+        assertTrue(replaceDownStages[backupIdx].stoppableBefore)
+        assertFalse(replaceDownStages.first { it.kind == StageKind.PROMOTE_LOCAL }.stoppableBefore)
+    }
+
+    @Test
+    fun compositeStageValidationRejectsPerKindMalformedPlansAndTamperedFlags() {
+        // Replace-download old (unsafe) order must be rejected.
+        val oldReplaceDown = listOf(
+            StageSpec(StageKind.PREFLIGHT),
+            StageSpec(StageKind.BACKUP_LOCAL),
+            StageSpec(StageKind.DOWNLOAD),
+            StageSpec(StageKind.VERIFY_DOWNLOAD),
+            StageSpec(StageKind.PROMOTE_LOCAL),
+            StageSpec(StageKind.COMMIT, stoppableBefore = false, commitBoundary = true),
+        )
+        assertTrue(
+            JobStages.validate(JobKind.REPLACE_DOWNLOAD, oldReplaceDown)
+                .any { it.code == JobValidationCode.INVALID_STAGE_LIST },
+        )
+        // Conflict without intermediate copy commit.
+        val noCopyCommit = JobStages.forKind(JobKind.CONFLICT_COPY)
+            .filterNot { it.kind == StageKind.COMMIT_COPY }
+        assertTrue(
+            JobStages.validate(JobKind.CONFLICT_COPY, noCopyCommit)
+                .any { it.code == JobValidationCode.INVALID_STAGE_LIST },
+        )
+        // Tampering safe-boundary flag on replace upload is rejected.
+        val tamperedReplaceUpload = JobStages.forKind(JobKind.REPLACE_UPLOAD).map {
+            if (it.kind == StageKind.UPLOAD) it.copy(stoppableBefore = true) else it
+        }
+        assertTrue(
+            JobStages.validate(JobKind.REPLACE_UPLOAD, tamperedReplaceUpload)
+                .any { it.code == JobValidationCode.INVALID_STAGE_LIST },
+        )
+        // Another kind's canonical stage list is rejected for the group kind.
+        assertTrue(
+            JobValidationCode.INVALID_STAGE_LIST in baseGroup(
+                kind = JobKind.UPLOAD,
+                stages = JobStages.forKind(JobKind.DOWNLOAD),
+            ).validate().map { it.code },
+        )
+        // Malformed-looking generic lists still rejected structurally.
+        assertTrue(
+            JobStages.validate(
+                listOf(
+                    StageSpec(StageKind.PREFLIGHT),
+                    StageSpec(StageKind.UPLOAD, commitBoundary = true),
+                    StageSpec(StageKind.COMMIT, stoppableBefore = false, commitBoundary = true),
+                ),
+            ).any { it.code == JobValidationCode.INVALID_STAGE_LIST },
         )
     }
 
@@ -470,7 +602,15 @@ class TransferJobGraphTest {
             lateConflicts = listOf("c3.txt"),
             expiryPaths = listOf("e2.txt", "e1.txt"),
             keepBothConflictCopies = true,
-            baselines = mapOf("u1.txt" to baseline),
+            baselines = mapOf(
+                "u1.txt" to baseline,
+                "dr1.txt" to JobBaseline(),
+                "dr2.txt" to JobBaseline(),
+                "dl1.txt" to JobBaseline(),
+                "dl2.txt" to JobBaseline(),
+                "e1.txt" to JobBaseline(),
+                "e2.txt" to JobBaseline(),
+            ),
             localIdentities = mapOf("u1.txt" to "content://doc/u1"),
             dedupeKeys = mapOf("u1.txt" to "dedupe-u1"),
         )
@@ -552,14 +692,164 @@ class TransferJobGraphTest {
         assertTrue(group.destructive)
         assertEquals(listOf("photo.jpg"), group.pathKeys.map { it.relativePath })
         val kinds = group.stages.map { it.kind }
-        assertTrue(kinds.containsAll(listOf(
-            StageKind.COPY_LOCAL, StageKind.UPLOAD, StageKind.VERIFY_UPLOAD,
-            StageKind.BACKUP_LOCAL, StageKind.DOWNLOAD, StageKind.VERIFY_DOWNLOAD,
-            StageKind.PROMOTE_LOCAL, StageKind.COMMIT,
-        )))
+        assertEquals(
+            listOf(
+                StageKind.PREFLIGHT, StageKind.COPY_LOCAL, StageKind.UPLOAD,
+                StageKind.VERIFY_UPLOAD, StageKind.COMMIT_COPY, StageKind.DOWNLOAD,
+                StageKind.VERIFY_DOWNLOAD, StageKind.BACKUP_LOCAL,
+                StageKind.PROMOTE_LOCAL, StageKind.COMMIT,
+            ),
+            kinds,
+        )
         // All stages belong to one group/one job, so the scheduler treats copy+restore atomically.
         assertEquals(1, group.jobs.size)
         assertEquals(JobStages.forKind(JobKind.CONFLICT_COPY), group.stages)
+        assertTrue(group.extraPathKeys.isEmpty())
+    }
+
+    @Test
+    fun conflictCopyEligibilityHonorsModeIntegrityAndCopyPathKeys() {
+        // One-way rules never emit destructive conflict-copy groups even when
+        // the keep-both flag is set; paths are still validated/deduped.
+        for (mode in listOf(SyncMode.UPLOAD_ONLY, SyncMode.DOWNLOAD_ONLY)) {
+            val oneWay = JobGraphBuilder.build(
+                scope,
+                JobPlanInput(
+                    conflicts = listOf("c.txt"),
+                    keepBothConflictCopies = true,
+                    syncMode = mode,
+                ),
+            ).getOrThrow()
+            assertTrue("mode $mode must not emit CONFLICT_COPY", oneWay.groups.isEmpty())
+            val badOneWay = JobGraphBuilder.build(
+                scope,
+                JobPlanInput(
+                    conflicts = listOf("../evil"),
+                    keepBothConflictCopies = true,
+                    syncMode = mode,
+                ),
+            )
+            assertTrue(badOneWay.isFailure)
+        }
+        // Integrity-mismatch marker blocks keep-both (engine leaves unresolved).
+        val integrity = JobGraphBuilder.build(
+            scope,
+            JobPlanInput(
+                conflicts = listOf("c.txt"),
+                keepBothConflictCopies = true,
+                baselines = mapOf("c.txt" to JobBaseline(integrityMismatch = true)),
+            ),
+        ).getOrThrow()
+        assertTrue(integrity.groups.isEmpty())
+
+        // Deterministic copy path key is included as an extra group path key.
+        val copyPath = "c.conflict-phone-20270101-000000.txt"
+        val withCopy = JobGraphBuilder.build(
+            scope,
+            JobPlanInput(
+                conflicts = listOf("c.txt"),
+                keepBothConflictCopies = true,
+                conflictCopyPaths = mapOf("c.txt" to copyPath),
+                localIdentities = mapOf(copyPath to "content://doc/copy"),
+            ),
+        ).getOrThrow()
+        val copyGroup = withCopy.groups.single()
+        assertEquals(listOf(key(copyPath, local = "content://doc/copy")), copyGroup.extraPathKeys)
+        assertEquals(
+            listOf(key(copyPath, local = "content://doc/copy"), key("c.txt")),
+            copyGroup.pathKeys,
+        )
+        assertEquals(emptyList<JobValidationError>(), withCopy.validate())
+        // Helper produces the same key for Slice B dynamic copy naming.
+        assertEquals(
+            key(copyPath, local = "content://doc/copy"),
+            JobGraphBuilder.conflictCopyPathKey(scope, copyPath, "content://doc/copy").getOrThrow(),
+        )
+        assertTrue(JobGraphBuilder.conflictCopyPathKey(scope, "../evil").isFailure)
+
+        // Collisions are rejected: canonical path itself, duplicate mapping,
+        // another phase path, and a later phase path.
+        fun expectFail(input: JobPlanInput): List<JobValidationCode> {
+            val r = JobGraphBuilder.build(scope, input)
+            assertTrue("expected failure for $input", r.isFailure)
+            return (r.exceptionOrNull() as JobValidationException).codes
+        }
+        assertTrue(
+            JobValidationCode.DUPLICATE_PATH in expectFail(
+                JobPlanInput(
+                    conflicts = listOf("c.txt"),
+                    keepBothConflictCopies = true,
+                    conflictCopyPaths = mapOf("c.txt" to "c.txt"),
+                ),
+            ),
+        )
+        assertTrue(
+            JobValidationCode.DUPLICATE_PATH in expectFail(
+                JobPlanInput(
+                    conflicts = listOf("c1.txt", "c2.txt"),
+                    keepBothConflictCopies = true,
+                    conflictCopyPaths = mapOf("c1.txt" to "same-copy.txt", "c2.txt" to "same-copy.txt"),
+                ),
+            ),
+        )
+        assertTrue(
+            JobValidationCode.DUPLICATE_PATH in expectFail(
+                JobPlanInput(
+                    uploads = listOf("u.txt"),
+                    conflicts = listOf("c.txt"),
+                    keepBothConflictCopies = true,
+                    conflictCopyPaths = mapOf("c.txt" to "u.txt"),
+                ),
+            ),
+        )
+        assertTrue(
+            JobValidationCode.DUPLICATE_PATH in expectFail(
+                JobPlanInput(
+                    conflicts = listOf("c.txt"),
+                    expiryPaths = listOf("e.txt"),
+                    keepBothConflictCopies = true,
+                    baselines = mapOf("e.txt" to JobBaseline()),
+                    conflictCopyPaths = mapOf("c.txt" to "e.txt"),
+                ),
+            ),
+        )
+        assertTrue(
+            JobValidationCode.INVALID_RELATIVE_PATH in expectFail(
+                JobPlanInput(
+                    conflicts = listOf("c.txt"),
+                    keepBothConflictCopies = true,
+                    conflictCopyPaths = mapOf("c.txt" to "../evil"),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun deleteAndExpiryKindsRequireBaselineRecords() {
+        for ((input, code) in listOf(
+            JobPlanInput(deleteRemotes = listOf("r.txt")) to JobValidationCode.MISSING_BASELINE_RECORD,
+            JobPlanInput(deleteLocals = listOf("l.txt")) to JobValidationCode.MISSING_BASELINE_RECORD,
+            JobPlanInput(expiryPaths = listOf("e.txt")) to JobValidationCode.MISSING_BASELINE_RECORD,
+        )) {
+            val result = JobGraphBuilder.build(scope, input)
+            assertTrue(result.isFailure)
+            assertTrue(code in failureCodes(result))
+        }
+        val valid = JobGraphBuilder.build(
+            scope,
+            JobPlanInput(
+                deleteRemotes = listOf("r.txt"),
+                deleteLocals = listOf("l.txt"),
+                expiryPaths = listOf("e.txt"),
+                baselines = mapOf(
+                    "r.txt" to JobBaseline(expectedRemoteSize = 1),
+                    "l.txt" to JobBaseline(expectedLocalSize = 1),
+                    "e.txt" to JobBaseline(expectedLocalSize = 1),
+                ),
+            ),
+        ).getOrThrow()
+        assertEquals(3, valid.groups.size)
+        assertEquals(emptyList<JobValidationError>(), valid.validate())
     }
 
     @Test
@@ -824,5 +1114,123 @@ class TransferJobGraphTest {
         mutableUploads += "dir/added-after-build.txt"
         assertEquals(10_000, graph.groups.size)
         assertTrue(graph.groups.none { it.primaryJob.pathKey.relativePath.endsWith("added-after-build.txt") })
+    }
+
+    @Test
+    fun callerCollectionsAreDefensivelyCopiedByModelsAndResults() {
+        val deps = mutableListOf("other")
+        val job = TransferJob(
+            id = "j-copy",
+            kind = JobKind.UPLOAD,
+            pathKey = key("a.txt"),
+            dependencies = deps,
+        )
+        deps += "mutated"
+        assertEquals(listOf("other"), job.dependencies)
+
+        val jobs = mutableListOf(job)
+        val stages = JobStages.forKind(JobKind.UPLOAD).toMutableList()
+        val groupDeps = mutableListOf("g-other")
+        val extras = mutableListOf(key("extra.txt"))
+        val group = AtomicJobGroup(
+            id = "g-copy",
+            kind = JobKind.UPLOAD,
+            jobs = jobs,
+            stages = stages,
+            dependencies = groupDeps,
+            extraPathKeys = extras,
+        )
+        jobs.clear()
+        stages.clear()
+        groupDeps += "mutated"
+        extras.clear()
+        assertEquals(1, group.jobs.size)
+        assertEquals(JobStages.forKind(JobKind.UPLOAD), group.stages)
+        assertEquals(listOf("g-other"), group.dependencies)
+        assertEquals(1, group.extraPathKeys.size)
+        assertEquals(listOf(key("a.txt"), key("extra.txt")), group.pathKeys)
+
+        val groupList = mutableListOf(group)
+        val graph = JobGraph(groupList)
+        groupList.clear()
+        assertEquals(1, graph.groups.size)
+
+        val uploads = mutableListOf("a.txt")
+        val baselines = mutableMapOf("a.txt" to JobBaseline(expectedLocalSize = 1))
+        val copyPaths = mutableMapOf("a.txt" to "a-copy.txt")
+        val input = JobPlanInput(
+            uploads = uploads,
+            baselines = baselines,
+            conflictCopyPaths = copyPaths,
+        )
+        uploads += "b.txt"
+        baselines["a.txt"] = JobBaseline(expectedLocalSize = 999)
+        copyPaths["a.txt"] = "other-copy.txt"
+        assertEquals(listOf("a.txt"), input.uploads)
+        assertEquals(JobBaseline(expectedLocalSize = 1), input.baselines.getValue("a.txt"))
+        assertEquals("a-copy.txt", input.conflictCopyPaths.getValue("a.txt"))
+
+        val errorList = mutableListOf(
+            JobValidationError(JobValidationCode.INVALID_JOB_ID, "bad"),
+        )
+        val exception = JobValidationException(errorList)
+        errorList.clear()
+        assertEquals(1, exception.errors.size)
+        assertEquals(1, exception.codes.size)
+    }
+
+    @Test
+    fun selfDependencyIsReportedOnceAndDeepChainValidationIsStackSafe() {
+        val selfJob = baseJob(dependencies = listOf("j1", "j1"))
+        val jobErrors = selfJob.validate()
+        assertEquals(
+            1,
+            jobErrors.count { it.code == JobValidationCode.SELF_DEPENDENCY },
+        )
+        assertEquals(
+            0,
+            jobErrors.count { it.code == JobValidationCode.INVALID_DEPENDENCY },
+        )
+        val selfGroup = baseGroup(dependencies = listOf("g1", "g1"))
+        val groupErrors = selfGroup.validate()
+        assertEquals(
+            1,
+            groupErrors.count { it.code == JobValidationCode.SELF_DEPENDENCY },
+        )
+        assertEquals(
+            0,
+            groupErrors.count { it.code == JobValidationCode.INVALID_DEPENDENCY },
+        )
+
+        // 10k-deep group + job dependency chain must not StackOverflow.
+        val count = 10_000
+        val groups = (0 until count).map { index ->
+            val deps = if (index == 0) emptyList() else listOf("gc-${index - 1}")
+            val jobDeps = if (index == 0) emptyList() else listOf("jc-${index - 1}")
+            AtomicJobGroup(
+                id = "gc-$index",
+                kind = JobKind.UPLOAD,
+                jobs = listOf(
+                    TransferJob(
+                        id = "jc-$index",
+                        kind = JobKind.UPLOAD,
+                        pathKey = key("deep/f$index.txt"),
+                        dependencies = jobDeps,
+                    ),
+                ),
+                dependencies = deps,
+            )
+        }
+        val startNanos = System.nanoTime()
+        val deepErrors = JobGraph(groups).validate()
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000
+        assertEquals(emptyList<JobValidationError>(), deepErrors)
+        assertTrue("10k dependency validation took ${elapsedMs}ms", elapsedMs < 15_000)
+
+        // Deep cycle is caught iteratively too.
+        val cyclic = groups.toMutableList()
+        cyclic[0] = cyclic[0].copy(dependencies = listOf("gc-${count - 1}"))
+        val cycleErrors = JobGraph(cyclic).validate()
+        assertTrue(cycleErrors.any { it.code == JobValidationCode.DEPENDENCY_CYCLE })
     }
 }
