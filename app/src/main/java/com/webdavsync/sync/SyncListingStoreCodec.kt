@@ -6,7 +6,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.util.Locale
 import java.util.TreeMap
 
 /**
@@ -33,7 +32,10 @@ import java.util.TreeMap
  * key/too-many-state outer blobs. A single corrupt/unknown-version/oversize
  * per-rule entry is dropped while other valid rules are preserved and
  * `ok=false` is reported so the Store keeps a backup of the raw blob before
- * replacement. No tokens/paths/secrets are ever logged or exposed here.
+ * replacement. The total-byte cap is also enforced after canonicalization
+ * (minimal JSON can expand when defaults/nulls are emitted) using the same
+ * deterministic newest-first selection as encoding, reporting dropped rules
+ * with `ok=false`. No tokens/paths/secrets are ever logged or exposed here.
  */
 data class SyncListingStoreLimits(
     val stateLimits: SyncListingLimits = SyncListingLimits(),
@@ -76,6 +78,14 @@ data class SyncListingStatesDecoded(
     val ok: Boolean,
     /** Corrupt/dropped per-rule ids (never includes raw values). */
     val droppedRuleIds: Set<String> = emptySet(),
+    /** Cached eviction metadata for retained canonical states (rule id -> tokenUpdatedAtMs). */
+    val tokenUpdatedAtMsByRule: Map<String, Long> = emptyMap(),
+)
+
+/** Validated canonical per-rule state plus its eviction timestamp. */
+internal data class ValidatedListingState(
+    val canonical: String,
+    val tokenUpdatedAtMs: Long,
 )
 
 /** Bounded deterministic outer-map codec for per-rule [SyncListingState]. */
@@ -122,6 +132,75 @@ object SyncListingStoreCodec {
             candidates += Candidate(ruleId, state.tokenUpdatedAtMs, canonical)
         }
         if (candidates.isEmpty()) return SyncListingStatesNormalized(emptyMap(), dropped)
+        val sorted = selectWithinCaps(candidates, eff, protectedRuleId, dropped)
+        return SyncListingStatesNormalized(sorted, dropped)
+    }
+
+    fun encode(
+        states: Map<String, String>,
+        limits: SyncListingStoreLimits = SyncListingStoreLimits(),
+        protectedRuleId: String? = null,
+    ): SyncListingStatesEncodeResult {
+        val normalized = normalize(states, limits, protectedRuleId)
+        return SyncListingStatesEncodeResult(
+            raw = buildRaw(normalized.states),
+            states = normalized.states,
+            droppedRuleIds = normalized.droppedRuleIds,
+        )
+    }
+
+    /**
+     * Encodes a map whose canonical entries were already validated (for
+     * example the cached output of [decode] plus one newly validated entry),
+     * using [tokenUpdatedAtMs] for deterministic eviction. Missing metadata
+     * falls back to full validation/canonicalization for that entry so an
+     * internal caller mistake cannot persist an unvalidated state. Public
+     * [encode] keeps revalidating arbitrary input.
+     */
+    internal fun encodeValidated(
+        states: Map<String, String>,
+        tokenUpdatedAtMs: Map<String, Long>,
+        limits: SyncListingStoreLimits = SyncListingStoreLimits(),
+        protectedRuleId: String? = null,
+    ): SyncListingStatesEncodeResult {
+        val eff = limits.clamped()
+        if (states.isEmpty()) return SyncListingStatesEncodeResult("{}", emptyMap(), emptySet())
+        val candidates = ArrayList<Candidate>(states.size)
+        val dropped = LinkedHashSet<String>()
+        for ((ruleId, canonical) in states) {
+            val tokenAt = tokenUpdatedAtMs[ruleId]
+            if (tokenAt != null) {
+                candidates += Candidate(ruleId, tokenAt, canonical)
+                continue
+            }
+            val decoded = SyncListingCodec.decode(canonical, eff.stateLimits)
+            val state = (decoded as? SyncListingDecodeResult.Ok)?.state
+            if (state == null || state.identity.ruleId != ruleId) {
+                dropped += ruleId
+                continue
+            }
+            val reEncoded = SyncListingCodec.encode(state, eff.stateLimits)
+            if (reEncoded == null) {
+                dropped += ruleId
+                continue
+            }
+            candidates += Candidate(ruleId, state.tokenUpdatedAtMs, reEncoded)
+        }
+        if (candidates.isEmpty()) return SyncListingStatesEncodeResult("{}", emptyMap(), dropped)
+        val selected = selectWithinCaps(candidates, eff, protectedRuleId, dropped)
+        return SyncListingStatesEncodeResult(
+            raw = buildRaw(selected),
+            states = selected,
+            droppedRuleIds = dropped,
+        )
+    }
+
+    private fun selectWithinCaps(
+        candidates: List<Candidate>,
+        eff: SyncListingStoreLimits,
+        protectedRuleId: String?,
+        dropped: MutableSet<String>,
+    ): TreeMap<String, String> {
         val ordered = candidates.sortedWith(
             compareByDescending<Candidate> { it.ruleId == protectedRuleId }
                 .thenByDescending { it.tokenUpdatedAtMs }
@@ -147,20 +226,7 @@ object SyncListingStoreCodec {
         }
         val sorted = TreeMap<String, String>()
         sorted.putAll(selected)
-        return SyncListingStatesNormalized(sorted, dropped)
-    }
-
-    fun encode(
-        states: Map<String, String>,
-        limits: SyncListingStoreLimits = SyncListingStoreLimits(),
-        protectedRuleId: String? = null,
-    ): SyncListingStatesEncodeResult {
-        val normalized = normalize(states, limits, protectedRuleId)
-        return SyncListingStatesEncodeResult(
-            raw = buildRaw(normalized.states),
-            states = normalized.states,
-            droppedRuleIds = normalized.droppedRuleIds,
-        )
+        return sorted
     }
 
     /**
@@ -168,7 +234,8 @@ object SyncListingStoreCodec {
      * `ok=true`). Malformed/duplicate-key/oversize/wrong-root/too-many-state
      * outer blobs fail closed to empty with `ok=false`. Per-rule corrupt,
      * key-mismatched, unknown-version or oversize entries are dropped while
-     * valid other rules are preserved with `ok=false`.
+     * valid other rules are preserved with `ok=false`. The total-byte cap is
+     * re-applied after canonicalization with the encoding eviction policy.
      */
     fun decode(
         raw: String?,
@@ -182,6 +249,7 @@ object SyncListingStoreCodec {
             return corruptOuter()
         }
         if (raw.isEmpty() || raw.isBlank()) return corruptOuter()
+        if (hasInvalidRawChars(raw)) return corruptOuter()
         if (!ConfigArchive.hasUniqueJsonKeys(raw)) return corruptOuter()
         val element = try {
             json.parseToJsonElement(raw)
@@ -190,7 +258,8 @@ object SyncListingStoreCodec {
         }
         if (element !is JsonObject) return corruptOuter()
         if (element.size > eff.maxStates) return corruptOuter()
-        val retained = TreeMap<String, String>()
+        val candidates = ArrayList<Candidate>(element.size)
+        val candidateTimes = HashMap<String, Long>(element.size * 2)
         val dropped = LinkedHashSet<String>()
         for ((ruleId, valueElement) in element) {
             val primitive = valueElement as? JsonPrimitive
@@ -209,10 +278,25 @@ object SyncListingStoreCodec {
                 dropped += ruleId
                 continue
             }
-            retained[ruleId] = canonical
+            candidates += Candidate(ruleId, state.tokenUpdatedAtMs, canonical)
+            candidateTimes[ruleId] = state.tokenUpdatedAtMs
+        }
+        val retained: TreeMap<String, String> = if (candidates.isEmpty()) {
+            TreeMap()
+        } else {
+            selectWithinCaps(candidates, eff, protectedRuleId = null, dropped)
         }
         val ok = dropped.isEmpty()
-        return SyncListingStatesDecoded(retained, ok = ok, droppedRuleIds = dropped)
+        val retainedTimes = LinkedHashMap<String, Long>(retained.size * 2)
+        for (ruleId in retained.keys) {
+            candidateTimes[ruleId]?.let { retainedTimes[ruleId] = it }
+        }
+        return SyncListingStatesDecoded(
+            retained,
+            ok = ok,
+            droppedRuleIds = dropped,
+            tokenUpdatedAtMsByRule = retainedTimes,
+        )
     }
 
     /**
@@ -224,13 +308,37 @@ object SyncListingStoreCodec {
         expectedIdentity: SyncListingIdentity,
         encoded: String,
         limits: SyncListingStoreLimits = SyncListingStoreLimits(),
-    ): String? {
+    ): String? = validatedForRule(ruleId, expectedIdentity, encoded, limits)?.canonical
+
+    internal fun validatedForRule(
+        ruleId: String,
+        expectedIdentity: SyncListingIdentity,
+        encoded: String,
+        limits: SyncListingStoreLimits = SyncListingStoreLimits(),
+    ): ValidatedListingState? {
         val eff = limits.clamped()
         val decoded = SyncListingCodec.decode(encoded, eff.stateLimits) as? SyncListingDecodeResult.Ok
             ?: return null
         val state = decoded.state
         if (state.identity.ruleId != ruleId || state.identity != expectedIdentity) return null
-        return SyncListingCodec.encode(state, eff.stateLimits)
+        val canonical = SyncListingCodec.encode(state, eff.stateLimits) ?: return null
+        return ValidatedListingState(canonical, state.tokenUpdatedAtMs)
+    }
+
+    private fun hasInvalidRawChars(raw: String): Boolean {
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c.isISOControl() && c != '\t' && c != '\n' && c != '\r') return true
+            if (c.isHighSurrogate()) {
+                if (i + 1 >= raw.length || !raw[i + 1].isLowSurrogate()) return true
+                i += 2
+                continue
+            }
+            if (c.isLowSurrogate()) return true
+            i++
+        }
+        return false
     }
 
     private fun buildRaw(states: Map<String, String>): String {
@@ -287,12 +395,29 @@ object SyncListingBinding {
         return SyncListingValidation.normalizeOrigin(origin)
     }
 
+    /**
+     * Canonical base URL for listing account binding: scheme/host/default
+     * port are normalized and a trailing slash is dropped, while path case is
+     * preserved because WebDAV paths are generally case-sensitive. This
+     * deliberately differs from RuleOverlap.sameProfileAccount (which
+     * lower-cases the whole URL for existing overlap/record behavior).
+     */
+    fun canonicalAccountUrl(profile: ServerProfile): String? =
+        WebDavUrl.validateAndNormalize(profile.baseUrl).normalized
+
+    /** Listing account comparison using [canonicalAccountUrl] (path-case sensitive). */
+    fun sameListingAccount(a: ServerProfile, b: ServerProfile): Boolean {
+        val left = canonicalAccountUrl(a) ?: return false
+        val right = canonicalAccountUrl(b) ?: return false
+        return left == right && a.username.trim() == b.username.trim()
+    }
+
     private fun accountKeyFor(profile: ServerProfile): String? {
-        val normalized = WebDavUrl.validateAndNormalize(profile.baseUrl).normalized ?: return null
+        val normalized = canonicalAccountUrl(profile) ?: return null
         val username = profile.username.trim()
         return SyncListingIdentity.hashBinding(
             "listing-account-key",
-            listOf(normalized.lowercase(Locale.ROOT), username),
+            listOf(normalized, username),
         )
     }
 

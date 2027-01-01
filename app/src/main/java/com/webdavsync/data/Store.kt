@@ -122,14 +122,15 @@ interface SyncStore {
      * persisted data and returns it only when valid, structurally bound to
      * [ruleId], and matching the current persisted rule/profile identity.
      * Missing/corrupt/stale state returns null (fail closed to full listing).
-     * Default decodes [load] state; Store overrides with a direct fresh read.
+     * Default decodes a single [load] snapshot; Store overrides with a direct
+     * fresh read.
      */
     suspend fun loadSyncListingState(ruleId: String): SyncListingState? {
-        val raw = load().syncListingStates[ruleId] ?: return null
+        val app = load()
+        val raw = app.syncListingStates[ruleId] ?: return null
         val state = (SyncListingCodec.decode(raw) as? SyncListingDecodeResult.Ok)?.state
             ?: return null
         if (state.identity.ruleId != ruleId) return null
-        val app = load()
         val rule = app.rules.firstOrNull { it.id == ruleId } ?: return null
         val profile = app.profiles.firstOrNull { it.id == rule.profileId } ?: return null
         val expected = SyncListingBinding.identityFor(rule, profile) ?: return null
@@ -140,16 +141,18 @@ interface SyncStore {
      * DAV-02 S3: all valid decoded listing states keyed by rule id that still
      * match a current persisted rule/profile identity. Orphan/stale states
      * may exist in raw storage only if injected/corrupt; they are omitted here
-     * and pruned on the next rule/state mutation.
+     * and pruned on the next rule/state mutation. The default routes each key
+     * through [loadSyncListingState] so minimal implementations cannot return
+     * stale/orphan states; Store and the test fake override with a single
+     * snapshot read.
      */
     suspend fun loadSyncListingStates(): Map<String, SyncListingState> {
-        val raw = load().syncListingStates
-        if (raw.isEmpty()) return emptyMap()
+        val ruleIds = load().syncListingStates.keys
+        if (ruleIds.isEmpty()) return emptyMap()
         val result = LinkedHashMap<String, SyncListingState>()
-        for ((ruleId, encoded) in raw) {
-            val state = (SyncListingCodec.decode(encoded) as? SyncListingDecodeResult.Ok)?.state
-                ?: continue
-            if (state.identity.ruleId == ruleId) result[ruleId] = state
+        for (ruleId in ruleIds) {
+            val state = loadSyncListingState(ruleId) ?: continue
+            result[ruleId] = state
         }
         return result
     }
@@ -289,33 +292,51 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
 
     // Single-entry parse cache for the bounded per-rule sync listing state
     // map (DAV-02 S3). Like the hash cache, unchanged preference value
-    // references avoid re-validating up to 16 MiB on unrelated edits.
+    // references avoid re-validating up to 16 MiB on unrelated edits. The
+    // cache also carries eviction metadata so hot writes of one rule do not
+    // re-decode/re-encode every untouched canonical state.
+    private data class CachedListingStates(
+        val decoded: Decoded<Map<String, String>>,
+        val tokenUpdatedAtMs: Map<String, Long>,
+    )
+
     private val listingStatesCacheLock = Any()
     private var cachedListingStatesRaw: String? = null
-    private var cachedListingStatesDecoded: Decoded<Map<String, String>>? = null
+    private var cachedListingStates: CachedListingStates? = null
 
-    private fun decodeListingStates(raw: String?): Decoded<Map<String, String>> {
+    private fun decodeListingStatesEntry(raw: String?): CachedListingStates {
         synchronized(listingStatesCacheLock) {
-            val decoded = cachedListingStatesDecoded
-            if (decoded != null &&
+            val cached = cachedListingStates
+            if (cached != null &&
                 (raw === cachedListingStatesRaw ||
                     (raw != null && cachedListingStatesRaw != null && raw == cachedListingStatesRaw))
             ) {
-                return decoded
+                return cached
             }
         }
-        val decoded = StateCodec.decodeSyncListingStates(raw)
+        val decoded = SyncListingStoreCodec.decode(raw)
+        val entry = CachedListingStates(
+            decoded = Decoded(decoded.states, ok = decoded.ok),
+            tokenUpdatedAtMs = decoded.tokenUpdatedAtMsByRule,
+        )
         synchronized(listingStatesCacheLock) {
             cachedListingStatesRaw = raw
-            cachedListingStatesDecoded = decoded
+            cachedListingStates = entry
         }
-        return decoded
+        return entry
     }
 
-    private fun seedDecodedListingStates(raw: String?, decoded: Decoded<Map<String, String>>) {
+    private fun decodeListingStates(raw: String?): Decoded<Map<String, String>> =
+        decodeListingStatesEntry(raw).decoded
+
+    private fun seedDecodedListingStates(
+        raw: String?,
+        decoded: Decoded<Map<String, String>>,
+        tokenUpdatedAtMs: Map<String, Long> = emptyMap(),
+    ) {
         synchronized(listingStatesCacheLock) {
             cachedListingStatesRaw = raw
-            cachedListingStatesDecoded = decoded
+            cachedListingStates = CachedListingStates(decoded, tokenUpdatedAtMs)
         }
     }
 
@@ -450,7 +471,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 val affected = rules.value.filter { rule ->
                     val old = oldById[rule.profileId] ?: return@filter false
                     val new = newById[rule.profileId]
-                    new == null || !sameProfileAccount(old, new)
+                    new == null || !SyncListingBinding.sameListingAccount(old, new)
                 }.mapTo(HashSet()) { it.id }
                 removeListingStatesForRules(prefs, affected)
             }
@@ -499,19 +520,32 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
 
     suspend fun saveSyncedFiles(records: List<SyncedFileRecord>) {
         dataStore.edit { prefs ->
-            val old = prefs[Keys.synced]
-            if (old != null && !StateCodec.decodeSynced(old).ok) {
-                prefs[Keys.backupKeyOf(Keys.synced)] = old
+            val oldRaw = prefs[Keys.synced]
+            val old = StateCodec.decodeSynced(oldRaw)
+            if (oldRaw != null && !old.ok) {
+                prefs[Keys.backupKeyOf(Keys.synced)] = oldRaw
             }
             prefs[Keys.synced] = StateCodec.encodeSynced(records)
-            // A rule whose synced records were cleared must not keep a stale
-            // listing token/snapshot (next run rebuilds from full listing).
-            val rulesWithRecords = records.mapTo(HashSet()) { it.ruleId }
+            // Explicit record reset/clear (old records -> none for a rule)
+            // and rule removal invalidate the rule's listing token/snapshot.
+            // A rule with zero records in both old and new keeps its valid
+            // state (unchanged record map is not a reset).
             val rawStates = prefs[Keys.syncListingStates] ?: return@edit
-            val current = decodeListingStates(rawStates)
-            if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates
-            val next = current.value.filterKeys { it in rulesWithRecords }
-            applyListingStatesMap(prefs, next)
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            if (!old.ok || !rules.ok) {
+                clearAllListingStates(prefs)
+                return@edit
+            }
+            val current = decodeListingStatesEntry(rawStates)
+            if (!current.decoded.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates
+            val oldRecordRuleIds = old.value.mapTo(HashSet()) { it.ruleId }
+            val newRecordRuleIds = records.mapTo(HashSet()) { it.ruleId }
+            val existingRuleIds = rules.value.mapTo(HashSet()) { it.id }
+            val next = current.decoded.value.filterKeys { ruleId ->
+                ruleId in existingRuleIds &&
+                    !(ruleId in oldRecordRuleIds && ruleId !in newRecordRuleIds)
+            }
+            applyListingStatesMap(prefs, next, current.tokenUpdatedAtMs)
         }
     }
 
@@ -649,27 +683,35 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
     // -- DAV-02 S3 listing-state helpers (backup-safe, bounded) --------------
 
     /**
-     * Encodes/writes [states] under the listing-state key; returns false when
-     * [protectedRuleId] is non-null and could not be retained (e.g. oversize).
-     * An empty map removes the preference key (missing == empty legacy).
+     * Encodes/writes pre-validated canonical [states] under the listing-state
+     * key; returns false when [protectedRuleId] is non-null and could not be
+     * retained (e.g. oversize). [tokenUpdatedAtMs] carries cached eviction
+     * metadata to avoid re-decoding/re-encoding untouched states. An empty map
+     * removes the preference key (missing == empty legacy).
      */
     private fun applyListingStatesMap(
         prefs: MutablePreferences,
         states: Map<String, String>,
+        tokenUpdatedAtMs: Map<String, Long>,
         protectedRuleId: String? = null,
     ): Boolean {
-        val encoded = StateCodec.encodeSyncListingStatesWithResult(
+        val encoded = StateCodec.encodeSyncListingStatesValidated(
             states,
+            tokenUpdatedAtMs,
             SyncListingStoreLimits(),
             protectedRuleId,
         )
         if (protectedRuleId != null && protectedRuleId !in encoded.states) return false
+        val retainedTimes = LinkedHashMap<String, Long>()
+        for (ruleId in encoded.states.keys) {
+            tokenUpdatedAtMs[ruleId]?.let { retainedTimes[ruleId] = it }
+        }
         if (encoded.states.isEmpty()) {
             prefs.remove(Keys.syncListingStates)
-            seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+            seedDecodedListingStates(null, Decoded(emptyMap(), ok = true), emptyMap())
         } else {
             prefs[Keys.syncListingStates] = encoded.raw
-            seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
+            seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true), retainedTimes)
         }
         return true
     }
@@ -679,13 +721,13 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         keep: (String) -> Boolean,
     ): Boolean {
         val raw = prefs[Keys.syncListingStates] ?: return false
-        val current = decodeListingStates(raw)
-        if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = raw
+        val current = decodeListingStatesEntry(raw)
+        if (!current.decoded.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = raw
         val next = LinkedHashMap<String, String>()
-        for ((ruleId, encoded) in current.value) {
+        for ((ruleId, encoded) in current.decoded.value) {
             if (keep(ruleId)) next[ruleId] = encoded
         }
-        applyListingStatesMap(prefs, next)
+        applyListingStatesMap(prefs, next, current.tokenUpdatedAtMs)
         return true
     }
 
@@ -703,7 +745,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val current = decodeListingStates(raw)
         if (!current.ok) prefs[Keys.backupKeyOf(Keys.syncListingStates)] = raw
         prefs.remove(Keys.syncListingStates)
-        seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+        seedDecodedListingStates(null, Decoded(emptyMap(), ok = true), emptyMap())
     }
 
     private fun sameProfileAccount(a: ServerProfile, b: ServerProfile): Boolean =
@@ -774,12 +816,13 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         expectedIdentity: SyncListingIdentity,
         encodedListingState: String,
     ): Boolean {
-        val canonical = SyncListingStoreCodec.canonicalForRule(
+        val validated = SyncListingStoreCodec.validatedForRule(
             ruleId,
             expectedIdentity,
             encodedListingState,
             SyncListingStoreLimits(),
         ) ?: return false
+        val canonical = validated.canonical
         var applied = false
         dataStore.edit { prefs ->
             val rules = StateCodec.decodeRules(prefs[Keys.rules])
@@ -793,28 +836,19 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 return@edit
             }
             val rawStates = prefs[Keys.syncListingStates]
-            val current = decodeListingStates(rawStates)
+            val current = decodeListingStatesEntry(rawStates)
             val freshRuleIds = rules.value.mapTo(HashSet()) { it.id }
             val next = LinkedHashMap<String, String>()
-            for ((id, encoded) in current.value) {
+            for ((id, encoded) in current.decoded.value) {
                 if (id in freshRuleIds) next[id] = encoded
             }
             next[ruleId] = canonical
-            val encoded = StateCodec.encodeSyncListingStatesWithResult(
-                next,
-                SyncListingStoreLimits(),
-                protectedRuleId = ruleId,
-            )
-            if (ruleId !in encoded.states) return@edit
-            if (!current.ok) {
+            val nextTimes = HashMap(current.tokenUpdatedAtMs)
+            nextTimes[ruleId] = validated.tokenUpdatedAtMs
+            val encoded = applyListingStatesMap(prefs, next, nextTimes, protectedRuleId = ruleId)
+            if (!encoded) return@edit
+            if (!current.decoded.ok) {
                 prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates ?: ""
-            }
-            if (encoded.states.isEmpty()) {
-                prefs.remove(Keys.syncListingStates)
-                seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
-            } else {
-                prefs[Keys.syncListingStates] = encoded.raw
-                seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
             }
             applied = true
         }
@@ -828,16 +862,18 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         recordsTransform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>?,
         ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
     ): Boolean {
-        val canonical: String? = if (encodedListingState != null) {
-            SyncListingStoreCodec.canonicalForRule(
-                ruleId,
-                expectedIdentity,
-                encodedListingState,
-                SyncListingStoreLimits(),
-            ) ?: return false
-        } else {
-            null
-        }
+        val validated =
+            if (encodedListingState != null) {
+                SyncListingStoreCodec.validatedForRule(
+                    ruleId,
+                    expectedIdentity,
+                    encodedListingState,
+                    SyncListingStoreLimits(),
+                ) ?: return false
+            } else {
+                null
+            }
+        val canonical: String? = validated?.canonical
         var applied = false
         dataStore.edit { prefs ->
             val rules = StateCodec.decodeRules(prefs[Keys.rules])
@@ -854,32 +890,43 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             val synced = StateCodec.decodeSynced(prefs[Keys.synced])
             val nextSynced = recordsTransform(synced.value) ?: return@edit
             val rawStates = prefs[Keys.syncListingStates]
-            val current = decodeListingStates(rawStates)
+            val current = decodeListingStatesEntry(rawStates)
             val freshRuleIds = rules.value.mapTo(HashSet()) { it.id }
             val nextStates = LinkedHashMap<String, String>()
-            for ((id, encoded) in current.value) {
+            for ((id, encoded) in current.decoded.value) {
                 if (id in freshRuleIds) nextStates[id] = encoded
             }
             if (canonical != null) nextStates[ruleId] = canonical else nextStates.remove(ruleId)
-            val encoded = StateCodec.encodeSyncListingStatesWithResult(
+            val nextTimes = HashMap(current.tokenUpdatedAtMs)
+            if (validated != null) {
+                nextTimes[ruleId] = validated.tokenUpdatedAtMs
+            } else {
+                nextTimes.remove(ruleId)
+            }
+            val encoded = StateCodec.encodeSyncListingStatesValidated(
                 nextStates,
+                nextTimes,
                 SyncListingStoreLimits(),
                 protectedRuleId = if (canonical != null) ruleId else null,
             )
             if (canonical != null && ruleId !in encoded.states) return@edit
+            val retainedTimes = LinkedHashMap<String, Long>()
+            for (id in encoded.states.keys) {
+                nextTimes[id]?.let { retainedTimes[id] = it }
+            }
             // All validation/transforms succeeded: write records and listing
             // state together (or neither if anything above aborted/throws).
             if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
-            if (!current.ok) {
+            if (!current.decoded.ok) {
                 prefs[Keys.backupKeyOf(Keys.syncListingStates)] = rawStates ?: ""
             }
             prefs[Keys.synced] = StateCodec.encodeSynced(nextSynced)
             if (encoded.states.isEmpty()) {
                 prefs.remove(Keys.syncListingStates)
-                seedDecodedListingStates(null, Decoded(emptyMap(), ok = true))
+                seedDecodedListingStates(null, Decoded(emptyMap(), ok = true), emptyMap())
             } else {
                 prefs[Keys.syncListingStates] = encoded.raw
-                seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true))
+                seedDecodedListingStates(encoded.raw, Decoded(encoded.states, ok = true), retainedTimes)
             }
             applied = true
         }
@@ -1066,6 +1113,8 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
             val oldProfile = current.value.firstOrNull { it.id == profile.id }
             val accountChanged = oldProfile != null && !sameProfileAccount(oldProfile, profile)
+            val listingAccountChanged = oldProfile != null &&
+                !SyncListingBinding.sameListingAccount(oldProfile, profile)
             val updated = if (current.value.any { it.id == profile.id }) {
                 current.value.map { if (it.id == profile.id) profile else it }
             } else {
@@ -1089,9 +1138,11 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             }
             // DAV-02 S3: account changes, profile-driven record clears and
             // untrustworthy reads clear account-bound listing state atomically.
+            // Listing comparison is path-case sensitive (unlike the legacy
+            // overlap/hash-cache account comparison above).
             if (!current.ok || !rulesResult.ok) {
                 clearAllListingStates(prefs)
-            } else if (clearRecordsForProfile || accountChanged) {
+            } else if (clearRecordsForProfile || listingAccountChanged) {
                 removeListingStatesForRules(prefs, affected)
             }
         }
@@ -1119,13 +1170,18 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 val new = newById[rule.profileId]
                 old != null && (new == null || !sameProfileAccount(old, new))
             }.mapTo(mutableSetOf()) { it.id }
+            val affectedListing = rules.filter { rule ->
+                val old = oldById[rule.profileId]
+                val new = newById[rule.profileId]
+                old != null && (new == null || !SyncListingBinding.sameListingAccount(old, new))
+            }.mapTo(mutableSetOf()) { it.id }
             clearHashCacheForRules(prefs, affected)
             // DAV-02 S3: profile deletion/account changes clear account-bound
-            // listing state for affected rules atomically.
+            // listing state for affected rules atomically (path-case sensitive).
             if (!current.ok || !rulesResult.ok) {
                 clearAllListingStates(prefs)
             } else {
-                removeListingStatesForRules(prefs, affected)
+                removeListingStatesForRules(prefs, affectedListing)
             }
         }
     }

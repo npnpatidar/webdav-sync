@@ -190,6 +190,36 @@ class SyncListingPersistenceTest {
         remoteSize = 5L,
     )
 
+    private fun rawOuter(states: Map<String, String>): String {
+        if (states.isEmpty()) return "{}"
+        return states.keys.sorted().joinToString(",", "{", "}") { ruleId ->
+            JsonPrimitive(ruleId).toString() + ":" + JsonPrimitive(states.getValue(ruleId)).toString()
+        }
+    }
+
+    private fun outerQuotedBytes(value: String): Int =
+        JsonPrimitive(value).toString().toByteArray(Charsets.UTF_8).size
+
+    private fun directStateEncoded(
+        rule: FolderRule,
+        profile: ServerProfile,
+        token: String,
+        nowMs: Long,
+        entries: List<SyncListingEntry>,
+    ): String {
+        val state = SyncListingState(
+            stateVersion = SyncListingState.CURRENT_VERSION,
+            identity = identity(rule, profile),
+            syncToken = token,
+            syncLevel = SyncLevel.INFINITE.value,
+            entries = entries.sortedBy { it.relativePath },
+            lastFullReconcileAtMs = nowMs,
+            incrementalReportsSinceFull = 0,
+            tokenUpdatedAtMs = nowMs,
+        )
+        return requireNotNull(SyncListingCodec.encode(state))
+    }
+
     // ---- StateCodec / codec ------------------------------------------------
 
     @Test
@@ -370,6 +400,19 @@ class SyncListingPersistenceTest {
         assertEquals(setOf("rNew"), one.states.keys)
         assertEquals(setOf("rMid", "rOld"), one.droppedRuleIds)
 
+        // Equal tokenUpdatedAtMs ties evict by lexicographically largest rule id.
+        val tieAll = mapOf(
+            "rTieC" to enc("rTieC", 500L),
+            "rTieA" to enc("rTieA", 500L),
+            "rTieB" to enc("rTieB", 500L),
+        )
+        val tieTwo = SyncListingStoreCodec.encode(tieAll, SyncListingStoreLimits(maxStates = 2))
+        assertEquals(setOf("rTieA", "rTieB"), tieTwo.states.keys)
+        assertEquals(setOf("rTieC"), tieTwo.droppedRuleIds)
+        val tieOne = SyncListingStoreCodec.encode(tieAll, SyncListingStoreLimits(maxStates = 1))
+        assertEquals(setOf("rTieA"), tieOne.states.keys)
+        assertEquals(setOf("rTieB", "rTieC"), tieOne.droppedRuleIds)
+
         // Per-rule oversize is dropped; the target must fit or Store rejects.
         val tinyPerRule = SyncListingStoreLimits(
             stateLimits = SyncListingLimits(maxEncodedBytes = encNew.length - 1),
@@ -389,6 +432,244 @@ class SyncListingPersistenceTest {
         assertTrue(SyncListingStoreLimits.MAX_TOTAL_BYTES in (8 * 1024 * 1024)..(32 * 1024 * 1024))
         assertTrue(SyncListingStoreLimits.MAX_STATES in 1..1_000)
         assertEquals(SyncListingLimits.MAX_ENCODED_BYTES, SyncListingStoreLimits.MAX_PER_STATE_BYTES)
+    }
+
+    @Test
+    fun stateCodecOuterHandlesUnicodeAndRejectsControlSurrogatesAndUtf8Overflow() {
+        val p1 = profile("p1")
+        val unicodeRuleId = "r-é-日本-😀"
+        val unicodeRule = rule(unicodeRuleId, "p1", remotePath = "sync1")
+        val unicodeState = state(unicodeRule, p1, token0)
+        val unicodeEnc = requireNotNull(SyncListingCodec.encode(unicodeState))
+        val rawUnicode = rawOuter(mapOf(unicodeRuleId to unicodeEnc))
+        val decodedUnicode = SyncListingStoreCodec.decode(rawUnicode)
+        assertTrue(decodedUnicode.ok)
+        assertEquals(unicodeEnc, decodedUnicode.states[unicodeRuleId])
+
+        // UTF-8 byte boundary uses bytes (not UTF-16 chars) for multibyte raw.
+        val rawBytes = rawUnicode.toByteArray(Charsets.UTF_8).size
+        assertTrue("fixture needs multibyte UTF-8", rawBytes > rawUnicode.length)
+        val charLimited = SyncListingStoreCodec.decode(
+            rawUnicode,
+            SyncListingStoreLimits(maxTotalBytes = rawUnicode.length),
+        )
+        assertFalse(charLimited.ok)
+        assertTrue(charLimited.states.isEmpty())
+        val underByteLimit = SyncListingStoreCodec.decode(
+            rawUnicode,
+            SyncListingStoreLimits(maxTotalBytes = rawBytes - 1),
+        )
+        assertFalse(underByteLimit.ok)
+        assertTrue(underByteLimit.states.isEmpty())
+        val exactByteLimit = SyncListingStoreCodec.decode(
+            rawUnicode,
+            SyncListingStoreLimits(maxTotalBytes = rawBytes),
+        )
+        assertTrue(exactByteLimit.ok)
+        assertEquals(unicodeEnc, exactByteLimit.states[unicodeRuleId])
+
+        // Outer raw control characters (unescaped or trailing NUL) fail closed.
+        for (bad in listOf(
+            rawUnicode + "\u0000",
+            "{\"r\u0001\":${JsonPrimitive(unicodeEnc)}}",
+            "{\"r\n\":${JsonPrimitive(unicodeEnc)}}",
+            "{\"r\t\":${JsonPrimitive(unicodeEnc)}}",
+        )) {
+            val result = SyncListingStoreCodec.decode(bad)
+            assertFalse("expected fail-closed control raw", result.ok)
+            assertTrue("expected empty control raw", result.states.isEmpty())
+        }
+
+        // Unpaired surrogates (literal or escaped) fail closed / are dropped.
+        for (bad in listOf(
+            "{\"r\uD800\":${JsonPrimitive(unicodeEnc)}}",
+            "{\"\uDC00r\":${JsonPrimitive(unicodeEnc)}}",
+            "{\"$unicodeRuleId\":\"a\uD800\"}",
+        )) {
+            val result = SyncListingStoreCodec.decode(bad)
+            assertFalse("expected fail-closed surrogate raw", result.ok)
+            assertTrue("expected empty surrogate raw", result.states.isEmpty())
+        }
+        val escapedLone = SyncListingStoreCodec.decode(
+            "{\"r\\ud800\":${JsonPrimitive(unicodeEnc)}}",
+        )
+        assertFalse(escapedLone.ok)
+        assertTrue(escapedLone.states.isEmpty())
+    }
+
+    @Test
+    fun stateCodecEnforcesExactStateCountAndTotalByteCaps() {
+        val p1 = profile("p1")
+        val rules = (0 until 1001).map { i ->
+            val id = "r" + i.toString().padStart(4, '0')
+            rule(id, "p1", remotePath = id)
+        }
+        val states = LinkedHashMap<String, String>()
+        rules.forEachIndexed { i, r ->
+            states[r.id] = encoded(
+                r,
+                p1,
+                token = "https://sync.example/token/${r.id}",
+                nowMs = now + i,
+                entries = emptyList(),
+            )
+        }
+        val exact1000 = states.filterKeys { it != rules.last().id }
+        val encoded1000 = SyncListingStoreCodec.encode(exact1000)
+        assertTrue(encoded1000.droppedRuleIds.isEmpty())
+        assertEquals(1000, encoded1000.states.size)
+        assertTrue(encoded1000.raw.toByteArray(Charsets.UTF_8).size <= SyncListingStoreLimits.MAX_TOTAL_BYTES)
+        val decoded1000 = SyncListingStoreCodec.decode(encoded1000.raw)
+        assertTrue(decoded1000.ok)
+        assertEquals(1000, decoded1000.states.size)
+        assertEquals(1000, decoded1000.tokenUpdatedAtMsByRule.size)
+
+        // 1001th state evicted on encode; raw outer with 1001 keys fails closed.
+        val encoded1001 = SyncListingStoreCodec.encode(states)
+        assertEquals(1000, encoded1001.states.size)
+        assertEquals(setOf(rules.first().id), encoded1001.droppedRuleIds)
+        val decoded1001 = SyncListingStoreCodec.decode(rawOuter(states))
+        assertFalse(decoded1001.ok)
+        assertTrue(decoded1001.states.isEmpty())
+
+        // Exact 16 MiB outer cap: three valid states whose canonical outer
+        // fragments sum to exactly MAX_TOTAL_BYTES; one trailing byte over fails.
+        val ruleIds = listOf("r0", "r1", "r2")
+        fun makeEntries(count: Int, lastPathLen: Int): List<SyncListingEntry> {
+            val list = ArrayList<SyncListingEntry>(count)
+            for (i in 0 until count - 1) {
+                list += SyncListingEntry(
+                    relativePath = "f" + i.toString().padStart(5, '0') + ".txt",
+                    isCollection = false,
+                    size = 1L,
+                )
+            }
+            if (count > 0) {
+                list += SyncListingEntry(
+                    relativePath = "z" + "x".repeat(lastPathLen - 5) + ".txt",
+                    isCollection = false,
+                    size = 1L,
+                )
+            }
+            return list
+        }
+        fun stateWithContribution(
+            r: FolderRule,
+            token: String,
+            nowMs: Long,
+            targetContribution: Int,
+        ): String {
+            val c0 = outerQuotedBytes(directStateEncoded(r, p1, token, nowMs, emptyList()))
+            val c1 = outerQuotedBytes(
+                directStateEncoded(r, p1, token, nowMs, makeEntries(1, 10)),
+            )
+            val c2 = outerQuotedBytes(
+                directStateEncoded(r, p1, token, nowMs, makeEntries(2, 10)),
+            )
+            val firstEntry = c1 - c0
+            val perAdditional = c2 - c1
+            assertTrue("entry contribution must be positive", firstEntry > 0 && perAdditional > 0)
+            val extra = maxOf(0, (targetContribution - c0 - firstEntry) / perAdditional)
+            val n = 1 + extra
+            val base = c0 + firstEntry + extra * perAdditional
+            val delta = targetContribution - base
+            assertTrue("delta in padding range: $delta", delta >= 0 && delta < perAdditional)
+            val lastLen = 10 + delta
+            assertTrue(lastLen <= SyncListingLimits.MAX_PATH_CHARS)
+            val inner = directStateEncoded(r, p1, token, nowMs, makeEntries(n, lastLen))
+            assertEquals(targetContribution, outerQuotedBytes(inner))
+            return inner
+        }
+        val fixedOuterBytes = 2 + (ruleIds.size - 1) +
+            ruleIds.sumOf { JsonPrimitive(it).toString().toByteArray(Charsets.UTF_8).size + 1 }
+        val remaining = SyncListingStoreLimits.MAX_TOTAL_BYTES - fixedOuterBytes
+        val perState = remaining / ruleIds.size
+        val exactCapStates = LinkedHashMap<String, String>()
+        ruleIds.forEachIndexed { idx, id ->
+            val target = if (idx < ruleIds.size - 1) perState else remaining - perState * (ruleIds.size - 1)
+            val r = rule(id, "p1", remotePath = "s$idx")
+            exactCapStates[id] = stateWithContribution(
+                r,
+                "https://sync.example/token/$idx",
+                now + idx,
+                target,
+            )
+        }
+        val exactRaw = rawOuter(exactCapStates)
+        assertEquals(
+            SyncListingStoreLimits.MAX_TOTAL_BYTES,
+            exactRaw.toByteArray(Charsets.UTF_8).size,
+        )
+        val decodedExact = SyncListingStoreCodec.decode(exactRaw)
+        assertTrue(decodedExact.ok)
+        assertEquals(exactCapStates.keys, decodedExact.states.keys)
+        assertEquals(exactCapStates, decodedExact.states)
+        val overExact = SyncListingStoreCodec.decode(exactRaw + " ")
+        assertFalse(overExact.ok)
+        assertTrue(overExact.states.isEmpty())
+        val encodedExact = SyncListingStoreCodec.encode(exactCapStates)
+        assertTrue(encodedExact.droppedRuleIds.isEmpty())
+        assertEquals(exactRaw, encodedExact.raw)
+    }
+
+    @Test
+    fun stateCodecDecodeEnforcesCanonicalTotalCapAfterMinimalJsonExpansion() {
+        val p1 = profile("p1")
+        val minimalJson = Json {
+            encodeDefaults = false
+            explicitNulls = false
+            allowStructuredMapKeys = false
+        }
+        val entries = (0 until 32_000).map { i ->
+            SyncListingEntry(
+                relativePath = "f" + i.toString(36) + ".txt",
+                isCollection = false,
+                size = 1L,
+            )
+        }
+        val minimalStates = LinkedHashMap<String, String>()
+        for (idx in 0 until 4) {
+            val id = "r$idx"
+            val r = rule(id, "p1", remotePath = "s$idx")
+            val st = SyncListingState(
+                stateVersion = SyncListingState.CURRENT_VERSION,
+                identity = identity(r, p1),
+                syncToken = "https://sync.example/token/$idx",
+                syncLevel = SyncLevel.INFINITE.value,
+                entries = entries,
+                lastFullReconcileAtMs = now,
+                incrementalReportsSinceFull = 0,
+                tokenUpdatedAtMs = now + idx + 1,
+            )
+            val minimal = minimalJson.encodeToString(SyncListingState.serializer(), st)
+            assertFalse("minimal JSON should omit defaults", minimal.contains("\"etag\""))
+            val sample = SyncListingCodec.decode(minimal)
+            assertTrue(sample is SyncListingDecodeResult.Ok)
+            val canonical = requireNotNull(SyncListingCodec.encode((sample as SyncListingDecodeResult.Ok).state))
+            assertTrue("canonical must expand minimal JSON", canonical.length > minimal.length)
+            minimalStates[id] = minimal
+        }
+        val raw = rawOuter(minimalStates)
+        val rawBytes = raw.toByteArray(Charsets.UTF_8).size
+        assertTrue(
+            "minimal outer must fit raw 16 MiB cap: $rawBytes",
+            rawBytes <= SyncListingStoreLimits.MAX_TOTAL_BYTES,
+        )
+        val decoded = SyncListingStoreCodec.decode(raw)
+        assertFalse("canonical expansion must be capped", decoded.ok)
+        assertTrue(decoded.states.isNotEmpty())
+        assertTrue(decoded.states.keys.contains("r3"))
+        assertTrue(decoded.droppedRuleIds.isNotEmpty())
+        assertTrue("r0" in decoded.droppedRuleIds)
+        val canonicalRaw = rawOuter(decoded.states)
+        assertTrue(
+            "canonical map must stay within cap",
+            canonicalRaw.toByteArray(Charsets.UTF_8).size <= SyncListingStoreLimits.MAX_TOTAL_BYTES,
+        )
+        for ((id, canonical) in decoded.states) {
+            val st = (SyncListingCodec.decode(canonical) as SyncListingDecodeResult.Ok).state
+            assertEquals(st.tokenUpdatedAtMs, decoded.tokenUpdatedAtMsByRule[id])
+        }
     }
 
     @Test
@@ -437,6 +718,21 @@ class SyncListingPersistenceTest {
             identity(passphraseRule, p1.copy(baseUrl = "https://dav.example.com/dav2/secretpath")),
         )
         assertNotEquals(id, identity(passphraseRule, p1.copy(baseUrl = "https://other.example.com/dav")))
+
+        // Account path case is significant for listing identity/account key,
+        // while scheme/host/default-port normalization still matches.
+        val upperPath = p1.copy(baseUrl = "https://dav.example.com/DAV/secretpath")
+        val lowerPath = p1.copy(baseUrl = "https://dav.example.com/dav/secretpath")
+        assertNotEquals(identity(passphraseRule, p1), identity(passphraseRule, upperPath))
+        assertNotEquals(identity(passphraseRule, upperPath), identity(passphraseRule, lowerPath))
+        assertEquals(
+            SyncListingBinding.accountOriginFor(upperPath),
+            SyncListingBinding.accountOriginFor(lowerPath),
+        )
+        assertFalse(SyncListingBinding.sameListingAccount(upperPath, lowerPath))
+        val hostCase = p1.copy(baseUrl = "https://DAV.EXAMPLE.COM:443/dav/secretpath")
+        assertTrue(SyncListingBinding.sameListingAccount(p1, hostCase))
+        assertEquals(identity(passphraseRule, p1), identity(passphraseRule, hostCase))
 
         // Missing/mismatched/invalid profile bindings return null (fail closed).
         assertNull(SyncListingBinding.identityFor(passphraseRule, null))
@@ -543,6 +839,38 @@ class SyncListingPersistenceTest {
     }
 
     @Test
+    fun storeRejectsInjectedValidJsonStaleIdentityAndOrphanStatesOnLoad() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val r1 = rule("r1", "p1", remotePath = "sync1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            val staleState = state(r1.copy(remotePath = "old-remote"), p1, token0)
+            val staleEnc = requireNotNull(SyncListingCodec.encode(staleState))
+            val orphanRule = rule("ghost", "p1", remotePath = "ghost")
+            val orphanEnc = encoded(orphanRule, p1, token0)
+            val injected = StateCodec.encodeSyncListingStates(
+                mapOf("r1" to staleEnc, "ghost" to orphanEnc),
+            )
+            f.dataStore.edit { prefs -> prefs[f.listingKey] = injected }
+            // Outer/per-rule JSON is valid, so no corrupt key, but identity-bound
+            // loads must reject both stale (key exists, identity differs) and
+            // orphan (rule missing) entries.
+            val loaded = f.store.load()
+            assertTrue(loaded.corruptKeys.isEmpty())
+            assertEquals(setOf("r1", "ghost"), loaded.syncListingStates.keys)
+            assertNull(f.store.loadSyncListingState("r1"))
+            assertNull(f.store.loadSyncListingState("ghost"))
+            assertTrue(f.store.loadSyncListingStates().isEmpty())
+            // A fresh current state write prunes the orphan and replaces stale.
+            val current = state(r1, p1, token1)
+            assertTrue(f.store.saveSyncListingState("r1", identity(r1, p1), requireNotNull(SyncListingCodec.encode(current))))
+            assertEquals(current, f.store.loadSyncListingState("r1"))
+            assertEquals(setOf("r1"), f.store.loadSyncListingStates().keys)
+        }
+    }
+
+    @Test
     fun storeRuleHooksClearOnlyAffectedRulesOnIdentityOrRecordResetButNotDisableOrRename() = runBlocking {
         StoreFixture().use { f ->
             val p1 = profile("p1")
@@ -623,6 +951,116 @@ class SyncListingPersistenceTest {
             assertFalse(
                 f.store.saveSyncListingState("r1", identity(r1, p1), encoded(r1, p1, token0)),
             )
+        }
+    }
+
+    @Test
+    fun saveSyncedFilesClearsTransitionedRecordRulesButKeepsZeroRecordRules() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val rZero = rule("rZero", "p1", remotePath = "sync0")
+            val rCleared = rule("rCleared", "p1", remotePath = "sync1")
+            val rKept = rule("rKept", "p1", remotePath = "sync2")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(rZero, rCleared, rKept))
+            f.store.saveSyncedFiles(listOf(record("rCleared"), record("rKept")))
+            suspend fun seedAll() {
+                f.store.clearAllSyncListingStates()
+                assertTrue(f.store.saveSyncListingState("rZero", identity(rZero, p1), encoded(rZero, p1, token0)))
+                assertTrue(
+                    f.store.saveSyncListingState("rCleared", identity(rCleared, p1), encoded(rCleared, p1, token0)),
+                )
+                assertTrue(f.store.saveSyncListingState("rKept", identity(rKept, p1), encoded(rKept, p1, token0)))
+            }
+            suspend fun storedRuleIds(): Set<String> = f.store.load().syncListingStates.keys
+            seedAll()
+
+            // rCleared had records and now has none -> cleared. rZero never had
+            // records (unchanged zero-record map) and rKept still has records.
+            f.store.saveSyncedFiles(listOf(record("rKept")))
+            assertEquals(setOf("rZero", "rKept"), storedRuleIds())
+
+            // Explicit reset of all records clears rKept (transition) while the
+            // zero-record rZero map remains unchanged and keeps its state.
+            f.store.saveSyncedFiles(emptyList())
+            assertEquals(setOf("rZero"), storedRuleIds())
+
+            // Saving an unchanged record map keeps all existing states.
+            f.store.saveSyncedFiles(listOf(record("rCleared"), record("rKept")))
+            seedAll()
+            f.store.saveSyncedFiles(listOf(record("rCleared"), record("rKept")))
+            assertEquals(setOf("rZero", "rCleared", "rKept"), storedRuleIds())
+
+            // Rule removal (rules collection no longer contains rZero) prunes
+            // its state on the next saveSyncedFiles mutation as well.
+            val rulesKey = stringPreferencesKey("rules_json")
+            f.dataStore.edit { prefs ->
+                prefs[rulesKey] = StateCodec.encodeRules(listOf(rCleared, rKept))
+            }
+            f.store.saveSyncedFiles(listOf(record("rCleared"), record("rKept")))
+            assertEquals(setOf("rCleared", "rKept"), storedRuleIds())
+
+            // Corrupt prior synced blob fails closed and clears listing states.
+            f.dataStore.edit { prefs -> prefs[stringPreferencesKey("synced_json")] = "{bad-synced" }
+            f.store.saveSyncedFiles(listOf(record("rCleared")))
+            assertTrue(storedRuleIds().isEmpty())
+            assertEquals("{bad-synced", f.store.corruptBackup("sync records"))
+        }
+    }
+
+    @Test
+    fun storeListingAccountComparisonIsPathCaseSensitiveAndClearsOnPathCaseChange() = runBlocking {
+        StoreFixture().use { f ->
+            var p1 = profile("p1", baseUrl = "https://dav.example.com/DAV")
+            val p2 = profile("p2", baseUrl = "https://two.example.com/dav", username = "me2")
+            val r1 = rule("r1", "p1", remotePath = "sync1")
+            val r2 = rule("r2", "p2", tree = "content://tree/primary%3ATwo", remotePath = "sync2")
+            f.store.saveProfiles(listOf(p1, p2))
+            f.store.saveRules(listOf(r1, r2))
+            f.store.saveSyncedFiles(listOf(record("r1"), record("r2")))
+            suspend fun seedAll() {
+                f.store.clearAllSyncListingStates()
+                assertTrue(f.store.saveSyncListingState("r1", identity(r1, p1), encoded(r1, p1, token0)))
+                assertTrue(f.store.saveSyncListingState("r2", identity(r2, p2), encoded(r2, p2, token0)))
+            }
+            suspend fun storedRuleIds(): Set<String> = f.store.load().syncListingStates.keys
+            seedAll()
+
+            val lowerPath = p1.copy(baseUrl = "https://dav.example.com/dav")
+            assertNotEquals(identity(r1, p1), identity(r1, lowerPath))
+            assertFalse(SyncListingBinding.sameListingAccount(p1, lowerPath))
+            assertEquals(SyncListingBinding.accountOriginFor(p1), SyncListingBinding.accountOriginFor(lowerPath))
+
+            // updateProfiles path-case change clears only p1's rules.
+            f.store.updateProfiles { profiles -> profiles.map { if (it.id == "p1") lowerPath else it } }
+            assertEquals(setOf("r2"), storedRuleIds())
+            assertEquals(setOf("r1", "r2"), f.store.load().syncedFiles.map { it.ruleId }.toSet())
+
+            // saveProfile path-case change clears listing state but preserves records.
+            p1 = lowerPath
+            f.store.saveProfiles(listOf(p1, p2))
+            assertTrue(f.store.saveSyncListingState("r1", identity(r1, p1), encoded(r1, p1, token0)))
+            val backUpper = p1.copy(baseUrl = "https://dav.example.com/DAV")
+            f.store.saveProfile(backUpper, clearRecordsForProfile = false)
+            assertEquals(setOf("r2"), storedRuleIds())
+            assertEquals(setOf("r1", "r2"), f.store.load().syncedFiles.map { it.ruleId }.toSet())
+
+            // saveProfiles path-case change clears p1's listings; unchanged p2 stays.
+            p1 = backUpper
+            f.store.saveProfiles(listOf(p1, p2))
+            assertTrue(f.store.saveSyncListingState("r1", identity(r1, p1), encoded(r1, p1, token0)))
+            f.store.saveProfiles(listOf(p1.copy(baseUrl = "https://dav.example.com/Dav"), p2))
+            assertEquals(setOf("r2"), storedRuleIds())
+
+            // Host-case/default-port normalization still matches listing account.
+            p1 = p1.copy(baseUrl = "https://dav.example.com/DAV")
+            f.store.saveProfiles(listOf(p1, p2))
+            assertTrue(f.store.saveSyncListingState("r1", identity(r1, p1), encoded(r1, p1, token0)))
+            val hostCase = p1.copy(baseUrl = "https://DAV.EXAMPLE.COM:443/DAV")
+            assertTrue(SyncListingBinding.sameListingAccount(p1, hostCase))
+            assertEquals(identity(r1, p1), identity(r1, hostCase))
+            f.store.saveProfile(hostCase, clearRecordsForProfile = false)
+            assertEquals(setOf("r1", "r2"), storedRuleIds())
         }
     }
 
@@ -869,6 +1307,96 @@ class SyncListingPersistenceTest {
     }
 
     @Test
+    fun storeConcurrentCommitRacesWithRuleEditAndDeleteStayConsistent() = runBlocking {
+        StoreFixture().use { f ->
+            val p1 = profile("p1")
+            val r1 = rule("r1", "p1", remotePath = "sync1")
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(listOf(r1))
+            val idOld = identity(r1, p1)
+            assertTrue(f.store.saveSyncListingState("r1", idOld, encoded(r1, p1, token0)))
+
+            // Race commits using old identity against a concurrent rule edit.
+            val editCommits = (0 until 8).map { i ->
+                async(Dispatchers.IO) {
+                    val st = state(
+                        r1, p1,
+                        token = "https://sync.example/token/edit/$i",
+                        nowMs = now + i + 1,
+                        entries = listOf(entry("e$i.txt")),
+                    )
+                    f.store.commitSyncListingAndSyncedIfRule(
+                        ruleId = "r1",
+                        expectedIdentity = idOld,
+                        encodedListingState = requireNotNull(SyncListingCodec.encode(st)),
+                        recordsTransform = { it + record("r1", "e$i.txt", now + i) },
+                    )
+                }
+            }
+            val editing = async(Dispatchers.IO) {
+                val edited = r1.copy(remotePath = "edited-remote")
+                f.store.updateRulesAndSynced { rules, synced, _ ->
+                    (rules.map { if (it.id == "r1") edited else it }) to synced
+                }
+                edited
+            }
+            editCommits.awaitAll()
+            val editedRule = editing.await()
+            val loadedAfterEdit = f.store.load()
+            assertEquals(editedRule, loadedAfterEdit.rules.single { it.id == "r1" })
+            assertTrue(loadedAfterEdit.corruptKeys.isEmpty())
+            // Old-identity state was cleared by the edit; any late commits lost.
+            assertNull(f.store.loadSyncListingState("r1"))
+            assertTrue(f.store.loadSyncListingStates().isEmpty())
+
+            // Race commits against concurrent rule deletion.
+            assertTrue(
+                f.store.saveSyncListingState(
+                    "r1", identity(editedRule, p1), encoded(editedRule, p1, token0),
+                ),
+            )
+            val idEdited = identity(editedRule, p1)
+            val deleteCommits = (0 until 8).map { i ->
+                async(Dispatchers.IO) {
+                    val st = state(
+                        editedRule, p1,
+                        token = "https://sync.example/token/del/$i",
+                        nowMs = now + 100 + i,
+                        entries = listOf(entry("d$i.txt")),
+                    )
+                    f.store.commitSyncListingAndSyncedIfRule(
+                        ruleId = "r1",
+                        expectedIdentity = idEdited,
+                        encodedListingState = requireNotNull(SyncListingCodec.encode(st)),
+                        recordsTransform = { synced ->
+                            synced.filterNot { it.ruleId == "r1" } +
+                                record("r1", "d$i.txt", now + 100 + i)
+                        },
+                    )
+                }
+            }
+            val deleting = async(Dispatchers.IO) {
+                f.store.updateRulesAndSynced { rules, synced, _ ->
+                    rules.filterNot { it.id == "r1" } to synced.filterNot { it.ruleId == "r1" }
+                }
+            }
+            deleteCommits.awaitAll()
+            deleting.await()
+            val loadedAfterDelete = f.store.load()
+            assertTrue(loadedAfterDelete.rules.none { it.id == "r1" })
+            assertTrue(loadedAfterDelete.syncedFiles.none { it.ruleId == "r1" })
+            assertTrue(loadedAfterDelete.corruptKeys.isEmpty())
+            assertNull(f.store.loadSyncListingState("r1"))
+            assertTrue(f.store.loadSyncListingStates().isEmpty())
+            assertFalse(
+                f.store.commitSyncListingAndSyncedIfRule(
+                    "r1", idEdited, encoded(editedRule, p1, token0), { it },
+                ),
+            )
+        }
+    }
+
+    @Test
     fun inMemorySyncStoreParityAndMinimalInterfaceDefaultsFailSafe() = runBlocking {
         val p1 = profile("p1")
         val r1 = rule("r1", "p1", remotePath = "sync1")
@@ -938,6 +1466,135 @@ class SyncListingPersistenceTest {
     }
 
     // ---- Archive / debug bundle / logs exclusion ---------------------------
+
+    @Test
+    fun minimalDefaultSyncStoreListLoadFiltersStaleAndOrphanStates() = runBlocking {
+        val p1 = profile("p1")
+        val r1 = rule("r1", "p1", remotePath = "sync1")
+        val currentState = state(r1, p1, token0)
+        val currentEnc = requireNotNull(SyncListingCodec.encode(currentState))
+        val staleState = state(r1.copy(remotePath = "stale-remote"), p1, token0)
+        val staleEnc = requireNotNull(SyncListingCodec.encode(staleState))
+        val orphanRule = rule("ghost", "p1", remotePath = "sync1")
+        val orphanEnc = encoded(orphanRule, p1, token0)
+        var loadCalls = 0
+        fun minimalWith(raw: Map<String, String>): SyncStore = object : SyncStore {
+            override suspend fun load(): AppState {
+                loadCalls++
+                return AppState(
+                    profiles = listOf(p1),
+                    rules = listOf(r1),
+                    syncListingStates = raw,
+                )
+            }
+            override suspend fun updateSynced(
+                transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+            ): List<SyncedFileRecord> = transform(emptyList())
+            override suspend fun updateSyncedIfRule(
+                ruleId: String,
+                ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
+                transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
+            ): Boolean = false
+            override suspend fun appendLog(entry: SyncLogEntry) {}
+        }
+
+        val staleAndOrphan = minimalWith(mapOf("r1" to staleEnc, "ghost" to orphanEnc))
+        assertNull(staleAndOrphan.loadSyncListingState("r1"))
+        loadCalls = 0
+        assertNull(staleAndOrphan.loadSyncListingState("r1"))
+        assertEquals("single load snapshot avoids double-read TOCTOU", 1, loadCalls)
+        assertTrue(staleAndOrphan.loadSyncListingStates().isEmpty())
+
+        val validWithOrphan = minimalWith(mapOf("r1" to currentEnc, "ghost" to orphanEnc))
+        assertEquals(mapOf("r1" to currentState), validWithOrphan.loadSyncListingStates())
+        assertEquals(currentState, validWithOrphan.loadSyncListingState("r1"))
+        assertNull(validWithOrphan.loadSyncListingState("ghost"))
+    }
+
+    @Test
+    fun performance1000StatesNearTotalCapEncodeDecodeAndWriteWithinBound() = runBlocking {
+        val p1 = profile("p1")
+        val ruleCount = 1000
+        fun padded(i: Int, width: Int): String = i.toString().padStart(width, '0')
+        val rules = (0 until ruleCount).map { i ->
+            rule(
+                id = "r$i",
+                profileId = "p1",
+                tree = "content://tree/primary%3ATree$i",
+                remotePath = "s$i",
+            )
+        }
+        val entries = (0 until 78).map { i ->
+            SyncListingEntry(
+                relativePath = "f${padded(i, 3)}.txt",
+                isCollection = false,
+                size = 1L,
+            )
+        }
+        val encodedStates = LinkedHashMap<String, String>()
+        for ((idx, r) in rules.withIndex()) {
+            encodedStates[r.id] = directStateEncoded(
+                r,
+                p1,
+                token = "https://sync.example/token/$idx",
+                nowMs = now + idx,
+                entries = entries,
+            )
+        }
+        fun elapsedMs(start: Long): Long = (System.nanoTime() - start) / 1_000_000L
+
+        val encodeStart = System.nanoTime()
+        val encoded = SyncListingStoreCodec.encode(encodedStates)
+        val encodeMs = elapsedMs(encodeStart)
+        assertEquals(1000, encoded.states.size)
+        assertTrue(encoded.droppedRuleIds.isEmpty())
+        val rawBytes = encoded.raw.toByteArray(Charsets.UTF_8).size
+        assertTrue(rawBytes <= SyncListingStoreLimits.MAX_TOTAL_BYTES)
+        assertTrue("fixture should be near 16 MiB cap: $rawBytes", rawBytes > 12 * 1024 * 1024)
+        assertTrue("1000-state encode took $encodeMs ms", encodeMs < 60_000L)
+
+        val decodeStart = System.nanoTime()
+        val decoded = SyncListingStoreCodec.decode(encoded.raw)
+        val decodeMs = elapsedMs(decodeStart)
+        assertTrue(decoded.ok)
+        assertEquals(1000, decoded.states.size)
+        assertEquals(1000, decoded.tokenUpdatedAtMsByRule.size)
+        assertTrue("1000-state decode took $decodeMs ms", decodeMs < 60_000L)
+
+        StoreFixture().use { f ->
+            f.store.saveProfiles(listOf(p1))
+            f.store.saveRules(rules)
+            f.dataStore.edit { prefs -> prefs[f.listingKey] = encoded.raw }
+            val updatedRule = rules[500]
+            val updatedState = state(
+                updatedRule, p1,
+                token = "https://sync.example/token/updated/500",
+                nowMs = now + 5_000,
+                entries = emptyList(),
+            )
+            val updatedEnc = requireNotNull(SyncListingCodec.encode(updatedState))
+            val coldStart = System.nanoTime()
+            assertTrue(f.store.saveSyncListingState(updatedRule.id, identity(updatedRule, p1), updatedEnc))
+            val coldMs = elapsedMs(coldStart)
+            assertTrue("cold 1000-state write took $coldMs ms", coldMs < 60_000L)
+
+            val otherRule = rules[501]
+            val otherState = state(
+                otherRule, p1,
+                token = "https://sync.example/token/updated/501",
+                nowMs = now + 5_001,
+                entries = emptyList(),
+            )
+            val otherEnc = requireNotNull(SyncListingCodec.encode(otherState))
+            val warmStart = System.nanoTime()
+            assertTrue(f.store.saveSyncListingState(otherRule.id, identity(otherRule, p1), otherEnc))
+            val warmMs = elapsedMs(warmStart)
+            assertTrue("warm 1000-state write took $warmMs ms", warmMs < 30_000L)
+            assertEquals(updatedState, f.store.loadSyncListingState(updatedRule.id))
+            assertEquals(otherState, f.store.loadSyncListingState(otherRule.id))
+            assertTrue(f.store.load().corruptKeys.isEmpty())
+        }
+    }
 
     @Test
     fun configArchiveExcludesListingStatesAndImportClearsAtomicallyWhileFailedImportKeepsThem() = runBlocking {

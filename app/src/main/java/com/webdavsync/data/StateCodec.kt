@@ -182,8 +182,11 @@ object StateCodec {
      * oversize outer blob fails closed to empty with `ok=false`; a corrupt
      * individual rule entry is dropped while other valid rules are preserved
      * with `ok=false` so the Store backs up the raw blob before replacement.
-     * Never contains raw URLs/credentials/passphrases (S2 identity fields are
-     * hashes); excluded from configuration archives and exports.
+     * The total-byte cap is enforced after canonicalization using the same
+     * newest-first deterministic selection as encoding (dropping rules with
+     * `ok=false`). Never contains raw URLs/credentials/passphrases (S2
+     * identity fields are hashes); excluded from configuration archives and
+     * exports.
      */
     fun decodeSyncListingStates(
         raw: String?,
@@ -215,6 +218,27 @@ object StateCodec {
         protectedRuleId: String? = null,
     ): com.webdavsync.sync.SyncListingStatesEncodeResult =
         com.webdavsync.sync.SyncListingStoreCodec.encode(value, limits, protectedRuleId)
+
+    /**
+     * Fast path for the Store hot write path: [value] entries were already
+     * validated/canonicalized (cached [decodeSyncListingStates] output or
+     * [com.webdavsync.sync.SyncListingStoreCodec.canonicalForRule]) and
+     * [tokenUpdatedAtMs] supplies their eviction timestamps. Missing metadata
+     * falls back to per-entry validation in the codec.
+     */
+    internal fun encodeSyncListingStatesValidated(
+        value: Map<String, String>,
+        tokenUpdatedAtMs: Map<String, Long>,
+        limits: com.webdavsync.sync.SyncListingStoreLimits =
+            com.webdavsync.sync.SyncListingStoreLimits(),
+        protectedRuleId: String? = null,
+    ): com.webdavsync.sync.SyncListingStatesEncodeResult =
+        com.webdavsync.sync.SyncListingStoreCodec.encodeValidated(
+            value,
+            tokenUpdatedAtMs,
+            limits,
+            protectedRuleId,
+        )
 
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()), emptyList())
