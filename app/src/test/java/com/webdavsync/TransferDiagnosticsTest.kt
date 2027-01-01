@@ -19,6 +19,9 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
 
 class TransferDiagnosticsTest {
@@ -338,5 +341,116 @@ class TransferDiagnosticsTest {
         val summary = TransferDiagnostics.formatSummary(listOf(corrupt))
         assertTrue(summary.contains("0 uploaded, 0 downloaded"))
         assertFalse(summary.contains("SECRET"))
+    }
+
+    private fun diagnostic(path: String, retries: Int = 0): TransferDiagnosticEntry =
+        TransferDiagnosticEntry(
+            timestampEpochMs = 1L,
+            relativePath = path,
+            direction = TransferDirection.UPLOAD,
+            localBytes = 10L,
+            wireBytes = 20L,
+            outcome = TransferOutcome.SUCCESS,
+            retries = retries,
+        )
+
+    @Test
+    fun collectorExplicitSequencesAreDeterministicThreadSafeAndCapped() {
+        val threads = 8
+        val perThread = 50
+        val total = threads * perThread
+        val collector = TransferDiagnosticsCollector(maxEntries = total)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        val workers = (0 until threads).map { t ->
+            Thread {
+                start.await()
+                try {
+                    for (j in 0 until perThread) {
+                        val seq = j * threads + t
+                        collector.record(
+                            diagnostic("t$t-$j", retries = 1),
+                            sequence = seq.toLong(),
+                        )
+                    }
+                } catch (e: Throwable) {
+                    failures += e
+                } finally {
+                    done.countDown()
+                }
+            }.also { it.start() }
+        }
+        start.countDown()
+        assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
+        workers.forEach { it.join(1_000L) }
+        failures.firstOrNull()?.let { throw AssertionError("worker failed", it) }
+
+        val snapshot = collector.snapshot()
+        assertEquals(total, snapshot.size)
+        assertEquals(
+            (0 until total).map { seq -> "t${seq % threads}-${seq / threads}" },
+            snapshot.map { it.relativePath },
+        )
+        val totals = collector.totals()
+        assertEquals(total, totals.recorded)
+        assertEquals(total, totals.retries)
+        assertEquals(total * 10L, totals.uploadBytesLocal)
+        assertEquals(total * 20L, totals.uploadBytesWire)
+        assertEquals(0, collector.omittedCount())
+        assertEquals(TransferDiagnostics.formatSummary(snapshot), collector.summary())
+        assertEquals(snapshot, collector.entries())
+
+        // Explicit ordering (not wall-clock timestamp) picks newest sequences
+        // for the bounded snapshot and evicts the oldest deterministically.
+        val bounded = TransferDiagnosticsCollector(maxEntries = 2)
+        bounded.record(diagnostic("two"), sequence = 20L)
+        bounded.record(diagnostic("zero"), sequence = 0L)
+        bounded.record(diagnostic("one"), sequence = 10L)
+        assertEquals(listOf("one", "two"), bounded.snapshot().map { it.relativePath })
+        assertEquals(1, bounded.omittedCount())
+        assertEquals(3, bounded.totals().recorded)
+        // Equal explicit sequences preserve arrival order deterministically.
+        val tie = TransferDiagnosticsCollector(maxEntries = 3)
+        tie.record(diagnostic("first"), sequence = 5L)
+        tie.record(diagnostic("second"), sequence = 5L)
+        assertEquals(listOf("first", "second"), tie.snapshot().map { it.relativePath })
+    }
+
+    @Test
+    fun collectorConcurrentDefaultRecordingKeepsTotalsAccurateAndDequeBounded() {
+        val threads = 4
+        val perThread = 50
+        val total = threads * perThread
+        val collector = TransferDiagnosticsCollector(maxEntries = 50)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        val workers = (0 until threads).map { t ->
+            Thread {
+                start.await()
+                try {
+                    for (j in 0 until perThread) {
+                        collector.record(diagnostic("c$t-$j", retries = 2))
+                    }
+                } catch (e: Throwable) {
+                    failures += e
+                } finally {
+                    done.countDown()
+                }
+            }.also { it.start() }
+        }
+        start.countDown()
+        assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
+        workers.forEach { it.join(1_000L) }
+        failures.firstOrNull()?.let { throw AssertionError("worker failed", it) }
+
+        val totals = collector.totals()
+        assertEquals(total, totals.recorded)
+        assertEquals(total * 2, totals.retries)
+        assertEquals(total * 10L, totals.uploadBytesLocal)
+        assertEquals(total * 20L, totals.uploadBytesWire)
+        assertEquals(50, collector.snapshot().size)
+        assertEquals(total - 50, collector.omittedCount())
     }
 }

@@ -1555,6 +1555,48 @@ class QuotaAndChecksumTest {
         assertEquals("a.bin", recoverBadMarker.relativePath)
     }
 
+    @Test
+    fun engineFailedEarlierUploadDoesNotSpendBudgetForLateConflictCopy() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync", propagateEdits = true,
+            keepBothConflictCopies = true,
+        )
+        f.fs.addFile(root, "u.txt", "UUUU".toByteArray(), modified = 500L)
+        val localA = f.fs.addFile(root, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        f.setState(
+            listOf(rule),
+            listOf(
+                f.record(
+                    rule, localA, relativePath = "a.txt", syncedAt = f.now - 1000L,
+                    remoteSize = 5, localSize = 5, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+                ),
+            ),
+        )
+        // Planned upload u.txt fits quota 5, but its PUT fails; no bytes are
+        // spent so the late conflict copy (5 bytes) still fits the full budget.
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 5L, usedBytes = 0L)
+        f.remote.failPut = { path ->
+            if (path.endsWith("/u.txt")) IOException("upload failed") else null
+        }
+        val summary = sync(f)
+        assertEquals(1, summary.errors)
+        assertEquals(1, summary.uploaded)
+        assertEquals(1, summary.downloaded)
+        assertEquals(0, summary.conflicts)
+        assertEquals(0, summary.quotaBlockedUploads)
+        assertEquals(1, f.remote.quotaCalls)
+        assertFalse(f.remote.files.containsKey("sync/u.txt"))
+        val copyKey = f.remote.files.keys.single { it.startsWith("sync/a.conflict-phone-") }
+        assertArrayEquals("BBBBB".toByteArray(), f.remote.files[copyKey])
+        assertEquals("RRRRRR", String(f.remote.files["sync/a.txt"]!!))
+        val restoredLocal = f.fs.children(root).single { it.name == "a.txt" }
+        assertEquals("RRRRRR", String((restoredLocal as FakeLocalFs.Node).content))
+    }
+
     private object MessageDigestHolder {
         fun md5(value: String): ByteArray = md5(value.toByteArray())
         fun sha256(value: String): ByteArray = sha256(value.toByteArray())

@@ -3,6 +3,9 @@ package com.webdavsync.sync
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.LocalHashCacheEntry
 import com.webdavsync.data.ServerProfile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -342,7 +345,12 @@ object LocalHashCache {
     ): Boolean {
         if (pendingCount <= 0) return false
         if (entryInterval > 0 && pendingCount >= entryInterval) return true
-        if (timeIntervalMs <= 0L || nowMs < lastCheckpointMs) return false
+        // Backwards or unchanged clock (including now == last near
+        // Long.MAX_VALUE) is never a due time checkpoint.
+        if (timeIntervalMs <= 0L || nowMs <= lastCheckpointMs) return false
+        // Overflow-safe near Long.MAX_VALUE: conservatively treat a last
+        // checkpoint within the interval of the maximum as due once time moved
+        // forward (legacy bounded-policy behavior).
         if (lastCheckpointMs > Long.MAX_VALUE - timeIntervalMs) return true
         // Saturating subtraction: Long.MIN_VALUE last/positive now must not
         // wrap negative and suppress a due time checkpoint.
@@ -378,4 +386,362 @@ object LocalHashCache {
 
     /** Stable synthetic scope for tests/fixtures (64 lowercase hex). */
     internal fun testScope(seed: String): String = sha256Hex("wds-test-scope-v1\n$seed")
+}
+
+/**
+ * ARCH-03 Slice B1 thread-safe per-rule local hash cache session.
+ *
+ * Internal state (`entries`, pending upserts/removals, checkpoint timers,
+ * rejection flag) is guarded by a short-lived monitor lock; hashing and the
+ * suspend store persistence callback always run OUTSIDE that monitor (store
+ * flushes are additionally serialized by a coroutine [Mutex]) so concurrent
+ * `cachedOrHash`/`recordKnown`/`invalidate`/`retainLocalPaths`/checkpoint/flush
+ * calls cannot corrupt maps or lose staged entries:
+ * - After a successful store write only the exact snapshot values still
+ *   pending are cleared; entries/removals staged concurrently while the write
+ *   was in flight remain pending for the next checkpoint/flush.
+ * - Store rejection (`false`) clears pending state and permanently stops
+ *   further cache writes (rule deleted/disabled, scope changed or cache
+ *   disabled mid-run), never resurrecting stale entries.
+ * - Store exceptions/errors swallow as failed checkpoint and retain pending
+ *   entries for retry/flush; cancellation propagates after leaving pending
+ *   state intact.
+ * - Disabled or rejected sessions bypass the cache: `cachedOrHash` computes
+ *   directly and all writes/invalidations are no-ops, preserving the opt-in
+ *   cache-off path/behavior.
+ */
+internal class HashCacheSession(
+    private val ruleId: String,
+    val scope: String,
+    val enabled: Boolean,
+    initialEntries: List<LocalHashCacheEntry>,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicNowMs: () -> Long = { nowMs() },
+    private val persist: suspend (
+        upserts: List<LocalHashCacheEntry>,
+        removals: Set<String>,
+    ) -> Boolean,
+) {
+    private data class CheckpointPlan(
+        val upserts: List<LocalHashCacheEntry>,
+        val removals: Set<String>,
+        val byEntries: Boolean,
+    )
+
+    /**
+     * Tracks an in-flight [cachedOrHash] computation so a concurrent
+     * invalidate/retain/newer write can cancel stale staging (compute-vs-
+     * invalidate/retain TOCTOU). Guarded by [stateLock].
+     */
+    private class ComputeToken(val path: String) {
+        var canceled: Boolean = false
+    }
+
+    private val stateLock = Any()
+    private val checkpointMutex = Mutex()
+    private val entries = HashMap<String, LocalHashCacheEntry>()
+    private val pendingUpserts = LinkedHashMap<String, LocalHashCacheEntry>()
+    private val pendingRemovals = LinkedHashSet<String>()
+    private val inFlightComputes = HashMap<String, MutableList<ComputeToken>>()
+    private var lastCheckpointMs = monotonicNowMs()
+    private var lastCheckpointFailed = false
+    private var entryCheckpointInterval = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL
+
+    @Volatile
+    private var rejected = false
+
+    init {
+        if (enabled) {
+            for (entry in initialEntries) {
+                if (entry.ruleId == ruleId && entry.scope == scope &&
+                    LocalHashCache.isValidEntry(entry)
+                ) {
+                    entries[entry.relativePath] = entry
+                }
+            }
+        }
+    }
+
+    private fun activeLocked(): Boolean = enabled && !rejected
+
+    /** Lock-free volatile fast path so disabled sessions avoid all locking/allocation. */
+    fun isActive(): Boolean = enabled && !rejected
+
+    private fun registerComputeLocked(path: String): ComputeToken {
+        val token = ComputeToken(path)
+        inFlightComputes.getOrPut(path) { ArrayList(1) }.add(token)
+        return token
+    }
+
+    private fun removeComputeLocked(token: ComputeToken) {
+        val list = inFlightComputes[token.path] ?: return
+        list.remove(token)
+        if (list.isEmpty()) inFlightComputes.remove(token.path)
+    }
+
+    private fun cancelComputesLocked(path: String) {
+        inFlightComputes[path]?.forEach { it.canceled = true }
+    }
+
+    private fun cancelComputesExceptLocked(localPaths: Set<String>) {
+        for ((path, list) in inFlightComputes) {
+            if (path !in localPaths) list.forEach { it.canceled = true }
+        }
+    }
+
+    private fun cachedHashLocked(path: String, size: Long, mtime: Long): String? {
+        val entry = entries[path] ?: return null
+        return if (LocalHashCache.isReusable(entry, ruleId, path, scope, size, mtime)) {
+            entry.hash
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Returns a reusable cached hash, otherwise computes it with [computeHash]
+     * (outside all locks) and stages it. Disabled/rejected sessions always call
+     * [computeHash] directly with no staging, locking or extra allocation.
+     *
+     * A compute token is registered before hashing and checked when staging:
+     * a concurrent [invalidate], [retainLocalPaths] (path pruned) or newer
+     * staged write cancels the token, so a stale in-flight computation never
+     * resurrects invalidated entries or overwrites a newer hash (the freshly
+     * computed value is still returned to the caller).
+     */
+    suspend fun cachedOrHash(
+        relativePath: String,
+        fileSize: Long,
+        lastModifiedMs: Long,
+        computeHash: suspend () -> String?,
+    ): String? {
+        if (!isActive()) return computeHash()
+        var hit: String? = null
+        val token: ComputeToken? = synchronized(stateLock) {
+            if (!activeLocked()) return@synchronized null
+            val cached = cachedHashLocked(relativePath, fileSize, lastModifiedMs)
+            if (cached != null) {
+                hit = cached
+                null
+            } else {
+                registerComputeLocked(relativePath)
+            }
+        }
+        if (hit != null) return hit
+        if (token == null) return computeHash()
+        val hash = try {
+            computeHash()
+        } catch (e: Throwable) {
+            synchronized(stateLock) { removeComputeLocked(token) }
+            throw e
+        }
+        if (hash == null) {
+            synchronized(stateLock) { removeComputeLocked(token) }
+            return null
+        }
+        val entry = LocalHashCache.entryFor(
+            ruleId = ruleId,
+            scope = scope,
+            relativePath = relativePath,
+            fileSize = fileSize,
+            lastModifiedMs = lastModifiedMs,
+            hash = hash,
+            updatedAtEpochMs = nowMs(),
+        )
+        val staged = synchronized(stateLock) {
+            removeComputeLocked(token)
+            if (token.canceled || !activeLocked() || entry == null) {
+                false
+            } else {
+                entries[relativePath] = entry
+                pendingUpserts[relativePath] = entry
+                pendingRemovals.remove(relativePath)
+                // A newer staged value wins over any other in-flight computes.
+                cancelComputesLocked(relativePath)
+                true
+            }
+        }
+        if (staged) maybeCheckpoint()
+        return hash
+    }
+
+    /** Seeds a hash already computed while streaming an upload/download. */
+    suspend fun recordKnown(path: String, size: Long, mtime: Long, hash: String?) {
+        if (!isActive() || hash == null) return
+        if (stageUpsert(path, size, mtime, hash)) maybeCheckpoint()
+    }
+
+    private fun stageUpsert(path: String, size: Long, mtime: Long, hash: String): Boolean {
+        val entry = LocalHashCache.entryFor(
+            ruleId = ruleId,
+            scope = scope,
+            relativePath = path,
+            fileSize = size,
+            lastModifiedMs = mtime,
+            hash = hash,
+            updatedAtEpochMs = nowMs(),
+        ) ?: return false
+        synchronized(stateLock) {
+            if (!activeLocked()) return false
+            entries[path] = entry
+            pendingUpserts[path] = entry
+            pendingRemovals.remove(path)
+            cancelComputesLocked(path)
+            return true
+        }
+    }
+
+    fun invalidate(path: String) {
+        synchronized(stateLock) {
+            if (!activeLocked()) return
+            entries.remove(path)
+            pendingUpserts.remove(path)
+            pendingRemovals.add(path)
+            cancelComputesLocked(path)
+        }
+    }
+
+    /**
+     * Prunes cached paths no longer present in the rule's current local
+     * listing (deleted/renamed files) so a later new file reusing the old
+     * path/size/mtime can never observe a stale hash. Staged as removals and
+     * persisted with the normal checkpoint/flush.
+     */
+    fun retainLocalPaths(localPaths: Set<String>) {
+        synchronized(stateLock) {
+            if (!activeLocked()) return
+            for (path in entries.keys.toList()) {
+                if (path !in localPaths) {
+                    entries.remove(path)
+                    pendingUpserts.remove(path)
+                    pendingRemovals.add(path)
+                }
+            }
+            // Also cancel in-flight computes for paths not present in the
+            // current listing (they may not have reached entries yet).
+            cancelComputesExceptLocked(localPaths)
+        }
+    }
+
+    private fun pendingCountLocked(): Int = pendingUpserts.size + pendingRemovals.size
+
+    private suspend fun maybeCheckpoint() {
+        checkpointMutex.withLock {
+            val plan = synchronized(stateLock) {
+                if (!activeLocked()) return@withLock
+                val pending = pendingCountLocked()
+                if (pending == 0) return@withLock
+                val now = monotonicNowMs()
+                val byEntries = !lastCheckpointFailed &&
+                    entryCheckpointInterval > 0 &&
+                    pending >= entryCheckpointInterval
+                val due = if (lastCheckpointFailed) {
+                    LocalHashCache.shouldCheckpoint(
+                        pendingCount = pending,
+                        lastCheckpointMs = lastCheckpointMs,
+                        nowMs = now,
+                        entryInterval = 0,
+                    )
+                } else {
+                    LocalHashCache.shouldCheckpoint(
+                        pendingCount = pending,
+                        lastCheckpointMs = lastCheckpointMs,
+                        nowMs = now,
+                        entryInterval = entryCheckpointInterval,
+                    )
+                }
+                if (!due) return@withLock
+                CheckpointPlan(
+                    upserts = pendingUpserts.values.toList(),
+                    removals = pendingRemovals.toSet(),
+                    byEntries = byEntries,
+                )
+            }
+            commitPlan(plan)
+        }
+    }
+
+    suspend fun checkpoint(): Boolean {
+        if (!isActive()) return false
+        return checkpointMutex.withLock {
+            val plan = synchronized(stateLock) {
+                if (!activeLocked()) return@withLock false
+                if (pendingUpserts.isEmpty() && pendingRemovals.isEmpty()) return@withLock true
+                CheckpointPlan(
+                    upserts = pendingUpserts.values.toList(),
+                    removals = pendingRemovals.toSet(),
+                    byEntries = false,
+                )
+            }
+            commitPlan(plan)
+        }
+    }
+
+    suspend fun flush() {
+        if (!isActive()) return
+        checkpointMutex.withLock {
+            val plan = synchronized(stateLock) {
+                if (!activeLocked()) return@withLock
+                if (pendingUpserts.isEmpty() && pendingRemovals.isEmpty()) return@withLock
+                CheckpointPlan(
+                    upserts = pendingUpserts.values.toList(),
+                    removals = pendingRemovals.toSet(),
+                    byEntries = false,
+                )
+            }
+            commitPlan(plan)
+        }
+    }
+
+    /**
+     * Called with [checkpointMutex] held; persist runs outside [stateLock] but
+     * intentionally still under [checkpointMutex] so store writes/checkpoint
+     * snapshots remain serialized per session without blocking concurrent
+     * state staging/invalidation on [stateLock].
+     */
+    private suspend fun commitPlan(plan: CheckpointPlan): Boolean {
+        val result: Boolean? = try {
+            persist(plan.upserts, plan.removals)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        return synchronized(stateLock) {
+            when (result) {
+                true -> {
+                    for (entry in plan.upserts) {
+                        val path = entry.relativePath
+                        val current = pendingUpserts[path]
+                        if (current === entry || current == entry) {
+                            pendingUpserts.remove(path)
+                        }
+                    }
+                    for (path in plan.removals) {
+                        if (path in pendingRemovals) pendingRemovals.remove(path)
+                    }
+                    lastCheckpointMs = monotonicNowMs()
+                    lastCheckpointFailed = false
+                    if (plan.byEntries) {
+                        entryCheckpointInterval =
+                            LocalHashCache.nextCheckpointEntryInterval(entryCheckpointInterval)
+                    }
+                    true
+                }
+                false -> {
+                    // Rule deleted/disabled or scope changed mid-run: never
+                    // resurrect stale cache entries.
+                    pendingUpserts.clear()
+                    pendingRemovals.clear()
+                    rejected = true
+                    false
+                }
+                null -> {
+                    lastCheckpointMs = monotonicNowMs()
+                    lastCheckpointFailed = true
+                    false
+                }
+            }
+        }
+    }
 }

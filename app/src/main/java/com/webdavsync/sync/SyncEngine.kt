@@ -25,6 +25,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody
@@ -42,6 +43,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 
 data class RunSummary(
@@ -76,15 +79,118 @@ data class RunSummary(
     val quotaBlockedUploads: Int = 0,
 )
 
-/** Mutable per-rule-run counters so partial work survives cancellation/exceptions. */
+/**
+ * Thread-safe mutable list optimized for repeated sequential appends: unlike
+ * CopyOnWriteArrayList each add is O(1) under a short synchronized lock, while
+ * iteration returns an immutable snapshot so callers never observe concurrent
+ * modification or hold the lock across downstream work.
+ */
+private class ConflictPathList : AbstractMutableList<String>() {
+    private val lock = Any()
+    private val items = ArrayList<String>()
+
+    override val size: Int get() = synchronized(lock) { items.size }
+
+    override fun get(index: Int): String = synchronized(lock) { items[index] }
+
+    override fun add(index: Int, element: String) {
+        synchronized(lock) { items.add(index, element) }
+    }
+
+    override fun add(element: String): Boolean = synchronized(lock) {
+        items.add(element)
+        true
+    }
+
+    override fun addAll(elements: Collection<String>): Boolean = synchronized(lock) {
+        if (elements.isEmpty()) false else items.addAll(elements)
+    }
+
+    override fun removeAt(index: Int): String = synchronized(lock) { items.removeAt(index) }
+
+    override fun set(index: Int, element: String): String =
+        synchronized(lock) { items.set(index, element) }
+
+    override fun clear() {
+        synchronized(lock) { items.clear() }
+    }
+
+    override fun contains(element: String): Boolean = synchronized(lock) { items.contains(element) }
+
+    override fun containsAll(elements: Collection<String>): Boolean =
+        synchronized(lock) { items.containsAll(elements) }
+
+    override fun iterator(): MutableIterator<String> {
+        val snapshot = synchronized(lock) { items.toList() }
+        val iterator = snapshot.iterator()
+        return object : MutableIterator<String> {
+            override fun hasNext(): Boolean = iterator.hasNext()
+            override fun next(): String = iterator.next()
+            override fun remove() = throw UnsupportedOperationException("snapshot iterator")
+        }
+    }
+
+    override fun toString(): String = synchronized(lock) { items.toString() }
+
+    override fun hashCode(): Int = synchronized(lock) { items.hashCode() }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is List<*>) return false
+        val snapshot = synchronized(lock) { items.toList() }
+        return snapshot == other
+    }
+}
+
+/**
+ * Thread-safe mutable per-rule-run counters so partial work survives
+ * cancellation/exceptions and future B2 parallel stages can update counters
+ * without lost increments. Conflict paths keep insertion order/duplicates in a
+ * thread-safe list for sequential compatibility.
+ */
 private class RuleRunStats {
-    var uploaded: Int = 0
-    var downloaded: Int = 0
-    var errors: Int = 0
-    var deletedExpired: Int = 0
-    var quotaBlockedUploadCount: Int = 0
-    var quotaBlockedConflictCopyCount: Int = 0
-    val unresolvedConflicts: MutableList<String> = mutableListOf()
+    private val uploadedCount = AtomicInteger()
+    private val downloadedCount = AtomicInteger()
+    private val errorCount = AtomicInteger()
+    private val deletedExpiredCount = AtomicInteger()
+    private val quotaBlockedUploadCountValue = AtomicInteger()
+    private val quotaBlockedConflictCopyCountValue = AtomicInteger()
+    val unresolvedConflicts: MutableList<String> = ConflictPathList()
+
+    val uploaded: Int get() = uploadedCount.get()
+    val downloaded: Int get() = downloadedCount.get()
+    val errors: Int get() = errorCount.get()
+    val deletedExpired: Int get() = deletedExpiredCount.get()
+    val quotaBlockedUploadCount: Int get() = quotaBlockedUploadCountValue.get()
+    val quotaBlockedConflictCopyCount: Int get() = quotaBlockedConflictCopyCountValue.get()
+
+    fun incUploaded() {
+        uploadedCount.incrementAndGet()
+    }
+
+    fun incDownloaded() {
+        downloadedCount.incrementAndGet()
+    }
+
+    fun incErrors() {
+        errorCount.incrementAndGet()
+    }
+
+    fun addErrors(delta: Int) {
+        if (delta != 0) errorCount.addAndGet(delta)
+    }
+
+    fun setDeletedExpired(value: Int) {
+        deletedExpiredCount.set(value)
+    }
+
+    fun incQuotaBlockedUploadCount() {
+        quotaBlockedUploadCountValue.incrementAndGet()
+    }
+
+    fun incQuotaBlockedConflictCopyCount() {
+        quotaBlockedConflictCopyCountValue.incrementAndGet()
+    }
 
     fun toSummary(
         paused: Boolean = false,
@@ -187,6 +293,23 @@ data class EngineDeps(
  * stale snapshot. If a rule was deleted or its identity changed mid-run, its
  * records are not written back; expiry re-checks the fresh rule before every
  * deletion.
+ *
+ * ARCH-03 Slice B1 engine support primitives: quota accounting uses the
+ * thread-safe [QuotaBudget] (spend/refund/reserve ready for B2), the local
+ * hash session is the monitor/Mutex-guarded [HashCacheSession], diagnostics
+ * use the synchronized deterministic collector, progress has a bounded
+ * multi-active API while retaining the legacy single-current-file behavior,
+ * run counters are atomic and local trash moves serialize per parent
+ * directory. Workers remain sequential (1 upload/1 download, no settings)
+ * and action phases still run in the existing fixed order. Remaining shared
+ * per-rule mutable collections/caches (`newRecords`, `protectedPaths`,
+ * `removedRelativePaths`, `handledConflictPaths`, `lateConflicts`,
+ * `quotaBlockedPaths`, `messages`, `dirCache`, `remoteDirCache`,
+ * `ensuredDirs`, listing caches) are intentionally serial in B1 and must be
+ * guarded/partitioned or pre-created when B2 extracts stages into parallel
+ * workers; see [RuleRecordCommitter] for the planned per-rule commit batching
+ * (implemented and tested in B1, not yet wired to keep sequential persistence
+ * timing identical).
  *
  * Delete-after-sync is conservative; the local file is deleted only when:
  * - the rule (freshly loaded) still exists, is enabled, has the same
@@ -292,11 +415,31 @@ class SyncEngine(
 
     private val random = SecureRandom()
     /**
-     * Session for the currently running rule (guarded by [runMutex]); flushed
-     * in [runRule]'s finally so early returns, errors and cancellation all
-     * persist staged cache entries/removals without widening runRuleInternal.
+     * ARCH-03 B1: per-parent local trash serialization so concurrent future
+     * deletes in the same directory cannot race unique name selection/rename.
+     * Sequential runs are unaffected. Cleared after each run/resolution (all
+     * holders run under [runMutex]) so the map stays bounded to the active
+     * operation instead of growing for every parent directory ever touched.
      */
+    private val localTrashMutexes = ConcurrentHashMap<String, Mutex>()
+    /**
+     * Session for the currently running rule (guarded by [runMutex] and
+     * [activeHashCacheLock]); flushed in [runRule]'s finally so early returns,
+     * errors and cancellation all persist staged cache entries/removals without
+     * widening runRuleInternal.
+     */
+    private val activeHashCacheLock = Any()
     private var activeHashCache: HashCacheSession? = null
+
+    private fun setActiveHashCache(session: HashCacheSession?) {
+        synchronized(activeHashCacheLock) { activeHashCache = session }
+    }
+
+    private fun takeActiveHashCache(): HashCacheSession? = synchronized(activeHashCacheLock) {
+        val session = activeHashCache
+        activeHashCache = null
+        session
+    }
 
     private enum class StopReason { PAUSED, CANCELLED }
 
@@ -488,6 +631,7 @@ class SyncEngine(
             }
             total
         } finally {
+            localTrashMutexes.clear()
             runMutex.unlock()
         }
     }
@@ -831,6 +975,7 @@ class SyncEngine(
                 Result.failure(e)
             }
         } finally {
+            localTrashMutexes.clear()
             runMutex.unlock()
         }
     }
@@ -985,7 +1130,7 @@ class SyncEngine(
         val collector = TransferDiagnosticsCollector()
         val startedMs = deps.monotonicClockMs()
         val stats = RuleRunStats()
-        activeHashCache = null
+        setActiveHashCache(null)
         val summary = try {
             runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
         } catch (e: CancellationException) {
@@ -1014,8 +1159,7 @@ class SyncEngine(
             // SYNC-01: persist staged hash cache entries/removals on every exit
             // path (success, early stop, error, cancellation) so interrupted
             // baselines resume without rehashing completed files.
-            val session = activeHashCache
-            activeHashCache = null
+            val session = takeActiveHashCache()
             if (session != null) {
                 withContext(kotlinx.coroutines.NonCancellable) {
                     try {
@@ -1323,14 +1467,19 @@ class SyncEngine(
         // path with no extra reads/store writes). Enabled sessions reuse
         // metadata-matching cached hashes, checkpoint progressively, and
         // persist new hashes for resumed/interrupted baseline runs.
+        val hashScope = LocalHashCache.scopeFor(rule, profile)
         val hashCache = HashCacheSession(
-            rule = rule,
-            profile = profile,
-            scope = LocalHashCache.scopeFor(rule, profile),
+            ruleId = rule.id,
+            scope = hashScope,
             enabled = state.settings.localHashCacheEnabled,
             initialEntries = state.localHashCache,
+            nowMs = { deps.clock.now() },
+            monotonicNowMs = { deps.monotonicClockMs() },
+            persist = { upserts, removals ->
+                deps.store.updateLocalHashCache(rule.id, hashScope, upserts, removals)
+            },
         )
-        activeHashCache = hashCache
+        setActiveHashCache(hashCache)
         // Keep the per-rule index consistent with the current local listing:
         // remove entries for paths that were deleted/renamed out of the tree
         // (filtered/hidden-from-plan local files are still in collectedLocals,
@@ -1514,7 +1663,10 @@ class SyncEngine(
         var quotaBlockedConflictCopies = false
         var quotaBlockedMessage: String? = null
         var quotaFetchAttempted = false
-        var quotaRemainingBytes: Long? = null
+        // ARCH-03 B1: thread-safe budget replacing the plain remaining var.
+        // Still spends actual remoteSize after confirmed success and fails open
+        // when unknown/unsupported; B2 can reserve per parallel upload.
+        val quotaBudget = QuotaBudget()
         val quotaFetchAllowed = profile.lastCapabilities?.quotaSupported != false
 
         fun fetchQuotaForRun(): QuotaResult? {
@@ -1527,7 +1679,7 @@ class SyncEngine(
                 QuotaResult(error = e.message ?: e::class.java.simpleName)
             }
             if (result != null && result.supported) {
-                quotaRemainingBytes = Quota.normalizeBytes(result.availableBytes)
+                quotaBudget.updateRemainingBytes(Quota.normalizeBytes(result.availableBytes))
             }
             return result
         }
@@ -1640,8 +1792,8 @@ class SyncEngine(
         val quotaBlockedMsg = quotaBlockedMessage
         if (quotaBlockedMsg != null) {
             for (path in quotaBlockedPaths) {
-                stats.errors++
-                stats.quotaBlockedUploadCount++
+                stats.incErrors()
+                stats.incQuotaBlockedUploadCount()
                 protectedPaths += path
                 messages += "${rule.name}: upload $path failed: $quotaBlockedMsg"
                 val queuedLocal = localByPath[path]
@@ -1669,9 +1821,7 @@ class SyncEngine(
         }
         // Budget remaining quota down by actual transferred wire bytes.
         fun spendQuota(wireBytes: Long?) {
-            if (wireBytes == null || wireBytes < 0L) return
-            val remaining = quotaRemainingBytes ?: return
-            quotaRemainingBytes = if (wireBytes >= remaining) 0L else remaining - wireBytes
+            quotaBudget.spend(wireBytes)
         }
         val now = deps.clock.now()
         // Establish a baseline for already-matching, previously unrecorded
@@ -1721,7 +1871,7 @@ class SyncEngine(
             protectedPaths += baseline.failedPaths
             protectedPaths += baseline.conflicts
             protectedPaths += plannedPaths
-            stats.errors += baseline.errors
+            stats.addErrors(baseline.errors)
             messages += baseline.notices
             stats.unresolvedConflicts += baseline.conflicts
             val stoppedConflicts = stats.unresolvedConflicts
@@ -1741,7 +1891,7 @@ class SyncEngine(
         newRecords += baseline.records
         protectedPaths += baseline.failedPaths
         protectedPaths += baseline.conflicts
-        stats.errors += baseline.errors
+        stats.addErrors(baseline.errors)
         messages += baseline.notices
         stats.unresolvedConflicts += baseline.conflicts
         val unresolvedConflicts = stats.unresolvedConflicts
@@ -1837,13 +1987,13 @@ class SyncEngine(
                 }
                 hashCache.recordKnown(relativePath, outcome.localSize, outcome.localModified, outcome.localHash)
                 spendQuota(outcome.remoteSize)
-                stats.uploaded++
+                stats.incUploaded()
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++
+                stats.incErrors()
                 protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
@@ -2015,12 +2165,12 @@ class SyncEngine(
                     localHash = result.localHash,
                 )
                 hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
-                stats.downloaded++
+                stats.incDownloaded()
                 progress?.completeFile(replaceExpectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
                 messages += "${rule.name}: remote edit propagated to phone $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
+                stats.incErrors(); protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2107,7 +2257,7 @@ class SyncEngine(
             quotaFetchAllowed = quotaFetchAllowed,
             quotaFetchAttemptedInitial = quotaFetchAttempted,
             fetchLateQuota = { fetchQuotaForRun() },
-            remainingQuota = { quotaRemainingBytes },
+            remainingQuota = { quotaBudget.remainingBytes() },
             quotaBlockedConflictPaths = quotaBlockedConflictPaths,
             spendQuota = { spendQuota(it) },
             verifyRemoteContent = verifyRemoteContent,
@@ -2196,8 +2346,8 @@ class SyncEngine(
                 verifyRemoteContent = verifyRemoteContent,
             )
         }
-        stats.errors += expiry.failed
-        stats.deletedExpired = expiry.deleted
+        stats.addErrors(expiry.failed)
+        stats.setDeletedExpired(expiry.deleted)
         if (stopReason != null) {
             stopped = true
             protectedPaths += plannedPaths
@@ -2411,7 +2561,7 @@ class SyncEngine(
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
+                stats.incErrors(); protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2489,7 +2639,7 @@ class SyncEngine(
                 progress?.completeFile(0L)
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
+                stats.incErrors(); protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2634,12 +2784,12 @@ class SyncEngine(
                 }
                 hashCache.recordKnown(relativePath, outcome.localSize, outcome.localModified, outcome.localHash)
                 spendQuota(outcome.remoteSize)
-                stats.uploaded++
+                stats.incUploaded()
                 progress?.completeFile(local.size.takeIf { it >= 0L } ?: outcome.localSize)
                 messages += "${rule.name}: edit propagated to server $relativePath"
             } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++; protectedPaths += relativePath
+                stats.incErrors(); protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
                         rule = rule,
@@ -2813,8 +2963,8 @@ class SyncEngine(
                         progress?.startFile(SyncPhase.UPLOADING, relativePath, local.size.takeIf { it >= 0L })
                         progress?.failFile()
                     }
-                    stats.errors++
-                    stats.quotaBlockedConflictCopyCount++
+                    stats.incErrors()
+                    stats.incQuotaBlockedConflictCopyCount()
                     protectedPaths += relativePath
                     unresolvedConflicts += relativePath
                     quotaBlockedConflictPaths += relativePath
@@ -2901,7 +3051,7 @@ class SyncEngine(
                     }
                     hashCache.recordKnown(copyRel, outcome.localSize, outcome.localModified, outcome.localHash)
                     spendQuota(outcome.remoteSize)
-                    stats.uploaded++
+                    stats.incUploaded()
                     if (plannedConflict) {
                         progress?.completeFile(copyLocal.size.takeIf { it >= 0L } ?: outcome.localSize)
                     }
@@ -3021,7 +3171,7 @@ class SyncEngine(
                     localHash = result.localHash,
                 )
                 hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
-                stats.downloaded++
+                stats.incDownloaded()
                 if (plannedConflict) {
                     progress?.completeFile(
                         remoteByPath[relativePath]?.takeIf { it >= 0L } ?: result.remoteSize,
@@ -3032,7 +3182,7 @@ class SyncEngine(
                 throw e
             } catch (e: Exception) {
                 if (plannedConflict) progress?.failFile()
-                stats.errors++
+                stats.incErrors()
                 messages += "${rule.name}: conflict copy $relativePath failed: ${e.message}"
                 unresolvedConflicts += relativePath
             }
@@ -3121,13 +3271,13 @@ class SyncEngine(
                     localHash = result.localHash,
                 )
                 hashCache.recordKnown(relativePath, result.localSize, result.localModified, result.localHash)
-                stats.downloaded++
+                stats.incDownloaded()
                 progress?.completeFile(expectedSize?.takeIf { it >= 0L } ?: result.remoteSize)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 progress?.failFile()
-                stats.errors++
+                stats.incErrors()
                 protectedPaths += relativePath
                 collector.record(
                     failureDiagnostic(
@@ -4233,189 +4383,15 @@ class SyncEngine(
     }
 
     /**
-     * SYNC-01/ARCH-04 per-rule local hash session. Reuses metadata-matching
-     * cached hashes from the persisted [AppState.localHashCache] map, stages
-     * newly computed/downloaded/uploaded hashes and invalidations, checkpoints
-     * progressively with an adaptive entry threshold (200..4000 entries) or
-     * every 2 s of slow hashing through the store's atomic scope-validated
-     * merge, and flushes once on exit (including cancellation) so interrupted
-     * baselines resume without rehashing completed files. The growing entry
-     * threshold keeps total full-cache rewrites bounded on large (50k) caches.
-     *
-     * Only non-destructive hashing call sites use this session; fresh reads
-     * remain for post-download verification, restore verification and all
-     * destructive pre-mutation guards. Storage failures are swallowed (sync
-     * outcome is unaffected) and a store rejection (rule deleted/disabled,
-     * scope changed or cache disabled mid-run) stops further cache writes.
+     * SYNC-01/ARCH-04 engine adapter for the thread-safe [HashCacheSession]
+     * (defined in LocalHashCache.kt). Only non-destructive hashing call sites
+     * use this session; fresh reads remain for post-download verification,
+     * restore verification and all destructive pre-mutation guards.
      */
-    private inner class HashCacheSession(
-        rule: FolderRule,
-        profile: ServerProfile,
-        val scope: String,
-        val enabled: Boolean,
-        initialEntries: List<LocalHashCacheEntry>,
-    ) {
-        private val ruleId = rule.id
-        private val entries = HashMap<String, LocalHashCacheEntry>()
-        private val pendingUpserts = LinkedHashMap<String, LocalHashCacheEntry>()
-        private val pendingRemovals = LinkedHashSet<String>()
-        private var lastCheckpointMs = deps.monotonicClockMs()
-        private var lastCheckpointFailed = false
-        private var entryCheckpointInterval = LocalHashCache.CHECKPOINT_ENTRY_INTERVAL
-        private var rejected = false
-
-        init {
-            if (enabled && LocalHashCache.scopeFor(rule, profile) == scope) {
-                for (entry in initialEntries) {
-                    if (entry.ruleId == ruleId && entry.scope == scope &&
-                        LocalHashCache.isValidEntry(entry)
-                    ) {
-                        entries[entry.relativePath] = entry
-                    }
-                }
-            }
+    private suspend fun HashCacheSession.cachedOrHash(local: LocalFile): String? =
+        cachedOrHash(local.relativePath, local.size, local.lastModified) {
+            hashNode(local.node)
         }
-
-        private val active: Boolean get() = enabled && !rejected
-        private fun pendingCount(): Int = pendingUpserts.size + pendingRemovals.size
-
-        private fun cachedHash(path: String, size: Long, mtime: Long): String? {
-            if (!active) return null
-            val entry = entries[path] ?: return null
-            return if (LocalHashCache.isReusable(entry, ruleId, path, scope, size, mtime)) {
-                entry.hash
-            } else {
-                null
-            }
-        }
-
-        suspend fun cachedOrHash(local: LocalFile): String? {
-            if (!active) return hashNode(local.node)
-            cachedHash(local.relativePath, local.size, local.lastModified)?.let { return it }
-            val hash = hashNode(local.node) ?: return null
-            stageUpsert(local.relativePath, local.size, local.lastModified, hash)
-            maybeCheckpoint()
-            return hash
-        }
-
-        /** Seeds a hash already computed while streaming an upload/download. */
-        suspend fun recordKnown(path: String, size: Long, mtime: Long, hash: String?) {
-            if (!active || hash == null) return
-            if (stageUpsert(path, size, mtime, hash)) maybeCheckpoint()
-        }
-
-        private fun stageUpsert(path: String, size: Long, mtime: Long, hash: String): Boolean {
-            val entry = LocalHashCache.entryFor(
-                ruleId = ruleId,
-                scope = scope,
-                relativePath = path,
-                fileSize = size,
-                lastModifiedMs = mtime,
-                hash = hash,
-                updatedAtEpochMs = deps.clock.now(),
-            ) ?: return false
-            entries[path] = entry
-            pendingUpserts[path] = entry
-            pendingRemovals.remove(path)
-            return true
-        }
-
-        fun invalidate(path: String) {
-            if (!active) return
-            entries.remove(path)
-            pendingUpserts.remove(path)
-            pendingRemovals.add(path)
-        }
-
-        /**
-         * Prunes cached paths no longer present in the rule's current local
-         * listing (deleted/renamed files) so a later new file reusing the old
-         * path/size/mtime can never observe a stale hash. Staged as removals
-         * and persisted with the normal checkpoint/flush.
-         */
-        fun retainLocalPaths(localPaths: Set<String>) {
-            if (!active || entries.isEmpty()) return
-            for (path in entries.keys.toList()) {
-                if (path !in localPaths) {
-                    entries.remove(path)
-                    pendingUpserts.remove(path)
-                    pendingRemovals.add(path)
-                }
-            }
-        }
-
-        private suspend fun maybeCheckpoint() {
-            if (!active) return
-            val now = deps.monotonicClockMs()
-            val pending = pendingCount()
-            val byEntries = !lastCheckpointFailed &&
-                entryCheckpointInterval > 0 &&
-                pending >= entryCheckpointInterval
-            val due = if (lastCheckpointFailed) {
-                LocalHashCache.shouldCheckpoint(
-                    pendingCount = pending,
-                    lastCheckpointMs = lastCheckpointMs,
-                    nowMs = now,
-                    entryInterval = 0,
-                )
-            } else {
-                LocalHashCache.shouldCheckpoint(
-                    pendingCount = pending,
-                    lastCheckpointMs = lastCheckpointMs,
-                    nowMs = now,
-                    entryInterval = entryCheckpointInterval,
-                )
-            }
-            if (!due) return
-            val ok = checkpoint()
-            if (ok && byEntries) {
-                entryCheckpointInterval =
-                    LocalHashCache.nextCheckpointEntryInterval(entryCheckpointInterval)
-            }
-        }
-
-        suspend fun checkpoint(): Boolean {
-            if (!active) return false
-            if (pendingUpserts.isEmpty() && pendingRemovals.isEmpty()) return true
-            val upserts = pendingUpserts.values.toList()
-            val removals = pendingRemovals.toSet()
-            val result: Boolean? = try {
-                deps.store.updateLocalHashCache(ruleId, scope, upserts, removals)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            return when (result) {
-                true -> {
-                    pendingUpserts.clear()
-                    pendingRemovals.clear()
-                    lastCheckpointMs = deps.monotonicClockMs()
-                    lastCheckpointFailed = false
-                    true
-                }
-                false -> {
-                    // Rule deleted/disabled or scope changed mid-run: never
-                    // resurrect stale cache entries.
-                    pendingUpserts.clear()
-                    pendingRemovals.clear()
-                    rejected = true
-                    false
-                }
-                null -> {
-                    lastCheckpointMs = deps.monotonicClockMs()
-                    lastCheckpointFailed = true
-                    false
-                }
-            }
-        }
-
-        suspend fun flush() {
-            if (!active) return
-            if (pendingUpserts.isEmpty() && pendingRemovals.isEmpty()) return
-            checkpoint()
-        }
-    }
 
     private class PrehashResult(
         val verifyHashes: Map<String, String?>,
@@ -6967,97 +6943,99 @@ class SyncEngine(
         if (effectiveName == null || effectiveName != baseName) {
             throw IOException("local trash target name mismatch or unknown (blocked)")
         }
-        val targetName = uniqueLocalTrashName(parent, baseName, nowMs)
-        val before = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
-            .getOrDefault(emptySet())
-        val renamed = runCatching { deps.fs.rename(node, targetName) }.getOrDefault(false)
-        if (renamed) {
-            val after = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
-                .filter { it.isFile && it.exists() }
-            after.firstOrNull { it.name == targetName }?.let { return it }
-            after.firstOrNull { child ->
-                val n = child.name ?: return@firstOrNull false
-                n !in before && n.startsWith(targetName)
-            }?.let { return it }
-        }
-        val sourceStillNamed = runCatching {
-            deps.fs.children(parent).any { it.isFile && it.name == baseName && it.exists() }
-        }.getOrDefault(false)
-        if (!allowCopyFallback) {
-            throw IOException(
-                "could not move $baseName to trash (provider cannot rename; " +
-                    "safe replacement requires provider rename support)",
-            )
-        }
-        if (!sourceStillNamed) {
-            throw IOException("could not move $baseName to trash (source not found after rename)")
-        }
-        // Fail closed when the provider does not report a size: a short read
-        // could otherwise leave a truncated trash copy and delete the original.
-        val expected = node.size
-        if (expected < 0) {
-            throw IOException("could not move $baseName to trash safely (source size is unknown; refusing copy-then-delete)")
-        }
-        val copy = deps.fs.createFile(parent, MimeTypes.of(baseName), targetName)
-            ?: throw IOException("could not move $baseName to trash (rename unsupported and copy failed)")
-        if (copy.name != null && copy.name != targetName) {
-            runCatching { deps.fs.delete(copy) }
-            throw IOException("could not move $baseName to trash (provider renamed the trash copy)")
-        }
-        try {
-            var copied = 0L
-            val sourceDigest = MessageDigest.getInstance("SHA-256")
-            val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
-            input.use { inp ->
-                val output = deps.fs.openOutput(copy, "wt")
-                    ?: throw IOException("Cannot write trash copy of $baseName")
-                output.use { out ->
-                    val buffer = ByteArray(COPY_BUFFER_SIZE)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = inp.read(buffer)
-                        if (n < 0) break
-                        if (n > 0) {
-                            out.write(buffer, 0, n)
-                            copied += n
-                            sourceDigest.update(buffer, 0, n)
-                            if (copied > expected) {
-                                throw IOException(
-                                    "trash copy of $baseName is larger than source ($copied > $expected bytes)",
-                                )
+        return localTrashMutexes.computeIfAbsent(parent.uri) { Mutex() }.withLock {
+            val targetName = uniqueLocalTrashName(parent, baseName, nowMs)
+            val before = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
+                .getOrDefault(emptySet())
+            val renamed = runCatching { deps.fs.rename(node, targetName) }.getOrDefault(false)
+            if (renamed) {
+                val after = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+                    .filter { it.isFile && it.exists() }
+                after.firstOrNull { it.name == targetName }?.let { return@withLock it }
+                after.firstOrNull { child ->
+                    val n = child.name ?: return@firstOrNull false
+                    n !in before && n.startsWith(targetName)
+                }?.let { return@withLock it }
+            }
+            val sourceStillNamed = runCatching {
+                deps.fs.children(parent).any { it.isFile && it.name == baseName && it.exists() }
+            }.getOrDefault(false)
+            if (!allowCopyFallback) {
+                throw IOException(
+                    "could not move $baseName to trash (provider cannot rename; " +
+                        "safe replacement requires provider rename support)",
+                )
+            }
+            if (!sourceStillNamed) {
+                throw IOException("could not move $baseName to trash (source not found after rename)")
+            }
+            // Fail closed when the provider does not report a size: a short read
+            // could otherwise leave a truncated trash copy and delete the original.
+            val expected = node.size
+            if (expected < 0) {
+                throw IOException("could not move $baseName to trash safely (source size is unknown; refusing copy-then-delete)")
+            }
+            val copy = deps.fs.createFile(parent, MimeTypes.of(baseName), targetName)
+                ?: throw IOException("could not move $baseName to trash (rename unsupported and copy failed)")
+            if (copy.name != null && copy.name != targetName) {
+                runCatching { deps.fs.delete(copy) }
+                throw IOException("could not move $baseName to trash (provider renamed the trash copy)")
+            }
+            try {
+                var copied = 0L
+                val sourceDigest = MessageDigest.getInstance("SHA-256")
+                val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
+                input.use { inp ->
+                    val output = deps.fs.openOutput(copy, "wt")
+                        ?: throw IOException("Cannot write trash copy of $baseName")
+                    output.use { out ->
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = inp.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) {
+                                out.write(buffer, 0, n)
+                                copied += n
+                                sourceDigest.update(buffer, 0, n)
+                                if (copied > expected) {
+                                    throw IOException(
+                                        "trash copy of $baseName is larger than source ($copied > $expected bytes)",
+                                    )
+                                }
                             }
                         }
                     }
                 }
+                if (copied != expected) {
+                    throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
+                }
+                if (!copy.exists() || !copy.isFile) {
+                    throw IOException("trash copy of $baseName is missing")
+                }
+                if (copy.size != expected) {
+                    throw IOException("trash copy of $baseName has the wrong size")
+                }
+                val copyHash = deps.fs.openInput(copy)?.use { ContentHash.sha256(it) }
+                    ?: throw IOException("Cannot verify trash copy of $baseName")
+                val copiedSourceHash = ContentHash.hex(sourceDigest.digest())
+                val sourceHashAfterCopy = deps.fs.openInput(node)?.use { ContentHash.sha256(it) }
+                    ?: throw IOException("Cannot verify original $baseName after trash copy")
+                if (copyHash != copiedSourceHash || sourceHashAfterCopy != copyHash) {
+                    throw IOException("trash copy of $baseName content does not match original")
+                }
+                currentCoroutineContext().ensureActive()
+                if (!deps.fs.delete(node)) {
+                    throw IOException("could not remove original $baseName after trash copy")
+                }
+                return@withLock copy
+            } catch (e: CancellationException) {
+                runCatching { if (copy.exists()) deps.fs.delete(copy) }
+                throw e
+            } catch (e: Exception) {
+                runCatching { if (copy.exists()) deps.fs.delete(copy) }
+                throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
             }
-            if (copied != expected) {
-                throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
-            }
-            if (!copy.exists() || !copy.isFile) {
-                throw IOException("trash copy of $baseName is missing")
-            }
-            if (copy.size != expected) {
-                throw IOException("trash copy of $baseName has the wrong size")
-            }
-            val copyHash = deps.fs.openInput(copy)?.use { ContentHash.sha256(it) }
-                ?: throw IOException("Cannot verify trash copy of $baseName")
-            val copiedSourceHash = ContentHash.hex(sourceDigest.digest())
-            val sourceHashAfterCopy = deps.fs.openInput(node)?.use { ContentHash.sha256(it) }
-                ?: throw IOException("Cannot verify original $baseName after trash copy")
-            if (copyHash != copiedSourceHash || sourceHashAfterCopy != copyHash) {
-                throw IOException("trash copy of $baseName content does not match original")
-            }
-            currentCoroutineContext().ensureActive()
-            if (!deps.fs.delete(node)) {
-                throw IOException("could not remove original $baseName after trash copy")
-            }
-            return copy
-        } catch (e: CancellationException) {
-            runCatching { if (copy.exists()) deps.fs.delete(copy) }
-            throw e
-        } catch (e: Exception) {
-            runCatching { if (copy.exists()) deps.fs.delete(copy) }
-            throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
         }
     }
 
