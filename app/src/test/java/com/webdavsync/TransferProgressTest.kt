@@ -9,6 +9,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class TransferProgressTest {
 
@@ -521,5 +523,177 @@ class TransferProgressTest {
         assertNull(reset.bytesTotal)
         assertEquals(0, reset.filesCompleted ?: 0)
         assertEquals(0L, reset.bytesTransferred ?: 0L)
+    }
+
+    @Test
+    fun multiActiveTransfersAggregateConcurrentUpdatesAndCompletionsWithoutLostBytes() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(4, 400L)
+        val threads = 4
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val workers = (0 until threads).map { i ->
+            Thread {
+                start.await()
+                try {
+                    val id = tracker.startTransfer(
+                        SyncPhase.UPLOADING, "f$i.bin", 100L, "job-$i",
+                    )
+                    assertEquals("job-$i", id)
+                    for (step in 1..10) {
+                        assertTrue(tracker.updateTransferBytes(id, step * 10L))
+                    }
+                    assertTrue(tracker.completeTransfer(id))
+                } finally {
+                    done.countDown()
+                }
+            }.also { it.start() }
+        }
+        start.countDown()
+        assertTrue("workers must finish", done.await(15, TimeUnit.SECONDS))
+        workers.forEach { it.join(1_000L) }
+
+        val snapshot = tracker.latest()
+        assertEquals(400L, snapshot.bytesTransferred)
+        assertEquals(400L, snapshot.bytesTotal)
+        assertEquals(4, snapshot.filesCompleted)
+        assertEquals(0, snapshot.errors)
+        assertTrue(tracker.activeTransfers().isEmpty())
+        val multi = tracker.multiSnapshot()
+        assertEquals(0, multi.activeCount)
+        assertTrue(multi.activeTransfers.isEmpty())
+        assertEquals(400L, multi.bytesTransferred)
+        tracker.markDone(uploaded = 4)
+        assertEquals(SyncPhase.DONE, tracker.latest().phase)
+        assertEquals(4, tracker.latest().uploaded)
+    }
+
+    @Test
+    fun multiActiveUnknownTotalsPreserveMonotonicPerJobAndAggregateBytes() {
+        val clock = FakeClock(0L)
+        val tracker = TransferProgressTracker(clock = { clock.now })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(3, null)
+        val a = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", null, "a")
+        val b = tracker.startTransfer(SyncPhase.UPLOADING, "b.bin", null, "b")
+        val c = tracker.startTransfer(SyncPhase.UPLOADING, "c.bin", null, "c")
+        clock.now = 1_000L
+        assertTrue(tracker.updateTransferBytes(a, 50L))
+        // Retry replay from zero stays monotonic for the job.
+        assertTrue(tracker.updateTransferBytes(a, 20L))
+        assertTrue(tracker.updateTransferBytes(b, 70L))
+        assertTrue(tracker.updateTransferBytes(c, 30L))
+        assertFalse(tracker.updateTransferBytes("missing", 99L))
+
+        val snapshot = tracker.latest()
+        assertEquals(150L, snapshot.bytesTransferred)
+        assertNull(snapshot.bytesTotal)
+        assertNull(snapshot.etaSeconds)
+        assertEquals("a.bin", snapshot.currentRelativePath)
+        assertEquals(50L, snapshot.currentFileBytes)
+        assertTrue(snapshot.speedBytesPerSec >= 0L)
+        val active = tracker.activeTransfers()
+        assertEquals(listOf("a.bin", "b.bin", "c.bin"), active.map { it.relativePath })
+        assertEquals(listOf(50L, 70L, 30L), active.map { it.bytesTransferred })
+        assertEquals(3, tracker.multiSnapshot().activeCount)
+        assertEquals(70L, tracker.activeTransfer(b)?.bytesTransferred)
+
+        assertTrue(tracker.completeTransfer(a, actualBytes = 50L))
+        assertEquals(1, tracker.latest().filesCompleted)
+        assertEquals(150L, tracker.latest().bytesTransferred)
+        assertEquals("b.bin", tracker.latest().currentRelativePath)
+
+        assertTrue(tracker.failTransfer(b))
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(1, tracker.latest().errors)
+        assertEquals(150L, tracker.latest().bytesTransferred)
+        assertEquals("c.bin", tracker.latest().currentRelativePath)
+
+        assertTrue(tracker.abandonTransfer(c))
+        assertFalse(tracker.abandonTransfer(c))
+        assertEquals(2, tracker.latest().filesCompleted)
+        assertEquals(120L, tracker.latest().bytesTransferred)
+        assertNull(tracker.latest().currentRelativePath)
+        assertTrue(tracker.activeTransfers().isEmpty())
+    }
+
+    @Test
+    fun multiActiveSnapshotListIsBoundedAndDeterministic() {
+        val tracker = TransferProgressTracker(clock = { 0L })
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.plan(0, null)
+        val count = TransferProgressTracker.MAX_ACTIVE_TRANSFERS + 5
+        for (i in 0 until count) {
+            tracker.startTransfer(SyncPhase.UPLOADING, "f$i.bin", 10L, "job-$i")
+        }
+        val active = tracker.activeTransfers()
+        assertEquals(TransferProgressTracker.MAX_ACTIVE_TRANSFERS, active.size)
+        assertEquals(
+            TransferProgressTracker.MAX_ACTIVE_TRANSFERS,
+            tracker.multiSnapshot().activeCount,
+        )
+        assertTrue(active.all { it.relativePath != null })
+        assertEquals(active.map { it.relativePath }.distinct().size, active.size)
+    }
+
+    @Test
+    fun multiActiveApiMatchesLegacySingleFileSnapshotsSequentially() {
+        fun run(useMulti: Boolean): List<SyncProgressSnapshot> {
+            val clock = FakeClock(0L)
+            val emitted = mutableListOf<SyncProgressSnapshot>()
+            val tracker = TransferProgressTracker(
+                clock = { clock.now },
+                minUpdateIntervalMs = 0L,
+                listener = { emitted += it },
+            )
+            tracker.startRun(1)
+            tracker.startRule("r1", "Rule", 1, 1, 0)
+            tracker.plan(2, 300L)
+            if (useMulti) {
+                val a = tracker.startTransfer(SyncPhase.UPLOADING, "a.bin", 100L, "a")
+                clock.now = 1_000L
+                tracker.updateTransferBytes(a, 50L)
+                clock.now = 2_000L
+                tracker.updateTransferBytes(a, 100L)
+                tracker.completeTransfer(a)
+                val b = tracker.startTransfer(SyncPhase.DOWNLOADING, "b.bin", 200L, "b")
+                clock.now = 3_000L
+                tracker.updateTransferBytes(b, 120L)
+                tracker.failTransfer(b)
+                val c = tracker.startTransfer(SyncPhase.DELETING, "c.txt", 0L, "c")
+                tracker.completeTransfer(c)
+            } else {
+                tracker.startFile(SyncPhase.UPLOADING, "a.bin", 100L)
+                clock.now = 1_000L
+                tracker.updateCurrentFileBytes(50L)
+                clock.now = 2_000L
+                tracker.updateCurrentFileBytes(100L)
+                tracker.completeFile()
+                tracker.startFile(SyncPhase.DOWNLOADING, "b.bin", 200L)
+                clock.now = 3_000L
+                tracker.updateCurrentFileBytes(120L)
+                tracker.failFile()
+                tracker.startFile(SyncPhase.DELETING, "c.txt", 0L)
+                tracker.completeFile(0L)
+            }
+            tracker.markDone(uploaded = 1, downloaded = 0, errors = 1)
+            return emitted.toList()
+        }
+
+        val legacy = run(useMulti = false)
+        val multi = run(useMulti = true)
+        assertEquals("sequential multi API must preserve exact snapshots", legacy, multi)
+        val done = legacy.last()
+        assertEquals(SyncPhase.DONE, done.phase)
+        assertEquals(3, done.filesCompleted)
+        assertEquals(1, done.errors)
+        assertEquals(220L, done.bytesTransferred)
+        assertEquals(300L, done.bytesTotal)
+        assertEquals(0L, done.etaSeconds)
     }
 }

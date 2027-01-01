@@ -81,11 +81,27 @@ data class TransferDiagnosticsTotals(
  * [maxEntries] newest entries (default [TransferDiagnostics.MAX_ENTRIES_PER_RUN])
  * and separately accumulates totals over every recorded transfer so large runs
  * still have accurate metrics + an omitted count. Pure JVM-testable.
+ *
+ * ARCH-03 Slice B1: all operations are synchronized and entries are ordered by
+ * an explicit [record] sequence (defaulting to the monotonic arrival counter,
+ * ties broken by arrival order) rather than wall-clock timestamps, so
+ * concurrent recording can never corrupt the deque and explicit sequences
+ * produce deterministic bounded snapshots. Sequential insertion order is
+ * unchanged.
  */
 class TransferDiagnosticsCollector(
     private val maxEntries: Int = TransferDiagnostics.MAX_ENTRIES_PER_RUN,
 ) {
-    private val entries = ArrayDeque<TransferDiagnosticEntry>()
+    private data class SequencedEntry(
+        val sequence: Long,
+        val arrival: Long,
+        val entry: TransferDiagnosticEntry,
+    )
+
+    private val lock = Any()
+    private val entries = ArrayList<SequencedEntry>()
+    private var nextSequence = 0L
+    private var arrivalCounter = 0L
     private var recorded = 0
     private var omitted = 0
     private var retries = 0
@@ -94,45 +110,79 @@ class TransferDiagnosticsCollector(
     private var downloadBytesLocal = 0L
     private var downloadBytesWire = 0L
 
-    fun record(entry: TransferDiagnosticEntry) {
-        recorded++
-        retries = saturatingAddInt(retries, entry.retries.coerceAtLeast(0))
-        if (entry.outcome == TransferOutcome.SUCCESS) {
-            val local = entry.localBytes.takeIf { it >= 0L } ?: 0L
-            val wire = entry.wireBytes.takeIf { it >= 0L } ?: 0L
-            when (entry.direction) {
-                TransferDirection.UPLOAD -> {
-                    uploadBytesLocal = saturatingAddLong(uploadBytesLocal, local)
-                    uploadBytesWire = saturatingAddLong(uploadBytesWire, wire)
-                }
-                TransferDirection.DOWNLOAD -> {
-                    downloadBytesLocal = saturatingAddLong(downloadBytesLocal, local)
-                    downloadBytesWire = saturatingAddLong(downloadBytesWire, wire)
+    /**
+     * Records [entry] with an optional explicit deterministic [sequence]
+     * (null uses the next monotonic arrival sequence). The per-run cap evicts
+     * the oldest sorted entries and counts them in [omittedCount]; totals
+     * always include evicted entries.
+     */
+    fun record(entry: TransferDiagnosticEntry, sequence: Long? = null) {
+        synchronized(lock) {
+            val seq = sequence ?: nextSequence
+            nextSequence = when {
+                sequence == null -> saturatingAddLong(nextSequence, 1L)
+                sequence >= nextSequence -> saturatingAddLong(sequence, 1L)
+                else -> nextSequence
+            }
+            arrivalCounter = saturatingAddLong(arrivalCounter, 1L)
+            recorded = saturatingAddInt(recorded, 1)
+            retries = saturatingAddInt(retries, entry.retries.coerceAtLeast(0))
+            if (entry.outcome == TransferOutcome.SUCCESS) {
+                val local = entry.localBytes.takeIf { it >= 0L } ?: 0L
+                val wire = entry.wireBytes.takeIf { it >= 0L } ?: 0L
+                when (entry.direction) {
+                    TransferDirection.UPLOAD -> {
+                        uploadBytesLocal = saturatingAddLong(uploadBytesLocal, local)
+                        uploadBytesWire = saturatingAddLong(uploadBytesWire, wire)
+                    }
+                    TransferDirection.DOWNLOAD -> {
+                        downloadBytesLocal = saturatingAddLong(downloadBytesLocal, local)
+                        downloadBytesWire = saturatingAddLong(downloadBytesWire, wire)
+                    }
                 }
             }
-        }
-        val cap = maxEntries.coerceAtLeast(1)
-        entries.addLast(entry)
-        while (entries.size > cap) {
-            entries.removeFirst()
-            omitted++
+            val cap = maxEntries.coerceAtLeast(1)
+            entries.add(
+                SequencedEntry(
+                    sequence = seq,
+                    arrival = arrivalCounter,
+                    entry = entry,
+                ),
+            )
+            entries.sortWith(
+                compareBy<SequencedEntry> { it.sequence }.thenBy { it.arrival },
+            )
+            while (entries.size > cap) {
+                entries.removeAt(0)
+                omitted = saturatingAddInt(omitted, 1)
+            }
         }
     }
 
     /** Bounded recent entries (oldest-to-newest) for persistence/debug export. */
-    fun snapshot(): List<TransferDiagnosticEntry> = entries.toList()
+    fun snapshot(): List<TransferDiagnosticEntry> = synchronized(lock) {
+        entries.map { it.entry }
+    }
+
+    /** Alias for [snapshot] matching diagnostics terminology. */
+    fun entries(): List<TransferDiagnosticEntry> = snapshot()
 
     /** Number of entries evicted by the per-run cap. */
-    fun omittedCount(): Int = omitted
+    fun omittedCount(): Int = synchronized(lock) { omitted }
 
-    fun totals(): TransferDiagnosticsTotals = TransferDiagnosticsTotals(
-        recorded = recorded,
-        retries = retries,
-        uploadBytesLocal = uploadBytesLocal,
-        uploadBytesWire = uploadBytesWire,
-        downloadBytesLocal = downloadBytesLocal,
-        downloadBytesWire = downloadBytesWire,
-    )
+    fun totals(): TransferDiagnosticsTotals = synchronized(lock) {
+        TransferDiagnosticsTotals(
+            recorded = recorded,
+            retries = retries,
+            uploadBytesLocal = uploadBytesLocal,
+            uploadBytesWire = uploadBytesWire,
+            downloadBytesLocal = downloadBytesLocal,
+            downloadBytesWire = downloadBytesWire,
+        )
+    }
+
+    /** Deterministic single-line summary over the current bounded snapshot. */
+    fun summary(): String = TransferDiagnostics.formatSummary(snapshot())
 }
 
 /**
