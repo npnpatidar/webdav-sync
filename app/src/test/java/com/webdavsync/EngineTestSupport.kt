@@ -2,6 +2,7 @@ package com.webdavsync
 
 import com.webdavsync.data.AppState
 import com.webdavsync.data.FolderRule
+import com.webdavsync.data.LocalHashCacheEntry
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncLogEntry
 import com.webdavsync.data.SyncMode
@@ -13,6 +14,7 @@ import com.webdavsync.sync.EncryptedNames
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.sync.LocalHashCache
 import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
@@ -735,6 +737,33 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         )
     }
 
+    /** Optional hook to simulate local hash cache storage failures/observations. */
+    var onUpdateLocalHashCache: ((List<LocalHashCacheEntry>, Set<String>) -> Unit)? = null
+
+    override suspend fun updateLocalHashCache(
+        ruleId: String,
+        scope: String,
+        entries: List<LocalHashCacheEntry>,
+        removals: Set<String>,
+    ): Boolean {
+        onUpdateLocalHashCache?.invoke(entries, removals)
+        val rule = state.rules.firstOrNull { it.id == ruleId } ?: return false
+        if (!rule.enabled) return false
+        val profile = state.profiles.firstOrNull { it.id == rule.profileId } ?: return false
+        if (LocalHashCache.scopeFor(rule, profile) != scope) return false
+        state = state.copy(
+            localHashCache = LocalHashCache.applyUpdate(state.localHashCache, ruleId, entries, removals),
+        )
+        return true
+    }
+
+    override suspend fun removeLocalHashCachePaths(ruleId: String, relativePaths: Set<String>) {
+        if (relativePaths.isEmpty()) return
+        state = state.copy(
+            localHashCache = LocalHashCache.remove(state.localHashCache, ruleId, relativePaths),
+        )
+    }
+
     fun setRules(rules: List<FolderRule>) {
         state = state.copy(rules = rules)
     }
@@ -856,8 +885,19 @@ class EngineFixture(
         encryptedPassphrase = passphrase, enabled = enabled,
     )
 
-    fun setState(rules: List<FolderRule>, synced: List<SyncedFileRecord> = emptyList()) {
-        var st = AppState(profiles = listOf(profile), rules = rules, syncedFiles = synced)
+    fun setState(
+        rules: List<FolderRule>,
+        synced: List<SyncedFileRecord> = emptyList(),
+        settings: com.webdavsync.data.AppSettings = com.webdavsync.data.AppSettings(),
+        localHashCache: List<LocalHashCacheEntry> = emptyList(),
+    ) {
+        var st = AppState(
+            profiles = listOf(profile),
+            rules = rules,
+            settings = settings,
+            syncedFiles = synced,
+            localHashCache = localHashCache,
+        )
         store.state = st
     }
 

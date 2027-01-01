@@ -589,6 +589,9 @@ object ConfigArchiveUi {
                 rules = imported.rules,
                 settings = imported.settings.copy(automationPluginsEnabled = false),
                 syncedFiles = imported.syncedFiles,
+                // SYNC-01/ARCH-04: derived local hash cache is cleared on every
+                // import (REPLACE/MERGE); never carried by the archive.
+                localHashCache = emptyList(),
                 // logs, lastSeenLogId, corruptKeys and storeReset are local-only and stay untouched.
             ),
             warnings = warnings,

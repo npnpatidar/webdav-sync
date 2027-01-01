@@ -2,6 +2,7 @@ package com.webdavsync.data
 
 import kotlinx.serialization.KSerializer
 import com.webdavsync.sync.Bandwidth
+import com.webdavsync.sync.LocalHashCache
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -73,6 +74,64 @@ object StateCodec {
         } catch (_: Exception) {
             Decoded(emptyList(), ok = false)
         }
+    }
+
+    /**
+     * SYNC-01/ARCH-04 device-local local hash cache. Missing/legacy value
+     * decodes to an empty list (ok=true); corrupt JSON, oversized raw blobs or
+     * any semantically invalid entry (bad hash/scope/path/algorithm, negative
+     * size/updated timestamp, unknown mtime) fail closed to empty with
+     * ok=false so Store backs up the raw blob before replacement. Valid
+     * entries are normalized/deduplicated and capped deterministically by
+     * [LocalHashCache.normalize].
+     */
+    fun decodeLocalHashCache(raw: String?): Decoded<List<LocalHashCacheEntry>> {
+        if (raw == null) return Decoded(emptyList(), ok = true)
+        if (raw.length > LocalHashCache.MAX_SERIALIZED_CHARS) {
+            return Decoded(emptyList(), ok = false)
+        }
+        return try {
+            val value = json.decodeFromString(
+                ListSerializer(LocalHashCacheEntry.serializer()),
+                raw,
+            )
+            if (value.any { !LocalHashCache.isValidEntry(it) }) {
+                return Decoded(emptyList(), ok = false)
+            }
+            Decoded(LocalHashCache.normalize(value), ok = true)
+        } catch (_: Exception) {
+            Decoded(emptyList(), ok = false)
+        }
+    }
+
+    /**
+     * Encodes the bounded local hash cache. Entries are normalized (invalid
+     * dropped, duplicate keys resolved, per-rule/total caps) and, if the JSON
+     * still exceeds [LocalHashCache.MAX_SERIALIZED_CHARS], the oldest entries
+     * are dropped deterministically until it fits so persisted storage stays
+     * bounded.
+     */
+    fun encodeLocalHashCache(value: List<LocalHashCacheEntry>): String {
+        val serializer = ListSerializer(LocalHashCacheEntry.serializer())
+        val normalized = LocalHashCache.normalize(value)
+        val encoded = encode(normalized, serializer)
+        if (encoded.length <= LocalHashCache.MAX_SERIALIZED_CHARS) return encoded
+        val empty = encode(emptyList<LocalHashCacheEntry>(), serializer)
+        if (empty.length > LocalHashCache.MAX_SERIALIZED_CHARS) return empty
+        var low = 0
+        var high = normalized.size - 1
+        var best = empty
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val candidate = encode(normalized.drop(mid), serializer)
+            if (candidate.length <= LocalHashCache.MAX_SERIALIZED_CHARS) {
+                best = candidate
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+        return best
     }
 
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
@@ -364,6 +423,20 @@ object StateCodec {
                 (primitive.content == "true" || primitive.content == "false")
             if (!isBoolean) {
                 copy[pluginKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
+        // SYNC-01/ARCH-04 local hash cache opt-in: corrupt/non-boolean values
+        // fail closed to false (disabled) preserving every other setting.
+        val hashCacheKey = "localHashCacheEnabled"
+        val hashCacheRaw = copy[hashCacheKey]
+        if (hashCacheRaw != null) {
+            val primitive = hashCacheRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[hashCacheKey] = JsonPrimitive(false)
                 changed = true
             }
         }

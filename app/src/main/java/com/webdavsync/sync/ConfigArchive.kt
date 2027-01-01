@@ -329,10 +329,15 @@ private data class ArchiveCipher(
  * integrity-mismatch markers and timestamps) are included. AppState has no separate version/trash metadata
  * collection; physical trash folders and sync resume sidecars live on the
  * SAF/remote filesystem and are not part of this archive. Logs, local
- * transfer diagnostics (XFER-09), sync history/metrics (ARCH-08) and
+ * transfer diagnostics (XFER-09), sync history/metrics (ARCH-08), the
+ * device-local derived local hash cache/index (SYNC-01/ARCH-04) and
  * corruption flags are not config and are excluded (archives remain
- * backward-compatible; the new local observability/store collections are
- * never read or modified by import).
+ * backward-compatible; logs and the local observability collections are never
+ * read or modified by import). The opt-in
+ * [AppSettings.localHashCacheEnabled] setting is a normal strict-boolean
+ * setting and is included/validated like every other setting; cache entries
+ * themselves are never exported and production import clears the local cache
+ * atomically so no stale pre-import hash can be reused.
  */
 object ConfigArchive {
     const val FORMAT = "webdav-sync-config"

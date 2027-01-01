@@ -5442,6 +5442,7 @@ internal object FormPreservation {
         val downloadLimitText: String = "0",
         val meteredUploadLimitText: String = "0",
         val meteredDownloadLimitText: String = "0",
+        val localHashCacheEnabled: Boolean = false,
     )
 
     /** Canonical form state after a save (normalizes raw draft input). */
@@ -5466,6 +5467,7 @@ internal object FormPreservation {
         downloadLimitText = settings.downloadLimitKiBps.toString(),
         meteredUploadLimitText = settings.meteredUploadLimitKiBps.toString(),
         meteredDownloadLimitText = settings.meteredDownloadLimitKiBps.toString(),
+        localHashCacheEnabled = settings.localHashCacheEnabled,
     )
 
     /**
@@ -5514,7 +5516,8 @@ internal object FormPreservation {
             state.uploadLimitText.trim() != baseline.uploadLimitKiBps.toString() ||
             state.downloadLimitText.trim() != baseline.downloadLimitKiBps.toString() ||
             state.meteredUploadLimitText.trim() != baseline.meteredUploadLimitKiBps.toString() ||
-            state.meteredDownloadLimitText.trim() != baseline.meteredDownloadLimitKiBps.toString()
+            state.meteredDownloadLimitText.trim() != baseline.meteredDownloadLimitKiBps.toString() ||
+            state.localHashCacheEnabled != baseline.localHashCacheEnabled
 
     data class PerFolderDraftReset(
         val scheduleDraft: ScheduleFormUi.ScheduleDraft,
@@ -5663,6 +5666,7 @@ internal object FormPreservation {
         downloadLimitKiBps: Int = existing.downloadLimitKiBps,
         meteredUploadLimitKiBps: Int = existing.meteredUploadLimitKiBps,
         meteredDownloadLimitKiBps: Int = existing.meteredDownloadLimitKiBps,
+        localHashCacheEnabled: Boolean = existing.localHashCacheEnabled,
     ): AppSettings = existing.copy(
         scheduleHours = scheduleHours,
         networkMode = networkMode,
@@ -5689,6 +5693,7 @@ internal object FormPreservation {
         downloadLimitKiBps = downloadLimitKiBps,
         meteredUploadLimitKiBps = meteredUploadLimitKiBps,
         meteredDownloadLimitKiBps = meteredDownloadLimitKiBps,
+        localHashCacheEnabled = localHashCacheEnabled,
     )
 
     /**
@@ -9171,6 +9176,9 @@ private fun SettingsScreen(
     var meteredDownloadLimitText by rememberSaveable {
         mutableStateOf(settings.meteredDownloadLimitKiBps.toString())
     }
+    var localHashCacheEnabled by rememberSaveable {
+        mutableStateOf(settings.localHashCacheEnabled)
+    }
     var deviceSecure by remember { mutableStateOf(isDeviceSecure(context)) }
     val screenLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(screenLifecycleOwner, context) {
@@ -9250,6 +9258,7 @@ private fun SettingsScreen(
             downloadLimitText = downloadLimitText,
             meteredUploadLimitText = meteredUploadLimitText,
             meteredDownloadLimitText = meteredDownloadLimitText,
+            localHashCacheEnabled = localHashCacheEnabled,
         ),
         baselineSettings,
     )
@@ -9286,6 +9295,7 @@ private fun SettingsScreen(
                 ?: settings.meteredUploadLimitKiBps,
             meteredDownloadLimitKiBps = bandwidthValidation.meteredDownloadKiBps
                 ?: settings.meteredDownloadLimitKiBps,
+            localHashCacheEnabled = localHashCacheEnabled,
         )
     } else {
         null
@@ -9399,6 +9409,7 @@ private fun SettingsScreen(
         downloadLimitText = canonical.downloadLimitText
         meteredUploadLimitText = canonical.meteredUploadLimitText
         meteredDownloadLimitText = canonical.meteredDownloadLimitText
+        localHashCacheEnabled = canonical.localHashCacheEnabled
     }
 
     fun resetDraft() {
@@ -9424,6 +9435,7 @@ private fun SettingsScreen(
         downloadLimitText = base.downloadLimitKiBps.toString()
         meteredUploadLimitText = base.meteredUploadLimitKiBps.toString()
         meteredDownloadLimitText = base.meteredDownloadLimitKiBps.toString()
+        localHashCacheEnabled = base.localHashCacheEnabled
     }
 
     LaunchedEffect(settings) {
@@ -10397,6 +10409,64 @@ private fun SettingsScreen(
                 }
             }
 
+            // SYNC-01/ARCH-04 local hash cache card (opt-in device-local index)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        HashCacheUi.TITLE,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    SwitchRow(
+                        title = HashCacheUi.TOGGLE_TITLE,
+                        subtitle = HashCacheUi.TOGGLE_SUBTITLE,
+                        checked = localHashCacheEnabled,
+                        enabled = !saving,
+                        onCheckedChange = { localHashCacheEnabled = it },
+                    )
+                    Text(
+                        HashCacheUi.summary(localHashCacheEnabled, state.localHashCache.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        HashCacheUi.HELP_TEXT,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    WarningCard(HashCacheUi.TRUST_WARNING, isError = false)
+                    OutlinedButton(
+                        enabled = HashCacheUi.clearEnabled(
+                            entries = state.localHashCache.size,
+                            saving = saving,
+                            busy = busy,
+                            syncActive = syncActive,
+                        ),
+                        onClick = {
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { store.clearLocalHashCache() }
+                                    setStatus(HashCacheUi.CLEAR_SUCCESS)
+                                    onChanged()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    setStatus(HashCacheUi.CLEAR_FAILURE)
+                                }
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(HashCacheUi.CLEAR_BUTTON) }
+                }
+            }
+
             // Background reliability card
             val powerManager = remember(context) {
                 runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
@@ -10571,6 +10641,10 @@ private fun SettingsScreen(
                         SettingsSummaryRow(
                             "Automation plugins",
                             AutomationUi.settingsAutomationSummary(c.automationPluginsEnabled),
+                        )
+                        SettingsSummaryRow(
+                            "Local hash cache",
+                            HashCacheUi.toggleSummary(c.localHashCacheEnabled),
                         )
                     }
                     Text(
