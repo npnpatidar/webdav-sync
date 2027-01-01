@@ -46,9 +46,10 @@ import java.util.Locale
  * printable content. Every persisted string rejects control characters,
  * unpaired surrogates, URL/URI schemes (`://` plus `file:`/`content:`/`data:`/
  * `http:`/`https:` forms), absolute/SAF/Windows-path forms (leading `/`,
- * `primary:`/`storage/primary:`, `data/user/`, drive paths), credential/header/
- * body markers, decoded Base64 Basic credentials, and approval/nonce
- * assignments. Legitimate logical names/ETags containing ordinary words such
+ * root/delimited `primary:`/`storage/primary:`, `data/user/`, drive paths),
+ * credential/header/body markers, bounded decoded Base64 Basic credentials,
+ * and approval/nonce assignments. Legitimate logical names/ETags containing
+ * ordinary words such
  * as `basic`, `password:` or `secret=` followed by a filename-like value are
  * intentionally allowed. This remains defense-in-depth, not a general DLP
  * scanner: a caller that puts an unguessable secret into an otherwise legal
@@ -168,17 +169,31 @@ object TransferJournal {
 
     private val FILENAME_LIKE_REGEX = Regex("^[A-Za-z0-9_.~+-]+\\.[A-Za-z0-9]{1,8}$")
 
-    /** Base64-looking Basic credential token; decoded content is checked below. */
+    private const val MAX_BASIC_CREDENTIAL_TOKEN_CHARS = 4_096
+
+    /**
+     * Base64-looking Basic credential token at start or after a delimiter
+     * (`"`, `'`, `=`, `:`, `,`, `;`, brackets/parens, whitespace). Decoded
+     * content is checked below and token length is bounded before decoding.
+     */
     private val BASIC_CREDENTIAL_REGEX = Regex(
-        "(?i)(?:^|\\s)basic\\s+([A-Za-z0-9+/]{2,}={0,2})(?=\\s|$|[\"'])",
+        "(?i)(?:^|[\\s\"'=:,;(\\[{<>])basic\\s+" +
+            "([A-Za-z0-9+/]{2,${MAX_BASIC_CREDENTIAL_TOKEN_CHARS}}={0,2})" +
+            "(?=\\s|$|[\"',;)\\]}>])",
     )
 
     private val WINDOWS_DRIVE_PATH_REGEX = Regex(
         "(?i)(^|[\\s\"'=:/])[a-z]:[\\\\/]",
     )
 
+    /**
+     * SAF volume root at value start/after a delimiter or absolute root
+     * (`primary:`, `/primary:`, `storage/primary:`), deliberately not after
+     * an internal relative-path slash so `docs/primary:notes.txt` remains a
+     * legitimate relative filename.
+     */
     private val SAF_PRIMARY_PREFIX_REGEX = Regex(
-        "(?i)(^|[\\s\"'=:/])(primary:|storage/primary:)",
+        "(?i)(^|[\\s\"'=:;,(\\[{])/?(?:primary:|storage/primary:)",
     )
 
     private val DATA_USER_PATH_REGEX = Regex(
@@ -297,11 +312,14 @@ object TransferJournal {
 
     /**
      * Detects actual Basic credentials (base64 of `user:pass`) for padded or
-     * unpadded Base64 tokens of any valid length, avoiding false positives on
-     * ordinary ETags/filenames that merely follow the word "Basic".
+     * unpadded Base64 tokens up to [MAX_BASIC_CREDENTIAL_TOKEN_CHARS],
+     * avoiding false positives on ordinary ETags/filenames that merely
+     * follow the word "Basic". Oversized tokens are rejected before decoding.
      */
     private fun isBase64BasicCredential(token: String): Boolean {
-        if (token.length < 4) return false
+        if (token.length < 4 || token.length > MAX_BASIC_CREDENTIAL_TOKEN_CHARS) {
+            return false
+        }
         val firstPad = token.indexOf('=')
         if (firstPad >= 0) {
             if (token.length % 4 != 0) return false

@@ -1455,6 +1455,8 @@ class TransferJournalTest {
             "docs/data-notes.txt",
             "docs/notes:2026.txt",
             "a:notes.txt",
+            "docs/primary:notes.txt",
+            "docs/storage/primary:notes.txt",
         )
         for (name in legitimateNames) {
             assertFalse("legitimate name rejected: $name", TransferJournal.containsProhibitedContent(name))
@@ -1468,6 +1470,8 @@ class TransferJournalTest {
             "\"etag basic password:notes.txt secret=Q4.txt\"",
             "\"etag-notes:2026\"",
             "\"Basic password\"",
+            "\"etag-primary:notes\"",
+            "\"docs/primary:notes.txt\"",
         )
         for (etag in legitimateEtags) {
             assertFalse("legitimate etag rejected: $etag", TransferJournal.containsProhibitedContent(etag))
@@ -1488,6 +1492,11 @@ class TransferJournalTest {
             "Basic dXNlcjpwYXNzMQ",
             "Basic dXNlcjpwYXNzMQ==",
             "Basic YTpi",
+            "\"Basic dXNlcjpwYXNzMQ\"",
+            "x=Basic dXNlcjpwYXNzMQ",
+            "(Basic dXNlcjpwYXNzMQ)",
+            ";Basic dXNlcjpwYXNzMQ",
+            "[Basic dXNlcjpwYXNzMQ]",
             "password=hunter2",
             "token=abc123",
             "cookie: session=abc123",
@@ -1629,6 +1638,33 @@ class TransferJournalTest {
         }
         assertFalse(TransferJournal.containsProhibitedContent("Basic password"))
         assertFalse(TransferJournal.containsProhibitedContent("Basic English.pdf"))
+        val hugeBasic = "Basic " + "dXNlcjpwYXNzMQ".repeat(10_000)
+        assertFalse(
+            "oversized Basic token must be bounded before decode",
+            TransferJournal.containsProhibitedContent(hugeBasic),
+        )
+
+        for (safRoot in listOf(
+            "primary:secret",
+            "/primary:secret",
+            "storage/primary:secret",
+            "\"/primary:secret\"",
+            "\"storage/primary:secret\"",
+        )) {
+            assertEquals(
+                "SAF root rejection for $safRoot",
+                JournalCodecError.PROHIBITED_CONTENT,
+                TransferJournal.validateEntry(entry.copy(remoteEtag = safRoot)),
+            )
+        }
+        val primaryRelative = mkEntry(relativePath = "docs/primary:notes.txt")
+        assertTrue("relative primary: filename must remain allowed", TransferJournal.isValidEntry(primaryRelative))
+        assertTrue(
+            TransferJournal.isValidEntry(entry.copy(backupRef = "docs/primary:notes.txt")),
+        )
+        assertTrue(
+            TransferJournal.isValidEntry(entry.copy(remoteEtag = "\"docs/primary:notes.txt\"")),
+        )
     }
 
     @Test
