@@ -12,10 +12,12 @@ import com.webdavsync.data.TimeWindow
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.ui.ScheduleFormUi
 import com.webdavsync.ui.SecurityUi
+import com.webdavsync.ui.SyncCollectionUi
 import com.webdavsync.ui.SyncHealth
 import com.webdavsync.ui.SyncPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -55,7 +57,7 @@ class SyncPresentationTest {
     }
 
     @Test
-    fun syncCollectionOptInDoesNotChangeRuleHealthCardOrInspectorPresentation() {
+    fun syncCollectionOptInLeavesHealthAndSummariesUnchangedButAddsChipAndInspectorOnlyWhenEnabled() {
         val nowMs = 10_000_000L
         val settings = AppSettings(scheduleHours = 1)
         val logs = listOf(log("1", LogOutcome.SUCCESS, "r1", timestamp = nowMs - 60_000L))
@@ -92,6 +94,17 @@ class SyncPresentationTest {
             SyncPresentation.whyDidntRun(on, onSummary, logs.single()),
         )
         assertNull(SyncPresentation.whyDidntRun(on, onSummary, logs.single()))
+
+        // The general presentation helpers ignore the opt-in, but the rule
+        // card chip and inspector row are intentionally added only when on.
+        assertNull(SyncCollectionUi.chipLabel(off.useSyncCollection))
+        assertNotNull(SyncCollectionUi.chipLabel(on.useSyncCollection))
+        val offInspector = SyncCollectionUi.inspectorLabel(off.useSyncCollection)
+        val onInspector = SyncCollectionUi.inspectorLabel(on.useSyncCollection)
+        assertFalse(offInspector.contains("sync-collection"))
+        assertTrue(offInspector.contains("Off (full folder listings)"))
+        assertTrue(onInspector.contains("On (sync-collection"))
+        assertTrue(onInspector.contains("experimental"))
     }
 
     @Test

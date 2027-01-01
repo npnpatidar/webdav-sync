@@ -32,7 +32,8 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * QA-03 protocol conformance for RFC 6578 sync-collection primitives (DAV-02
- * S1), kept alongside the later S4 transport and S6 web wording.
+ * S1), kept alongside the later S4 transport; S6 UI copy is covered in
+ * SyncCollectionUiTest/ServerSettingsUiHelpersTest.
  *
  * Most tests below pair the exact body produced by
  * [SyncCollection.buildReportBody] with a raw OkHttp REPORT to MockWebServer

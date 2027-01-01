@@ -61,7 +61,7 @@ class ServerSettingsUiHelpersTest {
         assertTrue(flat.any { it.contains("PROPFIND") })
         assertTrue(flat.any { it.contains("Depth 0") })
         assertTrue(flat.any { it.contains("Strong") })
-        assertTrue(flat.any { it.contains("sync-collection: Supported") })
+        assertTrue(flat.any { it.contains("sync-collection: Advertised (not verified)") })
         assertTrue(flat.any { it.contains("LOCK: Supported") })
         assertTrue(flat.any { it.contains("COPY: Supported") })
         assertTrue(flat.any { it.contains("MOVE: Supported") })
@@ -251,7 +251,7 @@ class ServerSettingsUiHelpersTest {
         )) {
             assertFalse("share leaked '$leak': $share", share.contains(leak))
         }
-        assertTrue(share.contains("sync-collection: Supported"))
+        assertTrue(share.contains("sync-collection: Advertised (not verified)"))
         assertTrue(share.contains("PROPFIND"))
         assertTrue(share.contains("1 probe error(s) omitted from share."))
         assertTrue(share.contains("observation(s) omitted from share."))
@@ -370,11 +370,13 @@ class ServerSettingsUiHelpersTest {
         val summary = ServerSettingsUi.capabilitySummary(advertised)
         val flat = summary.sections.flatMap { it.lines }
         val syncLine = flat.single { it.startsWith("sync-collection: ") }
-        assertTrue(syncLine.startsWith("sync-collection: Supported ("))
-        assertTrue(syncLine.contains("advertised only (not verified)"))
-        assertTrue(syncLine.contains("per-rule Incremental sync when enabled"))
-        assertTrue(syncLine.contains("automatic fallback to full listings"))
-        assertTrue(syncLine.contains("unsupported or errors"))
+        assertTrue(syncLine.startsWith("sync-collection: Advertised (not verified) — "))
+        assertTrue(syncLine.contains("used when per-rule Incremental sync is enabled"))
+        assertTrue(syncLine.contains("protocol, token, response and 404 fallbacks use full listings"))
+        assertTrue(syncLine.contains("hard HTTP and network errors surface normally"))
+        assertFalse(syncLine.contains("Supported"))
+        assertFalse(syncLine.contains("advertised only"))
+        assertFalse(syncLine.contains("errors occur"))
         // Existing quota/lock/checksum wording is preserved alongside it.
         assertTrue(flat.any { it.contains("LOCK: Supported") })
         assertTrue(flat.any { it.contains("UNLOCK: Supported") })
@@ -422,18 +424,19 @@ class ServerSettingsUiHelpersTest {
         val minimalSummary = ServerSettingsUi.capabilitySummary(minimal)
         val minimalLines = minimalSummary.sections.flatMap { it.lines }
         val notAdvertisedLine = minimalLines.single { it.startsWith("sync-collection: ") }
-        assertTrue(notAdvertisedLine.startsWith("sync-collection: Not advertised ("))
-        assertTrue(notAdvertisedLine.contains("full folder listings are always used"))
-        assertTrue(notAdvertisedLine.contains("falls back to full listings"))
+        assertTrue(notAdvertisedLine.startsWith("sync-collection: Not advertised — "))
+        assertTrue(notAdvertisedLine.contains("full folder listings are used"))
+        assertTrue(notAdvertisedLine.contains("per-rule Incremental sync skips token and REPORT requests"))
         assertFalse(notAdvertisedLine.contains("Supported"))
+        assertFalse(notAdvertisedLine.contains("("))
         assertTrue(minimalSummary.recommendations.any {
             it.contains("sync-collection") &&
-                it.contains("full folder listings") &&
-                it.contains("per-rule Incremental sync falls back")
+                it.contains("full folder listings are used") &&
+                it.contains("per-rule Incremental sync skips token and REPORT requests")
         })
         val minimalShare = ServerSettingsUi.buildShareText(minimal)
         assertTrue(minimalShare.contains(notAdvertisedLine))
-        assertTrue(minimalShare.contains("per-rule Incremental sync falls back to full listings"))
+        assertTrue(minimalShare.contains("per-rule Incremental sync skips token and REPORT requests"))
         assertTrue(minimalShare.contains("Recommended actions"))
     }
 

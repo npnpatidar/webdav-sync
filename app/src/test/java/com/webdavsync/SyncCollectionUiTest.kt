@@ -30,52 +30,12 @@ class SyncCollectionUiTest {
     )
 
     @Test
-    fun optInDefaultsOffAndToggleDraftTracksDirtySaveResetAndRebind() {
-        val fresh = SyncCollectionUi.draftFor(null)
-        assertFalse(fresh.baseline)
-        assertFalse(fresh.current)
-        assertFalse(fresh.dirty)
+    fun optInDefaultsOffInitialEnabledLoadsPersistedChoiceAndCandidatePassesThrough() {
         assertFalse(SyncCollectionUi.initialEnabled(null))
-        assertFalse(SyncCollectionUi.resetValue(null))
-        assertFalse(SyncCollectionUi.rebindValue(null))
-
-        val toggledOn = fresh.toggle(true)
-        assertTrue(toggledOn.current)
-        assertTrue(toggledOn.dirty)
-        assertTrue(toggledOn.candidate())
-        assertTrue(SyncCollectionUi.formDirty(baseline = false, current = true))
+        assertFalse(SyncCollectionUi.initialEnabled(rule(useSyncCollection = false)))
+        assertTrue(SyncCollectionUi.initialEnabled(rule(useSyncCollection = true)))
+        assertFalse(SyncCollectionUi.candidateValue(false))
         assertTrue(SyncCollectionUi.candidateValue(true))
-
-        // Discarding an unsaved toggle restores the saved baseline.
-        val reset = toggledOn.reset()
-        assertFalse(reset.current)
-        assertFalse(reset.dirty)
-        assertFalse(SyncCollectionUi.resetValue(rule(useSyncCollection = false)))
-
-        // A successful save makes the new value the baseline.
-        val saved = toggledOn.saved()
-        assertTrue(saved.baseline)
-        assertTrue(saved.current)
-        assertFalse(saved.dirty)
-        assertTrue(saved.candidate())
-
-        // Reopening/rebinding an existing rule reloads its persisted choice;
-        // toggling back off is dirty and saved as off.
-        val existingOn = SyncCollectionUi.draftFor(rule(useSyncCollection = true))
-        assertEquals(existingOn, SyncCollectionUi.rebindDraft(rule(useSyncCollection = true)))
-        assertTrue(existingOn.baseline)
-        assertTrue(existingOn.current)
-        assertFalse(existingOn.dirty)
-        val toggledOff = existingOn.toggle(false)
-        assertTrue(toggledOff.dirty)
-        assertFalse(toggledOff.candidate())
-        assertFalse(toggledOff.saved().dirty)
-        assertFalse(toggledOff.saved().baseline)
-
-        val existingOff = SyncCollectionUi.draftFor(rule(useSyncCollection = false))
-        assertFalse(existingOff.baseline)
-        assertFalse(existingOff.current)
-        assertFalse(existingOff.dirty)
     }
 
     @Test
@@ -182,15 +142,24 @@ class SyncCollectionUiTest {
             "Requires server support",
             "capability report shows advertised support only (not verified)",
             "Test connection does not send REPORT",
+            "not advertised, token/REPORT requests are skipped and full listings are used",
+            "if capability is unknown, token/REPORT are attempted",
             "Compatibility varies",
             "experimental",
-            "stale",
+            "Unsupported-protocol",
+            "invalid/expired token",
+            "malformed/unmergeable response",
+            "HTTP 404 REPORT failures fall back to full folder listings",
+            "hard errors (401, non-token 403, 429, 5xx) and network/I/O errors surface as normal sync errors",
+            "Stale listing state",
             "24 hours",
             "50 incremental reports",
             "7 days token age",
             "clock rollback",
-            "automatically falls back to full folder listings",
+            "full reconcile",
             "bounded paging",
+            "Clean fallbacks and removal confirmations can fetch a fresh token and rebuild or confirm the baseline",
+            "token-unavailable, transient token-fetch failure or clock rollback retains the old listing state",
             "full folder-listing confirmation",
             "REPORT never deletes remote files",
             "device-local",
@@ -206,12 +175,14 @@ class SyncCollectionUiTest {
             "advertisement is not proof",
             "errors, stale tokens or incomplete data",
             "removals are always confirmed by a full listing first",
-            "falls back to full listings",
-            "slower",
+            "Unsupported-protocol, invalid/expired token, malformed/merge response and 404 REPORT failures fall back to full listings (slower)",
+            "hard 401, non-token 403, 429, 5xx, network or I/O errors surface as normal sync errors",
             "review the logs",
         )) {
             assertTrue("TRUST_WARNING missing '$expected'", trust.contains(expected))
         }
+        assertFalse(help.contains("any REPORT failure", ignoreCase = true))
+        assertFalse(trust.contains("any REPORT failure", ignoreCase = true))
         assertFalse(help.contains("guaranteed", ignoreCase = true))
         assertFalse(trust.contains("guaranteed", ignoreCase = true))
         assertFalse(help.contains("http://"))
@@ -220,8 +191,6 @@ class SyncCollectionUiTest {
 
     @Test
     fun ruleCardInspectorConditionsAndReviewSummariesReflectActiveState() {
-        assertEquals("Off", SyncCollectionUi.toggleSummary(false))
-        assertEquals("On", SyncCollectionUi.toggleSummary(true))
         assertTrue(SyncCollectionUi.summary(false).contains("Off"))
         assertTrue(SyncCollectionUi.summary(false).contains("full folder listings"))
         assertTrue(SyncCollectionUi.summary(true).contains("On"))
@@ -256,13 +225,16 @@ class SyncCollectionUiTest {
     fun capabilityWordingMatchesRuleUiWithoutClaimingVerification() {
         val advertised = SyncCollectionUi.CAPABILITY_ADVERTISED_NOTE
         val notAdvertised = SyncCollectionUi.CAPABILITY_NOT_ADVERTISED_NOTE
-        assertTrue(advertised.contains("advertised only"))
-        assertTrue(advertised.contains("not verified"))
-        assertTrue(advertised.contains("per-rule Incremental sync when enabled"))
-        assertTrue(advertised.contains("automatic fallback to full listings"))
-        assertTrue(advertised.contains("unsupported or errors"))
-        assertTrue(notAdvertised.contains("full folder listings are always used"))
-        assertTrue(notAdvertised.contains("falls back to full listings"))
+        assertTrue(advertised.contains("per-rule Incremental sync is enabled"))
+        assertTrue(advertised.contains("protocol, token, response and 404 fallbacks use full listings"))
+        assertTrue(advertised.contains("hard HTTP and network errors surface normally"))
+        assertFalse(advertised.contains("("))
+        assertFalse(advertised.contains("errors occur"))
+        assertFalse(advertised.contains("advertised only"))
+        assertTrue(notAdvertised.contains("full folder listings are used"))
+        assertTrue(notAdvertised.contains("per-rule Incremental sync skips token and REPORT requests"))
+        assertFalse(notAdvertised.contains("falls back"))
+        assertFalse(notAdvertised.contains("("))
         assertFalse(advertised.contains("VERIFIED"))
         assertFalse(advertised.contains("http://"))
         assertFalse(advertised.contains("https://"))

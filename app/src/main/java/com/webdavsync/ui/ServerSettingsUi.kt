@@ -283,9 +283,9 @@ object ServerSettingsUi {
         val reportLines = buildList {
             add(
                 "sync-collection: " + if (caps.syncCollectionSupported) {
-                    "Supported (${SyncCollectionUi.CAPABILITY_ADVERTISED_NOTE})"
+                    "Advertised (not verified) — ${SyncCollectionUi.CAPABILITY_ADVERTISED_NOTE}"
                 } else {
-                    "Not advertised (${SyncCollectionUi.CAPABILITY_NOT_ADVERTISED_NOTE})"
+                    "Not advertised — ${SyncCollectionUi.CAPABILITY_NOT_ADVERTISED_NOTE}"
                 },
             )
             add(
@@ -457,8 +457,8 @@ object ServerSettingsUi {
         }
         if (!caps.syncCollectionSupported) {
             add(
-                "The server does not advertise sync-collection. Sync always uses full folder listings " +
-                    "(per-rule Incremental sync falls back to full listings); this is supported but can " +
+                "The server does not advertise sync-collection, so full folder listings are used; " +
+                    "per-rule Incremental sync skips token and REPORT requests. This is supported but can " +
                     "be slower on large folders.",
             )
         }
