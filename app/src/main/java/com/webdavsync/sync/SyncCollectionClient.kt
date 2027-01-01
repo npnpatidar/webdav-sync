@@ -30,9 +30,17 @@ enum class SyncCollectionFallbackReason {
  * - [Fallback] is a top-level HTTP status classified as a full-listing
  *   fallback (token expiry, unsupported limit, unsupported REPORT protocol).
  *   No delta/token is exposed; the response body itself is never retained.
+ *   For 403/507 fallbacks [Fallback.errorBody] is the single bounded parse
+ *   result (strict UTF-8, at most the clamped `maxXmlBytes`) whose
+ *   classification produced [reason].
  * - Hard HTTP failures (401, non-token 403, 404, 429, other 5xx, redirects,
- *   200 non-multistatus), network failures and cancellation are thrown as
- *   [HttpStatusException], `IOException` or `CancellationException`.
+ *   non-207 2xx) network failures and cancellation are thrown as
+ *   [HttpStatusException], `IOException` or `CancellationException`. HTTP 404
+ *   is always a hard [HttpStatusException] (status 404), never a fallback or
+ *   empty delta, so S5 can run its existing missing-root flow.
+ * - `toString` is redacted on both variants: it never includes sync tokens,
+ *   error-body text, member hrefs/relative paths or other server-controlled
+ *   strings.
  */
 sealed class SyncCollectionReportResult {
     /** HTTP status when a response was received; null for an unsupported fake transport. */
@@ -46,6 +54,21 @@ sealed class SyncCollectionReportResult {
         override val httpStatus: Int = 207,
     ) : SyncCollectionReportResult() {
         override val requiresFallback: Boolean get() = response.requiresFallback
+
+        override fun toString(): String =
+            "SyncCollectionReportResult.Multistatus(" +
+                "httpStatus=$httpStatus, " +
+                "requiresFallback=$requiresFallback, " +
+                "ok=${response.ok}, " +
+                "complete=${response.complete}, " +
+                "syncTokenPresent=${response.syncTokenPresent}, " +
+                "truncated=${response.truncated}, " +
+                "changed=${response.changed.size}, " +
+                "removed=${response.removed.size}, " +
+                "unsupportedTraversal=${response.unsupportedTraversal.size}, " +
+                "errorCode=${response.error?.code?.name ?: "null"}, " +
+                "errorMessage=${response.error?.message ?: "null"}" +
+                ")"
     }
 
     data class Fallback(
@@ -54,10 +77,33 @@ sealed class SyncCollectionReportResult {
         val errorBody: SyncCollectionErrorBody? = null,
     ) : SyncCollectionReportResult() {
         override val requiresFallback: Boolean get() = true
+
+        override fun toString(): String =
+            "SyncCollectionReportResult.Fallback(" +
+                "httpStatus=$httpStatus, " +
+                "reason=${reason.name}, " +
+                "requiresFallback=$requiresFallback, " +
+                "errorBodyKind=${errorBody?.kind?.name ?: "null"}, " +
+                "validSyncToken=${errorBody?.validSyncToken ?: false}, " +
+                "numberOfMatchesWithinLimits=${errorBody?.numberOfMatchesWithinLimits ?: false}, " +
+                "errorBodyMalformed=${errorBody?.malformed ?: false}, " +
+                "errorCode=${errorBody?.error?.code?.name ?: "null"}" +
+                ")"
     }
 }
 
-/** Pure classification helpers for the DAV-02 S4 REPORT transport. */
+/**
+ * Pure classification helpers for the DAV-02 S4 REPORT transport.
+ *
+ * 403/507 error-body contract: the transport reads the body bounded to the
+ * clamped `maxXmlBytes`, requires strict UTF-8 (invalid bytes fail closed)
+ * and calls [SyncCollection.parseErrorBody] once; classification is derived
+ * from that single [SyncCollectionErrorBody]. Empty, oversized, malformed,
+ * DTD/entity-containing, wrong-namespace or HTML error bodies are
+ * `malformed`/`OTHER` and therefore remain hard [HttpStatusException]s; they
+ * are never masked as a DAV precondition fallback. HTTP 404 is always a hard
+ * [HttpStatusException] (404), never a fallback, for S5's missing-root flow.
+ */
 object SyncCollectionClient {
     /**
      * Classifies a top-level REPORT HTTP failure as a fallback (null when it
@@ -72,25 +118,31 @@ object SyncCollectionClient {
         body: String? = null,
         limits: SyncCollectionLimits = SyncCollectionLimits(),
     ): SyncCollectionFallbackReason? {
-        if (httpStatus == 403) {
-            val kind = runCatching {
-                SyncCollection.classifyHttpError(httpStatus, body, limits)
-            }.getOrDefault(SyncCollectionHttpErrorKind.OTHER)
-            return SyncCollectionFallbackReason.TOKEN_EXPIRED.takeIf {
-                kind == SyncCollectionHttpErrorKind.VALID_SYNC_TOKEN
-            }
+        val errorBody = if (httpStatus == 403 || httpStatus == 507) {
+            runCatching { SyncCollection.parseErrorBody(httpStatus, body, limits) }.getOrNull()
+        } else {
+            null
         }
-        if (httpStatus == 507) {
-            val kind = runCatching {
-                SyncCollection.classifyHttpError(httpStatus, body, limits)
-            }.getOrDefault(SyncCollectionHttpErrorKind.OTHER)
-            return SyncCollectionFallbackReason.LIMIT_EXCEEDED.takeIf {
-                kind == SyncCollectionHttpErrorKind.NUMBER_OF_MATCHES_WITHIN_LIMITS
-            }
-        }
-        return when (httpStatus) {
-            400, 405, 409, 415, 422, 501 -> SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL
-            else -> null
-        }
+        return classifyParsedHttpFallback(httpStatus, errorBody)
+    }
+
+    /**
+     * Classifies an already-parsed [SyncCollectionErrorBody] (single-parse
+     * transport path) without re-parsing the error body. Returns null when the
+     * status/body combination must stay a hard HTTP error.
+     */
+    fun classifyParsedHttpFallback(
+        httpStatus: Int,
+        errorBody: SyncCollectionErrorBody?,
+    ): SyncCollectionFallbackReason? = when {
+        httpStatus == 403 && errorBody?.kind == SyncCollectionHttpErrorKind.VALID_SYNC_TOKEN ->
+            SyncCollectionFallbackReason.TOKEN_EXPIRED
+        httpStatus == 507 &&
+            errorBody?.kind == SyncCollectionHttpErrorKind.NUMBER_OF_MATCHES_WITHIN_LIMITS ->
+            SyncCollectionFallbackReason.LIMIT_EXCEEDED
+        httpStatus == 400 || httpStatus == 405 || httpStatus == 409 ||
+            httpStatus == 415 || httpStatus == 422 || httpStatus == 501 ->
+            SyncCollectionFallbackReason.UNSUPPORTED_PROTOCOL
+        else -> null
     }
 }

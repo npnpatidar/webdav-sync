@@ -16,9 +16,15 @@ import com.webdavsync.sync.WebDavClient
 import com.webdavsync.sync.WebDavPaths
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import okio.BufferedSource
+import okio.buffer
+import okio.Source
+import okio.Timeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +37,7 @@ import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -613,7 +620,15 @@ class SyncCollectionClientTest {
         val supportedReport = multistatusResponse(
             c.reportSyncCollection("root", token1, SyncLevel.INFINITE),
         )
+        assertFalse(supportedReport.ok)
         assertTrue(supportedReport.requiresFallback)
+        assertNull(supportedReport.error)
+        assertTrue(supportedReport.changed.isEmpty())
+        assertTrue(supportedReport.removed.isEmpty())
+        assertFalse(supportedReport.syncTokenPresent)
+        assertNull(supportedReport.syncToken)
+        assertNull(supportedReport.nextSyncToken)
+        assertFalse(supportedReport.truncated)
         assertEquals(
             setOf("supported-report"),
             supportedReport.unsupportedTraversal.single().errorElements,
@@ -1108,6 +1123,525 @@ class SyncCollectionClientTest {
         }
         for (code in listOf(200, 301, 302, 307, 308, 401, 404, 429, 500, 502, 503, 504)) {
             assertNull(SyncCollectionClient.classifyHttpFallback(code, null))
+        }
+    }
+
+    @Test
+    fun reportResultToStringRedactsTokensHrefsPathsAndBodies() {
+        val c = client()
+        val secretToken = "http://example.com/ns/sync/secret-token-xyz"
+        server.enqueue(
+            xml(
+                multistatus(
+                    changedResponse("/dav/root/secret-file.txt") +
+                        removedResponse("/dav/root/secret-old.txt"),
+                    token = secretToken,
+                ),
+            ),
+        )
+        val okResult = c.reportSyncCollection("root", token1, SyncLevel.ONE)
+        val okResponse = multistatusResponse(okResult)
+        assertTrue(okResponse.ok)
+        assertEquals(secretToken, okResponse.nextSyncToken)
+        val okText = okResult.toString()
+        assertTrue(okText.contains("httpStatus=207"))
+        assertTrue(okText.contains("ok=true"))
+        assertTrue(okText.contains("complete=true"))
+        assertTrue(okText.contains("requiresFallback=false"))
+        assertTrue(okText.contains("syncTokenPresent=true"))
+        assertTrue(okText.contains("truncated=false"))
+        assertTrue(okText.contains("changed=1"))
+        assertTrue(okText.contains("removed=1"))
+        assertFalse(okText.contains(secretToken))
+        assertFalse(okText.contains("example.com"))
+        assertFalse(okText.contains("secret-file.txt"))
+        assertFalse(okText.contains("secret-old.txt"))
+        assertFalse(okText.contains("/dav/root/"))
+        takeRequest()
+
+        server.enqueue(
+            xml(
+                """<D:multistatus xmlns:D="DAV:"><D:response>""" +
+                    """<D:href>/dav/root/secret-bad.txt</D:href></D:response></D:multistatus>""",
+            ),
+        )
+        val failedResult = c.reportSyncCollection(
+            "root",
+            null,
+            SyncLevel.ONE,
+            initialSync = true,
+        )
+        val failedResponse = multistatusResponse(failedResult)
+        assertFalse(failedResponse.ok)
+        val failedText = failedResult.toString()
+        assertTrue(failedText.contains("requiresFallback=true"))
+        assertTrue(failedText.contains("ok=false"))
+        assertTrue(failedText.contains("errorCode="))
+        assertFalse(failedText.contains("secret-bad.txt"))
+        assertFalse(failedText.contains("/dav/root/"))
+        takeRequest()
+
+        server.enqueue(
+            xml(
+                """<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:">""" +
+                    """<D:valid-sync-token/></D:error>""",
+                code = 403,
+            ),
+        )
+        val fallbackResult = c.reportSyncCollection("root", token1, SyncLevel.ONE)
+        assertEquals(
+            SyncCollectionFallbackReason.TOKEN_EXPIRED,
+            fallback(fallbackResult).reason,
+        )
+        val fallbackText = fallbackResult.toString()
+        assertTrue(fallbackText.contains("httpStatus=403"))
+        assertTrue(fallbackText.contains("reason=TOKEN_EXPIRED"))
+        assertTrue(fallbackText.contains("requiresFallback=true"))
+        assertTrue(fallbackText.contains("validSyncToken=true"))
+        assertFalse(fallbackText.contains(token1))
+        assertFalse(fallbackText.contains("example.com"))
+        assertFalse(fallbackText.contains("root"))
+        takeRequest()
+    }
+
+    @Test
+    fun reportChunked207BodiesEnforceStreamingCapAndExactBoundary() {
+        val c = client()
+        val validBody = multistatus("", token = token1)
+        val exactBytes = validBody.toByteArray(Charsets.UTF_8).size
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(207)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setChunkedBody(validBody, 16),
+        )
+        val exact = multistatusResponse(
+            c.reportSyncCollection(
+                "root",
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                limits = SyncCollectionLimits(maxXmlBytes = exactBytes),
+            ),
+        )
+        assertTrue(exact.ok)
+        takeRequest()
+
+        val overBody = validBody + " "
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(207)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setChunkedBody(overBody, 16),
+        )
+        val over = multistatusResponse(
+            c.reportSyncCollection(
+                "root",
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                limits = SyncCollectionLimits(maxXmlBytes = exactBytes),
+            ),
+        )
+        assertFailedClosed(over, SyncCollectionErrorCode.INPUT_TOO_LARGE)
+        takeRequest()
+
+        val chunkedHuge = validBody + " ".repeat(4096)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(207)
+                .setChunkedBody(chunkedHuge, 32),
+        )
+        val huge = multistatusResponse(
+            c.reportSyncCollection(
+                "root",
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                limits = SyncCollectionLimits(maxXmlBytes = exactBytes),
+            ),
+        )
+        assertFailedClosed(huge, SyncCollectionErrorCode.INPUT_TOO_LARGE)
+        takeRequest()
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun reportCancellationDuring207BodyRead() {
+        // Predicate flip during the streaming 207 body read: the first chunk is
+        // read, then the next read observes cancellation and propagates.
+        val stopBody = AtomicBoolean(false)
+        val bodyHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val resp = chain.proceed(chain.request())
+                val delegate = resp.body
+                if (delegate == null) {
+                    resp
+                } else {
+                    val wrapped = object : ResponseBody() {
+                        override fun contentType() = delegate.contentType()
+                        override fun contentLength() = delegate.contentLength()
+                        override fun source(): BufferedSource {
+                            val raw = delegate.source()
+                            val source = object : Source {
+                                override fun read(sink: Buffer, byteCount: Long): Long {
+                                    val n = raw.read(sink, byteCount)
+                                    if (n > 0L) stopBody.set(true)
+                                    return n
+                                }
+
+                                override fun timeout(): Timeout = raw.timeout()
+                                override fun close() = raw.close()
+                            }
+                            return source.buffer()
+                        }
+                    }
+                    resp.newBuilder().body(wrapped).build()
+                }
+            }
+            .build()
+        val bodyClient = WebDavClient(
+            baseUrl = server.url("/dav/").toString(),
+            username = "alice",
+            password = "s3cret",
+            http = bodyHttp,
+            bandwidthCancelled = { stopBody.get() },
+        )
+        server.enqueue(
+            xml(multistatus(changedResponse("/dav/root/a.txt"), token = token1)),
+        )
+        val bodyCancelled = assertThrows(CancellationException::class.java) {
+            bodyClient.reportSyncCollection("root", null, SyncLevel.ONE, initialSync = true)
+        }
+        assertNotNull(bodyCancelled)
+        assertEquals(1, server.requestCount)
+        takeRequest()
+    }
+
+    @Test
+    fun reportCancellationDuringRetryBackoff() {
+        // Predicate flip after a retryable 503 stops before the retry attempt
+        // and does not increment the retry counter or resend the REPORT.
+        val stopRetry = AtomicBoolean(false)
+        val retryHttp = OkHttpClient.Builder()
+            .addNetworkInterceptor { chain ->
+                val resp = chain.proceed(chain.request())
+                if (resp.code == 503) stopRetry.set(true)
+                resp
+            }
+            .build()
+        val retryClient = WebDavClient(
+            baseUrl = server.url("/dav/").toString(),
+            username = "alice",
+            password = "s3cret",
+            http = retryHttp,
+            retries = 2,
+            bandwidthCancelled = { stopRetry.get() },
+        )
+        server.enqueue(MockResponse().setResponseCode(503))
+        // Enqueued only so a buggy retry gets a fast response instead of
+        // timing out; the assertion below requires that it is never consumed.
+        server.enqueue(xml(multistatus("", token = token1)))
+        val retryCancelled = assertThrows(CancellationException::class.java) {
+            retryClient.reportSyncCollection("root", token1, SyncLevel.ONE)
+        }
+        assertNotNull(retryCancelled)
+        assertEquals(1, server.requestCount)
+        assertEquals(0L, retryClient.requestRetryCount())
+        assertEquals("REPORT", takeRequest().method)
+    }
+
+    @Test
+    fun reportCancellationDuringGlobalCooldown() {
+        // Predicate flip during the global 429 cooldown wait stops promptly
+        // without sending the next request.
+        var now = 1_700_000_000_000L
+        val sleeps = mutableListOf<Long>()
+        var stopCooldown = false
+        val cooldownClient = WebDavClient(
+            baseUrl = server.url("/dav/").toString(),
+            username = "u",
+            password = "p",
+            globalBackoffMaxSeconds = 5L,
+            backoffClockMs = { now },
+            backoffWallClockMs = { now },
+            backoffSleepMs = { ms ->
+                sleeps += ms
+                now += ms
+                stopCooldown = true
+            },
+            bandwidthCancelled = { stopCooldown },
+        )
+        server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "2"))
+        val limited = assertThrows(HttpStatusException::class.java) {
+            cooldownClient.reportSyncCollection("root", null, SyncLevel.ONE, initialSync = true)
+        }
+        assertEquals(429, limited.code)
+        assertTrue(sleeps.isEmpty())
+        assertEquals("REPORT", takeRequest().method)
+        assertEquals(1, server.requestCount)
+
+        server.enqueue(xml(multistatus("", token = token1)))
+        val cooldownCancelled = assertThrows(CancellationException::class.java) {
+            cooldownClient.reportSyncCollection("root", null, SyncLevel.ONE, initialSync = true)
+        }
+        assertNotNull(cooldownCancelled)
+        assertEquals(1, sleeps.size)
+        assertEquals(50L, sleeps.single())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun reportRejectsMalformedOriginOverrideBeforeRequestAndAllowsDefaultPortEquivalence() {
+        val c = client()
+        val badOrigins = listOf(
+            "ftp://dav.example.com",
+            "http://user:pass@dav.example.com",
+            "https://dav.example.com/path",
+            "https://dav.example.com?x=1",
+            "https://dav.example.com#frag",
+            "not-an-origin",
+            "https:///nohost",
+            "https://dav.example.com:70000",
+            "http://dav.example.com:0",
+            "https://dav.example.com/\n",
+        )
+        for (badOrigin in badOrigins) {
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                c.reportSyncCollection(
+                    "root",
+                    null,
+                    SyncLevel.ONE,
+                    initialSync = true,
+                    origin = badOrigin,
+                )
+            }
+            assertTrue(error.message.orEmpty().contains("REPORT sync-collection"))
+            assertFalse(error.message.orEmpty().contains("dav.example.com"))
+            assertFalse(error.message.orEmpty().contains("pass"))
+        }
+        assertEquals(0, server.requestCount)
+
+        // Default-port equivalence: :80 vs implicit port, plus case folding.
+        server.enqueue(
+            xml(
+                multistatus(
+                    changedResponse("http://dav.example.com/dav/root/a.txt"),
+                    token = token1,
+                ),
+            ),
+        )
+        val upper = multistatusResponse(
+            c.reportSyncCollection(
+                "root",
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                origin = "HTTP://DAV.EXAMPLE.COM:80",
+            ),
+        )
+        assertTrue(upper.ok)
+        assertEquals("a.txt", upper.changed.single().relativePath)
+        takeRequest()
+
+        server.enqueue(
+            xml(
+                multistatus(
+                    changedResponse("http://dav.example.com:80/dav/root/b.txt"),
+                    token = token1,
+                ),
+            ),
+        )
+        val explicitHrefPort = multistatusResponse(
+            c.reportSyncCollection(
+                "root",
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                origin = "http://dav.example.com",
+            ),
+        )
+        assertTrue(explicitHrefPort.ok)
+        assertEquals("b.txt", explicitHrefPort.changed.single().relativePath)
+        takeRequest()
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun reportRejectsEncodedTraversalHrefsAndEncodedOverlongWirePaths() {
+        val c = client()
+        server.enqueue(
+            xml(
+                multistatus(
+                    changedResponse("/dav/root/%2e%2e/secret.txt"),
+                    token = token1,
+                ),
+            ),
+        )
+        val encodedTraversal = multistatusResponse(
+            c.reportSyncCollection("root", null, SyncLevel.ONE, initialSync = true),
+        )
+        assertFailedClosed(encodedTraversal, SyncCollectionErrorCode.INVALID_HREF)
+        assertFalse(encodedTraversal.error!!.message.contains("secret.txt"))
+        takeRequest()
+        assertEquals(1, server.requestCount)
+
+        // Raw/decoded path fits, but percent-encoding expands the wire path
+        // past maxHrefChars: rejected before any request.
+        val expansionError = assertThrows(IllegalArgumentException::class.java) {
+            c.reportSyncCollection(
+                "é".repeat(20),
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                limits = SyncCollectionLimits(maxHrefChars = 100),
+            )
+        }
+        assertTrue(expansionError.message.orEmpty().contains("REPORT sync-collection"))
+        assertFalse(expansionError.message.orEmpty().contains("é"))
+        assertEquals(1, server.requestCount)
+
+        val percentError = assertThrows(IllegalArgumentException::class.java) {
+            c.reportSyncCollection(
+                "%".repeat(50),
+                null,
+                SyncLevel.ONE,
+                initialSync = true,
+                limits = SyncCollectionLimits(maxHrefChars = 100),
+            )
+        }
+        assertTrue(percentError.message.orEmpty().contains("REPORT sync-collection"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun reportNon207SuccessStatuses204And206AreHardHttpErrors() {
+        val c = client()
+        server.enqueue(MockResponse().setResponseCode(204))
+        val noContent = assertThrows(HttpStatusException::class.java) {
+            c.reportSyncCollection("root", token1, SyncLevel.ONE)
+        }
+        assertEquals(204, noContent.code)
+        assertTrue(noContent.message!!.contains("HTTP 204"))
+        assertFalse(noContent.message!!.contains(token1))
+        takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(206).setBody("partial"))
+        val partial = assertThrows(HttpStatusException::class.java) {
+            c.reportSyncCollection("root", token1, SyncLevel.ONE)
+        }
+        assertEquals(206, partial.code)
+        assertTrue(partial.message!!.contains("HTTP 206"))
+        assertFalse(partial.message!!.contains("partial"))
+        takeRequest()
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun reportErrorBodiesRequireStrictUtf8BoundedParseAndFailClosed() {
+        val c = client()
+        val validTokenXml = """<?xml version="1.0" encoding="utf-8"?>""" +
+            """<D:error xmlns:D="DAV:"><D:valid-sync-token/></D:error>"""
+        val validLimitXml = """<?xml version="1.0" encoding="utf-8"?>""" +
+            """<D:error xmlns:D="DAV:"><D:number-of-matches-within-limits/></D:error>"""
+
+        // Chunked valid DAV error bodies still classify, parsed once.
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setChunkedBody(validTokenXml, 8),
+        )
+        val chunkedToken = fallback(c.reportSyncCollection("root", token1, SyncLevel.ONE))
+        assertEquals(SyncCollectionFallbackReason.TOKEN_EXPIRED, chunkedToken.reason)
+        assertEquals(403, chunkedToken.httpStatus)
+        assertNotNull(chunkedToken.errorBody)
+        assertFalse(chunkedToken.errorBody!!.malformed)
+        takeRequest()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(507)
+                .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                .setChunkedBody(validLimitXml, 8),
+        )
+        val chunkedLimit = fallback(
+            c.reportSyncCollection("root", token1, SyncLevel.ONE, limit = 10),
+        )
+        assertEquals(SyncCollectionFallbackReason.LIMIT_EXCEEDED, chunkedLimit.reason)
+        assertEquals(507, chunkedLimit.httpStatus)
+        assertTrue(chunkedLimit.errorBody?.numberOfMatchesWithinLimits == true)
+        takeRequest()
+
+        // Invalid UTF-8 inside an otherwise DAV-valid precondition body fails
+        // closed as a hard status, never as a fallback.
+        for (code in listOf(403, 507)) {
+            val element = if (code == 403) {
+                "<D:valid-sync-token/>"
+            } else {
+                "<D:number-of-matches-within-limits/>"
+            }
+            val prefix = ("""<?xml version="1.0" encoding="utf-8"?>""" +
+                """<D:error xmlns:D="DAV:">$element<D:responsedescription>""")
+                .toByteArray(Charsets.UTF_8)
+            val suffix = "</D:responsedescription></D:error>".toByteArray(Charsets.UTF_8)
+            val invalidUtf8 = prefix + byteArrayOf(0xFF.toByte()) + suffix
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(code)
+                    .setHeader("Content-Type", SyncCollection.CONTENT_TYPE)
+                    .setBody(Buffer().write(invalidUtf8)),
+            )
+            val error = assertThrows(HttpStatusException::class.java) {
+                c.reportSyncCollection("root", token1, SyncLevel.ONE)
+            }
+            assertEquals(code, error.code)
+            assertFalse(error.message.orEmpty().contains(token1))
+            takeRequest()
+        }
+
+        // Oversized error bodies (known Content-Length and chunked unknown
+        // length) are bounded to the clamped maxXmlBytes and fail closed.
+        val smallLimits = SyncCollectionLimits(maxXmlBytes = 32)
+        for (code in listOf(403, 507)) {
+            val body = (if (code == 403) validTokenXml else validLimitXml) + " ".repeat(64)
+            server.enqueue(MockResponse().setResponseCode(code).setBody(body))
+            val knownLength = assertThrows(HttpStatusException::class.java) {
+                c.reportSyncCollection("root", token1, SyncLevel.ONE, limits = smallLimits)
+            }
+            assertEquals(code, knownLength.code)
+            takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(code).setChunkedBody(body, 8))
+            val chunked = assertThrows(HttpStatusException::class.java) {
+                c.reportSyncCollection("root", token1, SyncLevel.ONE, limits = smallLimits)
+            }
+            assertEquals(code, chunked.code)
+            takeRequest()
+        }
+
+        // Malformed/DTD/wrong-namespace/HTML bodies are never masked.
+        val malformedBodies = listOf(
+            403 to """<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]>""" +
+                """<D:error xmlns:D="DAV:"><D:valid-sync-token/></D:error>""",
+            403 to """<X:error xmlns:X="urn:not-dav"><X:valid-sync-token/></X:error>""",
+            403 to "<html><body>Forbidden secret-body</body></html>",
+            507 to """<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]>""" +
+                """<D:error xmlns:D="DAV:"><D:number-of-matches-within-limits/></D:error>""",
+            507 to """<X:error xmlns:X="urn:not-dav">""" +
+                """<X:number-of-matches-within-limits/></X:error>""",
+            507 to "<html><body>Error secret-body</body></html>",
+        )
+        for ((code, body) in malformedBodies) {
+            server.enqueue(MockResponse().setResponseCode(code).setBody(body))
+            val error = assertThrows(HttpStatusException::class.java) {
+                c.reportSyncCollection("root", token1, SyncLevel.ONE)
+            }
+            assertEquals(code, error.code)
+            assertFalse(error.message.orEmpty().contains("secret-body"))
+            assertFalse(error.message.orEmpty().contains(token1))
+            takeRequest()
         }
     }
 }
