@@ -14,10 +14,12 @@ object RemoteVerifyUi {
         "When enabled, the engine verifies remote content at BASELINE creation, after a resumed " +
             "download before promotion, after ambiguous PUT recovery, and before destructive " +
             "operations (remote delete/replace, local delete propagation, replace-download and " +
-            "expiry deletion). Server checksums (DAV-09 listing or Digest headers) may avoid a " +
-            "body download for plain files when a comparable local digest is available " +
-            "(SHA-256 directly, or MD5/SHA-512 hashed freshly from the local file); otherwise a " +
-            "bounded streaming GET reads the remote file and compares hashes. Encrypted rules " +
+            "expiry deletion). Server checksums may avoid a body download only for a plain " +
+            "file with a listing checksum (DAV-09 property) and a comparable local digest " +
+            "(SHA-256 directly, or MD5/SHA-512 hashed freshly from the local file); a response " +
+            "Digest header arrives only with a GET and is verified over the streamed bytes " +
+            "instead. Otherwise a bounded streaming GET reads the remote file and compares " +
+            "hashes. Encrypted rules " +
             "always stream and decrypt to plaintext (and still verify wire checksums when " +
             "offered); plain destructive guards with only MD5/SHA-512 server checksums may also " +
             "stream because no fresh local digest is available. Verification GETs use the " +
@@ -35,10 +37,11 @@ object RemoteVerifyUi {
             "remote content verification, and keep-both conflict-copy uploads are new files only " +
             "verified on ambiguous PUT recovery."
     const val TRUST_WARNING =
-        "Opt-in and off by default. Enabling adds network reads/IO: server checksums may avoid " +
-            "body downloads for plain uploads/verifications where a comparable local digest is " +
-            "available, but encrypted rules always stream/decrypt and some destructive guards " +
-            "may stream when no fresh local digest is available, so a bounded streaming GET may " +
+        "Opt-in and off by default. Enabling adds network reads/IO: a listing server checksum " +
+            "may avoid body downloads for plain uploads/verifications where a comparable local " +
+            "digest is available, but response Digest metadata arrives only with a GET, " +
+            "encrypted rules always stream/decrypt, and some destructive guards may stream " +
+            "when no fresh local digest is available, so a bounded streaming GET may " +
             "re-download the file and slow syncs. Mismatches or unverifiable servers fail " +
             "closed: baselines and destructive changes are blocked and both sides are kept safe. " +
             "Explicit conflict resolution and trash-retention sweeps bypass verification. " +

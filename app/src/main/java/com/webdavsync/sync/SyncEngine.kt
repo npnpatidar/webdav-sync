@@ -2372,7 +2372,7 @@ class SyncEngine(
                     // retries performed by the verification GET itself.
                     retriesBefore = client.requestRetryCount()
                     if (shouldStopAtBoundary()) {
-                        progress?.completeFile(0L)
+                        progress?.abandonFile()
                         break
                     }
                 }
@@ -2574,7 +2574,7 @@ class SyncEngine(
                     // Exclude verification GET retries from upload diagnostics.
                     retriesBefore = client.requestRetryCount()
                     if (shouldStopAtBoundary()) {
-                        progress?.completeFile(0L)
+                        progress?.abandonFile()
                         break
                     }
                 }

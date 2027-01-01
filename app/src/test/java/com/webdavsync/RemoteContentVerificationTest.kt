@@ -175,6 +175,8 @@ class RemoteContentVerificationTest {
         assertEquals("On", RemoteVerifyUi.toggleSummary(true))
         assertTrue(RemoteVerifyUi.summary(true).contains("On"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("Server checksum"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("listing checksum (DAV-09 property)"))
+        assertTrue(RemoteVerifyUi.HELP_TEXT.contains("Digest header arrives only with a GET"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("streaming"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("bandwidth"))
         assertTrue(RemoteVerifyUi.HELP_TEXT.contains("mismatch"))
@@ -187,6 +189,8 @@ class RemoteContentVerificationTest {
         assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("off by default"))
         assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("re-download"))
         assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("encrypted rules always stream/decrypt"))
+        assertTrue(RemoteVerifyUi.TRUST_WARNING.contains("response Digest metadata arrives only with a GET"))
+        assertFalse(RemoteVerifyUi.HELP_TEXT.contains("listing or Digest headers"))
     }
 
     // ---- BASELINE verification ---------------------------------------------
@@ -1606,7 +1610,12 @@ class RemoteContentVerificationTest {
         assertNull(delLatest.currentFileTotal)
         assertEquals(0L, delLatest.currentFileBytes)
         assertEquals(0, delLatest.errors)
-        assertTrue(delSnapshots.last().let { it.phase == SyncPhase.PAUSED && it.currentRelativePath == null })
+        assertEquals(0, delLatest.filesCompleted)
+        assertEquals(0L, delLatest.bytesTransferred)
+        assertTrue(delSnapshots.last().let {
+            it.phase == SyncPhase.PAUSED && it.currentRelativePath == null &&
+                it.filesCompleted == 0 && it.bytesTransferred == 0L
+        })
 
         // Replace upload pause after successful pre-replace verification.
         val rep = EngineFixture()
@@ -1648,7 +1657,113 @@ class RemoteContentVerificationTest {
         assertEquals(SyncPhase.PAUSED, repLatest.phase)
         assertNull(repLatest.currentRelativePath)
         assertNull(repLatest.currentFileTotal)
+        assertEquals(0L, repLatest.currentFileBytes)
         assertEquals(0, repLatest.errors)
+        assertEquals(0, repLatest.filesCompleted)
+        assertEquals(0L, repLatest.bytesTransferred)
+    }
+
+    @Test
+    fun cancelDuringDestructiveVerificationAbandonsProgressWithoutFalseCompletion() {
+        fun deleteFixture(requestStop: (TransferControl) -> Unit): Pair<EngineFixture, Pair<TransferProgressTracker, RunSummary>> {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "REMOTE".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "REMOTE".toByteArray(), modified = 500L)
+            f.remote.etags["sync/gone.txt"] = "\"e1\""
+            f.setState(
+                listOf(rule),
+                listOf(
+                    f.record(
+                        rule, local, relativePath = "gone.txt", syncedAt = f.now - 1000L,
+                        remoteSize = 6, localSize = 6, localModified = 500L,
+                        remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("REMOTE"),
+                    ),
+                ),
+                settings = verifyOn,
+            )
+            assertTrue(f.fs.delete(local))
+            val control = TransferControl()
+            val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+            f.remote.openGetRangeHandler = { _, bytes ->
+                requestStop(control)
+                RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+            }
+            val summary = runBlocking {
+                SyncEngine(deps = f.deps, progress = tracker, control = control).runAll()
+            }
+            return f to (tracker to summary)
+        }
+
+        fun replaceFixture(requestStop: (TransferControl) -> Unit): Pair<EngineFixture, Pair<TransferProgressTracker, RunSummary>> {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "a.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/a.txt", "OLD".toByteArray(), modified = 500L)
+            f.remote.etags["sync/a.txt"] = "\"e1\""
+            f.setState(
+                listOf(rule),
+                listOf(
+                    f.record(
+                        rule, local, relativePath = "a.txt", syncedAt = f.now - 1000L,
+                        remoteSize = 3, localSize = 3, localModified = 500L,
+                        remoteModified = 500L, remoteEtag = "\"e1\"", localHash = sha("OLD"),
+                    ),
+                ),
+                settings = verifyOn,
+            )
+            val control = TransferControl()
+            val tracker = TransferProgressTracker(clock = { f.now }, minUpdateIntervalMs = 0L)
+            f.remote.openGetRangeHandler = { _, bytes ->
+                requestStop(control)
+                RangeGetResult.Full(bytes!!.toResponseBody("application/octet-stream".toMediaType()))
+            }
+            val summary = runBlocking {
+                SyncEngine(deps = f.deps, progress = tracker, control = control).runAll()
+            }
+            return f to (tracker to summary)
+        }
+
+        // Cancel both delete-remote and replace-upload guard paths at pause/cancel boundary.
+        val (del, delResult) = deleteFixture { it.requestCancel() }
+        val (delTracker, delSummary) = delResult
+        assertTrue(delSummary.cancelled)
+        assertFalse(delSummary.paused)
+        assertEquals(0, delSummary.errors)
+        assertTrue(del.remote.moveCalls.isEmpty())
+        assertTrue(del.remote.files.containsKey("sync/gone.txt"))
+        val delLatest = delTracker.latest()
+        assertEquals(SyncPhase.CANCELLED, delLatest.phase)
+        assertNull(delLatest.currentRelativePath)
+        assertNull(delLatest.currentFileTotal)
+        assertEquals(0L, delLatest.currentFileBytes)
+        assertEquals(0, delLatest.filesCompleted)
+        assertEquals(0L, delLatest.bytesTransferred)
+
+        val (rep, repResult) = replaceFixture { it.requestCancel() }
+        val (repTracker, repSummary) = repResult
+        assertTrue(repSummary.cancelled)
+        assertFalse(repSummary.paused)
+        assertEquals(0, repSummary.errors)
+        assertEquals(0, repSummary.uploaded)
+        assertTrue(rep.remote.putReplaceCalls.isEmpty())
+        assertTrue(rep.remote.moveCalls.isEmpty())
+        assertArrayEquals("OLD".toByteArray(), rep.remote.files["sync/a.txt"])
+        val repLatest = repTracker.latest()
+        assertEquals(SyncPhase.CANCELLED, repLatest.phase)
+        assertNull(repLatest.currentRelativePath)
+        assertNull(repLatest.currentFileTotal)
+        assertEquals(0L, repLatest.currentFileBytes)
+        assertEquals(0, repLatest.filesCompleted)
+        assertEquals(0L, repLatest.bytesTransferred)
     }
 
     @Test

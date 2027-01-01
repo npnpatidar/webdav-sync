@@ -491,10 +491,12 @@ data class AppSettings(
      * - destructive operations (remote delete/replace propagation, local
      *   delete propagation, replace-download local overwrite and expiry local
      *   deletion).
-     * Server checksums (DAV-09 listing/Digest) may avoid a body download for
-     * plain content when a comparable local digest is available (SHA-256
-     * directly, or MD5/SHA-512 hashed freshly from the local file); otherwise
-     * bounded streaming GET hashing is used without temp files. Encrypted
+     * Server checksums may avoid a body download only for plain content with
+     * a listing checksum (DAV-09 property) and a comparable local digest
+     * (SHA-256 directly, or MD5/SHA-512 hashed freshly from the local file); a
+     * response `Digest` header arrives only with a GET and is verified over
+     * the streamed bytes instead of avoiding the download. Otherwise bounded
+     * streaming GET hashing is used without temp files. Encrypted
      * rules always stream and decrypt (also verifying offered wire checksums
      * over ciphertext when present), and plain destructive guards with only
      * MD5/SHA-512 server checksums may stream because no fresh local digest is
