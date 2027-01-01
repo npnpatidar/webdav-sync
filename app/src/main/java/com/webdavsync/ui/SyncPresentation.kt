@@ -13,6 +13,7 @@ import com.webdavsync.sync.FileFilter
 import com.webdavsync.sync.RuleConditions
 import com.webdavsync.sync.ScheduleEvaluator
 import com.webdavsync.sync.SyncMetrics
+import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferDiagnostics
 import java.time.Instant
 import java.time.ZoneId
@@ -134,6 +135,24 @@ object SyncPresentation {
             days < 7 -> "$days days ago"
             else -> java.text.SimpleDateFormat("dd MMM yyyy", java.util.Locale.getDefault())
                 .format(java.util.Date(thenMs))
+        }
+    }
+
+    /**
+     * SYNC-01 hash-progress label for UI/notifications when the progressive
+     * local hash baseline/cache phase is active; null outside that phase.
+     * Never exposes file paths or cached hashes.
+     */
+    fun hashingProgressLabel(snapshot: SyncProgressSnapshot): String? {
+        if (!snapshot.hashing) return null
+        val total = snapshot.hashFilesTotal?.coerceAtLeast(0)
+        val done = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0).let { value ->
+            if (total != null) value.coerceIn(0, total) else value
+        }
+        return if (total != null) {
+            "Hashing local files $done/$total…"
+        } else {
+            "Hashing local files…"
         }
     }
 

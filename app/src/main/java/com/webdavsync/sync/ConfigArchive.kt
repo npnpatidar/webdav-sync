@@ -329,10 +329,25 @@ private data class ArchiveCipher(
  * integrity-mismatch markers and timestamps) are included. AppState has no separate version/trash metadata
  * collection; physical trash folders and sync resume sidecars live on the
  * SAF/remote filesystem and are not part of this archive. Logs, local
- * transfer diagnostics (XFER-09), sync history/metrics (ARCH-08) and
+ * transfer diagnostics (XFER-09), sync history/metrics (ARCH-08), the
+ * device-local derived local hash cache/index (SYNC-01/ARCH-04) and
  * corruption flags are not config and are excluded (archives remain
- * backward-compatible; the new local observability/store collections are
- * never read or modified by import).
+ * backward-compatible; logs and the local observability collections are never
+ * read or modified by import). The opt-in
+ * [AppSettings.localHashCacheEnabled] setting is a normal strict-boolean
+ * setting and is included/validated like every other setting; cache entries
+ * themselves are never exported and production import clears the local cache
+ * atomically so no stale pre-import hash can be reused.
+ *
+ * Forward-compatibility limitation (SYNC-01/ARCH-04): [PAYLOAD_SCHEMA_VERSION]
+ * intentionally stays 1, matching the existing pattern where every new
+ * [AppSettings] field is emitted by `encodeDefaults=true`. Consequently
+ * archives exported by this version always include `localHashCacheEnabled`,
+ * and older strict readers (`ignoreUnknownKeys=false`) treat those newer
+ * archives as malformed. Backward compatibility is preserved: old archives
+ * without the field decode with the safe default (disabled). Bumping the
+ * schema version was deliberately avoided to keep the archive format and
+ * existing version-compatibility behavior unchanged.
  */
 object ConfigArchive {
     const val FORMAT = "webdav-sync-config"
@@ -1362,8 +1377,48 @@ object ConfigArchive {
         null
     }
 
+    /** Exact UTF-8 byte length without allocating an encoded copy (saturates at Int.MAX_VALUE). */
+    internal fun utf8ByteLength(text: String): Int {
+        var bytes = 0L
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            val add: Int
+            val step: Int
+            when {
+                c.code <= 0x7F -> {
+                    add = 1
+                    step = 1
+                }
+                c.code <= 0x7FF -> {
+                    add = 2
+                    step = 1
+                }
+                Character.isHighSurrogate(c) &&
+                    i + 1 < text.length &&
+                    Character.isLowSurrogate(text[i + 1]) -> {
+                    add = 4
+                    step = 2
+                }
+                // JVM UTF-8 replaces an unpaired surrogate with '?' (one byte).
+                Character.isSurrogate(c) -> {
+                    add = 1
+                    step = 1
+                }
+                else -> {
+                    add = 3
+                    step = 1
+                }
+            }
+            bytes += add
+            if (bytes >= Int.MAX_VALUE) return Int.MAX_VALUE
+            i += step
+        }
+        return bytes.toInt()
+    }
+
     /** Exact UTF-8 byte-length precheck without allocating an encoded copy. */
-    private fun utf8ByteLengthExceeds(text: String, limit: Int): Boolean {
+    internal fun utf8ByteLengthExceeds(text: String, limit: Int): Boolean {
         var bytes = 0
         var i = 0
         while (i < text.length) {
@@ -1422,7 +1477,7 @@ object ConfigArchive {
      * decoder can hide them. Returns false for malformed JSON or excessive
      * nesting as well; callers map false to the appropriate malformed error.
      */
-    private fun hasUniqueJsonKeys(json: String): Boolean {
+    internal fun hasUniqueJsonKeys(json: String): Boolean {
         val stack = ArrayList<Any>(8)
         var i = 0
         val n = json.length

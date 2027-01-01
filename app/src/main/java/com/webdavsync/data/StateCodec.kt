@@ -2,6 +2,8 @@ package com.webdavsync.data
 
 import kotlinx.serialization.KSerializer
 import com.webdavsync.sync.Bandwidth
+import com.webdavsync.sync.ConfigArchive
+import com.webdavsync.sync.LocalHashCache
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -74,6 +76,104 @@ object StateCodec {
             Decoded(emptyList(), ok = false)
         }
     }
+
+    /**
+     * SYNC-01/ARCH-04 device-local local hash cache. Missing/legacy value
+     * decodes to an empty list (ok=true); corrupt JSON, oversized raw blobs
+     * (UTF-8 byte cap), duplicate object keys, excessive nesting (>256) or any
+     * semantically invalid entry (bad hash/scope/path/algorithm, negative
+     * size/updated timestamp, unknown mtime) fail closed to empty with
+     * ok=false so Store backs up the raw blob before replacement. The
+     * duplicate-key/depth scan matches the strict archive JSON parser. Valid
+     * entries are normalized/deduplicated and capped deterministically by
+     * [LocalHashCache.normalize].
+     */
+    fun decodeLocalHashCache(raw: String?): Decoded<List<LocalHashCacheEntry>> {
+        if (raw == null) return Decoded(emptyList(), ok = true)
+        if (raw.length > LocalHashCache.MAX_SERIALIZED_BYTES ||
+            ConfigArchive.utf8ByteLengthExceeds(raw, LocalHashCache.MAX_SERIALIZED_BYTES)
+        ) {
+            return Decoded(emptyList(), ok = false)
+        }
+        // Fail closed before kotlinx's last-wins decoder can hide duplicate
+        // keys or recurse on excessive nesting.
+        if (!ConfigArchive.hasUniqueJsonKeys(raw)) {
+            return Decoded(emptyList(), ok = false)
+        }
+        return try {
+            val value = json.decodeFromString(
+                ListSerializer(LocalHashCacheEntry.serializer()),
+                raw,
+            )
+            if (value.any { !LocalHashCache.isValidEntry(it) }) {
+                return Decoded(emptyList(), ok = false)
+            }
+            Decoded(LocalHashCache.normalize(value), ok = true)
+        } catch (_: Exception) {
+            Decoded(emptyList(), ok = false)
+        }
+    }
+
+    /**
+     * Encodes the bounded local hash cache. Entries are normalized (invalid
+     * dropped, duplicate keys resolved, per-rule/total caps) and, if the JSON
+     * still exceeds [LocalHashCache.MAX_SERIALIZED_BYTES] UTF-8 bytes, the
+     * oldest entries are dropped deterministically in one newest-first pass
+     * (no repeated full-list encodes) so persisted storage stays bounded.
+     */
+    fun encodeLocalHashCache(value: List<LocalHashCacheEntry>): String =
+        encodeLocalHashCacheNormalized(LocalHashCache.normalize(value))
+
+    /** Encoded persisted blob plus the exact entries that survived byte trimming. */
+    internal data class EncodedLocalHashCache(
+        val raw: String,
+        val entries: List<LocalHashCacheEntry>,
+    )
+
+    /**
+     * Single-pass encoder for an already normalized (unique, valid, sorted
+     * oldest-first, capped) list. Measures each entry's exact UTF-8 byte size
+     * and keeps the longest newest suffix that fits the byte budget. Returns
+     * both the JSON blob and the exact kept entries so callers can seed an
+     * in-memory decoded cache that matches persisted bytes (no pre-trim leak).
+     */
+    internal fun encodeLocalHashCacheNormalizedWithEntries(
+        normalized: List<LocalHashCacheEntry>,
+    ): EncodedLocalHashCache {
+        if (normalized.isEmpty()) return EncodedLocalHashCache("[]", emptyList())
+        val entrySerializer = LocalHashCacheEntry.serializer()
+        val kept = ArrayDeque<String>()
+        var totalBytes = 2 // "[]"
+        var firstKeptIndex = normalized.size
+        for (index in normalized.indices.reversed()) {
+            val encodedEntry = json.encodeToString(entrySerializer, normalized[index])
+            val entryBytes = ConfigArchive.utf8ByteLength(encodedEntry)
+            val separator = if (kept.isEmpty()) 0 else 1
+            if (totalBytes + separator + entryBytes > LocalHashCache.MAX_SERIALIZED_BYTES) {
+                break
+            }
+            kept.addFirst(encodedEntry)
+            totalBytes += separator + entryBytes
+            firstKeptIndex = index
+        }
+        if (kept.isEmpty()) return EncodedLocalHashCache("[]", emptyList())
+        val raw = buildString(totalBytes) {
+            append('[')
+            var first = true
+            for (entry in kept) {
+                if (!first) append(',')
+                first = false
+                append(entry)
+            }
+            append(']')
+        }
+        val entries = normalized.subList(firstKeptIndex, normalized.size).toList()
+        return EncodedLocalHashCache(raw, entries)
+    }
+
+    internal fun encodeLocalHashCacheNormalized(
+        normalized: List<LocalHashCacheEntry>,
+    ): String = encodeLocalHashCacheNormalizedWithEntries(normalized).raw
 
     fun decodeSynced(raw: String?): Decoded<List<SyncedFileRecord>> =
         decode(raw, kotlinx.serialization.builtins.ListSerializer(SyncedFileRecord.serializer()), emptyList())
@@ -364,6 +464,20 @@ object StateCodec {
                 (primitive.content == "true" || primitive.content == "false")
             if (!isBoolean) {
                 copy[pluginKey] = JsonPrimitive(false)
+                changed = true
+            }
+        }
+
+        // SYNC-01/ARCH-04 local hash cache opt-in: corrupt/non-boolean values
+        // fail closed to false (disabled) preserving every other setting.
+        val hashCacheKey = "localHashCacheEnabled"
+        val hashCacheRaw = copy[hashCacheKey]
+        if (hashCacheRaw != null) {
+            val primitive = hashCacheRaw as? JsonPrimitive
+            val isBoolean = primitive != null && !primitive.isString &&
+                (primitive.content == "true" || primitive.content == "false")
+            if (!isBoolean) {
+                copy[hashCacheKey] = JsonPrimitive(false)
                 changed = true
             }
         }

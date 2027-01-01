@@ -102,11 +102,16 @@ object NotificationContentBuilder {
         val ruleName = safe.ruleName?.trim()?.takeIf { it.isNotEmpty() }
         val path = safe.currentRelativePath?.trim()?.takeIf { it.isNotEmpty() }
         val phase = snapshot.phase
+        val hashing = snapshot.hashing && phase == SyncPhase.SCANNING
         val title = when (phase) {
             SyncPhase.PAUSED -> if (ruleName != null) "Sync paused: $ruleName" else "Sync paused"
             SyncPhase.CANCELLED -> if (ruleName != null) "Sync cancelled: $ruleName" else "Sync cancelled"
             SyncPhase.DONE -> if (ruleName != null) "Sync finished: $ruleName" else "WebDAV Sync finished"
-            SyncPhase.SCANNING -> if (ruleName != null) "Scanning: $ruleName" else "Syncing…"
+            SyncPhase.SCANNING -> when {
+                hashing -> if (ruleName != null) "Hashing local files: $ruleName" else "Hashing local files…"
+                ruleName != null -> "Scanning: $ruleName"
+                else -> "Syncing…"
+            }
             SyncPhase.UPLOADING -> when {
                 path != null -> "Uploading $path"
                 ruleName != null -> "Uploading: $ruleName"
@@ -132,7 +137,14 @@ object NotificationContentBuilder {
 
         val parts = mutableListOf<String>()
         val status = when (phase) {
-            SyncPhase.SCANNING -> "Scanning files"
+            SyncPhase.SCANNING -> if (hashing) {
+                val total = snapshot.hashFilesTotal?.coerceAtLeast(0)
+                val rawDone = (snapshot.hashFilesCompleted ?: 0).coerceAtLeast(0)
+                val done = if (total != null) rawDone.coerceIn(0, total) else rawDone
+                if (total != null) "Hashing local files $done/$total" else "Hashing local files"
+            } else {
+                "Scanning files"
+            }
             SyncPhase.UPLOADING -> "Uploading"
             SyncPhase.DOWNLOADING -> "Downloading"
             SyncPhase.DELETING -> "Deleting"
@@ -155,7 +167,7 @@ object NotificationContentBuilder {
         if (snapshot.queuedRules > 0) {
             parts += "${snapshot.queuedRules} queued"
         }
-        progressSummary(snapshot)?.let { parts += it }
+        if (!hashing) progressSummary(snapshot)?.let { parts += it }
         if (snapshot.errors > 0) parts += "errors ${snapshot.errors}"
         val text = parts.joinToString(" · ")
 
@@ -305,6 +317,14 @@ object NotificationContentBuilder {
             phase == SyncPhase.UPLOADING || phase == SyncPhase.DOWNLOADING ||
             phase == SyncPhase.DELETING || phase == SyncPhase.CONFLICT || phase == SyncPhase.PAUSED
         if (!show) return Bar(false, false, 0L, 0L)
+        if (snapshot.hashing && phase == SyncPhase.SCANNING) {
+            val hashTotal = snapshot.hashFilesTotal
+            if (hashTotal != null && hashTotal > 0) {
+                val current = (snapshot.hashFilesCompleted ?: 0).coerceIn(0, hashTotal)
+                return Bar(true, false, current.toLong(), hashTotal.toLong())
+            }
+            return Bar(true, true, 0L, 0L)
+        }
         val bytesTotal = snapshot.bytesTotal
         if (bytesTotal != null && bytesTotal > 0L) {
             val current = (snapshot.bytesTransferred ?: 0L).coerceIn(0L, bytesTotal)

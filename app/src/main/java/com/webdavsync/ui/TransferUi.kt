@@ -25,6 +25,7 @@ object TransferUi {
         val title: String,
         val phaseLabel: String,
         val statusText: String,
+        val hashingLabel: String?,
         val currentPath: String?,
         val queueLabel: String?,
         val sourceLabel: String,
@@ -50,6 +51,7 @@ object TransferUi {
                 title = "",
                 phaseLabel = "",
                 statusText = "",
+                hashingLabel = null,
                 currentPath = null,
                 queueLabel = null,
                 sourceLabel = "",
@@ -145,6 +147,19 @@ object TransferUi {
      * known, then file totals; otherwise indeterminate (never divide by zero).
      */
     fun progressBar(snapshot: SyncProgressSnapshot): ProgressBarModel {
+        if (snapshot.hashing && snapshot.phase == SyncPhase.SCANNING) {
+            val hashTotal = snapshot.hashFilesTotal
+            if (hashTotal != null && hashTotal > 0) {
+                val current = (snapshot.hashFilesCompleted ?: 0).coerceIn(0, hashTotal).toLong()
+                return ProgressBarModel(
+                    determinate = true,
+                    current = current,
+                    max = hashTotal.toLong(),
+                    percent = ((current.toDouble() / hashTotal.toDouble()) * 100.0).toInt().coerceIn(0, 100),
+                )
+            }
+            return ProgressBarModel(determinate = false, current = 0L, max = 0L, percent = null)
+        }
         val bytesTotal = snapshot.bytesTotal
         if (bytesTotal != null && bytesTotal > 0L) {
             val current = (snapshot.bytesTransferred ?: 0L).coerceIn(0L, bytesTotal)
@@ -197,9 +212,15 @@ object TransferUi {
 
         val ruleName = redacted(snapshot.ruleName ?: snapshot.ruleId, redactionContext)
         val path = redacted(snapshot.currentRelativePath, redactionContext)
+        val hashingLabel = if (snapshot.phase == SyncPhase.SCANNING) {
+            SyncPresentation.hashingProgressLabel(snapshot)
+        } else {
+            null
+        }
         val status = when {
             paused && snapshot.phase != SyncPhase.PAUSED -> "Pausing after the current file…"
             snapshot.phase == SyncPhase.PAUSED -> "Paused — progress saved"
+            hashingLabel != null -> hashingLabel
             snapshot.phase == SyncPhase.SCANNING -> "Scanning files…"
             snapshot.phase == SyncPhase.UPLOADING ->
                 if (path != null) "Uploading $path" else "Uploading files…"
@@ -276,6 +297,7 @@ object TransferUi {
             title = ruleName ?: "Active sync",
             phaseLabel = phase,
             statusText = status,
+            hashingLabel = hashingLabel,
             currentPath = path,
             queueLabel = queueParts.takeIf { it.isNotEmpty() }?.joinToString(" · "),
             sourceLabel = sourceLabel(active.source),

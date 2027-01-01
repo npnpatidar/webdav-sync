@@ -3,6 +3,7 @@ package com.webdavsync.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -13,6 +14,8 @@ import com.webdavsync.automation.AuditRecord
 import com.webdavsync.automation.AutomationSecurity
 import com.webdavsync.crypto.KeystoreCrypto
 import com.webdavsync.sync.ConfigState
+import com.webdavsync.sync.LocalHashCache
+import com.webdavsync.sync.RuleIdentity
 import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.WebDavUrl
 import kotlinx.coroutines.CancellationException
@@ -36,6 +39,8 @@ data class AppState(
     val transferDiagnostics: List<TransferDiagnosticEntry> = emptyList(),
     /** ARCH-08 bounded local-only sync run/history metrics (newest last). */
     val runMetrics: List<SyncRunMetric> = emptyList(),
+    /** SYNC-01/ARCH-04 device-local bounded local hash cache (derived; never exported). */
+    val localHashCache: List<LocalHashCacheEntry> = emptyList(),
     /** Id of the newest log entry the user has already opened in Logs. */
     val lastSeenLogId: String? = null,
     /** Collections whose stored JSON could not be read (raw value kept as backup). */
@@ -73,6 +78,28 @@ interface SyncStore {
         diagnostics: List<TransferDiagnosticEntry>,
         history: List<SyncRunMetric>,
     ) {
+    }
+
+    /**
+     * SYNC-01/ARCH-04 atomically merges local hash cache entries/removals for
+     * [ruleId] after verifying the fresh persisted rule/profile still exists,
+     * is enabled and hashes to [scope], and that [com.webdavsync.data.AppSettings.localHashCacheEnabled]
+     * is still enabled. Entries for another rule or [scope] are ignored so
+     * mismatched/malicious writes cannot overwrite valid entries. Returns
+     * false (writing nothing) when the rule was deleted/disabled/changed, the
+     * account/tree scope moved, or the cache was disabled mid-run. Default
+     * no-op success keeps existing test fakes compatible; failures must never
+     * fail a sync run.
+     */
+    suspend fun updateLocalHashCache(
+        ruleId: String,
+        scope: String,
+        entries: List<LocalHashCacheEntry>,
+        removals: Set<String>,
+    ): Boolean = true
+
+    /** Removes cache entries for [relativePaths] of [ruleId] (e.g. local trash). */
+    suspend fun removeLocalHashCachePaths(ruleId: String, relativePaths: Set<String>) {
     }
 }
 
@@ -128,6 +155,39 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         @Suppress("UNUSED_PARAMETER") testOnly: Boolean,
     ) : this(dataStore)
 
+    // Single-entry parse cache for the potentially large local hash cache
+    // blob: DataStore emits unchanged preference value references on unrelated
+    // edits (logs, synced records, settings...), so stateFlow/load() and cache
+    // writes do not re-parse/re-normalize an up-to-8 MiB cache each time.
+    private val hashCacheCacheLock = Any()
+    private var cachedHashCacheRaw: String? = null
+    private var cachedHashCacheDecoded: Decoded<List<LocalHashCacheEntry>>? = null
+
+    private fun decodeHashCache(raw: String?): Decoded<List<LocalHashCacheEntry>> {
+        synchronized(hashCacheCacheLock) {
+            val decoded = cachedHashCacheDecoded
+            if (decoded != null &&
+                (raw === cachedHashCacheRaw ||
+                    (raw != null && cachedHashCacheRaw != null && raw == cachedHashCacheRaw))
+            ) {
+                return decoded
+            }
+        }
+        val decoded = StateCodec.decodeLocalHashCache(raw)
+        synchronized(hashCacheCacheLock) {
+            cachedHashCacheRaw = raw
+            cachedHashCacheDecoded = decoded
+        }
+        return decoded
+    }
+
+    private fun seedDecodedHashCache(raw: String, decoded: Decoded<List<LocalHashCacheEntry>>) {
+        synchronized(hashCacheCacheLock) {
+            cachedHashCacheRaw = raw
+            cachedHashCacheDecoded = decoded
+        }
+    }
+
     private object Keys {
         val profiles = stringPreferencesKey("profiles_json")
         val rules = stringPreferencesKey("rules_json")
@@ -136,6 +196,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val logs = stringPreferencesKey("logs_json")
         val transferDiagnostics = stringPreferencesKey("transfer_diagnostics_json")
         val runMetrics = stringPreferencesKey("run_metrics_json")
+        val localHashCache = stringPreferencesKey("local_hash_cache_json")
         val lastSeenLog = stringPreferencesKey("last_seen_log_id")
         val backup = stringPreferencesKey("corrupt_backup_json")
         val storeReset = STORE_RESET_KEY
@@ -210,6 +271,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         val logs = StateCodec.decodeLogs(prefs[Keys.logs])
         val diagnostics = StateCodec.decodeTransferDiagnostics(prefs[Keys.transferDiagnostics])
         val runMetrics = StateCodec.decodeRunMetrics(prefs[Keys.runMetrics])
+        val hashCache = decodeHashCache(prefs[Keys.localHashCache])
         val corrupt = buildList {
             if (!profiles.ok) add("servers")
             if (!rules.ok) add("folder rules")
@@ -218,6 +280,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             if (!logs.ok) add("logs")
             if (!diagnostics.ok) add("transfer diagnostics")
             if (!runMetrics.ok) add("sync history")
+            if (!hashCache.ok) add("local hash cache")
         }
         return AppState(
             profiles = profiles.value,
@@ -227,6 +290,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             logs = logs.value,
             transferDiagnostics = diagnostics.value,
             runMetrics = runMetrics.value,
+            localHashCache = hashCache.value,
             lastSeenLogId = prefs[Keys.lastSeenLog],
             corruptKeys = corrupt,
             storeReset = prefs[Keys.storeReset] == "1",
@@ -267,6 +331,17 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             StateCodec.encodeRunMetrics(history),
         )
 
+    /** Replaces the bounded device-local hash cache (tests/clear/maintenance). */
+    suspend fun saveLocalHashCache(entries: List<LocalHashCacheEntry>) =
+        editCollection(
+            Keys.localHashCache,
+            { StateCodec.decodeLocalHashCache(it).ok },
+            StateCodec.encodeLocalHashCache(entries),
+        )
+
+    /** Clears only the derived local hash cache (never records/settings/logs). */
+    suspend fun clearLocalHashCache() = saveLocalHashCache(emptyList())
+
     /**
      * Atomically appends bounded local observability data (diagnostics and run
      * history) in one edit, backing up corrupt raw blobs like other collections.
@@ -302,6 +377,81 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             }
         }
     }
+
+    override suspend fun updateLocalHashCache(
+        ruleId: String,
+        scope: String,
+        entries: List<LocalHashCacheEntry>,
+        removals: Set<String>,
+    ): Boolean {
+        if (entries.isEmpty() && removals.isEmpty()) return true
+        val validEntries = entries.filter {
+            it.ruleId == ruleId && it.scope == scope && LocalHashCache.isValidEntry(it)
+        }
+        if (validEntries.isEmpty() && removals.isEmpty()) return false
+        var applied = false
+        dataStore.edit { prefs ->
+            // Mid-run opt-out: reject late writes once cache is disabled so
+            // violating a fresh user setting never resurrects cache entries.
+            val settings = StateCodec.decodeSettings(prefs[Keys.settings])
+            if (!settings.ok || !settings.value.localHashCacheEnabled) return@edit
+            val rules = StateCodec.decodeRules(prefs[Keys.rules])
+            val profiles = StateCodec.decodeProfiles(prefs[Keys.profiles])
+            val rule = rules.value.firstOrNull { it.id == ruleId } ?: return@edit
+            if (!rule.enabled) return@edit
+            val profile = profiles.value.firstOrNull { it.id == rule.profileId } ?: return@edit
+            if (LocalHashCache.scopeFor(rule, profile) != scope) return@edit
+            val current = decodeHashCache(prefs[Keys.localHashCache])
+            if (!current.ok) {
+                prefs[Keys.backupKeyOf(Keys.localHashCache)] =
+                    prefs[Keys.localHashCache] ?: ""
+            }
+            val next = LocalHashCache.applyUpdate(current.value, ruleId, validEntries, removals, scope)
+            val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+            prefs[Keys.localHashCache] = encoded.raw
+            seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
+            applied = true
+        }
+        return applied
+    }
+
+    override suspend fun removeLocalHashCachePaths(ruleId: String, relativePaths: Set<String>) {
+        if (relativePaths.isEmpty()) return
+        dataStore.edit { prefs ->
+            val raw = prefs[Keys.localHashCache] ?: return@edit
+            val current = decodeHashCache(raw)
+            if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
+            val next = LocalHashCache.remove(current.value, ruleId, relativePaths)
+            val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+            prefs[Keys.localHashCache] = encoded.raw
+            seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
+        }
+    }
+
+    private fun clearHashCacheForRules(prefs: MutablePreferences, ruleIds: Set<String>) {
+        if (ruleIds.isEmpty()) return
+        val raw = prefs[Keys.localHashCache] ?: return
+        val current = decodeHashCache(raw)
+        if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
+        val next = LocalHashCache.removeRules(current.value, ruleIds)
+        val encoded = StateCodec.encodeLocalHashCacheNormalizedWithEntries(next)
+        prefs[Keys.localHashCache] = encoded.raw
+        seedDecodedHashCache(encoded.raw, Decoded(encoded.entries, ok = true))
+    }
+
+    private fun clearAllHashCache(prefs: MutablePreferences) {
+        val raw = prefs[Keys.localHashCache] ?: return
+        val current = decodeHashCache(raw)
+        if (!current.ok) prefs[Keys.backupKeyOf(Keys.localHashCache)] = raw
+        val encoded = StateCodec.encodeLocalHashCacheNormalized(emptyList())
+        prefs[Keys.localHashCache] = encoded
+        seedDecodedHashCache(encoded, Decoded(emptyList(), ok = true))
+    }
+
+    private fun sameProfileAccount(a: ServerProfile, b: ServerProfile): Boolean =
+        a.baseUrl.trim().trimEnd('/').lowercase(java.util.Locale.ROOT) ==
+            b.baseUrl.trim().trimEnd('/').lowercase(java.util.Locale.ROOT) &&
+            a.username.trim() == b.username.trim()
 
     /** Writes [encoded] under [key], first keeping a backup if the old raw JSON was corrupt. */
     private suspend fun editCollection(
@@ -345,8 +495,9 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
      * the transaction, so a merge performed there cannot overwrite concurrent
      * worker record updates. Logs, lastSeenLogId, corrupt backups and
      * storeReset are never touched; corrupt raw collections are backed up
-     * before replacement like every other collection save. If [transform]
-     * throws, the edit is aborted and nothing is written.
+     * before replacement like every other collection save; the device-local
+     * derived local hash cache is cleared atomically (SYNC-01/ARCH-04). If
+     * [transform] throws, the edit is aborted and nothing is written.
      */
     suspend fun <T : Any> applyConfigImport(
         transform: (ConfigState) -> Pair<ConfigState, T>,
@@ -372,6 +523,11 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             prefs[Keys.rules] = StateCodec.encodeRules(next.rules)
             prefs[Keys.settings] = StateCodec.encodeSettings(next.settings)
             prefs[Keys.synced] = StateCodec.encodeSynced(next.syncedFiles)
+            // SYNC-01/ARCH-04: imported configuration can change rules,
+            // accounts, trees, filters and synced baselines; derived local
+            // hash entries are never carried by the archive and are cleared
+            // atomically so no stale pre-import hash can be reused.
+            clearAllHashCache(prefs)
             outcome = result
         }
         @Suppress("UNCHECKED_CAST")
@@ -401,6 +557,24 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             val (newRules, newSynced) = transform(rules.value, synced.value, profiles.value)
             prefs[Keys.rules] = StateCodec.encodeRules(newRules)
             prefs[Keys.synced] = StateCodec.encodeSynced(newSynced)
+            // SYNC-01/ARCH-04: drop cache entries for removed/disabled rules
+            // and rules whose identity or scope (account/tree/encryption/
+            // filters) changed; unchanged rules keep their cached hashes.
+            val oldRules = rules.value
+            val oldProfiles = profiles.value.associateBy { it.id }
+            val newRulesById = newRules.associateBy { it.id }
+            val affectedCacheRules = oldRules.filter { old ->
+                val new = newRulesById[old.id]
+                if (new == null || !old.enabled || !new.enabled) {
+                    true
+                } else if (!RuleIdentity.sameIdentity(old, new) || old.profileId != new.profileId) {
+                    true
+                } else {
+                    LocalHashCache.scopeFor(old, oldProfiles[old.profileId]) !=
+                        LocalHashCache.scopeFor(new, oldProfiles[new.profileId])
+                }
+            }.mapTo(mutableSetOf()) { it.id }
+            clearHashCacheForRules(prefs, affectedCacheRules)
         }
     }
 
@@ -432,20 +606,27 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         dataStore.edit { prefs ->
             val current = StateCodec.decodeProfiles(prefs[Keys.profiles])
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
+            val oldProfile = current.value.firstOrNull { it.id == profile.id }
+            val accountChanged = oldProfile != null && !sameProfileAccount(oldProfile, profile)
             val updated = if (current.value.any { it.id == profile.id }) {
                 current.value.map { if (it.id == profile.id) profile else it }
             } else {
                 current.value + profile
             }
             prefs[Keys.profiles] = StateCodec.encodeProfiles(updated)
+            val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
+            val affected = rules.filter { it.profileId == profile.id }.map { it.id }.toSet()
             if (clearRecordsForProfile) {
-                val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
-                val affected = rules.filter { it.profileId == profile.id }.map { it.id }.toSet()
                 val synced = StateCodec.decodeSynced(prefs[Keys.synced])
                 if (!synced.ok) prefs[Keys.backupKeyOf(Keys.synced)] = prefs[Keys.synced] ?: ""
                 prefs[Keys.synced] = StateCodec.encodeSynced(
                     synced.value.filter { it.ruleId !in affected },
                 )
+            }
+            if (clearRecordsForProfile || accountChanged) {
+                // Profile account changes invalidate account-bound local hash
+                // reuse even when records are cleared separately/not at all.
+                clearHashCacheForRules(prefs, affected)
             }
         }
     }
@@ -460,7 +641,18 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
         dataStore.edit { prefs ->
             val current = StateCodec.decodeProfiles(prefs[Keys.profiles])
             if (!current.ok) prefs[Keys.backupKeyOf(Keys.profiles)] = prefs[Keys.profiles] ?: ""
-            prefs[Keys.profiles] = StateCodec.encodeProfiles(transform(current.value))
+            val oldProfiles = current.value
+            val updatedProfiles = transform(oldProfiles)
+            prefs[Keys.profiles] = StateCodec.encodeProfiles(updatedProfiles)
+            val oldById = oldProfiles.associateBy { it.id }
+            val newById = updatedProfiles.associateBy { it.id }
+            val rules = StateCodec.decodeRules(prefs[Keys.rules]).value
+            val affected = rules.filter { rule ->
+                val old = oldById[rule.profileId]
+                val new = newById[rule.profileId]
+                old != null && (new == null || !sameProfileAccount(old, new))
+            }.mapTo(mutableSetOf()) { it.id }
+            clearHashCacheForRules(prefs, affected)
         }
     }
 
@@ -519,6 +711,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                 Keys.logs,
                 Keys.transferDiagnostics,
                 Keys.runMetrics,
+                Keys.localHashCache,
             ).forEach { key ->
                 val old = prefs[key] ?: return@forEach
                 val ok = when (key) {
@@ -529,6 +722,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
                     Keys.logs -> StateCodec.decodeLogs(old).ok
                     Keys.transferDiagnostics -> StateCodec.decodeTransferDiagnostics(old).ok
                     Keys.runMetrics -> StateCodec.decodeRunMetrics(old).ok
+                    Keys.localHashCache -> StateCodec.decodeLocalHashCache(old).ok
                     else -> true
                 }
                 if (!ok && prefs[Keys.backupKeyOf(key)] == null) {
@@ -548,6 +742,7 @@ class Store private constructor(private val dataStore: DataStore<Preferences>) :
             "logs" -> Keys.logs
             "transfer diagnostics" -> Keys.transferDiagnostics
             "sync history" -> Keys.runMetrics
+            "local hash cache" -> Keys.localHashCache
             else -> null
         } ?: return null
         return dataStore.data.first()[Keys.backupKeyOf(key)]

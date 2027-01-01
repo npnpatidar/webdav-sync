@@ -462,6 +462,48 @@ data class AppSettings(
     val downloadLimitKiBps: Int = 0,
     val meteredUploadLimitKiBps: Int = 0,
     val meteredDownloadLimitKiBps: Int = 0,
+    /**
+     * SYNC-01/ARCH-04 opt-in local hash cache. When true the engine reuses
+     * SHA-256 local plaintext hashes cached by device-local rule scope +
+     * relative path when the local file's size and mtime still match exactly
+     * (see [com.webdavsync.sync.LocalHashCache]). Default false preserves the
+     * existing fresh-read hashing behavior. The cache is derived, bounded,
+     * device-local state: it is never exported in configuration archives and
+     * is cleared by configuration import and affected rule/profile changes.
+     * It is a metadata heuristic: a file replaced with identical size and mtime
+     * can reuse a stale hash (same trust model as existing size/mtime
+     * baselines); post-download verification and destructive pre-mutation
+     * guards still read the file freshly.
+     *
+     * Archive note: this setting is emitted with the existing config archive
+     * schema version (1), like other settings; older strict readers that
+     * reject unknown fields cannot read archives exported by newer versions
+     * (old archives without the field remain readable with default false).
+     */
+    val localHashCacheEnabled: Boolean = false,
+)
+
+/**
+ * SYNC-01/ARCH-04 device-local cached local-file SHA-256 entry. Keyed by
+ * ([ruleId], [relativePath]); [scope] binds the entry to the rule identity,
+ * profile account, local tree and encryption/identity settings so edits,
+ * account/tree changes and cross-rule reuse never match. [fileSize] must be
+ * non-negative and [lastModifiedMs] strictly positive (unknown metadata is
+ * never cached/reused). [updatedAtEpochMs] is used only for deterministic
+ * bounded eviction. Never contains plaintext secrets or remote data.
+ */
+@Serializable
+data class LocalHashCacheEntry(
+    val ruleId: String,
+    val relativePath: String,
+    val scope: String,
+    val fileSize: Long,
+    val lastModifiedMs: Long,
+    /** Lowercase 64-character SHA-256 hex digest of local plaintext bytes. */
+    val hash: String,
+    /** Hash algorithm/version identifier ("sha256-v1"). */
+    val algorithm: String = "sha256-v1",
+    val updatedAtEpochMs: Long = 0L,
 )
 
 @Serializable

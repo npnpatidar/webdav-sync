@@ -51,6 +51,10 @@ data class SyncProgressSnapshot(
     val downloaded: Int = 0,
     val conflicts: Int = 0,
     val deletedExpired: Int = 0,
+    /** SYNC-01: true while hashing local files into the progressive hash baseline/cache. */
+    val hashing: Boolean = false,
+    val hashFilesCompleted: Int? = null,
+    val hashFilesTotal: Int? = null,
     val updatedAtMs: Long = 0L,
 ) {
     /**
@@ -138,6 +142,79 @@ class TransferProgressTracker(
                 currentFileBytes = 0L,
                 currentFileTotal = null,
                 etaSeconds = null,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
+                updatedAtMs = now,
+            )
+        }
+    }
+
+    /**
+     * SYNC-01 progressive hash baseline phase: reported while local files are
+     * being hashed (or cache hits counted) during scanning/planning. Reuses
+     * [SyncPhase.SCANNING] so existing phase consumers/notifications remain
+     * compatible; [SyncProgressSnapshot.hashing] plus counts let UI helpers
+     * show distinct hashing progress. Updates are throttled like all other
+     * progress mutations.
+     */
+    fun startHashing(totalFiles: Int) {
+        val now = clock()
+        val total = totalFiles.coerceAtLeast(0)
+        synchronized(lock) {
+            if (speedStartMs == null) speedStartMs = now
+        }
+        mutate(force = false) { current ->
+            if (current.phase == SyncPhase.PAUSED || current.phase == SyncPhase.CANCELLED) {
+                current.copy(updatedAtMs = now)
+            } else {
+                current.copy(
+                    phase = SyncPhase.SCANNING,
+                    hashing = true,
+                    hashFilesCompleted = 0,
+                    hashFilesTotal = total,
+                    updatedAtMs = now,
+                )
+            }
+        }
+    }
+
+    fun updateHashing(completed: Int, totalFiles: Int? = null, currentRelativePath: String? = null) {
+        val now = clock()
+        mutate(force = false) { current ->
+            if (current.phase == SyncPhase.PAUSED || current.phase == SyncPhase.CANCELLED) {
+                current.copy(updatedAtMs = now)
+            } else {
+                val total = (totalFiles ?: current.hashFilesTotal)?.coerceAtLeast(0)
+                val done = completed.coerceAtLeast(0).let { value ->
+                    if (total != null) value.coerceIn(0, total) else value
+                }
+                current.copy(
+                    hashing = true,
+                    hashFilesCompleted = done,
+                    hashFilesTotal = total,
+                    currentRelativePath = currentRelativePath ?: current.currentRelativePath,
+                    updatedAtMs = now,
+                )
+            }
+        }
+    }
+
+    fun finishHashing() {
+        val now = clock()
+        val hadHashing = synchronized(lock) {
+            snapshot.hashing || snapshot.hashFilesCompleted != null || snapshot.hashFilesTotal != null
+        }
+        if (!hadHashing) return
+        // Clearing the hashing indicator is a phase transition: emit
+        // immediately so UI/notifications never remain stuck on hashing while
+        // throttled scanning/plan updates wait for the next interval.
+        mutate(force = true) { current ->
+            current.copy(
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
+                currentRelativePath = null,
                 updatedAtMs = now,
             )
         }
@@ -160,6 +237,9 @@ class TransferProgressTracker(
                 currentRelativePath = null,
                 currentFileBytes = 0L,
                 currentFileTotal = null,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
                 updatedAtMs = now,
             )
         }
@@ -179,6 +259,9 @@ class TransferProgressTracker(
                 currentRelativePath = relativePath,
                 currentFileBytes = 0L,
                 currentFileTotal = total,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
                 updatedAtMs = now,
             )
         }
@@ -256,7 +339,15 @@ class TransferProgressTracker(
 
     fun enterPhase(phase: SyncPhase) {
         val now = clock()
-        mutate(force = false) { current -> current.copy(phase = phase, updatedAtMs = now) }
+        mutate(force = false) { current ->
+            current.copy(
+                phase = phase,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
+                updatedAtMs = now,
+            )
+        }
     }
 
     /** Pauses progress without losing counts/bytes; emits immediately. */
@@ -268,7 +359,13 @@ class TransferProgressTracker(
             } else {
                 phaseBeforePause = current.phase
                 pausedAtMs = now
-                current.copy(phase = SyncPhase.PAUSED, updatedAtMs = now)
+                current.copy(
+                    phase = SyncPhase.PAUSED,
+                    hashing = false,
+                    hashFilesCompleted = null,
+                    hashFilesTotal = null,
+                    updatedAtMs = now,
+                )
             }
         }
     }
@@ -330,6 +427,9 @@ class TransferProgressTracker(
                 currentFileBytes = 0L,
                 currentFileTotal = null,
                 etaSeconds = null,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
                 updatedAtMs = now,
             )
         }
@@ -349,6 +449,9 @@ class TransferProgressTracker(
                 currentFileBytes = 0L,
                 currentFileTotal = null,
                 etaSeconds = null,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
                 updatedAtMs = now,
             )
         }
@@ -384,6 +487,9 @@ class TransferProgressTracker(
                 conflicts = conflicts,
                 deletedExpired = deletedExpired,
                 errors = errors,
+                hashing = false,
+                hashFilesCompleted = null,
+                hashFilesTotal = null,
                 updatedAtMs = now,
             )
         }

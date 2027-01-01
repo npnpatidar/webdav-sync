@@ -4,6 +4,7 @@ import com.webdavsync.sync.SyncPhase
 import com.webdavsync.sync.SyncProgressSnapshot
 import com.webdavsync.sync.TransferProgressTracker
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -431,6 +432,34 @@ class TransferProgressTest {
         tracker.markDone(deletedExpired = 1)
         assertEquals(SyncPhase.DONE, tracker.latest().phase)
         assertEquals(1, tracker.latest().deletedExpired)
+    }
+
+    @Test
+    fun finishHashingClearsAndEmitsImmediatelyWithinThrottleWindow() {
+        val clock = FakeClock(0L)
+        val emitted = mutableListOf<SyncProgressSnapshot>()
+        val tracker = TransferProgressTracker(
+            clock = { clock.now },
+            minUpdateIntervalMs = 1_000L,
+            listener = { emitted += it },
+        )
+        tracker.startRun(1)
+        tracker.startRule("r1", "Rule", 1, 1, 0)
+        tracker.startHashing(4)
+        clock.now += 10L
+        tracker.updateHashing(2, 4, "a.txt")
+        val beforeFinish = emitted.size
+        tracker.finishHashing()
+        val latest = tracker.latest()
+        assertFalse(latest.hashing)
+        assertNull(latest.hashFilesCompleted)
+        assertNull(latest.hashFilesTotal)
+        assertNull(latest.currentRelativePath)
+        assertTrue("finishHashing must emit promptly", emitted.size == beforeFinish + 1)
+        assertFalse(emitted.last().hashing)
+        // No-op finish does not spam listeners.
+        tracker.finishHashing()
+        assertEquals(beforeFinish + 1, emitted.size)
     }
 
     @Test
