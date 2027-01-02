@@ -1026,6 +1026,12 @@ object ConfigArchive {
         caps.errors.forEach { requireBounded(it, MAX_FIELD_CHARS, "Capability error") }
         caps.serverHeader?.let { requireBounded(it, MAX_SHORT_FIELD_CHARS, "Server header") }
         caps.msAuthorVia?.let { requireBounded(it, MAX_SHORT_FIELD_CHARS, "Server header") }
+        // DAV-07 L2 wire strictness (reject explicit null/non-boolean persisted
+        // fields) and fail-closed recomputation of the derived
+        // lockCoordinationSupported value are enforced by
+        // ServerCapabilitiesSerializer during payload decode, before this
+        // profile validation runs. Re-checking the derived getter here would
+        // be tautological, so validation only bounds the capability metadata.
         profile.lastCapabilitiesAtEpochMs?.let {
             if (it < 0L) invalid("Server capability timestamp is invalid.")
         }

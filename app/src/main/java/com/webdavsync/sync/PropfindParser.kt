@@ -45,6 +45,27 @@ data class RootCapabilityProps(
     val hasSupportedLockProp: Boolean = false,
     /** Recognized write lock scopes from `supportedlock`: "exclusive"/"shared". */
     val supportedLockScopes: Set<String> = emptySet(),
+    /** A 200 propstat contained a `lockdiscovery` property (even if empty). */
+    val hasLockDiscoveryProp: Boolean = false,
+    /**
+     * Strict DAV-07 L2 capability value: true only when a strictly parsed 2xx
+     * `supportedlock` contains an exclusive write lock entry. False when the
+     * property is absent/404, empty or malformed (fail-safe). Null only for
+     * manually constructed values; parser results always set true/false.
+     */
+    val exclusiveWriteLockSupported: Boolean? = null,
+    /** Strict DAV-07 L2 shared write lock scope capability (see exclusive). */
+    val sharedWriteLockSupported: Boolean? = null,
+    /**
+     * Strict DAV-07 L2 `lockdiscovery` PROPERTY support (RFC 4918 §6.8), not
+     * active lock state. True when a valid 2xx `lockdiscovery` property was
+     * returned (including zero active locks); false for 404/absent/malformed.
+     */
+    val lockDiscoverySupported: Boolean? = null,
+    /** A 200 `supportedlock` property was present but failed strict parsing. */
+    val supportedLockMalformed: Boolean = false,
+    /** A 200 `lockdiscovery` property was present but failed strict parsing. */
+    val lockDiscoveryMalformed: Boolean = false,
 )
 
 /**
@@ -85,9 +106,16 @@ object PropfindParser {
     private const val MAX_DEPTH = 64
     private const val MAX_NODES = 250_000
 
-    private class Node(val localName: String, val parent: Node?) {
+    private class Node(
+        val localName: String,
+        val parent: Node?,
+        val rawName: String,
+        val rawStart: Int,
+        val openEnd: Int,
+    ) {
         val children = ArrayList<Node>(4)
         val text = StringBuilder()
+        var rawEnd: Int = openEnd
         fun child(local: String): Node? = children.firstOrNull { it.localName == local }
         fun childrenNamed(local: String): List<Node> = children.filter { it.localName == local }
         fun textValue(): String = text.toString().trim()
@@ -174,6 +202,7 @@ object PropfindParser {
                     val name = localName(xml.substring(i + 2, end))
                     val top = stack.removeLastOrNull() ?: return null
                     if (top.localName != name) return null
+                    top.rawEnd = end + 1
                     i = end + 1
                 }
                 else -> {
@@ -204,7 +233,7 @@ object PropfindParser {
                     nodeCount++
                     if (nodeCount > MAX_NODES) return null
                     val parent = stack.lastOrNull()
-                    val node = Node(local, parent)
+                    val node = Node(local, parent, nameToken, i, j + 1)
                     if (parent != null) {
                         parent.children += node
                     } else {
@@ -489,6 +518,7 @@ object PropfindParser {
         var quotaAvailable: Long? = null
         var quotaUsed: Long? = null
         var hasSupportedLockProp = false
+        var hasLockDiscoveryProp = false
         val lockScopes = LinkedHashSet<String>()
         for (prop in okProps) {
             val resType = prop.child("resourcetype")
@@ -529,6 +559,26 @@ object PropfindParser {
                     if (lockType == "write") lockScopes += scope
                 }
             }
+            if (prop.child("lockdiscovery") != null) hasLockDiscoveryProp = true
+        }
+        // DAV-07 L2: strict fail-closed lock capability parsing using the
+        // DavLock L1 bounded/namespace-aware parsers. Only the selected root
+        // response is isolated (bounded slice preserving the root element's
+        // namespace declarations) and handed to DavLock, so unrelated Depth-1
+        // siblings, large listings or malformed sibling entries cannot degrade
+        // the root result. Only booleans are surfaced; tokens/hrefs/active
+        // locks are discarded.
+        val rawHref = response.child("href")?.textValue()
+        val isolatedRootResponse = isolateRootResponseDocument(xml, root, response)
+        val strictSupportedLock = if (rawHref != null && isolatedRootResponse != null) {
+            DavLock.parseSupportedLockFromMultistatus(isolatedRootResponse, rawHref)
+        } else {
+            null
+        }
+        val strictLockDiscovery = if (rawHref != null && isolatedRootResponse != null) {
+            DavLock.parseLockDiscoveryFromMultistatus(isolatedRootResponse, rawHref)
+        } else {
+            null
         }
         val props = RootCapabilityProps(
             href = href,
@@ -540,6 +590,12 @@ object PropfindParser {
             quotaUsedBytes = quotaUsed,
             hasSupportedLockProp = hasSupportedLockProp,
             supportedLockScopes = lockScopes,
+            hasLockDiscoveryProp = hasLockDiscoveryProp,
+            exclusiveWriteLockSupported = strictSupportedLock?.supportsExclusiveWrite == true,
+            sharedWriteLockSupported = strictSupportedLock?.supportsSharedWrite == true,
+            lockDiscoverySupported = strictLockDiscovery != null,
+            supportedLockMalformed = hasSupportedLockProp && strictSupportedLock == null,
+            lockDiscoveryMalformed = hasLockDiscoveryProp && strictLockDiscovery == null,
         )
         return RootCapabilityResult(true, true, props, null)
     }
@@ -552,6 +608,22 @@ object PropfindParser {
      */
     fun parseRootCapabilityProps(xml: String, selfPath: String? = null): RootCapabilityProps? =
         parseRootCapabilityResult(xml, selfPath).props
+
+    /**
+     * Builds a small standalone multistatus document containing only [response]
+     * (the selected root entry), reusing the parsed root element's exact
+     * opening tag so namespace declarations and prefixes are preserved. The
+     * construction is just bounded substring slicing of already-parsed nodes;
+     * no additional scan of sibling entries is performed.
+     */
+    private fun isolateRootResponseDocument(xml: String, root: Node, response: Node): String? {
+        if (root.rawEnd <= root.openEnd) return null
+        if (response.rawEnd <= response.rawStart || response.openEnd > xml.length) return null
+        if (root.rawStart < 0 || root.openEnd > xml.length || response.rawEnd > xml.length) return null
+        val rootOpenTag = xml.substring(root.rawStart, root.openEnd)
+        val responseXml = xml.substring(response.rawStart, response.rawEnd)
+        return rootOpenTag + responseXml + "</" + root.rawName + ">"
+    }
 
     /**
      * Text nodes are already XML-unescaped by the tree parser, so hrefs from

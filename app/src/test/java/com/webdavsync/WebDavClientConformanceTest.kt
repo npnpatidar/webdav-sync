@@ -881,7 +881,7 @@ class WebDavClientConformanceTest {
         val client = client()
         val optionsBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
-            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
 
         server.enqueue(
             MockResponse().setResponseCode(200)
@@ -932,6 +932,12 @@ class WebDavClientConformanceTest {
         assertEquals(setOf("sync-collection", "custom-report"), caps.supportedReports)
         assertTrue(caps.lockSupported)
         assertTrue(caps.unlockSupported)
+        // Strict DAV-07 L2 scopes are parsed; no lockdiscovery property was
+        // returned so discovery/coordination stay fail-closed false.
+        assertEquals(true, caps.exclusiveWriteLockSupported)
+        assertEquals(true, caps.sharedWriteLockSupported)
+        assertEquals(false, caps.lockDiscoverySupported)
+        assertFalse(caps.lockCoordinationSupported)
         assertTrue(caps.copySupported)
         assertTrue(caps.moveSupported)
         assertTrue(caps.mkcolSupported)
@@ -981,12 +987,17 @@ class WebDavClientConformanceTest {
         val client = client()
         val capabilityBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        val legacyBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
             "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
 
         server.enqueue(
             MockResponse().setResponseCode(405)
                 .addHeader("Allow", "OPTIONS, PROPFIND, LOCK, UNLOCK, COPY, MOVE"),
         )
+        server.enqueue(MockResponse().setResponseCode(501))
+        // Retry of the rejected Depth 0 body with the legacy body.
         server.enqueue(MockResponse().setResponseCode(501))
         server.enqueue(
             rootMultistatus(
@@ -1021,11 +1032,15 @@ class WebDavClientConformanceTest {
         assertEquals("PROPFIND", depth0.method)
         assertEquals("0", depth0.getHeader("Depth"))
         assertEquals(capabilityBody, depth0.body.readUtf8())
+        val depth0Legacy = takeRequest()
+        assertEquals("PROPFIND", depth0Legacy.method)
+        assertEquals("0", depth0Legacy.getHeader("Depth"))
+        assertEquals(legacyBody, depth0Legacy.body.readUtf8())
         val depth1 = takeRequest()
         assertEquals("PROPFIND", depth1.method)
         assertEquals("1", depth1.getHeader("Depth"))
         assertEquals(capabilityBody, depth1.body.readUtf8())
-        assertEquals(3, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     @Test

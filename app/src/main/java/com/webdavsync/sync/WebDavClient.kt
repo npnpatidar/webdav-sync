@@ -1757,11 +1757,18 @@ class WebDavClient(
         }
 
         // 2) Root PROPFIND (Depth 0, with Depth 1 fallback when rejected).
-        fun probeDepth(depth: String): CapProbe {
+        // Compatibility: if the server rejects the capability PROPFIND body
+        // that includes the new <lockdiscovery/> property with HTTP 400/405/501
+        // (whole request rejected), retry that depth once with the legacy
+        // DAV-01 body without <lockdiscovery/>. Never retry auth/rate/5xx/
+        // network/cancellation failures.
+        var legacyFallbackCode: Int? = null
+
+        fun probeDepth(depth: String, body: RequestBody): CapProbe {
             return try {
                 // Request construction is inside try: a malformed/relative URL
                 // must become a probe error, never escape probeCapabilities.
-                val req = request(rootUrl, "PROPFIND", CAPABILITY_PROPFIND_BODY)
+                val req = request(rootUrl, "PROPFIND", body)
                     .newBuilder().header("Depth", depth).build()
                 executeProbe(req).use { resp ->
                     val code = resp.code
@@ -1811,12 +1818,24 @@ class WebDavClient(
             }
         }
 
+        fun probeDepthWithLegacyFallback(depth: String): CapProbe {
+            val primary = probeDepth(depth, CAPABILITY_PROPFIND_BODY)
+            if (primary.ok) return primary
+            val code = primary.httpCode
+            if (code != 400 && code != 405 && code != 501) return primary
+            val legacy = probeDepth(depth, LEGACY_CAPABILITY_PROPFIND_BODY)
+            if (legacy.ok) {
+                legacyFallbackCode = code
+            }
+            return legacy
+        }
+
         var depth0Supported = false
         var depth1Supported = false
         var propfindRootOk = false
         var props: RootCapabilityProps? = null
 
-        val depth0 = probeDepth("0")
+        val depth0 = probeDepthWithLegacyFallback("0")
         if (depth0.ok) {
             depth0Supported = true
             // Successful Depth 0 on a root collection implies a standard
@@ -1827,7 +1846,7 @@ class WebDavClient(
             depth0.diagnosis?.let { notes += it }
         } else if (depth0.httpCode == 400 || depth0.httpCode == 405 || depth0.httpCode == 501) {
             notes += "Depth 0 PROPFIND unsupported (${depth0.diagnosis ?: "HTTP ${depth0.httpCode}"}); probing Depth 1 fallback."
-            val depth1 = probeDepth("1")
+            val depth1 = probeDepthWithLegacyFallback("1")
             if (depth1.ok) {
                 depth1Supported = true
                 propfindRootOk = true
@@ -1862,12 +1881,72 @@ class WebDavClient(
         val etagSupported = if (props == null) null else etagStrength != null
         val supportedReports = props?.supportedReports ?: emptySet()
         val supportedLockScopes = props?.supportedLockScopes ?: emptySet()
+        val usedLegacyFallback = legacyFallbackCode != null
+        val exclusiveWriteLockSupported = if (usedLegacyFallback) {
+            null
+        } else {
+            props?.exclusiveWriteLockSupported
+        }
+        val sharedWriteLockSupported = if (usedLegacyFallback) {
+            null
+        } else {
+            props?.sharedWriteLockSupported
+        }
+        val lockDiscoverySupported = if (usedLegacyFallback) {
+            null
+        } else {
+            props?.lockDiscoverySupported
+        }
         if (props != null) {
-            if (supportedLockScopes.isNotEmpty()) {
-                notes += "supportedlock advertises write lock scope(s): " +
-                    supportedLockScopes.sorted().joinToString(", ")
-            } else if (props.hasSupportedLockProp) {
-                notes += "supportedlock property did not contain a recognized write lock entry."
+            if (usedLegacyFallback) {
+                // Keep the compatibility note static/sanitized (numeric status
+                // only) and mark strict DAV-07 L2 lock facts unknown.
+                notes += "Server rejected capability PROPFIND with lockdiscovery property " +
+                    "(HTTP ${legacyFallbackCode ?: "error"}); retried with legacy PROPFIND body; " +
+                    "strict lock capability fields are unknown (advisory; not used by sync engine)."
+                if (supportedLockScopes.isNotEmpty()) {
+                    notes += "supportedlock advertises write lock scope(s): " +
+                        supportedLockScopes.sorted().joinToString(", ") +
+                        " (legacy probe; advisory; not used by sync engine)."
+                } else if (props.hasSupportedLockProp) {
+                    notes += "supportedlock property did not contain a recognized write lock entry " +
+                        "(legacy probe; advisory; not used by sync engine)."
+                }
+            } else {
+                val strictLockScopes = buildList {
+                    if (props.exclusiveWriteLockSupported == true) add("exclusive")
+                    if (props.sharedWriteLockSupported == true) add("shared")
+                }
+                when {
+                    strictLockScopes.isNotEmpty() -> notes +=
+                        "supportedlock advertises write lock scope(s): " +
+                            strictLockScopes.sorted().joinToString(", ") +
+                            " (advisory; not used by sync engine)."
+                    props.supportedLockMalformed -> notes +=
+                        "supportedlock property is malformed and did not contain a recognized write lock entry " +
+                            "(fail-safe: treated as unsupported; advisory; not used by sync engine)."
+                    props.hasSupportedLockProp -> notes +=
+                        "supportedlock property did not contain a recognized write lock entry " +
+                            "(advisory; not used by sync engine)."
+                    else -> notes +=
+                        "supportedlock property is unavailable (404/absent; advisory; not used by sync engine)."
+                }
+                when {
+                    props.lockDiscoverySupported == true -> notes +=
+                        "lockdiscovery property is supported (PROPFIND property returned; advisory; not used by sync engine)."
+                    props.lockDiscoveryMalformed -> notes +=
+                        "lockdiscovery property is malformed (fail-safe: lock discovery unavailable; " +
+                            "advisory; not used by sync engine)."
+                    else -> notes +=
+                        "lockdiscovery property is unavailable (404/absent; fail-safe: discovery unsupported; " +
+                            "advisory; not used by sync engine)."
+                }
+                if ((props.hasSupportedLockProp || strictLockScopes.isNotEmpty()) &&
+                    props.lockDiscoverySupported != true
+                ) {
+                    notes += "Lock coordination is not proven because lockdiscovery support is unavailable " +
+                        "(advisory; not used by sync engine; engine lock coordination remains research/deferred)."
+                }
             }
             if ("sync-collection" in supportedReports) {
                 notes += "sync-collection is advertised in supported-report-set; " +
@@ -1892,6 +1971,9 @@ class WebDavClient(
             syncCollectionSupported = "sync-collection" in supportedReports,
             lockSupported = 2 in davClasses || "LOCK" in allowedMethods || supportedLockScopes.isNotEmpty(),
             unlockSupported = "UNLOCK" in allowedMethods,
+            exclusiveWriteLockSupported = exclusiveWriteLockSupported,
+            sharedWriteLockSupported = sharedWriteLockSupported,
+            lockDiscoverySupported = lockDiscoverySupported,
             copySupported = "COPY" in allowedMethods,
             moveSupported = "MOVE" in allowedMethods,
             mkcolSupported = "MKCOL" in allowedMethods,
@@ -2086,6 +2168,9 @@ class WebDavClient(
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val CAPABILITY_PROPFIND_BODY =
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
+                .toRequestBody("application/xml; charset=utf-8".toMediaType())
+        private val LEGACY_CAPABILITY_PROPFIND_BODY =
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)

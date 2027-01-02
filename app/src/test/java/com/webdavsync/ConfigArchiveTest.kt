@@ -31,6 +31,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -368,6 +369,151 @@ class ConfigArchiveTest {
         val result = ConfigArchive.importArchive(export(state), passphrase)
         assertEquals(state, result.state)
         assertEquals(AppSettings(), result.state.settings)
+    }
+
+    @Test
+    fun capabilityLockFieldsRoundTripLegacyDefaultsAndCorruptTypesRejected() {
+        val report = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("PROPFIND", "LOCK", "UNLOCK"),
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            lockSupported = true,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = true,
+            sharedWriteLockSupported = true,
+            lockDiscoverySupported = true,
+            lockCoordinationSupported = true,
+            notes = listOf("supportedlock advertises write lock scope(s): exclusive, shared (advisory; not used by sync engine)."),
+        )
+        val withReport = cleanProfile().copy(
+            lastCapabilities = report,
+            lastCapabilitiesAtEpochMs = 1_700_000_000_000L,
+        )
+        val imported = ConfigArchive.importArchive(
+            export(ConfigState(profiles = listOf(withReport))),
+            passphrase,
+        )
+        val caps = imported.state.profiles.single().lastCapabilities!!
+        assertEquals(report, caps)
+        assertTrue(caps.lockCoordinationSupported)
+        assertEquals(true, caps.exclusiveWriteLockSupported)
+        assertEquals(true, caps.sharedWriteLockSupported)
+        assertEquals(true, caps.lockDiscoverySupported)
+        assertEquals(1_700_000_000_000L, imported.state.profiles.single().lastCapabilitiesAtEpochMs)
+
+        // Legacy payload/report lacking the DAV-07 L2 fields decodes with
+        // conservative null/false defaults while preserving older semantics.
+        val payload = ConfigPayload(profiles = listOf(withReport))
+        val legacyRaw = transformPayload(payload) { obj ->
+            obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                    for (field in listOf(
+                        "exclusiveWriteLockSupported",
+                        "sharedWriteLockSupported",
+                        "lockDiscoverySupported",
+                        "lockCoordinationSupported",
+                    )) {
+                        capsObj.remove(field)
+                    }
+                }
+            }
+        }
+        val legacy = ConfigArchive.importArchive(
+            ConfigArchive.sealRawPayload(legacyRaw, passphrase, created, version),
+            passphrase,
+        )
+        val legacyCaps = legacy.state.profiles.single().lastCapabilities!!
+        assertTrue(legacyCaps.lockSupported)
+        assertTrue(legacyCaps.unlockSupported)
+        assertNull(legacyCaps.exclusiveWriteLockSupported)
+        assertNull(legacyCaps.sharedWriteLockSupported)
+        assertNull(legacyCaps.lockDiscoverySupported)
+        assertFalse(legacyCaps.lockCoordinationSupported)
+
+        // Inconsistent persisted coordination true normalizes false fail-closed.
+        val forgedRaw = transformPayload(payload) { obj ->
+            obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                    capsObj["unlockSupported"] = JsonPrimitive(false)
+                    capsObj["lockCoordinationSupported"] = JsonPrimitive(true)
+                }
+            }
+        }
+        val forged = ConfigArchive.importArchive(
+            ConfigArchive.sealRawPayload(forgedRaw, passphrase, created, version),
+            passphrase,
+        )
+        assertFalse(forged.state.profiles.single().lastCapabilities!!.lockCoordinationSupported)
+
+        // Inconsistent persisted coordination false with all true prerequisites
+        // is recomputed true fail-closed from the prerequisites.
+        val forgedFalseRaw = transformPayload(payload) { obj ->
+            obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                    capsObj["lockCoordinationSupported"] = JsonPrimitive(false)
+                }
+            }
+        }
+        val forgedFalse = ConfigArchive.importArchive(
+            ConfigArchive.sealRawPayload(forgedFalseRaw, passphrase, created, version),
+            passphrase,
+        )
+        val forgedFalseCaps = forgedFalse.state.profiles.single().lastCapabilities!!
+        assertEquals(true, forgedFalseCaps.exclusiveWriteLockSupported)
+        assertEquals(true, forgedFalseCaps.lockDiscoverySupported)
+        assertTrue(forgedFalseCaps.lockCoordinationSupported)
+
+        // Explicit JSON null for any new persisted field is rejected (legacy
+        // missing keys remain accepted as verified above).
+        for (field in listOf(
+            "exclusiveWriteLockSupported",
+            "sharedWriteLockSupported",
+            "lockDiscoverySupported",
+            "lockCoordinationSupported",
+        )) {
+            val nullRaw = transformPayload(payload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                    p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                        capsObj[field] = JsonNull
+                    }
+                }
+            }
+            val nullErr = expectError {
+                ConfigArchive.importArchive(
+                    ConfigArchive.sealRawPayload(nullRaw, passphrase, created, version),
+                    passphrase,
+                )
+            }
+            assertEquals("explicit null should be rejected for $field", ConfigArchiveError.MALFORMED_PAYLOAD, nullErr.error)
+        }
+
+        // Strict non-boolean persisted types (string/number/object/array) are
+        // rejected as malformed payloads for the new fields.
+        val corruptCases = listOf(
+            "exclusiveWriteLockSupported" to JsonPrimitive("yes"),
+            "sharedWriteLockSupported" to JsonPrimitive(1),
+            "lockDiscoverySupported" to JsonObject(emptyMap()),
+            "lockCoordinationSupported" to JsonArray(emptyList()),
+            "exclusiveWriteLockSupported" to JsonPrimitive("true"),
+        )
+        for ((field, value) in corruptCases) {
+            val corruptRaw = transformPayload(payload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                    p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                        capsObj[field] = value
+                    }
+                }
+            }
+            val corruptErr = expectError {
+                ConfigArchive.importArchive(
+                    ConfigArchive.sealRawPayload(corruptRaw, passphrase, created, version),
+                    passphrase,
+                )
+            }
+            assertEquals("corrupt $field should be malformed", ConfigArchiveError.MALFORMED_PAYLOAD, corruptErr.error)
+        }
     }
 
     @Test

@@ -316,6 +316,33 @@ object ServerSettingsUi {
         )
 
         sections += CapabilitySection(
+            "Locking (advisory)",
+            listOf(
+                "Exclusive write lock (supportedlock): " + when (caps.exclusiveWriteLockSupported) {
+                    true -> "Supported"
+                    false -> "Not advertised"
+                    null -> "Unknown (not probed)"
+                },
+                "Shared write lock (supportedlock): " + when (caps.sharedWriteLockSupported) {
+                    true -> "Supported"
+                    false -> "Not advertised"
+                    null -> "Unknown (not probed)"
+                },
+                "Lock discovery (lockdiscovery property): " + when (caps.lockDiscoverySupported) {
+                    true -> "Supported (PROPFIND property returned)"
+                    false -> "Unavailable (404/absent/malformed)"
+                    null -> "Unknown (not probed)"
+                },
+                "Lock coordination: " + if (caps.lockCoordinationSupported) {
+                    "Advertised (exclusive write + lockdiscovery + UNLOCK); advisory only"
+                } else {
+                    "Not proven (requires exclusive write + lockdiscovery + UNLOCK); advisory only"
+                },
+                "Engine lock coordination is not used by sync engine (advisory only; research/deferred).",
+            ),
+        )
+
+        sections += CapabilitySection(
             "Advanced capabilities",
             listOf(
                 "Partial PUT: " + when (caps.partialPutSupported) {
@@ -462,10 +489,29 @@ object ServerSettingsUi {
                     "be slower on large folders.",
             )
         }
-        if (!caps.lockSupported) {
+        val anyLockingAdvertised = caps.lockSupported ||
+            caps.unlockSupported ||
+            caps.exclusiveWriteLockSupported == true ||
+            caps.sharedWriteLockSupported == true ||
+            caps.lockDiscoverySupported == true
+        if (caps.lockCoordinationSupported) {
+            add(
+                "The server advertises full lock coordination (UNLOCK, exclusive write lock and " +
+                    "lockdiscovery). Locking is advisory and not used by sync engine; engine lock " +
+                    "coordination remains research/deferred, and concurrent-change protection relies on " +
+                    "ETag conditional requests.",
+            )
+        } else if (!anyLockingAdvertised) {
             add(
                 "The server does not advertise locking. Concurrent-change protection relies on " +
                     "ETag conditional requests.",
+            )
+        } else {
+            add(
+                "The server advertises some locking, but full lock coordination is not proven " +
+                    "(requires UNLOCK, exclusive write lock and lockdiscovery). Locking is advisory and " +
+                    "not used by sync engine; concurrent-change protection relies on ETag " +
+                    "conditional requests.",
             )
         }
         if (!caps.copySupported) {

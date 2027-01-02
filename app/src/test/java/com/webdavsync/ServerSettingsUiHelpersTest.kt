@@ -53,7 +53,8 @@ class ServerSettingsUiHelpersTest {
         val titles = summary.sections.map { it.title }
         assertTrue(titles.containsAll(listOf(
             "Server", "DAV compliance", "Allowed methods", "PROPFIND depths",
-            "ETag support", "Reports", "WebDAV methods", "Quota", "Notes", "Errors",
+            "ETag support", "Reports", "WebDAV methods", "Locking (advisory)",
+            "Quota", "Notes", "Errors",
         )))
         val flat = summary.sections.flatMap { it.lines }
         assertTrue(flat.any { it.contains("SabreDAV/4.7.0") })
@@ -438,6 +439,150 @@ class ServerSettingsUiHelpersTest {
         assertTrue(minimalShare.contains(notAdvertisedLine))
         assertTrue(minimalShare.contains("per-rule Incremental sync skips token and REPORT requests"))
         assertTrue(minimalShare.contains("Recommended actions"))
+    }
+
+    @Test
+    fun capabilityReportLockCapabilityLinesAreAdvisorySanitizedAndKeepExistingLines() {
+        val proven = ServerCapabilities(
+            davClasses = setOf(1, 2),
+            allowedMethods = setOf("PROPFIND", "LOCK", "UNLOCK"),
+            propfindRootOk = true,
+            depth0Supported = true,
+            depth1Supported = true,
+            etagSupported = true,
+            etagStrength = EtagStrength.STRONG,
+            syncCollectionSupported = true,
+            lockSupported = true,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = true,
+            sharedWriteLockSupported = true,
+            lockDiscoverySupported = true,
+            quotaSupported = true,
+            quotaAvailableBytes = 1024L,
+            quotaUsedBytes = 512L,
+            digestChecksumSupported = null,
+            partialPutSupported = null,
+            supportedReports = setOf("sync-collection"),
+            notes = listOf(
+                "supportedlock advertises write lock scope(s): exclusive, shared (advisory; not used by sync engine).",
+                "lock token <opaquelocktoken:secret> href /private/a.txt https://alice:s3cret@host.example/dav/",
+            ),
+        )
+        assertTrue(proven.lockCoordinationSupported)
+        val summary = ServerSettingsUi.capabilitySummary(proven)
+        val flat = summary.sections.flatMap { it.lines }
+        val lockLines = summary.sections.single { it.title == "Locking (advisory)" }.lines
+        assertTrue(lockLines.any { it.startsWith("Exclusive write lock (supportedlock): Supported") })
+        assertTrue(lockLines.any { it.startsWith("Shared write lock (supportedlock): Supported") })
+        assertTrue(lockLines.any { it.startsWith("Lock discovery (lockdiscovery property): Supported") })
+        assertTrue(lockLines.any { it.startsWith("Lock coordination: Advertised") })
+        assertTrue(lockLines.any { it.contains("Engine lock coordination is not used by sync engine") })
+        assertTrue(summary.recommendations.any {
+            it.contains("full lock coordination") && it.contains("advisory") &&
+                it.contains("not used by sync engine") && it.contains("research/deferred")
+        })
+        assertFalse(summary.recommendations.any { it.contains("does not advertise locking") })
+        // Existing wording stays intact alongside the new advisory section.
+        assertTrue(flat.contains("LOCK: Supported"))
+        assertTrue(flat.contains("UNLOCK: Supported"))
+        assertTrue(flat.contains("Partial PUT: Unknown (not safely discoverable)"))
+        assertTrue(flat.contains("Digest/checksum: Unknown (no standard advertisement probed)"))
+        val syncLine = flat.single { it.startsWith("sync-collection: ") }
+        assertTrue(syncLine.startsWith("sync-collection: Advertised (not verified) — "))
+
+        val share = ServerSettingsUi.buildShareText(
+            proven,
+            serverName = "My NAS https://user:pass@nas.example/private",
+            probedAtEpochMs = 1_700_000_000_000L,
+        )
+        assertTrue(share.contains("Locking (advisory)"))
+        assertTrue(share.contains("Exclusive write lock (supportedlock): Supported"))
+        assertTrue(share.contains("Lock coordination: Advertised"))
+        assertTrue(share.contains("Engine lock coordination is not used by sync engine"))
+        assertTrue(share.contains(syncLine))
+        assertTrue(share.contains("Partial PUT: Unknown (not safely discoverable)"))
+        assertTrue(share.contains("Digest/checksum: Unknown (no standard advertisement probed)"))
+        for (leak in listOf(
+            "https://", "http://", "opaquelocktoken", "secret", "s3cret",
+            "user:pass", "host.example", "/private",
+        )) {
+            assertFalse("lock share leaked '$leak': $share", share.contains(leak))
+        }
+        assertEquals(
+            share,
+            ServerSettingsUi.capabilityReportClipboardText(
+                proven,
+                "My NAS https://user:pass@nas.example/private",
+                1_700_000_000_000L,
+            ),
+        )
+        assertEquals(
+            share,
+            ServerSettingsUi.capabilityReportShareText(
+                proven,
+                "My NAS https://user:pass@nas.example/private",
+                1_700_000_000_000L,
+            ),
+        )
+
+        val unproven = ServerCapabilities(
+            lockSupported = true,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = false,
+            sharedWriteLockSupported = true,
+            lockDiscoverySupported = false,
+        )
+        val unprovenSummary = ServerSettingsUi.capabilitySummary(unproven)
+        val unprovenLines = unprovenSummary
+            .sections.single { it.title == "Locking (advisory)" }.lines
+        assertTrue(unprovenLines.any { it.startsWith("Exclusive write lock (supportedlock): Not advertised") })
+        assertTrue(unprovenLines.any { it.startsWith("Shared write lock (supportedlock): Supported") })
+        assertTrue(unprovenLines.any { it.startsWith("Lock discovery (lockdiscovery property): Unavailable") })
+        assertTrue(unprovenLines.any { it.startsWith("Lock coordination: Not proven") })
+        assertTrue(unprovenSummary.recommendations.any {
+            it.contains("some locking") && it.contains("not proven") &&
+                it.contains("advisory") && it.contains("not used by sync engine")
+        })
+        assertFalse(unprovenSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        // Legacy/forged report with lockSupported=false but all derived
+        // prerequisites true: coordination is authoritative and must not
+        // recommend that locking is unadvertised.
+        val forgedCoordination = ServerCapabilities(
+            lockSupported = false,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = true,
+            sharedWriteLockSupported = false,
+            lockDiscoverySupported = true,
+        )
+        val forgedSummary = ServerSettingsUi.capabilitySummary(forgedCoordination)
+        assertTrue(forgedCoordination.lockCoordinationSupported)
+        val forgedLines = forgedSummary.sections.single { it.title == "Locking (advisory)" }.lines
+        assertTrue(forgedLines.any { it.startsWith("Lock coordination: Advertised") })
+        assertTrue(forgedSummary.recommendations.any { it.contains("full lock coordination") })
+        assertFalse(forgedSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        // Some advisory lock facts proven while lockSupported is false still
+        // recommends "some locking ... not proven", never "does not advertise locking".
+        val partialNoLockMethod = ServerCapabilities(
+            lockSupported = false,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = false,
+            sharedWriteLockSupported = true,
+            lockDiscoverySupported = false,
+        )
+        val partialSummary = ServerSettingsUi.capabilitySummary(partialNoLockMethod)
+        assertTrue(partialSummary.recommendations.any { it.contains("some locking") && it.contains("not proven") })
+        assertFalse(partialSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        val unknown = ServerCapabilities()
+        val unknownSummary = ServerSettingsUi.capabilitySummary(unknown)
+        val unknownLines = unknownSummary
+            .sections.single { it.title == "Locking (advisory)" }.lines
+        assertTrue(unknownLines.any { it.startsWith("Exclusive write lock (supportedlock): Unknown") })
+        assertTrue(unknownLines.any { it.startsWith("Shared write lock (supportedlock): Unknown") })
+        assertTrue(unknownLines.any { it.startsWith("Lock discovery (lockdiscovery property): Unknown") })
+        assertTrue(unknownSummary.recommendations.any { it.contains("does not advertise locking") })
     }
 
     @Test

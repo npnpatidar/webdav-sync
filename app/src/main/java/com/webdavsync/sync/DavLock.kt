@@ -965,6 +965,12 @@ object DavLock {
      * [MAX_PROPSTATS_PER_RESPONSE] propstats fail closed to `null`. Response
      * hrefs are validated for bounds/controls/safe URI shape and compared
      * only; they are never dereferenced or treated as local paths.
+     *
+     * This whole-document strict helper intentionally validates every
+     * response entry, so large Depth-1 listings can fail closed. The
+     * capability probe isolates just the selected root response document
+     * (bounded slice, preserving root namespace declarations) before calling
+     * this helper so unrelated siblings/limits do not degrade the root.
      */
     fun parseLockDiscoveryFromMultistatus(
         xml: String,
@@ -1193,11 +1199,20 @@ object DavLock {
         supportedLock?.supportsExclusiveWrite == true
 
     /**
+     * Pure capability helper: true only when `supportedlock` advertises a
+     * shared write lock (RFC 4918 §15.10). Null/empty/malformed is fail-closed
+     * false. Advisory only; shared locks are not used by the sync engine.
+     */
+    fun supportsSharedWriteLock(supportedLock: SupportedLockInfo?): Boolean =
+        supportedLock?.supportsSharedWrite == true
+
+    /**
      * Pure capability helper matching the DAV-07 design gate: requires
-     * `UNLOCK` support, `lockdiscovery` confirmed supported (`true`) and an
-     * exclusive write entry in `supportedlock`. `null`/unknown
+     * `UNLOCK` support, `lockdiscovery` property support confirmed (`true`)
+     * and an exclusive write entry in `supportedlock`. `null`/unknown
      * [lockDiscoverySupported] and missing [supportedLock] fail closed to
-     * false. Not wired to `ServerCapabilities` in this slice.
+     * false. DAV-07 L2 uses this for the advisory persisted capability report
+     * only; the sync engine does not coordinate locks (research/deferred).
      */
     fun supportsLockCoordination(
         supportedLock: SupportedLockInfo?,
