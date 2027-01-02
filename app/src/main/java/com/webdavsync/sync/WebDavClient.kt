@@ -1862,12 +1862,43 @@ class WebDavClient(
         val etagSupported = if (props == null) null else etagStrength != null
         val supportedReports = props?.supportedReports ?: emptySet()
         val supportedLockScopes = props?.supportedLockScopes ?: emptySet()
+        val exclusiveWriteLockSupported = props?.exclusiveWriteLockSupported
+        val sharedWriteLockSupported = props?.sharedWriteLockSupported
+        val lockDiscoverySupported = props?.lockDiscoverySupported
         if (props != null) {
-            if (supportedLockScopes.isNotEmpty()) {
-                notes += "supportedlock advertises write lock scope(s): " +
-                    supportedLockScopes.sorted().joinToString(", ")
-            } else if (props.hasSupportedLockProp) {
-                notes += "supportedlock property did not contain a recognized write lock entry."
+            val strictLockScopes = buildList {
+                if (props.exclusiveWriteLockSupported == true) add("exclusive")
+                if (props.sharedWriteLockSupported == true) add("shared")
+            }
+            when {
+                strictLockScopes.isNotEmpty() -> notes +=
+                    "supportedlock advertises write lock scope(s): " +
+                        strictLockScopes.sorted().joinToString(", ") +
+                        " (advisory; not used by sync engine)."
+                props.supportedLockMalformed -> notes +=
+                    "supportedlock property is malformed and did not contain a recognized write lock entry " +
+                        "(fail-safe: treated as unsupported; advisory; not used by sync engine)."
+                props.hasSupportedLockProp -> notes +=
+                    "supportedlock property did not contain a recognized write lock entry " +
+                        "(advisory; not used by sync engine)."
+                else -> notes +=
+                    "supportedlock property is unavailable (404/absent; advisory; not used by sync engine)."
+            }
+            when {
+                props.lockDiscoverySupported == true -> notes +=
+                    "lockdiscovery property is supported (PROPFIND property returned; advisory; not used by sync engine)."
+                props.lockDiscoveryMalformed -> notes +=
+                    "lockdiscovery property is malformed (fail-safe: lock discovery unavailable; " +
+                        "advisory; not used by sync engine)."
+                else -> notes +=
+                    "lockdiscovery property is unavailable (404/absent; fail-safe: discovery unsupported; " +
+                        "advisory; not used by sync engine)."
+            }
+            if ((props.hasSupportedLockProp || strictLockScopes.isNotEmpty()) &&
+                props.lockDiscoverySupported != true
+            ) {
+                notes += "Lock coordination is not proven because lockdiscovery support is unavailable " +
+                    "(advisory; not used by sync engine; engine lock coordination remains research/deferred)."
             }
             if ("sync-collection" in supportedReports) {
                 notes += "sync-collection is advertised in supported-report-set; " +
@@ -1892,6 +1923,9 @@ class WebDavClient(
             syncCollectionSupported = "sync-collection" in supportedReports,
             lockSupported = 2 in davClasses || "LOCK" in allowedMethods || supportedLockScopes.isNotEmpty(),
             unlockSupported = "UNLOCK" in allowedMethods,
+            exclusiveWriteLockSupported = exclusiveWriteLockSupported,
+            sharedWriteLockSupported = sharedWriteLockSupported,
+            lockDiscoverySupported = lockDiscoverySupported,
             copySupported = "COPY" in allowedMethods,
             moveSupported = "MOVE" in allowedMethods,
             mkcolSupported = "MKCOL" in allowedMethods,
@@ -2086,7 +2120,7 @@ class WebDavClient(
             """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val CAPABILITY_PROPFIND_BODY =
-            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
+            """<?xml version="1.0" encoding="utf-8" ?><propfind xmlns="DAV:"><prop><resourcetype/><getetag/><supported-report-set/><supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"""
                 .toRequestBody("application/xml; charset=utf-8".toMediaType())
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
 

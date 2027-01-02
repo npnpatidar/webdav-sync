@@ -881,7 +881,7 @@ class WebDavClientConformanceTest {
         val client = client()
         val optionsBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
-            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
 
         server.enqueue(
             MockResponse().setResponseCode(200)
@@ -932,6 +932,12 @@ class WebDavClientConformanceTest {
         assertEquals(setOf("sync-collection", "custom-report"), caps.supportedReports)
         assertTrue(caps.lockSupported)
         assertTrue(caps.unlockSupported)
+        // Strict DAV-07 L2 scopes are parsed; no lockdiscovery property was
+        // returned so discovery/coordination stay fail-closed false.
+        assertEquals(true, caps.exclusiveWriteLockSupported)
+        assertEquals(true, caps.sharedWriteLockSupported)
+        assertEquals(false, caps.lockDiscoverySupported)
+        assertFalse(caps.lockCoordinationSupported)
         assertTrue(caps.copySupported)
         assertTrue(caps.moveSupported)
         assertTrue(caps.mkcolSupported)
@@ -981,7 +987,7 @@ class WebDavClientConformanceTest {
         val client = client()
         val capabilityBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
-            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
 
         server.enqueue(
             MockResponse().setResponseCode(405)

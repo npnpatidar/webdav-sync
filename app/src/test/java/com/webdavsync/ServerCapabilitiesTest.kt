@@ -121,6 +121,7 @@ class ServerCapabilitiesTest {
         val body = propfind.body.readUtf8()
         assertTrue(body.contains("supported-report-set"))
         assertTrue(body.contains("supportedlock"))
+        assertTrue(body.contains("lockdiscovery"))
         assertTrue(body.contains("quota-available-bytes"))
         assertTrue(body.contains("getetag"))
     }
@@ -336,6 +337,10 @@ class ServerCapabilitiesTest {
         assertNull(caps.digestChecksumSupported)
         assertNull(caps.partialPutSupported)
         assertTrue(caps.notes.any { it.contains("supportedlock advertises") && it.contains("shared") })
+        assertEquals(false, caps.exclusiveWriteLockSupported)
+        assertEquals(true, caps.sharedWriteLockSupported)
+        assertEquals(false, caps.lockDiscoverySupported)
+        assertFalse(caps.lockCoordinationSupported)
         assertTrue(caps.errors.isEmpty())
         assertEquals(2, server.requestCount)
     }

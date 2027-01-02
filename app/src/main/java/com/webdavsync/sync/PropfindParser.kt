@@ -45,6 +45,27 @@ data class RootCapabilityProps(
     val hasSupportedLockProp: Boolean = false,
     /** Recognized write lock scopes from `supportedlock`: "exclusive"/"shared". */
     val supportedLockScopes: Set<String> = emptySet(),
+    /** A 200 propstat contained a `lockdiscovery` property (even if empty). */
+    val hasLockDiscoveryProp: Boolean = false,
+    /**
+     * Strict DAV-07 L2 capability value: true only when a strictly parsed 2xx
+     * `supportedlock` contains an exclusive write lock entry. False when the
+     * property is absent/404, empty or malformed (fail-safe). Null only for
+     * manually constructed values; parser results always set true/false.
+     */
+    val exclusiveWriteLockSupported: Boolean? = null,
+    /** Strict DAV-07 L2 shared write lock scope capability (see exclusive). */
+    val sharedWriteLockSupported: Boolean? = null,
+    /**
+     * Strict DAV-07 L2 `lockdiscovery` PROPERTY support (RFC 4918 §6.8), not
+     * active lock state. True when a valid 2xx `lockdiscovery` property was
+     * returned (including zero active locks); false for 404/absent/malformed.
+     */
+    val lockDiscoverySupported: Boolean? = null,
+    /** A 200 `supportedlock` property was present but failed strict parsing. */
+    val supportedLockMalformed: Boolean = false,
+    /** A 200 `lockdiscovery` property was present but failed strict parsing. */
+    val lockDiscoveryMalformed: Boolean = false,
 )
 
 /**
@@ -489,6 +510,7 @@ object PropfindParser {
         var quotaAvailable: Long? = null
         var quotaUsed: Long? = null
         var hasSupportedLockProp = false
+        var hasLockDiscoveryProp = false
         val lockScopes = LinkedHashSet<String>()
         for (prop in okProps) {
             val resType = prop.child("resourcetype")
@@ -529,6 +551,17 @@ object PropfindParser {
                     if (lockType == "write") lockScopes += scope
                 }
             }
+            if (prop.child("lockdiscovery") != null) hasLockDiscoveryProp = true
+        }
+        // DAV-07 L2: strict fail-closed lock capability parsing using the
+        // DavLock L1 bounded/namespace-aware parsers on the root response href.
+        // Only booleans are surfaced; tokens/hrefs/active locks are discarded.
+        val rawHref = response.child("href")?.textValue()
+        val strictSupportedLock = rawHref?.let {
+            DavLock.parseSupportedLockFromMultistatus(xml, it)
+        }
+        val strictLockDiscovery = rawHref?.let {
+            DavLock.parseLockDiscoveryFromMultistatus(xml, it)
         }
         val props = RootCapabilityProps(
             href = href,
@@ -540,6 +573,12 @@ object PropfindParser {
             quotaUsedBytes = quotaUsed,
             hasSupportedLockProp = hasSupportedLockProp,
             supportedLockScopes = lockScopes,
+            hasLockDiscoveryProp = hasLockDiscoveryProp,
+            exclusiveWriteLockSupported = strictSupportedLock?.supportsExclusiveWrite == true,
+            sharedWriteLockSupported = strictSupportedLock?.supportsSharedWrite == true,
+            lockDiscoverySupported = strictLockDiscovery != null,
+            supportedLockMalformed = hasSupportedLockProp && strictSupportedLock == null,
+            lockDiscoveryMalformed = hasLockDiscoveryProp && strictLockDiscovery == null,
         )
         return RootCapabilityResult(true, true, props, null)
     }
