@@ -17,6 +17,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.TransferDiagnosticEntry
+import com.webdavsync.data.TransferJournalStore
 import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
@@ -272,6 +273,16 @@ data class EngineDeps(
      * Android Keystore-backed provider and tests inject a deterministic key.
      */
     val resumeKeyProvider: ResumeKeyProvider = ResumeAuth.FAIL_CLOSED,
+    /**
+     * XFER-07 S3a optional engine write-ahead journal store. Default null
+     * (disabled) preserves exact existing behavior with zero journal calls.
+     * Production wiring intentionally remains null/disabled until the storage
+     * and owner-decision slice (S5/S6); tests/future production inject a
+     * [TransferJournalStore] to enable per-rule-run recording.
+     */
+    val journalStore: TransferJournalStore? = null,
+    /** Test-only journal ordering/crash hooks (never configured by UI/settings). */
+    val journalHooks: TransferJournalHooks = TransferJournalHooks.NONE,
 )
 
 /**
@@ -349,6 +360,8 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
         secrets = secretCrypto,
         clock = { System.currentTimeMillis() },
         resumeKeyProvider = AndroidResumeKeyProvider(context.applicationContext),
+        // XFER-07 S3a: production journal recording stays disabled by default
+        // (journalStore = null) until S5/S6 owner storage/wiring decisions.
     )
 }
 
@@ -430,6 +443,14 @@ class SyncEngine(
      * cannot race name attempts. Cleared with [localTrashMutexes].
      */
     private val remoteTrashMutexes = ConcurrentHashMap<String, Mutex>()
+    /**
+     * In-memory reservations for trash names precomputed before a durable
+     * journal intent so concurrent actions in one process cannot choose the
+     * same destination/name. Cleared with the mutex maps after each run or
+     * explicit conflict resolution; never persisted.
+     */
+    private val localTrashReservations = ConcurrentHashMap<String, MutableSet<String>>()
+    private val remoteTrashReservations = ConcurrentHashMap<String, MutableSet<String>>()
 
     /**
      * B2 test seam: optional scheduler hooks used by stage-boundary injection
@@ -446,6 +467,13 @@ class SyncEngine(
      */
     private val activeHashCacheLock = Any()
     private var activeHashCache: HashCacheSession? = null
+
+    /**
+     * XFER-07 S3a active per-rule-run journal recorder (null when disabled,
+     * i.e. `deps.journalStore == null`). Guarded by [runMutex] serialization.
+     */
+    @Volatile
+    private var activeJournalRecorder: TransferJournalRecorder? = null
 
     private fun setActiveHashCache(session: HashCacheSession?) {
         synchronized(activeHashCacheLock) { activeHashCache = session }
@@ -649,6 +677,8 @@ class SyncEngine(
         } finally {
             localTrashMutexes.clear()
             remoteTrashMutexes.clear()
+            localTrashReservations.clear()
+            remoteTrashReservations.clear()
             runMutex.unlock()
         }
     }
@@ -994,6 +1024,8 @@ class SyncEngine(
         } finally {
             localTrashMutexes.clear()
             remoteTrashMutexes.clear()
+            localTrashReservations.clear()
+            remoteTrashReservations.clear()
             runMutex.unlock()
         }
     }
@@ -1139,6 +1171,148 @@ class SyncEngine(
         return summary
     }
 
+    private fun journalSnapshot(
+        local: LocalFile?,
+        record: SyncedFileRecord? = null,
+        remoteSize: Long? = null,
+        remoteEtag: String? = null,
+        remoteModified: Long? = null,
+        backupRef: String? = null,
+        localHash: String? = null,
+        useRecordLocalHash: Boolean = true,
+    ): JournalSnapshot {
+        val localSize = local?.size?.takeIf { it >= 0L }
+            ?: record?.localSize?.takeIf { it >= 0L }
+            ?: 0L
+        val localModified = local?.lastModified?.takeIf { it > 0L }
+            ?: record?.localModified?.takeIf { it > 0L }
+            ?: 0L
+        val resolvedRemoteSize = remoteSize
+            ?: record?.remoteSize?.takeIf { it >= 0L }
+        val resolvedRemoteModified = remoteModified
+            ?: record?.remoteModified?.takeIf { it > 0L }
+        val resolvedLocalHash = if (useRecordLocalHash) {
+            localHash ?: record?.localHash
+        } else {
+            // Replace intents must snapshot the current local content (or
+            // null), never the stale pre-edit baseline hash from the record.
+            localHash
+        }
+        return JournalSnapshot(
+            localSize = localSize,
+            localModified = localModified,
+            localHash = resolvedLocalHash,
+            remoteSize = resolvedRemoteSize?.takeIf { it >= 0L },
+            remoteEtag = remoteEtag ?: record?.remoteEtag,
+            remoteModified = resolvedRemoteModified?.takeIf { it >= 0L },
+            backupRef = backupRef,
+        )
+    }
+
+    private fun uploadJournalOutcome(outcome: UploadOutcome): JournalOutcome = JournalOutcome(
+        direction = JournalOutcomeDirection.UPLOAD,
+        localSize = outcome.localSize.coerceAtLeast(0L),
+        localModified = outcome.localModified.coerceAtLeast(0L),
+        remoteSize = outcome.remoteSize.coerceAtLeast(0L),
+        remoteModified = (outcome.remoteModified ?: 0L).coerceAtLeast(0L),
+        remoteEtag = outcome.remoteEtag,
+        localHash = outcome.localHash,
+        integrityMismatch = false,
+        tombstone = false,
+        removedRelativePath = null,
+        checksumVerified = outcome.checksumVerified,
+        ambiguousRecovery = outcome.ambiguousRecovery,
+    )
+
+    private fun deleteJournalOutcome(
+        relativePath: String,
+        record: SyncedFileRecord?,
+        remoteSize: Long? = record?.remoteSize,
+        remoteModified: Long? = record?.remoteModified,
+        remoteEtag: String? = record?.remoteEtag,
+        localSize: Long? = record?.localSize,
+        localModified: Long? = record?.localModified,
+        localHash: String? = record?.localHash,
+        tombstone: Boolean = false,
+    ): JournalOutcome = JournalOutcome(
+        direction = JournalOutcomeDirection.UPLOAD,
+        localSize = (localSize ?: 0L).coerceAtLeast(0L),
+        localModified = (localModified ?: 0L).coerceAtLeast(0L),
+        remoteSize = (remoteSize ?: 0L).coerceAtLeast(0L),
+        remoteModified = (remoteModified ?: 0L).coerceAtLeast(0L),
+        remoteEtag = remoteEtag,
+        localHash = localHash,
+        integrityMismatch = false,
+        tombstone = tombstone,
+        removedRelativePath = if (tombstone) null else relativePath,
+        checksumVerified = false,
+        ambiguousRecovery = false,
+    )
+
+    private suspend fun recordJournalFailure(
+        recorder: TransferJournalRecorder,
+        action: JournalAction,
+        relativePath: String,
+        local: LocalFile?,
+        record: SyncedFileRecord?,
+        error: Exception,
+        backupRef: String? = null,
+        ambiguous: Boolean = false,
+        clearBackupRef: Boolean = false,
+    ) {
+        if (!recorder.isStarted) return
+        try {
+            if (error is UploadIntegrityException &&
+                (action == JournalAction.UPLOAD || action == JournalAction.REPLACE_UPLOAD)
+            ) {
+                recorder.recordIntegrityMarker(
+                    action = action,
+                    relativePath = relativePath,
+                    snapshot = journalSnapshot(local = local, record = record),
+                    remoteSize = error.remoteSize,
+                )
+            } else if (ambiguous &&
+                (action == JournalAction.UPLOAD || action == JournalAction.REPLACE_UPLOAD ||
+                    action == JournalAction.DELETE_LOCAL)
+            ) {
+                recorder.recordFailure(
+                    action = action,
+                    relativePath = relativePath,
+                    errorClass = null,
+                    stage = JournalStage.AMBIGUOUS,
+                    backupRef = backupRef,
+                    clearBackupRef = clearBackupRef,
+                )
+            } else {
+                recorder.recordFailure(
+                    action = action,
+                    relativePath = relativePath,
+                    errorClass = TransferJournalRecorder.errorClassFor(error),
+                    stage = JournalStage.FAILED,
+                    backupRef = backupRef,
+                    clearBackupRef = clearBackupRef,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Journal failure recording is auxiliary and never crashes sync;
+            // the durable intent remains for S3b reconciliation.
+        }
+    }
+
+    private suspend fun journalSetPhase(phase: JournalRunPhase) {
+        val recorder = activeJournalRecorder ?: return
+        if (!recorder.isStarted) return
+        try {
+            recorder.setPhase(phase)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Run phase metadata is best-effort.
+        }
+    }
+
     private suspend fun runRule(
         rule: FolderRule,
         state: AppState,
@@ -1149,43 +1323,106 @@ class SyncEngine(
         val startedMs = deps.monotonicClockMs()
         val stats = RuleRunStats()
         setActiveHashCache(null)
+        val journalRecorder = if (deps.journalStore != null) {
+            val profile = state.profiles.firstOrNull { it.id == rule.profileId }
+            profile?.let { journalProfile ->
+                TransferJournalRecorder(
+                    journalStore = deps.journalStore,
+                    syncStore = deps.store,
+                    rule = rule,
+                    profile = journalProfile,
+                    clock = { deps.clock.now() },
+                    hooks = deps.journalHooks,
+                ).also { recorder ->
+                    recorder.start(state)
+                    activeJournalRecorder = recorder
+                }
+            }
+        } else {
+            null
+        }
+        var summaryForJournal: RunSummary? = null
         val summary = try {
-            runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
-        } catch (e: CancellationException) {
-            val partial = stats.toSummary(cancelled = true)
-            withContext(kotlinx.coroutines.NonCancellable) {
-                recordRuleObservability(
-                    rule = rule,
-                    summary = partial,
-                    collector = collector,
-                    startedMs = startedMs,
-                )
-            }
-            throw e
-        } catch (e: Exception) {
-            val partial = stats.toSummary(extraErrors = 1)
-            withContext(kotlinx.coroutines.NonCancellable) {
-                recordRuleObservability(
-                    rule = rule,
-                    summary = partial,
-                    collector = collector,
-                    startedMs = startedMs,
-                )
-            }
-            throw RuleRunFailure(partial, e)
-        } finally {
-            // SYNC-01: persist staged hash cache entries/removals on every exit
-            // path (success, early stop, error, cancellation) so interrupted
-            // baselines resume without rehashing completed files.
-            val session = takeActiveHashCache()
-            if (session != null) {
+            val result = try {
+                runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
+            } catch (e: CancellationException) {
+                val partial = stats.toSummary(cancelled = true)
                 withContext(kotlinx.coroutines.NonCancellable) {
+                    recordRuleObservability(
+                        rule = rule,
+                        summary = partial,
+                        collector = collector,
+                        startedMs = startedMs,
+                    )
+                }
+                throw e
+            } catch (e: Exception) {
+                val partial = stats.toSummary(extraErrors = 1)
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    recordRuleObservability(
+                        rule = rule,
+                        summary = partial,
+                        collector = collector,
+                        startedMs = startedMs,
+                    )
+                }
+                throw RuleRunFailure(partial, e)
+            }
+            summaryForJournal = result
+            result
+        } finally {
+            try {
+                // SYNC-01: persist staged hash cache entries/removals on every exit
+                // path (success, early stop, error, cancellation) so interrupted
+                // baselines resume without rehashing completed files.
+                val session = takeActiveHashCache()
+                if (session != null) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        try {
+                            session.flush()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Preserve base SYNC-01 behavior in both disabled and
+                            // journal-enabled modes: cache persistence is
+                            // best-effort and never fails sync.
+                        }
+                    }
+                }
+            } finally {
+                val recorder = activeJournalRecorder
+                activeJournalRecorder = null
+                if (recorder != null) {
                     try {
-                        session.flush()
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            if (recorder.isStarted) {
+                                val s = summaryForJournal
+                                val status = when {
+                                    s == null -> JournalRunStatus.INTERRUPTED
+                                    s.paused -> JournalRunStatus.PAUSED
+                                    s.cancelled -> JournalRunStatus.INTERRUPTED
+                                    s.safetyBlocked -> JournalRunStatus.INTERRUPTED
+                                    s.errors > 0 -> JournalRunStatus.INTERRUPTED
+                                    // A failed record/listing merge (even with
+                                    // zero transfer errors) must retain entries
+                                    // and never look like a clean FINISHED run.
+                                    !recorder.recordMergeSucceeded -> JournalRunStatus.INTERRUPTED
+                                    else -> JournalRunStatus.FINISHED
+                                }
+                                val cleanSuccess = s != null &&
+                                    status == JournalRunStatus.FINISHED &&
+                                    s.errors == 0 &&
+                                    !s.paused &&
+                                    !s.cancelled &&
+                                    !s.safetyBlocked &&
+                                    recorder.recordMergeSucceeded
+                                recorder.finish(status, cleanSuccess)
+                            }
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        // Cache persistence is best-effort and never fails sync.
+                        // Journal store failures are fail-safe and never fail sync.
                     }
                 }
             }
@@ -1999,6 +2236,7 @@ class SyncEngine(
         // Honor a pause/cancel requested during scanning/planning before any
         // transfer starts; loops also re-check before every file action.
         shouldStopAtBoundary()
+        journalSetPhase(JournalRunPhase.TRANSFERRING)
 
         try {
         processPlannedUploads(
@@ -2116,6 +2354,7 @@ class SyncEngine(
             verifyRemoteContent = verifyRemoteContent,
         )
         shouldStopAtBoundary()
+        journalSetPhase(JournalRunPhase.DELETING)
         processDeletePropagation(
             client = client,
             rule = rule,
@@ -2157,6 +2396,7 @@ class SyncEngine(
         // an earlier phase observed a stop boundary.
         if (conflictPaths.isNotEmpty() && stopReason == null) {
             progress?.enterPhase(SyncPhase.CONFLICT)
+            journalSetPhase(JournalRunPhase.CONFLICT)
         }
         processConflictCopies(
             client = client,
@@ -2294,6 +2534,7 @@ class SyncEngine(
         val expiry = if (stopped) {
             ExpiryOutcome(0, emptySet(), emptySet(), 0)
         } else {
+            journalSetPhase(JournalRunPhase.DELETING)
             applyExpiry(
                 rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
                 removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
@@ -2451,6 +2692,7 @@ class SyncEngine(
         var retriesBefore = 0L
         var outcome: UploadOutcome? = null
         var uploadRetries = 0
+        var journalBegan = false
     }
 
     private class ReplaceDownloadActionState {
@@ -2487,6 +2729,8 @@ class SyncEngine(
         var transferStartedMs = 0L
         var retriesBefore = 0L
         var outcome: UploadOutcome? = null
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class DeleteRemoteActionState {
@@ -2498,6 +2742,8 @@ class SyncEngine(
         var verificationDone = false
         var transferStartedMs = 0L
         var retriesBefore = 0L
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class DeleteLocalActionState {
@@ -2507,6 +2753,8 @@ class SyncEngine(
         var local: LocalFile? = null
         var parent: FsNode? = null
         var transferStartedMs = 0L
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class ConflictActionState {
@@ -2642,8 +2890,22 @@ class SyncEngine(
             progress?.startFile(SyncPhase.UPLOADING, local.relativePath, local.size.takeIf { it >= 0L })
             s.transferStartedMs = deps.monotonicClockMs()
             s.retriesBefore = client.requestRetryCount()
+            val journal = activeJournalRecorder
             try {
-                s.outcome = uploadFile(
+                if (journal != null && !s.journalBegan) {
+                    if (!journal.beginIntent(
+                            action = JournalAction.UPLOAD,
+                            relativePath = path,
+                            snapshot = journalSnapshot(local = local, record = recordByPath[path]),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                }
+                val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, state.remoteDirCache, state.ensuredDirs,
                     disableDepth0Stat = profile.disableDepth0Stat,
@@ -2651,6 +2913,28 @@ class SyncEngine(
                     verifyRemoteContent = verifyRemoteContent,
                 )
                 s.uploadRetries = transferRetriesSince(client, s.retriesBefore)
+                if (journal != null && s.journalBegan) {
+                    journal.afterSideEffect(JournalAction.UPLOAD, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.UPLOAD,
+                            relativePath = path,
+                            outcome = uploadJournalOutcome(outcome),
+                            stage = JournalStage.VERIFIED_DONE,
+                        )
+                    ) {
+                        // The PUT side effect was verified even though the
+                        // outcome write failed: account quota and verified
+                        // local hash cache, but keep record/baseline protected
+                        // and leave the durable intent untouched.
+                        quotaBudget.spend(outcome.remoteSize)
+                        hashCache.recordKnown(
+                            path, outcome.localSize, outcome.localModified, outcome.localHash,
+                        )
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                s.outcome = outcome
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2710,6 +2994,19 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             state.protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.UPLOAD,
+                        relativePath = path,
+                        local = s.local,
+                        record = recordByPath[path],
+                        error = e,
+                        ambiguous = e !is UploadIntegrityException && isAmbiguousUploadFailure(e),
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -2920,15 +3217,72 @@ class SyncEngine(
 
         private suspend fun trash(path: String, s: DeleteRemoteActionState) {
             if (s.aborted || s.stopped || s.done) return
+            val journal = activeJournalRecorder
+            val record = recordByPath[path]
+            var prepared: RemoteTrashTarget? = null
             try {
-                moveRemoteToTrash(
+                if (journal != null && !s.journalBegan) {
+                    // Precompute the exact trash destination so the durable
+                    // intent carries backupRef before the MOVE side effect.
+                    val target = prepareRemoteTrashTarget(
+                        client, rule, s.full, path.substringAfterLast('/'),
+                        fileNameKey, now,
+                    )
+                    prepared = target
+                    if (!journal.beginIntent(
+                            action = JournalAction.DELETE_REMOTE,
+                            relativePath = path,
+                            snapshot = journalSnapshot(
+                                local = null,
+                                record = record,
+                                remoteSize = remoteByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                                backupRef = target.destination,
+                            ),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        releaseRemoteTrashTarget(target)
+                        prepared = null
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                    s.journalBackupRef = target.destination
+                }
+                val backup = moveRemoteToTrash(
                     client, rule, s.full, path.substringAfterLast('/'),
                     fileNameKey, s.strongEtag, ensuredDirs, now,
+                    preparedTarget = prepared,
                 )
+                if (journal != null && s.journalBegan) {
+                    if (s.journalBackupRef == null) s.journalBackupRef = backup
+                    journal.afterSideEffect(JournalAction.DELETE_REMOTE, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.DELETE_REMOTE,
+                            relativePath = path,
+                            outcome = deleteJournalOutcome(
+                                relativePath = path,
+                                record = record,
+                                remoteSize = remoteByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                            ),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFailure(path, s, e)
+            } finally {
+                prepared?.let { releaseRemoteTrashTarget(it) }
             }
         }
 
@@ -2961,6 +3315,21 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    val notMoved = e is RemoteTrashMoveFailure && !e.moved
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.DELETE_REMOTE,
+                        relativePath = path,
+                        local = null,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = if (notMoved) null else s.journalBackupRef,
+                        clearBackupRef = notMoved,
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -3082,15 +3451,66 @@ class SyncEngine(
             if (s.aborted || s.skip || s.done) return
             val local = s.local ?: return
             val parent = s.parent ?: return
+            val journal = activeJournalRecorder
+            val record = recordByPath[path]
+            var preparedName: String? = null
             try {
-                moveLocalToTrash(
+                if (journal != null && !s.journalBegan) {
+                    // Precompute the exact local trash sibling name so the
+                    // durable intent carries backupRef before the rename/copy.
+                    val name = prepareLocalTrashName(parent, path.substringAfterLast('/'), now)
+                    preparedName = name
+                    if (!journal.beginIntent(
+                            action = JournalAction.DELETE_LOCAL,
+                            relativePath = path,
+                            snapshot = journalSnapshot(
+                                local = local,
+                                record = record,
+                                backupRef = name,
+                            ),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        releaseLocalTrashReservation(parent.uri, name)
+                        preparedName = null
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                    s.journalBackupRef = name
+                }
+                val trashNode = moveLocalToTrash(
                     parent, local.node, path.substringAfterLast('/'), now,
                     root = root,
+                    preparedName = preparedName,
                 )
+                if (journal != null && s.journalBegan) {
+                    if (s.journalBackupRef == null) s.journalBackupRef = trashNode.name
+                    journal.afterSideEffect(JournalAction.DELETE_LOCAL, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.DELETE_LOCAL,
+                            relativePath = path,
+                            outcome = deleteJournalOutcome(
+                                relativePath = path,
+                                record = record,
+                                localSize = local.size,
+                                localModified = local.lastModified,
+                                localHash = record?.localHash,
+                            ),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFailure(path, s, e)
+            } finally {
+                preparedName?.let { releaseLocalTrashReservation(parent.uri, it) }
             }
         }
 
@@ -3123,6 +3543,23 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    val trashFailure = e as? LocalTrashMoveFailure
+                    val actualRef = trashFailure?.actualTrashRef
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.DELETE_LOCAL,
+                        relativePath = path,
+                        local = s.local,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = actualRef ?: s.journalBackupRef,
+                        ambiguous = actualRef != null,
+                        clearBackupRef = trashFailure != null && actualRef == null,
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -3549,7 +3986,45 @@ class SyncEngine(
             if (s.skip || s.stopped || s.aborted || s.done) return
             if (s.etag != null) return
             val full = s.full
+            val journal = activeJournalRecorder
+            val local = s.local ?: localByPath[path]
+            var prepared: RemoteTrashTarget? = null
             try {
+                if (journal != null && !s.journalBegan) {
+                    val target = prepareRemoteTrashTarget(
+                        client, rule, full, path.substringAfterLast('/'),
+                        fileNameKey, now,
+                    )
+                    prepared = target
+                    val currentLocalHash = if (local != null) {
+                        hashCache.cachedOrHash(local)
+                    } else {
+                        null
+                    }
+                    if (!journal.beginIntent(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            snapshot = journalSnapshot(
+                                local = local,
+                                record = recordByPath[path],
+                                remoteSize = remoteByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                                backupRef = target.destination,
+                                localHash = currentLocalHash,
+                                useRecordLocalHash = false,
+                            ),
+                            stage = JournalStage.REMOTE_TRASH_INTENT,
+                        )
+                    ) {
+                        releaseRemoteTrashTarget(target)
+                        prepared = null
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                    s.journalBackupRef = target.destination
+                }
                 val check = verifyRemoteUnchangedBeforeMutation(
                     client, full,
                     expectedSize = remoteByPath[path],
@@ -3561,22 +4036,73 @@ class SyncEngine(
                 enforceRemoteUnchangedBeforeMutation(
                     check, rule, full, "replace upload", messages, profile,
                 )
-                moveRemoteToTrash(
+                val backup = moveRemoteToTrash(
                     client, rule, full, path.substringAfterLast('/'),
                     fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
+                    preparedTarget = prepared,
                 )
+                if (journal != null && s.journalBegan) {
+                    if (s.journalBackupRef == null) s.journalBackupRef = backup
+                    journal.afterSideEffect(JournalAction.REPLACE_UPLOAD, path)
+                    if (!journal.updateStage(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            stage = JournalStage.REMOTE_TRASHED,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFailure(path, s, e)
+            } finally {
+                prepared?.let { releaseRemoteTrashTarget(it) }
             }
         }
 
         private suspend fun upload(path: String, s: ReplaceUploadActionState) {
             if (s.skip || s.stopped || s.aborted || s.done) return
             val local = s.local ?: return
+            val journal = activeJournalRecorder
             try {
-                s.outcome = uploadFile(
+                if (journal != null) {
+                    if (!s.journalBegan) {
+                        val currentLocalHash = hashCache.cachedOrHash(local)
+                        if (!journal.beginIntent(
+                                action = JournalAction.REPLACE_UPLOAD,
+                                relativePath = path,
+                                snapshot = journalSnapshot(
+                                    local = local,
+                                    record = recordByPath[path],
+                                    remoteSize = remoteByPath[path],
+                                    remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                    remoteModified = remoteModifiedByPath[path],
+                                    localHash = currentLocalHash,
+                                    useRecordLocalHash = false,
+                                ),
+                                stage = JournalStage.IN_FLIGHT,
+                            )
+                        ) {
+                            handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                            return
+                        }
+                        s.journalBegan = true
+                    } else if (!journal.updateStage(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            stage = JournalStage.IN_FLIGHT,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, remoteDirCache, ensuredDirs,
                     replaceEtag = s.etag,
@@ -3584,6 +4110,28 @@ class SyncEngine(
                     onProgress = { progress?.updateCurrentFileBytes(it) },
                     verifyRemoteContent = verifyRemoteContent,
                 )
+                if (journal != null && s.journalBegan) {
+                    journal.afterSideEffect(JournalAction.REPLACE_UPLOAD, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            outcome = uploadJournalOutcome(outcome),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        // Verified PUT side effect: account quota/verified
+                        // local hash cache while keeping record/baseline
+                        // protected and the durable intent unchanged.
+                        spendQuota(outcome.remoteSize)
+                        hashCache.recordKnown(
+                            path, outcome.localSize, outcome.localModified, outcome.localHash,
+                        )
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                s.outcome = outcome
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3640,6 +4188,22 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    val notMoved = e is RemoteTrashMoveFailure && !e.moved
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.REPLACE_UPLOAD,
+                        relativePath = path,
+                        local = s.local ?: replaceLocal,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = if (notMoved) null else s.journalBackupRef,
+                        ambiguous = e !is UploadIntegrityException && isAmbiguousUploadFailure(e),
+                        clearBackupRef = notMoved,
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -8701,10 +9265,15 @@ class SyncEngine(
     }
 
     /** Unique hidden sibling name: `.wds-trash-<UTC timestamp>-<originalName>`. */
-    private fun uniqueLocalTrashName(parent: FsNode, baseName: String, nowMs: Long): String {
+    private fun uniqueLocalTrashName(
+        parent: FsNode,
+        baseName: String,
+        nowMs: Long,
+        reserved: Set<String> = emptySet(),
+    ): String {
         val stamp = formatTrashStamp(nowMs)
         val existing = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
-            .getOrDefault(emptySet())
+            .getOrDefault(emptySet()) + reserved
         val first = "$LOCAL_TRASH_PREFIX$stamp-$baseName"
         if (first !in existing) return first
         var index = 2
@@ -8717,11 +9286,67 @@ class SyncEngine(
     }
 
     /**
+     * Reserves a unique local trash sibling name before a durable journaled
+     * intent (per-parent mutex + in-memory reservation set), so the persisted
+     * backupRef names the exact file the later move will create. Listing
+     * failures fail closed instead of guessing from an empty directory.
+     * Callers must pass the name to [moveLocalToTrash] or release the
+     * reservation when the intent is rejected before any move.
+     */
+    private suspend fun prepareLocalTrashName(
+        parent: FsNode,
+        baseName: String,
+        nowMs: Long,
+    ): String = localTrashMutexes.computeIfAbsent(parent.uri) { Mutex() }.withLock {
+        val reserved = localTrashReservations.computeIfAbsent(parent.uri) {
+            ConcurrentHashMap.newKeySet()
+        }
+        val existing = try {
+            deps.fs.children(parent).mapNotNull { it.name }.toSet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException(
+                "could not list local folder to select a trash name for $baseName: " +
+                    (e.message ?: e.javaClass.simpleName),
+                e,
+            )
+        } + reserved
+        val stamp = formatTrashStamp(nowMs)
+        val first = "$LOCAL_TRASH_PREFIX$stamp-$baseName"
+        val name = if (first !in existing) {
+            first
+        } else {
+            var candidate: String? = null
+            var index = 2
+            while (index < MAX_LOCAL_TRASH_NAME_ATTEMPTS + 2) {
+                val next = "$first-$index"
+                if (next !in existing) {
+                    candidate = next
+                    break
+                }
+                index++
+            }
+            candidate ?: throw IOException("could not find a unique local trash name for $baseName")
+        }
+        reserved += name
+        name
+    }
+
+    private fun releaseLocalTrashReservation(parentUri: String, name: String) {
+        localTrashReservations[parentUri]?.remove(name)
+    }
+
+    /**
      * Moves [node] into a hidden trash sibling in [parent]. Tries the
      * provider's rename first and falls back to copy-then-delete only when
      * rename is unsupported AND the complete copy was verified; the original
      * is never deleted without a confirmed trash copy. Returns the moved
      * trash node. Failure leaves the original untouched (throws IOException).
+     * A journal-prepared move ([preparedName]) revalidates uniqueness under
+     * the move lock, moves to the exact target and verifies the actual trash
+     * node matches it; provider suffix/rename mismatches fail closed and
+     * restore the original path when possible.
      */
     private suspend fun moveLocalToTrash(
         parent: FsNode,
@@ -8730,6 +9355,125 @@ class SyncEngine(
         nowMs: Long,
         root: FsNode? = null,
         allowCopyFallback: Boolean = true,
+        preparedName: String? = null,
+    ): FsNode {
+        return try {
+            moveLocalToTrashInternal(
+                parent, node, baseName, nowMs, root, allowCopyFallback, preparedName,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LocalTrashMoveFailure) {
+            throw e
+        } catch (e: Exception) {
+            if (preparedName != null) {
+                throw LocalTrashMoveFailure(
+                    null,
+                    e.message ?: "could not move $baseName to trash",
+                    e,
+                )
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Verifies a provider rename performed for a prepared journaled move.
+     * Exact target match succeeds; a suffixed/renamed node is restored to the
+     * original [baseName] when possible and otherwise reported as failure
+     * with the actual safe trash reference (never a mismatched backupRef).
+     */
+    private suspend fun verifyPreparedLocalRename(
+        parent: FsNode,
+        node: FsNode,
+        baseName: String,
+        targetName: String,
+        beforeNames: Set<String>,
+    ): FsNode {
+        val afterChildren = try {
+            deps.fs.children(parent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (afterChildren != null) {
+            afterChildren.firstOrNull { it.isFile && it.exists() && it.name == targetName }
+                ?.let { return it }
+        } else if (node.exists() && node.isFile && node.name == targetName) {
+            // Post-move listing unavailable: accept only an exact node-name match.
+            return node
+        }
+        val after = afterChildren.orEmpty()
+        val actualNode = after.firstOrNull { child ->
+            val name = child.name ?: return@firstOrNull false
+            child.isFile && child.exists() && name != targetName &&
+                name != baseName && name !in beforeNames && name.startsWith(targetName)
+        } ?: after.firstOrNull { child ->
+            val name = child.name ?: return@firstOrNull false
+            child.isFile && child.exists() && name != targetName &&
+                name != baseName && name !in beforeNames
+        } ?: node.takeIf {
+            it.exists() && it.isFile && it.name != baseName && it.name != targetName
+        }
+        val actualName = actualNode?.name
+        val originalAbsent = afterChildren == null ||
+            after.none { it.isFile && it.exists() && it.name == baseName }
+        var restoreAttempted = false
+        if (actualNode != null && originalAbsent) {
+            restoreAttempted = runCatching { deps.fs.rename(actualNode, baseName) }.getOrDefault(false)
+        }
+        if (restoreAttempted) {
+            val afterRestore = try {
+                deps.fs.children(parent)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (afterRestore != null) {
+                val original = afterRestore.firstOrNull {
+                    it.isFile && it.exists() && it.name == baseName
+                }
+                val leftover = afterRestore.firstOrNull { child ->
+                    val name = child.name ?: return@firstOrNull false
+                    child.isFile && child.exists() && name != baseName && name !in beforeNames
+                }
+                if (original != null && leftover == null) {
+                    throw LocalTrashMoveFailure(
+                        null,
+                        "provider renamed local trash target '$targetName' " +
+                            "(got '${actualName.orEmpty()}'); original $baseName restored safely",
+                    )
+                }
+            } else if (actualNode?.name == baseName && actualNode.exists()) {
+                throw LocalTrashMoveFailure(
+                    null,
+                    "provider renamed local trash target '$targetName'; original $baseName restored safely",
+                )
+            }
+        }
+        val remainingName = actualNode?.takeIf { it.exists() && it.isFile }?.name ?: actualName
+        val safeRef = remainingName?.takeIf {
+            it.isNotBlank() && it != baseName && SafetyPaths.isSafeSegment(it) &&
+                TransferJournal.isValidRelativePath(it)
+        }
+        throw LocalTrashMoveFailure(
+            safeRef,
+            "provider renamed local trash target '$targetName' to " +
+                "'${remainingName.orEmpty()}'; failed closed" +
+                if (safeRef != null) " with actual trash reference" else " without trash reference",
+        )
+    }
+
+    private suspend fun moveLocalToTrashInternal(
+        parent: FsNode,
+        node: FsNode,
+        baseName: String,
+        nowMs: Long,
+        root: FsNode? = null,
+        allowCopyFallback: Boolean = true,
+        preparedName: String? = null,
     ): FsNode {
         // SYNC-15: only a resolved regular child file under the rule root may
         // be moved/deleted; blank/root/traversal targets and directories fail
@@ -8751,117 +9495,193 @@ class SyncEngine(
             throw IOException("local trash target name mismatch or unknown (blocked)")
         }
         return localTrashMutexes.computeIfAbsent(parent.uri) { Mutex() }.withLock {
-            val targetName = uniqueLocalTrashName(parent, baseName, nowMs)
-            val before = runCatching { deps.fs.children(parent).mapNotNull { it.name }.toSet() }
-                .getOrDefault(emptySet())
-            val renamed = runCatching { deps.fs.rename(node, targetName) }.getOrDefault(false)
-            if (renamed) {
-                val after = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
-                    .filter { it.isFile && it.exists() }
-                after.firstOrNull { it.name == targetName }?.let { return@withLock it }
-                after.firstOrNull { child ->
-                    val n = child.name ?: return@firstOrNull false
-                    n !in before && n.startsWith(targetName)
-                }?.let { return@withLock it }
-            }
-            val sourceStillNamed = runCatching {
-                deps.fs.children(parent).any { it.isFile && it.name == baseName && it.exists() }
-            }.getOrDefault(false)
-            if (!allowCopyFallback) {
-                throw IOException(
-                    "could not move $baseName to trash (provider cannot rename; " +
-                        "safe replacement requires provider rename support)",
+            val reserved = localTrashReservations[parent.uri]
+            val targetName = preparedName ?: uniqueLocalTrashName(
+                parent, baseName, nowMs, reserved ?: emptySet(),
+            )
+            if (preparedName != null &&
+                (!SafetyPaths.isSafeSegment(preparedName) ||
+                    !preparedName.startsWith(LOCAL_TRASH_PREFIX))
+            ) {
+                releaseLocalTrashReservation(parent.uri, preparedName)
+                throw LocalTrashMoveFailure(
+                    null, "unsafe local trash target blocked (UNSAFE_PATH)",
                 )
             }
-            if (!sourceStillNamed) {
-                throw IOException("could not move $baseName to trash (source not found after rename)")
-            }
-            // Fail closed when the provider does not report a size: a short read
-            // could otherwise leave a truncated trash copy and delete the original.
-            val expected = node.size
-            if (expected < 0) {
-                throw IOException("could not move $baseName to trash safely (source size is unknown; refusing copy-then-delete)")
-            }
-            val copy = deps.fs.createFile(parent, MimeTypes.of(baseName), targetName)
-                ?: throw IOException("could not move $baseName to trash (rename unsupported and copy failed)")
-            if (copy.name != null && copy.name != targetName) {
-                runCatching { deps.fs.delete(copy) }
-                throw IOException("could not move $baseName to trash (provider renamed the trash copy)")
-            }
             try {
-                var copied = 0L
-                val sourceDigest = MessageDigest.getInstance("SHA-256")
-                val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
-                input.use { inp ->
-                    val output = deps.fs.openOutput(copy, "wt")
-                        ?: throw IOException("Cannot write trash copy of $baseName")
-                    output.use { out ->
-                        val buffer = ByteArray(COPY_BUFFER_SIZE)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = inp.read(buffer)
-                            if (n < 0) break
-                            if (n > 0) {
-                                out.write(buffer, 0, n)
-                                copied += n
-                                sourceDigest.update(buffer, 0, n)
-                                if (copied > expected) {
-                                    throw IOException(
-                                        "trash copy of $baseName is larger than source ($copied > $expected bytes)",
-                                    )
+                val before: Set<String>
+                if (preparedName != null) {
+                    // Revalidate under the move lock: listing failures and any
+                    // collision at the precomputed target fail closed before
+                    // any provider mutation.
+                    val children = try {
+                        deps.fs.children(parent)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw LocalTrashMoveFailure(
+                            null,
+                            "could not list local folder before trash move: " +
+                                (e.message ?: e.javaClass.simpleName),
+                            e,
+                        )
+                    }
+                    before = children.mapNotNull { it.name }.toSet()
+                    if (targetName in before) {
+                        throw LocalTrashMoveFailure(
+                            null, "local trash target already exists: $targetName",
+                        )
+                    }
+                    if (!node.exists() || !node.isFile ||
+                        (node.name ?: SafetyPaths.documentBaseName(node.uri)) != baseName
+                    ) {
+                        throw LocalTrashMoveFailure(
+                            null, "local trash source missing or changed: $baseName",
+                        )
+                    }
+                } else {
+                    before = runCatching {
+                        deps.fs.children(parent).mapNotNull { it.name }.toSet()
+                    }.getOrDefault(emptySet())
+                }
+                val renamed = runCatching { deps.fs.rename(node, targetName) }.getOrDefault(false)
+                if (renamed) {
+                    if (preparedName != null) {
+                        return@withLock verifyPreparedLocalRename(
+                            parent, node, baseName, targetName, before,
+                        )
+                    }
+                    val after = runCatching { deps.fs.children(parent) }.getOrDefault(emptyList())
+                        .filter { it.isFile && it.exists() }
+                    after.firstOrNull { it.name == targetName }?.let { return@withLock it }
+                    after.firstOrNull { child ->
+                        val n = child.name ?: return@firstOrNull false
+                        n !in before && n.startsWith(targetName)
+                    }?.let { return@withLock it }
+                }
+                val sourceStillNamed = if (preparedName != null) {
+                    val children = try {
+                        deps.fs.children(parent)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw LocalTrashMoveFailure(
+                            null,
+                            "could not list local folder after trash move: " +
+                                (e.message ?: e.javaClass.simpleName),
+                            e,
+                        )
+                    }
+                    children.any { it.isFile && it.name == baseName && it.exists() }
+                } else {
+                    runCatching {
+                        deps.fs.children(parent).any {
+                            it.isFile && it.name == baseName && it.exists()
+                        }
+                    }.getOrDefault(false)
+                }
+                if (!allowCopyFallback) {
+                    throw IOException(
+                        "could not move $baseName to trash (provider cannot rename; " +
+                            "safe replacement requires provider rename support)",
+                    )
+                }
+                if (!sourceStillNamed) {
+                    throw IOException("could not move $baseName to trash (source not found after rename)")
+                }
+                // Fail closed when the provider does not report a size: a short read
+                // could otherwise leave a truncated trash copy and delete the original.
+                val expected = node.size
+                if (expected < 0) {
+                    throw IOException("could not move $baseName to trash safely (source size is unknown; refusing copy-then-delete)")
+                }
+                val copy = deps.fs.createFile(parent, MimeTypes.of(baseName), targetName)
+                    ?: throw IOException("could not move $baseName to trash (rename unsupported and copy failed)")
+                if (copy.name != targetName) {
+                    runCatching { deps.fs.delete(copy) }
+                    if (preparedName != null) {
+                        throw LocalTrashMoveFailure(
+                            null,
+                            "could not move $baseName to trash (provider renamed the trash copy)",
+                        )
+                    }
+                    if (copy.name != null) {
+                        throw IOException("could not move $baseName to trash (provider renamed the trash copy)")
+                    }
+                }
+                try {
+                    var copied = 0L
+                    val sourceDigest = MessageDigest.getInstance("SHA-256")
+                    val input = deps.fs.openInput(node) ?: throw IOException("Cannot read $baseName")
+                    input.use { inp ->
+                        val output = deps.fs.openOutput(copy, "wt")
+                            ?: throw IOException("Cannot write trash copy of $baseName")
+                        output.use { out ->
+                            val buffer = ByteArray(COPY_BUFFER_SIZE)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = inp.read(buffer)
+                                if (n < 0) break
+                                if (n > 0) {
+                                    out.write(buffer, 0, n)
+                                    copied += n
+                                    sourceDigest.update(buffer, 0, n)
+                                    if (copied > expected) {
+                                        throw IOException(
+                                            "trash copy of $baseName is larger than source ($copied > $expected bytes)",
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                    if (copied != expected) {
+                        throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
+                    }
+                    if (!copy.exists() || !copy.isFile) {
+                        throw IOException("trash copy of $baseName is missing")
+                    }
+                    if (copy.size != expected) {
+                        throw IOException("trash copy of $baseName has the wrong size")
+                    }
+                    val copyHash = deps.fs.openInput(copy)?.use { ContentHash.sha256(it) }
+                        ?: throw IOException("Cannot verify trash copy of $baseName")
+                    val copiedSourceHash = ContentHash.hex(sourceDigest.digest())
+                    val sourceHashAfterCopy = deps.fs.openInput(node)?.use { ContentHash.sha256(it) }
+                        ?: throw IOException("Cannot verify original $baseName after trash copy")
+                    if (copyHash != copiedSourceHash || sourceHashAfterCopy != copyHash) {
+                        throw IOException("trash copy of $baseName content does not match original")
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!deps.fs.delete(node)) {
+                        throw IOException("could not remove original $baseName after trash copy")
+                    }
+                    return@withLock copy
+                } catch (e: CancellationException) {
+                    runCatching { if (copy.exists()) deps.fs.delete(copy) }
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { if (copy.exists()) deps.fs.delete(copy) }
+                    throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
                 }
-                if (copied != expected) {
-                    throw IOException("trash copy of $baseName is incomplete ($copied of $expected bytes)")
+            } finally {
+                if (preparedName != null) {
+                    releaseLocalTrashReservation(parent.uri, preparedName)
                 }
-                if (!copy.exists() || !copy.isFile) {
-                    throw IOException("trash copy of $baseName is missing")
-                }
-                if (copy.size != expected) {
-                    throw IOException("trash copy of $baseName has the wrong size")
-                }
-                val copyHash = deps.fs.openInput(copy)?.use { ContentHash.sha256(it) }
-                    ?: throw IOException("Cannot verify trash copy of $baseName")
-                val copiedSourceHash = ContentHash.hex(sourceDigest.digest())
-                val sourceHashAfterCopy = deps.fs.openInput(node)?.use { ContentHash.sha256(it) }
-                    ?: throw IOException("Cannot verify original $baseName after trash copy")
-                if (copyHash != copiedSourceHash || sourceHashAfterCopy != copyHash) {
-                    throw IOException("trash copy of $baseName content does not match original")
-                }
-                currentCoroutineContext().ensureActive()
-                if (!deps.fs.delete(node)) {
-                    throw IOException("could not remove original $baseName after trash copy")
-                }
-                return@withLock copy
-            } catch (e: CancellationException) {
-                runCatching { if (copy.exists()) deps.fs.delete(copy) }
-                throw e
-            } catch (e: Exception) {
-                runCatching { if (copy.exists()) deps.fs.delete(copy) }
-                throw if (e is IOException) e else IOException("could not move $baseName to trash: ${e.message}", e)
             }
         }
     }
 
-    /**
-     * Moves a remote file into `<ruleRoot>/.wds-trash/` using WebDAV MOVE
-     * (Overwrite: F, optional If-Match from the listing/record ETag). Retries
-     * once with a unique suffix when the server reports a conflict (409 is
-     * indistinguishable from 412 through the boolean API; a changed source
-     * simply fails safely). Throws IOException when the move did not happen.
-     */
-    private suspend fun moveRemoteToTrash(
-        client: RemoteApi,
+    private data class RemoteTrashTarget(
+        val trashDir: String,
+        val entryName: String,
+        val destination: String,
+    )
+
+    private fun validateRemoteTrashSource(
         rule: FolderRule,
         sourceRelative: String,
         baseName: String,
-        fileNameKey: SecretKey?,
-        ifMatchEtag: String?,
-        ensuredDirs: MutableSet<String>,
-        nowMs: Long,
     ): String {
         val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
         SafetyPaths.validateRelativePath(sourceRelative)?.let {
@@ -8880,12 +9700,36 @@ class SyncEngine(
         if (sourceRelative == trashDir || sourceRelative.startsWith("$trashDir/")) {
             throw IOException("refusing to trash an entry inside the trash directory (blocked)")
         }
-        ensureRemoteDir(client, trashDir, ensuredDirs)
+        return trashDir
+    }
+
+    /**
+     * Precomputes and reserves a unique safe remote trash destination before
+     * a durable journal intent so the persisted backupRef exactly names the
+     * file the later MOVE will create (per-trash-dir serialization, unique
+     * suffixing and encryption naming are all resolved here).
+     */
+    private suspend fun prepareRemoteTrashTarget(
+        client: RemoteApi,
+        rule: FolderRule,
+        sourceRelative: String,
+        baseName: String,
+        fileNameKey: SecretKey?,
+        nowMs: Long,
+    ): RemoteTrashTarget {
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        val trashDir = validateRemoteTrashSource(rule, sourceRelative, baseName)
         return remoteTrashMutexes.computeIfAbsent(trashDir) { Mutex() }.withLock {
+            val reserved = remoteTrashReservations.computeIfAbsent(trashDir) {
+                ConcurrentHashMap.newKeySet()
+            }
+            val existingNames = runCatching { client.list(trashDir) }.getOrNull()
+                ?.mapNotNull { it.fileName.takeIf { name -> name.isNotEmpty() } }
+                ?.toSet()
+                .orEmpty()
             val stamp = formatTrashStamp(nowMs)
-            val strongIfMatch = strongEtagOrNull(ifMatchEtag)
             var attempt = 0
-            while (attempt < MAX_REMOTE_TRASH_NAME_ATTEMPTS) {
+            while (attempt < MAX_LOCAL_TRASH_NAME_ATTEMPTS + 2) {
                 val suffix = if (attempt == 0) "" else "-" + (attempt + 1)
                 val entryName = remoteTrashEntryName(baseName, rule, fileNameKey, stamp) + suffix
                 val destination = WebDavPaths.joinRelativePath(trashDir, entryName)
@@ -8898,19 +9742,139 @@ class SyncEngine(
                 if (!destination.startsWith("$trashDir/")) {
                     throw IOException("unsafe remote trash destination blocked (UNSAFE_PATH)")
                 }
-                val moved = try {
-                    client.moveRemote(sourceRelative, destination, strongIfMatch)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw IOException("could not move $baseName to trash: ${e.message ?: e::class.java.simpleName}", e)
+                if (entryName !in existingNames && entryName !in reserved) {
+                    reserved += entryName
+                    return@withLock RemoteTrashTarget(trashDir, entryName, destination)
                 }
-                if (moved) return@withLock destination
                 attempt++
             }
-            throw IOException(
-                "could not move $baseName to trash (remote file changed since listing or trash name conflict)",
+            throw IOException("could not find a unique remote trash name for $baseName")
+        }
+    }
+
+    private fun releaseRemoteTrashTarget(target: RemoteTrashTarget) {
+        remoteTrashReservations[target.trashDir]?.remove(target.entryName)
+    }
+
+    /**
+     * Moves a remote file into `<ruleRoot>/.wds-trash/` using WebDAV MOVE
+     * (Overwrite: F, optional If-Match from the listing/record ETag).
+     * Unprepared callers retry up to [MAX_REMOTE_TRASH_NAME_ATTEMPTS] unique
+     * suffixes when the server reports a conflict (409 is indistinguishable
+     * from 412 through the boolean API; a changed source simply fails safely).
+     * When [preparedTarget] is supplied (journaled mutation), the exact
+     * precomputed destination is used without retry so the durable backupRef
+     * matches; pre-MOVE/conflict failures are reported as not-moved (callers
+     * omit the never-created backupRef), while transport exceptions are
+     * marked possibly-moved so recovery keeps the ref. Throws IOException
+     * when the move did not happen.
+     */
+    private suspend fun moveRemoteToTrash(
+        client: RemoteApi,
+        rule: FolderRule,
+        sourceRelative: String,
+        baseName: String,
+        fileNameKey: SecretKey?,
+        ifMatchEtag: String?,
+        ensuredDirs: MutableSet<String>,
+        nowMs: Long,
+        preparedTarget: RemoteTrashTarget? = null,
+    ): String {
+        val rootRemote = WebDavPaths.normalizeRemotePath(rule.remotePath)
+        fun fail(message: String, cause: Throwable? = null): IOException =
+            if (preparedTarget != null) {
+                RemoteTrashMoveFailure(false, message, cause)
+            } else {
+                IOException(message, cause)
+            }
+        val trashDir = try {
+            validateRemoteTrashSource(rule, sourceRelative, baseName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw fail(e.message ?: "unsafe remote trash target", e)
+        }
+        if (preparedTarget != null && preparedTarget.trashDir != trashDir) {
+            throw fail("unsafe remote trash destination blocked (UNSAFE_PATH)")
+        }
+        try {
+            ensureRemoteDir(client, trashDir, ensuredDirs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw fail(
+                "could not prepare remote trash folder: ${e.message ?: e.javaClass.simpleName}", e,
             )
+        }
+        return remoteTrashMutexes.computeIfAbsent(trashDir) { Mutex() }.withLock {
+            val strongIfMatch = strongEtagOrNull(ifMatchEtag)
+            try {
+                if (preparedTarget != null) {
+                    val entryName = preparedTarget.entryName
+                    val destination = preparedTarget.destination
+                    SafetyPaths.validateRelativePath(entryName)?.let {
+                        throw fail("unsafe remote trash destination blocked (${it.name})")
+                    }
+                    SafetyPaths.validateRemoteTarget(rootRemote, destination)?.let {
+                        throw fail("unsafe remote trash destination outside rule root (${it.name})")
+                    }
+                    if (!destination.startsWith("$trashDir/")) {
+                        throw fail("unsafe remote trash destination blocked (UNSAFE_PATH)")
+                    }
+                    val moved = try {
+                        client.moveRemote(sourceRelative, destination, strongIfMatch)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Ambiguous transport/HTTP failure: MOVE might have applied;
+                        // keep backupRef for recovery instead of clearing it.
+                        throw RemoteTrashMoveFailure(
+                            true,
+                            "could not move $baseName to trash: ${e.message ?: e::class.java.simpleName}",
+                            e,
+                        )
+                    }
+                    if (moved) return@withLock destination
+                    throw fail(
+                        "could not move $baseName to trash (remote file changed since listing or trash name conflict)",
+                    )
+                }
+                val reserved = remoteTrashReservations[trashDir]
+                val stamp = formatTrashStamp(nowMs)
+                var attempt = 0
+                while (attempt < MAX_REMOTE_TRASH_NAME_ATTEMPTS) {
+                    val suffix = if (attempt == 0) "" else "-" + (attempt + 1)
+                    val entryName = remoteTrashEntryName(baseName, rule, fileNameKey, stamp) + suffix
+                    if (reserved != null && entryName in reserved) {
+                        attempt++
+                        continue
+                    }
+                    val destination = WebDavPaths.joinRelativePath(trashDir, entryName)
+                    SafetyPaths.validateRelativePath(entryName)?.let {
+                        throw IOException("unsafe remote trash destination blocked (${it.name})")
+                    }
+                    SafetyPaths.validateRemoteTarget(rootRemote, destination)?.let {
+                        throw IOException("unsafe remote trash destination outside rule root (${it.name})")
+                    }
+                    if (!destination.startsWith("$trashDir/")) {
+                        throw IOException("unsafe remote trash destination blocked (UNSAFE_PATH)")
+                    }
+                    val moved = try {
+                        client.moveRemote(sourceRelative, destination, strongIfMatch)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw IOException("could not move $baseName to trash: ${e.message ?: e::class.java.simpleName}", e)
+                    }
+                    if (moved) return@withLock destination
+                    attempt++
+                }
+                throw IOException(
+                    "could not move $baseName to trash (remote file changed since listing or trash name conflict)",
+                )
+            } finally {
+                if (preparedTarget != null) releaseRemoteTrashTarget(preparedTarget)
+            }
         }
     }
 
@@ -9229,11 +10193,15 @@ class SyncEngine(
         // RuleRecordCommitter/commitBatch lock and batching queue; every
         // commit point passes its full current merge context so the final
         // persisted state is identical to the previous direct Store write.
-        return if (recordCommitter != null) {
+        val merged = if (recordCommitter != null) {
             recordCommitter.commitBatch(newRecords, executeCommit)
         } else {
             executeCommit(newRecords)
         }
+        // XFER-07 S3a auxiliary hook: records are not trimmed until a clean
+        // normal run finalizes after this merge actually persisted.
+        activeJournalRecorder?.onRecordMerge(rule.id, merged)
+        return merged
     }
 
     /**
@@ -9598,6 +10566,33 @@ class SyncEngine(
                 return
             }
             val doc = s.doc ?: return
+            val journal = activeJournalRecorder
+            var journalBegan = false
+            if (journal != null) {
+                // Expiry is a destructive local delete with no trash copy, so
+                // backupRef is intentionally N/A/null; the durable intent is
+                // still persisted before fs.delete.
+                if (!journal.beginIntent(
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        snapshot = journalSnapshot(
+                            local = localByPath[path],
+                            record = record,
+                            remoteSize = remoteByPath[path],
+                            remoteEtag = record.remoteEtag,
+                            remoteModified = record.remoteModified,
+                        ),
+                        stage = JournalStage.IN_FLIGHT,
+                    )
+                ) {
+                    failed++
+                    protectedPaths += path
+                    messages += "${rule.name}: delete expired $path failed: $JOURNAL_UNAVAILABLE_ERROR"
+                    s.done = true
+                    return
+                }
+                journalBegan = true
+            }
             val deleteResult: Boolean? = try {
                 deps.fs.delete(doc)
             } catch (e: CancellationException) {
@@ -9607,17 +10602,63 @@ class SyncEngine(
                 protectedPaths += path
                 messages += "${rule.name}: delete expired $path failed: " +
                     (e.message ?: e.javaClass.simpleName)
+                if (journal != null && journalBegan) {
+                    recordJournalFailure(
+                        recorder = journal,
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        local = localByPath[path],
+                        record = record,
+                        error = e,
+                    )
+                }
                 null
             }
             if (deleteResult == true) {
-                deleted++
-                tombstoneKeys += recordKey(record)
+                var outcomeRecorded = true
+                if (journal != null && journalBegan) {
+                    journal.afterSideEffect(JournalAction.EXPIRY_DELETE, path)
+                    outcomeRecorded = journal.recordOutcome(
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        outcome = deleteJournalOutcome(
+                            relativePath = path,
+                            record = record,
+                            remoteSize = remoteByPath[path],
+                            remoteModified = record.remoteModified,
+                            remoteEtag = record.remoteEtag,
+                            tombstone = true,
+                        ),
+                        stage = JournalStage.VERIFIED_DONE,
+                    )
+                    if (!outcomeRecorded) {
+                        failed++
+                        protectedPaths += path
+                        messages += "${rule.name}: delete expired $path failed: $JOURNAL_WRITE_FAILED_ERROR"
+                    }
+                }
+                if (outcomeRecorded) {
+                    deleted++
+                    tombstoneKeys += recordKey(record)
+                }
+                // The local file is verified deleted even when the journal
+                // outcome write failed; never keep a stale cached hash for it.
                 hashCache?.invalidate(path)
             } else if (deleteResult == false) {
                 failed++
                 protectedPaths += path
                 messages += "${rule.name}: delete expired $path failed " +
                     "(provider refused delete)"
+                if (journal != null && journalBegan) {
+                    recordJournalFailure(
+                        recorder = journal,
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        local = localByPath[path],
+                        record = record,
+                        error = IOException("provider refused expired delete"),
+                    )
+                }
             }
             s.done = true
         }
@@ -9733,6 +10774,26 @@ class SyncEngine(
     }
 
     private class LocalWriteException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    /**
+     * Prepared local trash move failed or provider renamed the target to a
+     * different name. [actualTrashRef] is null when the original was safely
+     * restored/no trash file remains; non-null names the actual trash file to
+     * preserve for recovery (AMBIGUOUS entry).
+     */
+    private class LocalTrashMoveFailure(
+        val actualTrashRef: String?,
+        message: String,
+        cause: Throwable? = null,
+    ) : IOException(message, cause)
+
+    /** Prepared remote trash MOVE failure; [moved] is false only when no MOVE
+     * could have been applied (validation/conflict), so backupRef is omitted. */
+    private class RemoteTrashMoveFailure(
+        val moved: Boolean,
+        message: String,
+        cause: Throwable? = null,
+    ) : IOException(message, cause)
 
     private class DownloadSizeLimitException(message: String) : IOException(message)
 
