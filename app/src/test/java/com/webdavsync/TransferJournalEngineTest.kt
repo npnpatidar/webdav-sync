@@ -2832,4 +2832,270 @@ class TransferJournalEngineTest {
             assertValidJournal(journal.state, "expiry crash after intent")
         }
     }
+
+    // ---- local trash prepared-name provider mismatch fixes -------------------
+
+    @Test
+    fun localTrashProviderAutoRenameRestoresOriginalAndNeverKeepsWrongRef() {
+        val journal = FakeJournalStore()
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        val rec = f.record(
+            rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.renameOverride = { node, newName ->
+            if (node.name == "gone.txt" && newName.startsWith(".wds-trash-")) {
+                (node as FakeLocalFs.Node).name = "$newName-provider"
+                true
+            } else {
+                null
+            }
+        }
+        val s = sync(f)
+        assertEquals(1, s.errors)
+        val original = f.fs.children(root).single { it.name == "gone.txt" } as FakeLocalFs.Node
+        assertArrayEquals("restored original content", "old".toByteArray(), original.content)
+        assertTrue(
+            "no provider-suffixed trash leftover",
+            f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") },
+        )
+        val record = f.store.state.syncedFiles.single()
+        assertEquals("gone.txt", record.relativePath)
+        assertFalse("no tombstone after failed local trash", record.tombstone)
+        val entry = journal.state.entries.single()
+        assertEquals(JournalAction.DELETE_LOCAL, entry.action)
+        assertEquals(JournalStage.FAILED, entry.stage)
+        assertNull("never-created trash ref must be cleared", entry.backupRef)
+        assertNull(entry.outcome)
+        assertValidJournal(journal.state, "provider auto-rename restored")
+    }
+
+    @Test
+    fun localTrashProviderAutoRenameWhenRestoreFailsRecordsAmbiguousActualRef() {
+        val journal = FakeJournalStore()
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        val rec = f.record(
+            rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        f.fs.renameOverride = { node, newName ->
+            when {
+                node.name == "gone.txt" && newName.startsWith(".wds-trash-") -> {
+                    (node as FakeLocalFs.Node).name = "$newName-provider"
+                    true
+                }
+                newName == "gone.txt" && (node.name ?: "").startsWith(".wds-trash-") -> false
+                else -> null
+            }
+        }
+        val s = sync(f)
+        assertEquals(1, s.errors)
+        val trash = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+        val trashName = trash.name!!
+        assertTrue("provider-suffixed actual trash file exists", trashName.endsWith("-provider"))
+        assertArrayEquals("old".toByteArray(), (trash as FakeLocalFs.Node).content)
+        assertTrue(f.fs.children(root).none { it.name == "gone.txt" })
+        val record = f.store.state.syncedFiles.single()
+        assertEquals("gone.txt", record.relativePath)
+        assertFalse(record.tombstone)
+        val entry = journal.state.entries.single()
+        assertEquals(JournalAction.DELETE_LOCAL, entry.action)
+        assertEquals(JournalStage.AMBIGUOUS, entry.stage)
+        assertEquals("actual suffix ref must be recorded, never stale precomputed",
+            trashName, entry.backupRef)
+        assertNull(entry.errorClass)
+        assertNull(entry.outcome)
+        assertValidJournal(journal.state, "provider auto-rename ambiguous actual ref")
+    }
+
+    @Test
+    fun localTrashPreparedMoveRevalidatesCollisionAndListingFailureUnderLock() {
+        // Collision created after intent commit but before move lock.
+        run {
+            val journal = FakeJournalStore()
+            lateinit var f: EngineFixture
+            lateinit var root: FakeLocalFs.Node
+            var injected = false
+            val hooks = TransferJournalHooks { point, action, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED &&
+                    action == JournalAction.DELETE_LOCAL && !injected
+                ) {
+                    val backupRef = journal.state.entries.firstOrNull {
+                        it.action == JournalAction.DELETE_LOCAL && it.stage == JournalStage.IN_FLIGHT
+                    }?.backupRef
+                    if (backupRef != null) {
+                        injected = true
+                        f.fs.addFile(root, backupRef, "collision".toByteArray(), modified = 600L)
+                    }
+                }
+            }
+            f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "collided.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "collided.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            assertTrue(injected)
+            val original = f.fs.children(root).single { it.name == "collided.txt" } as FakeLocalFs.Node
+            assertArrayEquals("old".toByteArray(), original.content)
+            val blocker = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+            assertEquals("collision", String((blocker as FakeLocalFs.Node).content))
+            assertEquals("collided.txt", f.store.state.syncedFiles.single().relativePath)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.DELETE_LOCAL, entry.action)
+            assertEquals(JournalStage.FAILED, entry.stage)
+            assertNull("collision before move must clear never-created ref", entry.backupRef)
+            assertValidJournal(journal.state, "local trash collision under lock")
+        }
+        // Children listing unavailable when revalidating under move lock.
+        run {
+            val journal = FakeJournalStore()
+            lateinit var f: EngineFixture
+            lateinit var root: FakeLocalFs.Node
+            var armed = false
+            val hooks = TransferJournalHooks { point, action, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED &&
+                    action == JournalAction.DELETE_LOCAL && !armed
+                ) {
+                    armed = true
+                    f.fs.childrenError = { dir ->
+                        if (dir === root) IOException("provider listing unavailable") else null
+                    }
+                }
+            }
+            f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "listed.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "listed.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            assertTrue(armed)
+            f.fs.childrenError = null
+            assertTrue(f.fs.children(root).any { it.name == "listed.txt" })
+            assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+            assertEquals("listed.txt", f.store.state.syncedFiles.single().relativePath)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.DELETE_LOCAL, entry.action)
+            assertEquals(JournalStage.FAILED, entry.stage)
+            assertNull(entry.backupRef)
+            assertValidJournal(journal.state, "local trash listing failure under lock")
+        }
+    }
+
+    @Test
+    fun localDeleteSuccessOutcomeBackupRefMatchesActualTrashFile() {
+        val journal = FakeJournalStore()
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "matched.txt", "old".toByteArray(), modified = 500L)
+        val rec = f.record(
+            rule, local, relativePath = "matched.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        val trash = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+        assertArrayEquals("old".toByteArray(), (trash as FakeLocalFs.Node).content)
+        val verified = journal.committedStates
+            .flatMap { it.entries }
+            .last { it.action == JournalAction.DELETE_LOCAL && it.stage == JournalStage.VERIFIED_DONE }
+        assertEquals(trash.name, verified.backupRef)
+        assertValidJournal(journal.state, "local delete exact backupRef")
+    }
+
+    @Test
+    fun remotePreparedMoveConflictClearsNeverCreatedBackupRef() {
+        val journal = FakeJournalStore()
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateDeletions = true, allowMassDeletes = true,
+        )
+        val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/gone.txt", "old".toByteArray())
+        val rec = f.record(
+            rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+            remoteSize = 3, localSize = 3, localModified = 500L,
+        )
+        f.setState(listOf(rule), listOf(rec))
+        assertTrue(f.fs.delete(local))
+        f.remote.moveResultOverride = false
+        val s = sync(f)
+        assertEquals(1, s.errors)
+        assertArrayEquals("source untouched after failed MOVE", "old".toByteArray(), f.remote.files["sync/gone.txt"])
+        assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+        val entry = journal.state.entries.single()
+        assertEquals(JournalAction.DELETE_REMOTE, entry.action)
+        assertEquals(JournalStage.FAILED, entry.stage)
+        assertNull("never-created remote trash ref must be omitted", entry.backupRef)
+        assertEquals("gone.txt", f.store.state.syncedFiles.single().relativePath)
+        assertValidJournal(journal.state, "remote prepared move conflict")
+    }
+
+    @Test
+    fun protectedPriorRunsAtCapFailClosedWithoutDroppingRecoveryState() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "new.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val binding = bindingOf(f, rule)
+        val ts = f.now - 1_000L
+        val runs = (0 until TransferJournal.MAX_RUNS).map { index ->
+            runHeader(binding, "protect-$index", JournalRunStatus.INTERRUPTED, ts + index)
+        }
+        val entries = (0 until TransferJournal.MAX_RUNS).map { index ->
+            entry(
+                binding, "protect-$index", relativePath = "locked-$index.txt",
+                action = JournalAction.UPLOAD, stage = JournalStage.IN_FLIGHT,
+                updatedAt = ts + index,
+            )
+        }
+        val journal = FakeJournalStore(seededState(0L, runs, entries))
+        val engine = SyncEngine(f.deps.copy(journalStore = journal))
+        val s = runBlocking { engine.runAll() }
+        assertEquals(1, s.errors)
+        assertFalse(f.remote.files.containsKey("sync/new.txt"))
+        assertEquals(TransferJournal.MAX_RUNS, journal.state.runs.size)
+        assertEquals(TransferJournal.MAX_RUNS, journal.state.entries.size)
+        assertTrue(journal.state.entries.all { it.stage == JournalStage.IN_FLIGHT })
+        assertTrue(journal.state.entries.none { it.relativePath == "new.txt" })
+        assertValidJournal(journal.state, "protected prior runs at cap")
+    }
 }

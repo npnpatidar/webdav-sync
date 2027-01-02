@@ -454,6 +454,7 @@ class TransferJournalRecorder(
         errorClass: JournalErrorClass?,
         stage: JournalStage = JournalStage.FAILED,
         backupRef: String? = null,
+        clearBackupRef: Boolean = false,
     ): Boolean {
         if (!isStarted) return false
         if (stage != JournalStage.FAILED &&
@@ -500,7 +501,11 @@ class TransferJournalRecorder(
                 outcome = null,
                 errorClass = normalizedError,
                 integrity = false,
-                backupRef = sanitizedBackupRef ?: existing.backupRef,
+                backupRef = if (clearBackupRef) {
+                    null
+                } else {
+                    sanitizedBackupRef ?: existing.backupRef
+                },
                 updatedAtEpochMs = updatedAt,
                 expiresAtEpochMs = TransferJournal.expiresAt(updatedAt),
             )
