@@ -11,7 +11,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 internal const val JOURNAL_UNAVAILABLE_ERROR = "transfer journal unavailable"
 internal const val JOURNAL_WRITE_FAILED_ERROR = "transfer journal update failed"
@@ -121,12 +120,47 @@ class TransferJournalRecorder(
     private var currentPhase: JournalRunPhase = JournalRunPhase.SCANNING
     @Volatile
     private var currentStatus: JournalRunStatus = JournalRunStatus.ACTIVE
-    private val knownStages = ConcurrentHashMap<String, JournalStage>()
+    private val knownStagesLock = Any()
+    private val knownStages = object : LinkedHashMap<String, JournalStage>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, JournalStage>?,
+        ): Boolean = size > MAX_KNOWN_STAGE_KEYS
+    }
+    private val failedWriteKeys = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, Boolean>?,
+        ): Boolean = size > MAX_KNOWN_STAGE_KEYS
+    }
+
+    /** Test/observability helper: bounded per-run known-stage tracking size. */
+    internal val knownStageCount: Int
+        get() = synchronized(knownStagesLock) { knownStages.size }
 
     /** Redacted: never prints IDs, paths, bindings or counters. */
     override fun toString(): String =
         "TransferJournalRecorder(started=$isStarted, phase=$currentPhase, " +
             "status=$currentStatus, binding=<redacted>, run=<redacted>)"
+
+    private fun knownStage(entryKey: String): JournalStage? =
+        synchronized(knownStagesLock) { knownStages[entryKey] }
+
+    private fun rememberKnownStage(entryKey: String, stage: JournalStage) {
+        synchronized(knownStagesLock) { knownStages[entryKey] = stage }
+    }
+
+    private fun markFailedWrite(entryKey: String) {
+        synchronized(knownStagesLock) { failedWriteKeys[entryKey] = true }
+    }
+
+    private fun failedWriteProtected(entryKey: String): Boolean =
+        synchronized(knownStagesLock) { failedWriteKeys.containsKey(entryKey) }
+
+    private fun clearStageTracking() {
+        synchronized(knownStagesLock) {
+            knownStages.clear()
+            failedWriteKeys.clear()
+        }
+    }
 
     /**
      * Loads/validates the journal for a rule run: reads the expected main
@@ -160,7 +194,18 @@ class TransferJournalRecorder(
                     }
                     state = retainValidRuleBindings(state, freshState)
                     state = TransferJournal.markInterruptedRuns(state, now)
+                    // Make room for this run's header before adding it so a
+                    // journal at/above MAX_RUNS cannot wedge forever with a
+                    // CAP_EXCEEDED rejection. Protected entries/runs are never
+                    // dropped; if they alone fill the cap the subsequent
+                    // encode still fails closed.
+                    state = TransferJournal.prune(
+                        state,
+                        now,
+                        maxRuns = (TransferJournal.MAX_RUNS - 1).coerceAtLeast(0),
+                    )
                     state = ensureRunHeader(state, now)
+                    state = TransferJournal.prune(state, now)
                     state
                 }
             }
@@ -211,27 +256,33 @@ class TransferJournalRecorder(
             return false
         }
         if (!TransferJournal.isValidRelativePath(relativePath)) return false
+        if (snapshot.backupRef != null && sanitizeRef(snapshot.backupRef) == null) {
+            return false
+        }
         val entryKey = TransferJournal.entryKeyFor(rule.id, relativePath, action)
         val now = nextTimestamp()
         val entry = buildIntentEntry(entryKey, relativePath, action, stage, snapshot, now)
         if (!TransferJournal.isValidEntry(entry)) return false
         val state = persistState { current, _ ->
             val existing = TransferJournal.findEntry(current, entryKey)
-            if (existing != null) {
-                if (existing.runId == runId) {
-                    // One action may not create a second intent for the same
-                    // stable key within one run.
-                    return@persistState null
-                }
-                // Keep recovery-critical prior-run entries untouched until S3b
-                // reconciles them; only evictable FAILED/VERIFIED_DONE keys may
-                // be superseded by a fresh attempt.
-                if (existing.stage != JournalStage.FAILED &&
-                    existing.stage != JournalStage.VERIFIED_DONE
-                ) {
-                    return@persistState null
-                }
+            if (existing != null && existing.runId == runId) {
+                // One action may not create a second intent for the same
+                // stable key within one run.
+                return@persistState null
             }
+            // Keep any recovery-critical prior-run entry for the same logical
+            // path untouched until S3b reconciles it, regardless of which
+            // action created it. VERIFIED_DONE is retained too so an
+            // unmerged prior outcome is never silently overwritten. Only
+            // evictable PLANNED/FAILED attempts may be superseded.
+            val blockedPrior = current.entries.any { prior ->
+                prior.runId != runId &&
+                    prior.ruleId == rule.id &&
+                    prior.relativePath == relativePath &&
+                    prior.stage != JournalStage.PLANNED &&
+                    prior.stage != JournalStage.FAILED
+            }
+            if (blockedPrior) return@persistState null
             var next = ensureRunHeader(current, now)
             next = TransferJournal.upsertEntry(next, entry)
             next
@@ -240,7 +291,7 @@ class TransferJournalRecorder(
         if (stored.runId != runId || stored.stage != stage || stored.action != action) {
             return false
         }
-        knownStages[entryKey] = stage
+        rememberKnownStage(entryKey, stage)
         hooks.onPoint(TransferJournalHookPoint.AFTER_INTENT_COMMITTED, action, relativePath)
         return true
     }
@@ -258,6 +309,14 @@ class TransferJournalRecorder(
     ): Boolean {
         if (!isStarted) return false
         val entryKey = TransferJournal.entryKeyFor(rule.id, relativePath, action)
+        val sanitizedBackupRef = if (backupRef != null) {
+            sanitizeRef(backupRef) ?: run {
+                markFailedWrite(entryKey)
+                return false
+            }
+        } else {
+            null
+        }
         val now = nextTimestamp()
         var target: JournalEntry? = null
         val state = persistState { current, _ ->
@@ -266,7 +325,7 @@ class TransferJournalRecorder(
             val updatedAt = maxOf(existing.updatedAtEpochMs, now)
             val newEntry = existing.copy(
                 stage = stage,
-                backupRef = sanitizeRef(backupRef) ?: existing.backupRef,
+                backupRef = sanitizedBackupRef ?: existing.backupRef,
                 updatedAtEpochMs = updatedAt,
                 expiresAtEpochMs = TransferJournal.expiresAt(updatedAt),
             )
@@ -278,15 +337,23 @@ class TransferJournalRecorder(
             var next = ensureRunHeader(current, now)
             next = TransferJournal.upsertEntry(next, newEntry)
             next
-        } ?: return false
-        val stored = TransferJournal.findEntry(state, entryKey) ?: return false
+        }
+        if (state == null) {
+            markFailedWrite(entryKey)
+            return false
+        }
+        val stored = TransferJournal.findEntry(state, entryKey) ?: run {
+            markFailedWrite(entryKey)
+            return false
+        }
         val expected = target ?: return false
         if (stored.runId != runId || stored.stage != expected.stage ||
             stored.updatedAtEpochMs != expected.updatedAtEpochMs
         ) {
+            markFailedWrite(entryKey)
             return false
         }
-        knownStages[entryKey] = stage
+        rememberKnownStage(entryKey, stage)
         return true
     }
 
@@ -304,7 +371,15 @@ class TransferJournalRecorder(
     ): Boolean {
         if (!isStarted) return false
         val entryKey = TransferJournal.entryKeyFor(rule.id, relativePath, action)
-        val known = knownStages[entryKey]
+        val sanitizedBackupRef = if (backupRef != null) {
+            sanitizeRef(backupRef) ?: run {
+                markFailedWrite(entryKey)
+                return false
+            }
+        } else {
+            null
+        }
+        val known = knownStage(entryKey)
         if (known == stage) return true
         if (known == JournalStage.VERIFIED_DONE || known == JournalStage.INTEGRITY_MARKER) {
             return true
@@ -330,7 +405,7 @@ class TransferJournalRecorder(
                 outcome = sanitizedOutcome,
                 errorClass = null,
                 integrity = false,
-                backupRef = sanitizeRef(backupRef) ?: existing.backupRef,
+                backupRef = sanitizedBackupRef ?: existing.backupRef,
                 updatedAtEpochMs = updatedAt,
                 expiresAtEpochMs = TransferJournal.expiresAt(updatedAt),
             )
@@ -346,15 +421,23 @@ class TransferJournalRecorder(
             )
             next = TransferJournal.upsertEntry(next, newEntry)
             next
-        } ?: return false
-        val stored = TransferJournal.findEntry(state, entryKey) ?: return false
+        }
+        if (state == null) {
+            markFailedWrite(entryKey)
+            return false
+        }
+        val stored = TransferJournal.findEntry(state, entryKey) ?: run {
+            markFailedWrite(entryKey)
+            return false
+        }
         val expected = target ?: return false
         if (stored.runId != runId || stored.stage != expected.stage ||
             stored.outcome != expected.outcome
         ) {
+            markFailedWrite(entryKey)
             return false
         }
-        knownStages[entryKey] = stage
+        rememberKnownStage(entryKey, stage)
         hooks.onPoint(TransferJournalHookPoint.AFTER_OUTCOME_COMMITTED, action, relativePath)
         return true
     }
@@ -380,7 +463,17 @@ class TransferJournalRecorder(
             return false
         }
         val entryKey = TransferJournal.entryKeyFor(rule.id, relativePath, action)
-        val known = knownStages[entryKey]
+        val sanitizedBackupRef = if (backupRef != null) {
+            sanitizeRef(backupRef) ?: return false
+        } else {
+            null
+        }
+        if (failedWriteProtected(entryKey)) {
+            // A failed stage/outcome write after a side effect must leave the
+            // last durable intent intact; never overwrite it with FAILED.
+            return true
+        }
+        val known = knownStage(entryKey)
         if (known == JournalStage.VERIFIED_DONE || known == JournalStage.INTEGRITY_MARKER ||
             known == JournalStage.FAILED || known == JournalStage.AMBIGUOUS ||
             known == JournalStage.NEEDS_ATTENTION
@@ -407,7 +500,7 @@ class TransferJournalRecorder(
                 outcome = null,
                 errorClass = normalizedError,
                 integrity = false,
-                backupRef = sanitizeRef(backupRef) ?: existing.backupRef,
+                backupRef = sanitizedBackupRef ?: existing.backupRef,
                 updatedAtEpochMs = updatedAt,
                 expiresAtEpochMs = TransferJournal.expiresAt(updatedAt),
             )
@@ -423,7 +516,7 @@ class TransferJournalRecorder(
         if (stored.runId != runId || stored.stage != stage || stored.errorClass != normalizedError) {
             return false
         }
-        knownStages[entryKey] = stage
+        rememberKnownStage(entryKey, stage)
         return true
     }
 
@@ -439,8 +532,11 @@ class TransferJournalRecorder(
         remoteSize: Long? = null,
     ): Boolean {
         if (!isStarted) return false
+        if (snapshot.backupRef != null && sanitizeRef(snapshot.backupRef) == null) {
+            return false
+        }
         val entryKey = TransferJournal.entryKeyFor(rule.id, relativePath, action)
-        val known = knownStages[entryKey]
+        val known = knownStage(entryKey)
         if (known == JournalStage.INTEGRITY_MARKER || known == JournalStage.VERIFIED_DONE) {
             return true
         }
@@ -488,7 +584,7 @@ class TransferJournalRecorder(
         ) {
             return false
         }
-        knownStages[entryKey] = JournalStage.INTEGRITY_MARKER
+        rememberKnownStage(entryKey, JournalStage.INTEGRITY_MARKER)
         hooks.onPoint(TransferJournalHookPoint.AFTER_OUTCOME_COMMITTED, action, relativePath)
         return true
     }
@@ -539,16 +635,14 @@ class TransferJournalRecorder(
                     throw e
                 } catch (_: Exception) {
                     null
-                }
-                if (freshState != null) {
-                    val freshRule = freshState.rules.firstOrNull { it.id == rule.id }
-                    val freshProfile = freshState.profiles.firstOrNull { it.id == rule.profileId }
-                    val stillValid = freshRule != null && freshRule.enabled &&
-                        freshProfile != null && binding.matches(freshRule, freshProfile)
-                    if (!stillValid) {
-                        clearRuleFailSafe(rule.id)
-                        return@withContext
-                    }
+                } ?: return@withContext // freshness unavailable: fail closed, retain entries/no trim
+                val freshRule = freshState.rules.firstOrNull { it.id == rule.id }
+                val freshProfile = freshState.profiles.firstOrNull { it.id == rule.profileId }
+                val stillValid = freshRule != null && freshRule.enabled &&
+                    freshProfile != null && binding.matches(freshRule, freshProfile)
+                if (!stillValid) {
+                    clearRuleFailSafe(rule.id)
+                    return@withContext
                 }
                 if (trimMerged) {
                     hooks.onPoint(TransferJournalHookPoint.BEFORE_TRIM, null, null)
@@ -576,6 +670,8 @@ class TransferJournalRecorder(
             throw e
         } catch (_: Exception) {
             // Journal lifecycle persistence is fail-safe and never crashes sync.
+        } finally {
+            clearStageTracking()
         }
     }
 
@@ -792,6 +888,9 @@ class TransferJournalRecorder(
     }
 
     companion object {
+        /** Bounded per-run in-memory stage/failed-write tracking entries. */
+        private const val MAX_KNOWN_STAGE_KEYS = TransferJournal.MAX_ENTRIES
+
         /**
          * Maps an exception to a stable allowlisted journal error class using
          * derived categories only (never exception prose or server bodies).

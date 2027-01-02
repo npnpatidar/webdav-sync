@@ -1,10 +1,18 @@
 package com.webdavsync
 
+import com.webdavsync.data.AppSettings
 import com.webdavsync.data.FolderRule
 import com.webdavsync.data.ServerProfile
 import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.sync.ChecksumAlgorithm
+import com.webdavsync.sync.ContentHash
+import com.webdavsync.sync.JournalSnapshot
+import com.webdavsync.sync.LocalHashCache
+import com.webdavsync.sync.QuotaResult
+import com.webdavsync.sync.ServerCapabilities
+import com.webdavsync.sync.SyncTokenFetchResult
+import com.webdavsync.sync.TransferJournalRecorder
 import com.webdavsync.sync.ConfigArchive
 import com.webdavsync.sync.DebugBundleInput
 import com.webdavsync.sync.DiagnosticsBundle
@@ -41,6 +49,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 
@@ -1423,5 +1432,1404 @@ class TransferJournalEngineTest {
         assertTrue(f.store.state.syncedFiles.isEmpty())
         assertTrue("generation failure must not write journal", journal.calls.isEmpty())
         assertValidJournal(journal.state, "after generation sentinel")
+    }
+
+    // ---- consolidated review fixes -----------------------------------------
+
+    private fun sha(value: String): String =
+        ContentHash.sha256(ByteArrayInputStream(value.toByteArray()))
+
+    private fun uploadOutcome(
+        localSize: Long = 3L,
+        remoteSize: Long = 3L,
+        localHash: String? = "a".repeat(64),
+    ) = JournalOutcome(
+        direction = JournalOutcomeDirection.UPLOAD,
+        localSize = localSize,
+        localModified = 500L,
+        remoteSize = remoteSize,
+        remoteModified = 500L,
+        remoteEtag = null,
+        localHash = localHash,
+        integrityMismatch = false,
+        tombstone = false,
+        removedRelativePath = null,
+        checksumVerified = false,
+        ambiguousRecovery = false,
+    )
+
+    @Test
+    fun startPrunesAtAndAboveRunCapAndSubsequentJournalWritesWork() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val binding = bindingOf(f, rule)
+        val base = f.now - 20_000L
+        val runs = (0 until TransferJournal.MAX_RUNS + 2).map { index ->
+            runHeader(
+                binding, "old-$index", status = JournalRunStatus.INTERRUPTED,
+                updatedAt = base + index,
+            )
+        }
+        val entries = (0 until TransferJournal.MAX_RUNS + 2).map { index ->
+            entry(
+                binding, "old-$index", relativePath = "old-$index.txt",
+                stage = JournalStage.FAILED, errorClass = JournalErrorClass.UNKNOWN,
+                updatedAt = base + index,
+            )
+        }
+        val journal = FakeJournalStore(seededState(0L, runs, entries))
+        val engine = SyncEngine(f.deps.copy(journalStore = journal))
+        val first = runBlocking { engine.runAll() }
+        assertEquals(0, first.errors)
+        assertEquals(1, first.uploaded)
+        assertTrue("journal must stay within run cap", journal.state.runs.size <= TransferJournal.MAX_RUNS)
+        assertTrue(journal.committedStates.any { st ->
+            st.entries.any {
+                it.relativePath == "a.txt" && it.action == JournalAction.UPLOAD &&
+                    it.stage == JournalStage.IN_FLIGHT
+            }
+        })
+        assertValidJournal(journal.state, "after start at run cap")
+        f.fs.addFile(root, "b.txt", "def".toByteArray(), modified = 500L)
+        val second = runBlocking { engine.runAll() }
+        assertEquals(0, second.errors)
+        assertEquals(1, second.uploaded)
+        assertArrayEquals("def".toByteArray(), f.remote.files["sync/b.txt"])
+        assertValidJournal(journal.state, "after subsequent write at run cap")
+    }
+
+    @Test
+    fun knownStageTrackingIsBoundedAndClearedOnFinish() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val journal = FakeJournalStore()
+        val recorder = TransferJournalRecorder(
+            journalStore = journal,
+            syncStore = f.store,
+            rule = rule,
+            profile = f.profile,
+            clock = { f.now },
+        )
+        runBlocking {
+            assertTrue(recorder.start(f.store.state))
+            val total = TransferJournal.MAX_ENTRIES + 100
+            for (i in 0 until total) {
+                val path = "bulk-$i.txt"
+                assertTrue(
+                    recorder.beginIntent(
+                        action = JournalAction.UPLOAD,
+                        relativePath = path,
+                        snapshot = JournalSnapshot(
+                            localSize = 3L, localModified = 500L,
+                            localHash = "a".repeat(64), remoteSize = 3L,
+                        ),
+                    ),
+                )
+                assertTrue(
+                    recorder.recordOutcome(
+                        action = JournalAction.UPLOAD,
+                        relativePath = path,
+                        outcome = uploadOutcome(),
+                    ),
+                )
+            }
+            assertTrue(
+                "knownStages must stay bounded (was ${recorder.knownStageCount})",
+                recorder.knownStageCount <= TransferJournal.MAX_ENTRIES,
+            )
+            recorder.finish(JournalRunStatus.INTERRUPTED, trimMerged = false)
+            assertEquals(0, recorder.knownStageCount)
+            assertValidJournal(journal.state, "after large bounded run")
+        }
+    }
+
+    @Test
+    fun outcomeFailureAfterUploadPreservesIntentAndBlocksFailedOverwrite() {
+        val journal = FakeJournalStore()
+        var armed = true
+        journal.afterTransformFailure = { next ->
+            if (armed && next.entries.any {
+                    it.relativePath == "a.txt" && it.stage == JournalStage.VERIFIED_DONE
+                }
+            ) {
+                armed = false
+                true
+            } else {
+                false
+            }
+        }
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val s = sync(f)
+        assertEquals(1, s.errors)
+        assertEquals(1, f.remote.putWithChecksumCalls)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        val entry = journal.state.entries.single()
+        assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+        assertNull(entry.outcome)
+        assertTrue(journal.state.runs.single().status != JournalRunStatus.FINISHED)
+        assertValidJournal(journal.state, "after targeted outcome failure")
+        // Follow-up failure recording must never overwrite the durable intent.
+        assertFalse(journal.committedStates.any { st ->
+            st.entries.any { it.relativePath == "a.txt" && it.stage == JournalStage.FAILED }
+        })
+    }
+
+    @Test
+    fun finishLoadFailureFailsClosedRetainingEntriesWithoutTrim() {
+        val journal = FakeJournalStore()
+        var failLoad = false
+        val hooks = TransferJournalHooks { point, _, _ ->
+            if (point == TransferJournalHookPoint.AFTER_RECORD_MERGE) failLoad = true
+        }
+        val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+        f.store.onLoad = {
+            if (failLoad) throw IOException("fresh load failed")
+        }
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync", trashRetentionDays = 0)
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val s = sync(f)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.errors)
+        val entry = journal.state.entries.single()
+        assertEquals("a.txt", entry.relativePath)
+        assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+        assertTrue(
+            "run must not be marked FINISHED when finish freshness failed",
+            journal.state.runs.none { it.status == JournalRunStatus.FINISHED },
+        )
+        assertValidJournal(journal.state, "after finish load failure")
+    }
+
+    @Test
+    fun priorInFlightEntryBlocksNewIntentsAcrossActions() {
+        // Prior UPLOAD vs new UPLOAD.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+            f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+            f.setState(listOf(rule))
+            val binding = bindingOf(f, rule)
+            val oldRun = runHeader(binding, "old-run", JournalRunStatus.INTERRUPTED, f.now - 1_000L)
+            val oldEntry = entry(
+                binding, "old-run", relativePath = "a.txt",
+                action = JournalAction.UPLOAD, stage = JournalStage.IN_FLIGHT,
+                updatedAt = f.now - 1_000L,
+            )
+            val journal = FakeJournalStore(seededState(0L, listOf(oldRun), listOf(oldEntry)))
+            val engine = SyncEngine(f.deps.copy(journalStore = journal))
+            val s = runBlocking { engine.runAll() }
+            assertEquals(1, s.errors)
+            assertFalse(f.remote.files.containsKey("sync/a.txt"))
+            val retained = journal.state.entries.single { it.relativePath == "a.txt" }
+            assertEquals(JournalStage.IN_FLIGHT, retained.stage)
+            assertEquals(JournalAction.UPLOAD, retained.action)
+            assertValidJournal(journal.state, "prior upload blocks new upload")
+        }
+        // Prior UPLOAD vs new REPLACE_UPLOAD.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val binding = bindingOf(f, rule)
+            val oldRun = runHeader(binding, "old-run", JournalRunStatus.INTERRUPTED, f.now - 1_000L)
+            val oldEntry = entry(
+                binding, "old-run", relativePath = "rep.txt",
+                action = JournalAction.UPLOAD, stage = JournalStage.IN_FLIGHT,
+                updatedAt = f.now - 1_000L,
+            )
+            val journal = FakeJournalStore(seededState(0L, listOf(oldRun), listOf(oldEntry)))
+            val engine = SyncEngine(f.deps.copy(journalStore = journal))
+            val s = runBlocking { engine.runAll() }
+            assertEquals(1, s.errors)
+            assertTrue("no remote trash move after blocked replace intent", f.remote.moveCalls.isEmpty())
+            assertArrayEquals("OLD".toByteArray(), f.remote.files["sync/rep.txt"])
+            val retained = journal.state.entries.single { it.relativePath == "rep.txt" }
+            assertEquals(JournalStage.IN_FLIGHT, retained.stage)
+            assertEquals(JournalAction.UPLOAD, retained.action)
+            assertValidJournal(journal.state, "prior upload blocks new replace")
+        }
+        // Prior UPLOAD vs new DELETE_REMOTE.
+        run {
+            val f = EngineFixture()
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            val binding = bindingOf(f, rule)
+            val oldRun = runHeader(binding, "old-run", JournalRunStatus.INTERRUPTED, f.now - 1_000L)
+            val oldEntry = entry(
+                binding, "old-run", relativePath = "gone.txt",
+                action = JournalAction.UPLOAD, stage = JournalStage.IN_FLIGHT,
+                updatedAt = f.now - 1_000L,
+            )
+            val journal = FakeJournalStore(seededState(0L, listOf(oldRun), listOf(oldEntry)))
+            val engine = SyncEngine(f.deps.copy(journalStore = journal))
+            val s = runBlocking { engine.runAll() }
+            assertEquals(1, s.errors)
+            assertTrue(f.remote.moveCalls.isEmpty())
+            assertArrayEquals("old".toByteArray(), f.remote.files["sync/gone.txt"])
+            val retained = journal.state.entries.single { it.relativePath == "gone.txt" }
+            assertEquals(JournalStage.IN_FLIGHT, retained.stage)
+            assertEquals(JournalAction.UPLOAD, retained.action)
+            assertValidJournal(journal.state, "prior upload blocks new delete remote")
+        }
+    }
+
+    @Test
+    fun priorVerifiedDoneEntryIsNeverOverwrittenBeforeS3bMerge() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val binding = bindingOf(f, rule)
+        val oldRun = runHeader(binding, "old-run", JournalRunStatus.INTERRUPTED, f.now - 1_000L)
+        val oldEntry = entry(
+            binding, "old-run", relativePath = "a.txt",
+            action = JournalAction.UPLOAD, stage = JournalStage.VERIFIED_DONE,
+            outcome = uploadOutcome(), updatedAt = f.now - 1_000L,
+        )
+        val journal = FakeJournalStore(seededState(0L, listOf(oldRun), listOf(oldEntry)))
+        val engine = SyncEngine(f.deps.copy(journalStore = journal))
+        val s = runBlocking { engine.runAll() }
+        assertEquals(1, s.errors)
+        assertFalse(f.remote.files.containsKey("sync/a.txt"))
+        val retained = journal.state.entries.single { it.relativePath == "a.txt" }
+        assertEquals(JournalStage.VERIFIED_DONE, retained.stage)
+        assertNotNull(retained.outcome)
+        assertEquals(oldRun.runId, retained.runId)
+        assertValidJournal(journal.state, "prior verified done retained")
+    }
+
+    @Test
+    fun invalidSuppliedBackupRefFailsClosedAndOmittedPreservesExisting() {
+        val f = EngineFixture()
+        f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.setState(listOf(rule))
+        val journal = FakeJournalStore()
+        val recorder = TransferJournalRecorder(
+            journalStore = journal,
+            syncStore = f.store,
+            rule = rule,
+            profile = f.profile,
+            clock = { f.now },
+        )
+        runBlocking {
+            assertTrue(recorder.start(f.store.state))
+            val snapshot = JournalSnapshot(
+                localSize = 3L, localModified = 500L,
+                localHash = "a".repeat(64), remoteSize = 3L,
+                backupRef = "trash/old.txt",
+            )
+            assertTrue(
+                recorder.beginIntent(JournalAction.UPLOAD, "a.txt", snapshot),
+            )
+            assertEquals("trash/old.txt", journal.state.entries.single().backupRef)
+
+            // Invalid supplied refs fail closed and preserve the durable entry.
+            for (bad in listOf("", "   ", "../escape", "/abs", "https://x/y",
+                "a".repeat(TransferJournal.MAX_REF_CHARS + 1), "bad\nref")) {
+                assertFalse(
+                    "invalid updateStage backupRef must fail closed: [$bad]",
+                    recorder.updateStage(
+                        JournalAction.UPLOAD, "a.txt", JournalStage.IN_FLIGHT, backupRef = bad,
+                    ),
+                )
+                assertFalse(
+                    "invalid recordOutcome backupRef must fail closed: [$bad]",
+                    recorder.recordOutcome(
+                        JournalAction.UPLOAD, "a.txt", uploadOutcome(), backupRef = bad,
+                    ),
+                )
+                val durable = journal.state.entries.single()
+                assertEquals(JournalStage.IN_FLIGHT, durable.stage)
+                assertEquals("trash/old.txt", durable.backupRef)
+            }
+            assertTrue(
+                recorder.updateStage(
+                    JournalAction.UPLOAD, "a.txt", JournalStage.IN_FLIGHT,
+                    backupRef = "trash/new.txt",
+                ),
+            )
+            assertEquals("trash/new.txt", journal.state.entries.single().backupRef)
+            assertTrue(
+                recorder.updateStage(JournalAction.UPLOAD, "a.txt", JournalStage.IN_FLIGHT),
+            )
+            assertEquals(
+                "omitted backupRef must preserve existing",
+                "trash/new.txt", journal.state.entries.single().backupRef,
+            )
+            assertTrue(
+                recorder.recordOutcome(JournalAction.UPLOAD, "a.txt", uploadOutcome()),
+            )
+            assertEquals("trash/new.txt", journal.state.entries.single().backupRef)
+            assertFalse(
+                "invalid intent snapshot backupRef must fail closed",
+                recorder.beginIntent(
+                    JournalAction.UPLOAD, "b.txt",
+                    snapshot.copy(backupRef = "../bad"),
+                ),
+            )
+            assertNull(journal.state.entries.firstOrNull { it.relativePath == "b.txt" })
+            assertValidJournal(journal.state, "after backupRef validation")
+        }
+    }
+
+    @Test
+    fun replaceUploadIntentSnapshotsCurrentLocalHashNotStaleRecordHash() {
+        // Fallback (weak ETag) replace intent snapshots the edited local hash.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+                localHash = sha("OLD"),
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.REMOTE_TRASH_INTENT, entry.stage)
+            assertEquals("current local hash", sha("NEW"), entry.localHash)
+            assertNotNull("fallback replace intent carries remote trash backupRef", entry.backupRef)
+            assertTrue(entry.backupRef!!.startsWith("sync/.wds-trash/"))
+            assertValidJournal(journal.state, "replace fallback snapshot")
+        }
+        // Strong ETag replace (no remote trash) snapshots the edited local hash.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            f.remote.etags["sync/rep.txt"] = "\"old-etag\""
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+                remoteEtag = "\"old-etag\"", localHash = sha("OLD"),
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertEquals("current local hash", sha("NEW"), entry.localHash)
+            assertNull("strong replace has no remote trash backupRef", entry.backupRef)
+            assertArrayEquals("intent committed before PUT", "OLD".toByteArray(), f.remote.files["sync/rep.txt"])
+            assertTrue(f.remote.putReplaceCalls.isEmpty())
+            assertValidJournal(journal.state, "replace strong snapshot")
+        }
+    }
+
+    @Test
+    fun failedRecordCommitWithZeroErrorsMarksRunInterruptedAndRetainsEntries() {
+        val journal = FakeJournalStore()
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        f.store.updateSyncedIfRuleReturnFalseOnce = true
+        val s = sync(f)
+        assertEquals(1, s.uploaded)
+        assertEquals(0, s.errors)
+        assertTrue(f.store.state.syncedFiles.isEmpty())
+        val entry = journal.state.entries.single()
+        assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+        assertEquals(JournalRunStatus.INTERRUPTED, journal.state.runs.single().status)
+        assertValidJournal(journal.state, "after failed record commit zero errors")
+    }
+
+    @Test
+    fun disabledJournalPreservesBaseHashCacheFailureSwallowingAndZeroJournalCalls() {
+        val f = EngineFixture()
+        assertNull(f.deps.journalStore)
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+        f.setState(
+            listOf(rule),
+            settings = AppSettings(localHashCacheEnabled = true),
+        )
+        f.fs.addFile(root, "a.txt", "hello".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "hello".toByteArray(), modified = 500L)
+        f.store.onUpdateLocalHashCache = { _, _ -> throw IOException("cache flush failed") }
+        val s = sync(f)
+        assertEquals(0, s.errors)
+        val baseline = f.store.state.syncedFiles.single()
+        assertEquals("BASELINE", baseline.direction)
+        assertEquals(sha("hello"), baseline.localHash)
+        assertTrue(f.store.state.localHashCache.isEmpty())
+    }
+
+    @Test
+    fun crashAfterSideEffectRetainsExactBackupRefForReplaceFallbackDeleteRemoteAndLocal() {
+        // Replace-upload fallback: MOVE happened, REMOTE_TRASHED update crashed.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_SIDE_EFFECT) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.REMOTE_TRASH_INTENT, entry.stage)
+            val backupRef = entry.backupRef
+            assertNotNull(backupRef)
+            assertTrue("exact remote trash destination persisted: $backupRef",
+                backupRef!!.startsWith("sync/.wds-trash/"))
+            assertArrayEquals("OLD".toByteArray(), f.remote.files[backupRef])
+            assertFalse(f.remote.files.containsKey("sync/rep.txt"))
+            assertEquals("precomputed destination must equal actual moved key",
+                backupRef, f.remote.moveCalls.single().to)
+            assertValidJournal(journal.state, "replace fallback crash after side effect")
+        }
+        // Delete remote: MOVE happened, outcome crashed.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_SIDE_EFFECT) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            val backupRef = entry.backupRef
+            assertNotNull(backupRef)
+            assertTrue(backupRef!!.startsWith("sync/.wds-trash/"))
+            assertArrayEquals("old".toByteArray(), f.remote.files[backupRef])
+            assertFalse(f.remote.files.containsKey("sync/gone.txt"))
+            assertEquals(backupRef, f.remote.moveCalls.single().to)
+            assertEquals("gone.txt", f.store.state.syncedFiles.single().relativePath)
+            assertValidJournal(journal.state, "delete remote crash after side effect")
+        }
+        // Delete local: local trash move happened, outcome crashed.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_SIDE_EFFECT) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "local-del.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "local-del.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            val backupRef = entry.backupRef
+            assertNotNull(backupRef)
+            assertTrue(backupRef!!.startsWith(".wds-trash-"))
+            val trash = f.fs.children(root).single { it.name == backupRef } as FakeLocalFs.Node
+            assertArrayEquals("old".toByteArray(), trash.content)
+            assertTrue(f.fs.children(root).none { it.name == "local-del.txt" })
+            assertEquals("local-del.txt", f.store.state.syncedFiles.single().relativePath)
+            assertValidJournal(journal.state, "delete local crash after side effect")
+        }
+    }
+
+    @Test
+    fun crashAfterOutcomeAndIntentMatrixCoversReplaceDeleteAndExpiry() {
+        // Replace fallback AFTER_OUTCOME_COMMITTED: verified outcome carries exact trash ref.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_OUTCOME_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+            assertNotNull(entry.outcome)
+            val backupRef = entry.backupRef
+            assertNotNull(backupRef)
+            assertArrayEquals("OLD".toByteArray(), f.remote.files[backupRef])
+            assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/rep.txt"])
+            assertEquals(
+                "record baseline must not advance before merge",
+                listOf("rep.txt"),
+                f.store.state.syncedFiles.map { it.relativePath },
+            )
+            assertValidJournal(journal.state, "replace fallback crash after outcome")
+        }
+        // Replace strong AFTER_SIDE_EFFECT: no trash ref, durable IN_FLIGHT.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_SIDE_EFFECT) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            f.remote.etags["sync/rep.txt"] = "\"old-etag\""
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+                remoteEtag = "\"old-etag\"",
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNull(entry.backupRef)
+            assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/rep.txt"])
+            assertTrue(f.remote.moveCalls.isEmpty())
+            assertValidJournal(journal.state, "replace strong crash after side effect")
+        }
+        // Delete remote AFTER_OUTCOME_COMMITTED: verified outcome + trash ref.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_OUTCOME_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertArrayEquals("old".toByteArray(), f.remote.files[entry.backupRef!!])
+            assertValidJournal(journal.state, "delete remote crash after outcome")
+        }
+        // Delete local AFTER_OUTCOME_COMMITTED: verified outcome + local trash ref.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_OUTCOME_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "local-del.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "local-del.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertTrue(f.fs.children(root).any { it.name == entry.backupRef })
+            assertValidJournal(journal.state, "delete local crash after outcome")
+        }
+        // Expiry AFTER_INTENT_COMMITTED: durable intent before destructive delete, no trash ref.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                deleteAfterDays = 7, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "expired.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/expired.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "expired.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            assertTrue(f.fs.children(root).any { it.name == "expired.txt" })
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.EXPIRY_DELETE, entry.action)
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNull("expiry destructive delete has no trash backupRef", entry.backupRef)
+            assertValidJournal(journal.state, "expiry crash after intent")
+        }
+    }
+
+    @Test
+    fun intentFailureBeforeTrashMoveReleasesReservationAndLeavesNoOrphan() {
+        // Local delete: first intent fails, second run uses clean unsuffixed name.
+        run {
+            val journal = FakeJournalStore()
+            var failIntent = true
+            journal.afterTransformFailure = { next ->
+                if (failIntent && next.entries.any {
+                        it.action == JournalAction.DELETE_LOCAL && it.stage == JournalStage.IN_FLIGHT
+                    }
+                ) {
+                    failIntent = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "local-del.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "local-del.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val first = sync(f)
+            assertEquals(1, first.errors)
+            assertTrue(f.fs.children(root).any { it.name == "local-del.txt" })
+            assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+            assertTrue(journal.state.entries.isEmpty())
+            val second = sync(f)
+            assertEquals(0, second.errors)
+            val trash = f.fs.children(root).single { (it.name ?: "").startsWith(".wds-trash-") }
+            assertTrue("reservation must be released on failed intent: ${trash.name}",
+                trash.name!!.endsWith("-local-del.txt"))
+            assertValidJournal(journal.state, "after local delete retry")
+        }
+        // Remote delete: first intent fails, no remote trash or reservation leak.
+        run {
+            val journal = FakeJournalStore()
+            var failIntent = true
+            journal.afterTransformFailure = { next ->
+                if (failIntent && next.entries.any {
+                        it.action == JournalAction.DELETE_REMOTE && it.stage == JournalStage.IN_FLIGHT
+                    }
+                ) {
+                    failIntent = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            val first = sync(f)
+            assertEquals(1, first.errors)
+            assertTrue(f.remote.moveCalls.isEmpty())
+            assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+            val second = sync(f)
+            assertEquals(0, second.errors)
+            val backup = f.remote.files.keys.single { it.startsWith("sync/.wds-trash/") }
+            assertTrue("reservation must be released on failed intent: $backup",
+                backup.endsWith("-gone.txt"))
+            assertValidJournal(journal.state, "after remote delete retry")
+        }
+    }
+
+    @Test
+    fun abruptSeededActiveRunIsMarkedInterruptedAndUnrelatedPathStillWorks() {
+        val f = EngineFixture()
+        val root = f.tree()
+        val rule = f.rule(mode = SyncMode.UPLOAD_ONLY, remotePath = "sync")
+        f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+        f.setState(listOf(rule))
+        val binding = bindingOf(f, rule)
+        val crashedRun = runHeader(
+            binding, "crashed-run", status = JournalRunStatus.ACTIVE, updatedAt = f.now - 1_000L,
+        )
+        val crashedEntry = entry(
+            binding, "crashed-run", relativePath = "old.txt",
+            action = JournalAction.UPLOAD, stage = JournalStage.IN_FLIGHT,
+            updatedAt = f.now - 1_000L,
+        )
+        val journal = FakeJournalStore(seededState(0L, listOf(crashedRun), listOf(crashedEntry)))
+        val engine = SyncEngine(f.deps.copy(journalStore = journal))
+        val s = runBlocking { engine.runAll() }
+        assertEquals(0, s.errors)
+        assertEquals(1, s.uploaded)
+        val oldRun = journal.state.runs.single { it.runId == "crashed-run" }
+        assertEquals(JournalRunStatus.INTERRUPTED, oldRun.status)
+        val oldEntry = journal.state.entries.single { it.relativePath == "old.txt" }
+        assertEquals(JournalStage.IN_FLIGHT, oldEntry.stage)
+        assertEquals("crashed-run", oldEntry.runId)
+        assertValidJournal(journal.state, "after seeded ACTIVE recovery")
+    }
+
+    @Test
+    fun outcomeFailureAfterReplaceDeleteAndExpiryPreservesIntentWithoutFailedOverwrite() {
+        // Replace fallback upload outcome failure.
+        run {
+            val journal = FakeJournalStore()
+            var armed = true
+            journal.afterTransformFailure = { next ->
+                if (armed && next.entries.any {
+                        it.action == JournalAction.REPLACE_UPLOAD &&
+                            it.stage == JournalStage.VERIFIED_DONE
+                    }
+                ) {
+                    armed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+            )
+            f.setState(
+                listOf(rule), listOf(rec),
+                settings = AppSettings(localHashCacheEnabled = true),
+            )
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            assertArrayEquals("NEW".toByteArray(), f.remote.files["sync/rep.txt"])
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            val backupRef = entry.backupRef
+            assertNotNull(backupRef)
+            assertArrayEquals("OLD".toByteArray(), f.remote.files[backupRef])
+            assertFalse(journal.committedStates.any { st ->
+                st.entries.any { it.stage == JournalStage.FAILED }
+            })
+            assertEquals("rep.txt", f.store.state.syncedFiles.single().relativePath)
+            assertTrue(f.store.state.localHashCache.any {
+                it.relativePath == "rep.txt" && it.hash == sha("NEW")
+            })
+            assertValidJournal(journal.state, "replace outcome failure")
+        }
+        // Delete remote outcome failure.
+        run {
+            val journal = FakeJournalStore()
+            var armed = true
+            journal.afterTransformFailure = { next ->
+                if (armed && next.entries.any {
+                        it.action == JournalAction.DELETE_REMOTE &&
+                            it.stage == JournalStage.VERIFIED_DONE
+                    }
+                ) {
+                    armed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertArrayEquals("old".toByteArray(), f.remote.files[entry.backupRef!!])
+            assertFalse(journal.committedStates.any { st ->
+                st.entries.any { it.stage == JournalStage.FAILED }
+            })
+            assertEquals("gone.txt", f.store.state.syncedFiles.single().relativePath)
+            assertValidJournal(journal.state, "delete remote outcome failure")
+        }
+        // Delete local outcome failure.
+        run {
+            val journal = FakeJournalStore()
+            var armed = true
+            journal.afterTransformFailure = { next ->
+                if (armed && next.entries.any {
+                        it.action == JournalAction.DELETE_LOCAL &&
+                            it.stage == JournalStage.VERIFIED_DONE
+                    }
+                ) {
+                    armed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "local-del.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "local-del.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertTrue(f.fs.children(root).any { it.name == entry.backupRef })
+            assertFalse(journal.committedStates.any { st ->
+                st.entries.any { it.stage == JournalStage.FAILED }
+            })
+            assertEquals("local-del.txt", f.store.state.syncedFiles.single().relativePath)
+            assertValidJournal(journal.state, "delete local outcome failure")
+        }
+        // Expiry outcome failure: no tombstone/baseline advance, stale hash invalidated.
+        run {
+            val journal = FakeJournalStore()
+            var armed = true
+            journal.afterTransformFailure = { next ->
+                if (armed && next.entries.any {
+                        it.action == JournalAction.EXPIRY_DELETE &&
+                            it.stage == JournalStage.VERIFIED_DONE
+                    }
+                ) {
+                    armed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                deleteAfterDays = 7, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "expired.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/expired.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "expired.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            val scope = LocalHashCache.scopeFor(rule, f.profile)
+            val cacheEntry = LocalHashCache.entryFor(
+                rule.id, scope, "expired.txt", 3L, 500L, sha("old"), f.now,
+            )!!
+            f.setState(
+                listOf(rule), listOf(rec),
+                settings = AppSettings(localHashCacheEnabled = true),
+                localHashCache = listOf(cacheEntry),
+            )
+            val s = sync(f)
+            assertEquals(1, s.errors)
+            assertEquals(0, s.deletedExpired)
+            assertFalse(f.fs.children(root).any { it.name == "expired.txt" })
+            assertFalse(f.store.state.syncedFiles.single().tombstone)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNull(entry.backupRef)
+            assertNull(entry.outcome)
+            assertTrue("deleted file hash cache must be invalidated",
+                f.store.state.localHashCache.none { it.relativePath == "expired.txt" })
+            assertFalse(journal.committedStates.any { st ->
+                st.entries.any { it.stage == JournalStage.FAILED }
+            })
+            assertValidJournal(journal.state, "expiry outcome failure")
+        }
+    }
+
+    @Test
+    fun verifiedUploadOutcomeFailureSpendsQuotaAndCachesHash() {
+        val journal = FakeJournalStore()
+        var armed = true
+        journal.afterTransformFailure = { next ->
+            if (armed && next.entries.any {
+                    it.relativePath == "u.txt" && it.stage == JournalStage.VERIFIED_DONE
+                }
+            ) {
+                armed = false
+                true
+            } else {
+                false
+            }
+        }
+        val f = EngineFixture(journalStore = journal)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY, remotePath = "sync",
+            propagateEdits = true, keepBothConflictCopies = true,
+        )
+        f.fs.addFile(root, "u.txt", "UUUU".toByteArray(), modified = 500L)
+        val localA = f.fs.addFile(root, "a.txt", "BBBBB".toByteArray(), modified = 500L)
+        f.remote.addFile("sync/a.txt", "RRRRRR".toByteArray(), modified = 700L)
+        f.setState(
+            listOf(rule),
+            listOf(
+                f.record(
+                    rule, localA, relativePath = "a.txt", syncedAt = f.now - 1000L,
+                    remoteSize = 5, localSize = 5, localModified = 500L,
+                    remoteModified = 500L, remoteEtag = null, localHash = sha("AAAAA"),
+                ),
+            ),
+            settings = AppSettings(localHashCacheEnabled = true),
+        )
+        f.remote.quotaResult = QuotaResult(supported = true, availableBytes = 8L, usedBytes = 0L)
+        val s = sync(f)
+        assertTrue(f.remote.files.containsKey("sync/u.txt"))
+        assertEquals(1, s.quotaBlockedUploads)
+        assertTrue(
+            "verified outcome-failed upload must still spend quota (remaining 4 < copy 5): ${s.messages}",
+            s.messages.any { it.contains("server quota remaining 4 bytes < planned 5 bytes") },
+        )
+        val uEntry = journal.state.entries.single { it.relativePath == "u.txt" }
+        assertEquals(JournalStage.IN_FLIGHT, uEntry.stage)
+        val cache = f.store.state.localHashCache.singleOrNull { it.relativePath == "u.txt" }
+        assertNotNull("verified upload hash must be cached despite outcome failure", cache)
+        assertEquals(sha("UUUU"), cache!!.hash)
+        assertValidJournal(journal.state, "upload outcome failure bookkeeping")
+    }
+
+    @Test
+    fun s5AtomicTokenCommitAndJournalTrimHappenAfterOutcomeAndOnlyOnMergeSuccess() {
+        val token1 = "https://sync.example/token/1"
+        run {
+            val events = mutableListOf<String>()
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_RECORD_MERGE) {
+                    events += "merge"
+                    val current = journal.state
+                    if (current.entries.any { it.relativePath == "a.txt" &&
+                            it.stage == JournalStage.VERIFIED_DONE }
+                    ) {
+                        events += "entry-before-trim"
+                    }
+                }
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", useSyncCollection = true,
+            )
+            val profile = f.profile.copy(
+                lastCapabilities = ServerCapabilities(syncCollectionSupported = true),
+            )
+            f.setState(listOf(rule), profile = profile)
+            f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+            val s = sync(f)
+            assertEquals(0, s.errors)
+            assertEquals(1, s.uploaded)
+            val listing = runBlocking { f.store.loadSyncListingState(rule.id) }
+            assertNotNull("S5 atomic listing/token state persisted", listing)
+            assertEquals(token1, listing!!.syncToken)
+            assertTrue(journal.state.entries.isEmpty())
+            assertTrue(events.contains("entry-before-trim"))
+            assertTrue(events.contains("merge"))
+            assertValidJournal(journal.state, "after S5 atomic commit+trim")
+        }
+        run {
+            val journal = FakeJournalStore()
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", useSyncCollection = true,
+            )
+            val profile = f.profile.copy(
+                lastCapabilities = ServerCapabilities(syncCollectionSupported = true),
+            )
+            f.setState(listOf(rule), profile = profile)
+            f.fs.addFile(root, "a.txt", "abc".toByteArray(), modified = 500L)
+            f.remote.onFetchSyncToken = { SyncTokenFetchResult.Available(token1) }
+            f.store.commitSyncListingAndSyncedIfRuleReturnFalseOnce = true
+            val s = sync(f)
+            assertEquals(0, s.errors)
+            assertEquals(1, s.uploaded)
+            assertNull(
+                "failed S5 atomic commit must not advance token state",
+                runBlocking { f.store.loadSyncListingState(rule.id) },
+            )
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.VERIFIED_DONE, entry.stage)
+            assertEquals(JournalRunStatus.INTERRUPTED, journal.state.runs.single().status)
+            assertValidJournal(journal.state, "after failed S5 atomic commit")
+        }
+    }
+
+    @Test
+    fun scopeBoundaryDownloadsConflictCopiesAndResolveConflictsAreNotJournaled() {
+        // Download-only actions are outside S3a journal scope.
+        run {
+            val journal = FakeJournalStore()
+            val f = EngineFixture(journalStore = journal)
+            f.tree()
+            val rule = f.rule(mode = SyncMode.DOWNLOAD_ONLY, remotePath = "sync")
+            f.setState(listOf(rule))
+            f.remote.addFile("sync/a.txt", "abc".toByteArray())
+            val s = sync(f)
+            assertEquals(0, s.errors)
+            assertEquals(1, s.downloaded)
+            assertTrue(journal.state.entries.isEmpty())
+            assertTrue(journal.committedStates.all { it.entries.isEmpty() })
+            assertValidJournal(journal.state, "download-only not journaled")
+        }
+        // Automatic conflict-copy handling is outside S3a journal scope.
+        run {
+            val journal = FakeJournalStore()
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync", keepBothConflictCopies = true,
+            )
+            f.setState(listOf(rule))
+            f.fs.addFile(root, "c.txt", "phone".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/c.txt", "server version".toByteArray())
+            val s = sync(f)
+            assertEquals(0, s.errors)
+            assertTrue(f.remote.files.keys.any { it.startsWith("sync/c.conflict-phone-") })
+            assertTrue(journal.state.entries.isEmpty())
+            assertTrue(journal.committedStates.all { it.entries.isEmpty() })
+            assertValidJournal(journal.state, "conflict copy not journaled")
+        }
+        // Explicit resolveConflicts never opens or writes the journal recorder.
+        run {
+            val journal = FakeJournalStore()
+            val f = EngineFixture(journalStore = journal)
+            val root = f.tree()
+            val rule = f.rule(mode = SyncMode.TWO_WAY, remotePath = "sync")
+            f.setState(listOf(rule))
+            val localNode = f.fs.addFile(root, "c.txt", "abc".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/c.txt", "0123456789".toByteArray())
+            val rec = f.record(
+                rule, localNode, syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            val result = runBlocking {
+                f.engine.resolveConflicts(rule.id, setOf("c.txt"), SyncEngine.ConflictChoice.KEEP_LOCAL)
+            }
+            assertTrue(result.isSuccess)
+            assertTrue("explicit resolveConflicts must make zero journal calls: ${journal.calls}",
+                journal.calls.isEmpty())
+            assertTrue(journal.committedStates.isEmpty())
+            assertValidJournal(journal.state, "resolveConflicts not journaled")
+        }
+    }
+
+    @Test
+    fun encryptedTrashBackupRefIsOpaqueAndJournalExcludedFromArchiveAndDebugBundle() {
+        val pass = "correct horse battery staple"
+        var crashOnSideEffect = false
+        val journal = FakeJournalStore()
+        val hooks = TransferJournalHooks { point, _, _ ->
+            if (crashOnSideEffect && point == TransferJournalHookPoint.AFTER_SIDE_EFFECT) {
+                throw SimulatedCrash()
+            }
+        }
+        val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+        val root = f.tree()
+        val rule = f.rule(
+            mode = SyncMode.TWO_WAY,
+            remotePath = "vault",
+            propagateDeletions = true,
+            allowMassDeletes = true,
+            encryption = true,
+            encryptFilenames = true,
+            passphrase = pass,
+        )
+        val local = f.fs.addFile(
+            root, "secret-note.txt", "private body".toByteArray(), modified = 500L,
+        )
+        f.setState(listOf(rule))
+        val first = sync(f)
+        assertEquals(0, first.errors)
+        assertEquals(1, first.uploaded)
+        assertTrue(journal.state.entries.isEmpty())
+        val remoteKey = f.remote.files.keys.single { it.startsWith("vault/") && !it.contains(".wds-trash") }
+        assertFalse("encrypted remote name hides plaintext", remoteKey.contains("secret-note.txt"))
+        assertTrue(f.fs.delete(local))
+
+        crashOnSideEffect = true
+        runExpectingCrash(f)
+        val entry = journal.state.entries.single()
+        assertEquals(JournalAction.DELETE_REMOTE, entry.action)
+        assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+        val backupRef = entry.backupRef
+        assertNotNull("remote trash backupRef must persist before/after crash", backupRef)
+        assertTrue(backupRef!!.startsWith("vault/.wds-trash/"))
+        assertFalse("encrypted trash name must not leak plaintext basename",
+            backupRef.contains("secret-note.txt"))
+        assertNotNull("backupRef names the exact restorable remote file", f.remote.files[backupRef])
+        assertEquals(backupRef, f.remote.moveCalls.last().to)
+        assertTrue(journalJson(journal.state).contains(entry.entryKey))
+        assertTrue(journalJson(journal.state).contains(backupRef))
+
+        val config = f.store.state.toConfigState()
+        val archive = ConfigArchive.export(
+            config,
+            "correct horse battery staple ✓",
+            createdAtEpochMs = f.now,
+            appVersion = "0.8.0",
+        )
+        assertFalse("archive must not include journal entry keys", archive.contains(entry.entryKey))
+        assertFalse("archive must not include journal binding hashes", archive.contains(entry.bindingHash))
+        assertFalse("archive must not include trash backupRef", archive.contains(backupRef))
+        assertFalse("archive must not serialize journal fields", archive.contains("configGeneration"))
+        val bundle = DiagnosticsBundle.build(
+            DebugBundleInput(
+                appVersion = "0.8.0",
+                androidVersion = "14",
+                deviceModel = "Test",
+                locale = "en-IN",
+                timezone = "Asia/Kolkata",
+                profileCount = 1,
+                ruleCount = 1,
+                logs = f.store.state.logs,
+                redactionLevel = LogRedactionLevel.PATHS,
+                knownSecrets = listOf(pass, f.profile.encryptedPassword),
+                filePaths = listOf("secret-note.txt", backupRef),
+                transferDiagnostics = f.store.state.transferDiagnostics,
+                runHistory = f.store.state.runMetrics,
+                generatedAtEpochMs = 1_700_000_000_000L,
+            ),
+        )
+        assertFalse("debug bundle must not include journal entry keys", bundle.contains(entry.entryKey))
+        assertFalse("debug bundle must not include journal binding hashes", bundle.contains(entry.bindingHash))
+        assertFalse("debug bundle must not include trash backupRef", bundle.contains(backupRef))
+        assertFalse("debug bundle must not expose journal internals", bundle.contains("backupRef"))
+        assertFalse("debug bundle must not expose journal internals", bundle.contains("configGeneration"))
+        assertValidJournal(journal.state, "encrypted trash privacy run")
+    }
+
+    @Test
+    fun crashAfterIntentMatrixLeavesPrecomputedTrashRefsWithoutAnyMutation() {
+        // Replace fallback: no MOVE/trash file, intent carries backupRef.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateEdits = true, allowWeakServerEtags = true,
+            )
+            val local = f.fs.addFile(root, "rep.txt", "NEW".toByteArray(), modified = 900L)
+            f.remote.addFile("sync/rep.txt", "OLD".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "rep.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L, remoteModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            assertTrue(f.remote.moveCalls.isEmpty())
+            assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+            assertArrayEquals("OLD".toByteArray(), f.remote.files["sync/rep.txt"])
+            val entry = journal.state.entries.single()
+            assertEquals(JournalStage.REMOTE_TRASH_INTENT, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertValidJournal(journal.state, "replace fallback crash after intent")
+        }
+        // Delete remote: no MOVE, intent carries backupRef.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "gone.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/gone.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "gone.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            assertTrue(f.fs.delete(local))
+            runExpectingCrash(f)
+            assertTrue(f.remote.moveCalls.isEmpty())
+            assertTrue(f.remote.files.keys.none { it.startsWith("sync/.wds-trash/") })
+            assertArrayEquals("old".toByteArray(), f.remote.files["sync/gone.txt"])
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.DELETE_REMOTE, entry.action)
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertValidJournal(journal.state, "delete remote crash after intent")
+        }
+        // Delete local: no rename/trash sibling, intent carries local backupRef.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                propagateDeletions = true, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "local-del.txt", "old".toByteArray(), modified = 500L)
+            val rec = f.record(
+                rule, local, relativePath = "local-del.txt", syncedAt = f.now - day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            assertTrue(f.fs.children(root).any { it.name == "local-del.txt" })
+            assertTrue(f.fs.children(root).none { (it.name ?: "").startsWith(".wds-trash-") })
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.DELETE_LOCAL, entry.action)
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNotNull(entry.backupRef)
+            assertValidJournal(journal.state, "delete local crash after intent")
+        }
+        // Expiry: file still present, intent durable with no trash backupRef.
+        run {
+            val journal = FakeJournalStore()
+            val hooks = TransferJournalHooks { point, _, _ ->
+                if (point == TransferJournalHookPoint.AFTER_INTENT_COMMITTED) throw SimulatedCrash()
+            }
+            val f = EngineFixture(journalStore = journal, journalHooks = hooks)
+            val root = f.tree()
+            val rule = f.rule(
+                mode = SyncMode.TWO_WAY, remotePath = "sync",
+                deleteAfterDays = 7, allowMassDeletes = true,
+            )
+            val local = f.fs.addFile(root, "expired.txt", "old".toByteArray(), modified = 500L)
+            f.remote.addFile("sync/expired.txt", "old".toByteArray())
+            val rec = f.record(
+                rule, local, relativePath = "expired.txt", syncedAt = f.now - 10 * day,
+                remoteSize = 3, localSize = 3, localModified = 500L,
+            )
+            f.setState(listOf(rule), listOf(rec))
+            runExpectingCrash(f)
+            assertTrue(f.fs.children(root).any { it.name == "expired.txt" })
+            assertEquals("expired.txt", f.store.state.syncedFiles.single().relativePath)
+            val entry = journal.state.entries.single()
+            assertEquals(JournalAction.EXPIRY_DELETE, entry.action)
+            assertEquals(JournalStage.IN_FLIGHT, entry.stage)
+            assertNull(entry.backupRef)
+            assertValidJournal(journal.state, "expiry crash after intent")
+        }
     }
 }

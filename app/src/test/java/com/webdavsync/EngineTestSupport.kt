@@ -780,6 +780,10 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
 
     /** Optional one-shot exception for persistence-failure/mid-run tests. */
     var updateSyncedIfRuleError: Exception? = null
+    /** Optional one-shot false return (zero errors, merge rejected) test hook. */
+    var updateSyncedIfRuleReturnFalseOnce: Boolean = false
+    /** Optional one-shot false return for S5 atomic listing+record commits. */
+    var commitSyncListingAndSyncedIfRuleReturnFalseOnce: Boolean = false
 
     override suspend fun updateSyncedIfRule(
         ruleId: String,
@@ -790,6 +794,10 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         updateSyncedIfRuleError?.let { error ->
             updateSyncedIfRuleError = null
             throw error
+        }
+        if (updateSyncedIfRuleReturnFalseOnce) {
+            updateSyncedIfRuleReturnFalseOnce = false
+            return false
         }
         val fresh = state.rules.firstOrNull { it.id == ruleId }
         if (!ruleMatches(fresh, state.profiles)) {
@@ -917,6 +925,10 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         recordsTransform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>?,
         ruleMatches: ((FolderRule?, List<ServerProfile>) -> Boolean)?,
     ): Boolean {
+        if (commitSyncListingAndSyncedIfRuleReturnFalseOnce) {
+            commitSyncListingAndSyncedIfRuleReturnFalseOnce = false
+            return false
+        }
         val canonical: String? = if (encodedListingState != null) {
             SyncListingStoreCodec.canonicalForRule(
                 ruleId, expectedIdentity, encodedListingState,
