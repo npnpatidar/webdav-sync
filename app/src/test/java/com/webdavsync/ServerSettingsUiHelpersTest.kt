@@ -478,9 +478,10 @@ class ServerSettingsUiHelpersTest {
         assertTrue(lockLines.any { it.startsWith("Lock coordination: Advertised") })
         assertTrue(lockLines.any { it.contains("Engine lock coordination is not used by sync engine") })
         assertTrue(summary.recommendations.any {
-            it.contains("advisory") && it.contains("not used by sync engine") &&
-                it.contains("research/deferred")
+            it.contains("full lock coordination") && it.contains("advisory") &&
+                it.contains("not used by sync engine") && it.contains("research/deferred")
         })
+        assertFalse(summary.recommendations.any { it.contains("does not advertise locking") })
         // Existing wording stays intact alongside the new advisory section.
         assertTrue(flat.contains("LOCK: Supported"))
         assertTrue(flat.contains("UNLOCK: Supported"))
@@ -531,19 +532,57 @@ class ServerSettingsUiHelpersTest {
             sharedWriteLockSupported = true,
             lockDiscoverySupported = false,
         )
-        val unprovenLines = ServerSettingsUi.capabilitySummary(unproven)
+        val unprovenSummary = ServerSettingsUi.capabilitySummary(unproven)
+        val unprovenLines = unprovenSummary
             .sections.single { it.title == "Locking (advisory)" }.lines
         assertTrue(unprovenLines.any { it.startsWith("Exclusive write lock (supportedlock): Not advertised") })
         assertTrue(unprovenLines.any { it.startsWith("Shared write lock (supportedlock): Supported") })
         assertTrue(unprovenLines.any { it.startsWith("Lock discovery (lockdiscovery property): Unavailable") })
         assertTrue(unprovenLines.any { it.startsWith("Lock coordination: Not proven") })
+        assertTrue(unprovenSummary.recommendations.any {
+            it.contains("some locking") && it.contains("not proven") &&
+                it.contains("advisory") && it.contains("not used by sync engine")
+        })
+        assertFalse(unprovenSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        // Legacy/forged report with lockSupported=false but all derived
+        // prerequisites true: coordination is authoritative and must not
+        // recommend that locking is unadvertised.
+        val forgedCoordination = ServerCapabilities(
+            lockSupported = false,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = true,
+            sharedWriteLockSupported = false,
+            lockDiscoverySupported = true,
+        )
+        val forgedSummary = ServerSettingsUi.capabilitySummary(forgedCoordination)
+        assertTrue(forgedCoordination.lockCoordinationSupported)
+        val forgedLines = forgedSummary.sections.single { it.title == "Locking (advisory)" }.lines
+        assertTrue(forgedLines.any { it.startsWith("Lock coordination: Advertised") })
+        assertTrue(forgedSummary.recommendations.any { it.contains("full lock coordination") })
+        assertFalse(forgedSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        // Some advisory lock facts proven while lockSupported is false still
+        // recommends "some locking ... not proven", never "does not advertise locking".
+        val partialNoLockMethod = ServerCapabilities(
+            lockSupported = false,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = false,
+            sharedWriteLockSupported = true,
+            lockDiscoverySupported = false,
+        )
+        val partialSummary = ServerSettingsUi.capabilitySummary(partialNoLockMethod)
+        assertTrue(partialSummary.recommendations.any { it.contains("some locking") && it.contains("not proven") })
+        assertFalse(partialSummary.recommendations.any { it.contains("does not advertise locking") })
 
         val unknown = ServerCapabilities()
-        val unknownLines = ServerSettingsUi.capabilitySummary(unknown)
+        val unknownSummary = ServerSettingsUi.capabilitySummary(unknown)
+        val unknownLines = unknownSummary
             .sections.single { it.title == "Locking (advisory)" }.lines
         assertTrue(unknownLines.any { it.startsWith("Exclusive write lock (supportedlock): Unknown") })
         assertTrue(unknownLines.any { it.startsWith("Shared write lock (supportedlock): Unknown") })
         assertTrue(unknownLines.any { it.startsWith("Lock discovery (lockdiscovery property): Unknown") })
+        assertTrue(unknownSummary.recommendations.any { it.contains("does not advertise locking") })
     }
 
     @Test

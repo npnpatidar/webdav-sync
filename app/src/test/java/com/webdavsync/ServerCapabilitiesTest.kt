@@ -189,7 +189,16 @@ class ServerCapabilitiesTest {
 
     @Test
     fun forbiddenAndDepthZeroRejectionWithDepthOneFallback() {
+        val primaryBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        val legacyBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
         server.enqueue(MockResponse().setResponseCode(403))
+        server.enqueue(MockResponse().setResponseCode(405))
+        // Depth 0 is retried once with the legacy body when the new body is
+        // rejected with 405; both rejections then trigger the Depth 1 fallback.
         server.enqueue(MockResponse().setResponseCode(405))
         server.enqueue(rootMultistatus("<d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"e\"</d:getetag>"))
 
@@ -202,21 +211,27 @@ class ServerCapabilitiesTest {
         assertEquals(true, caps.etagSupported)
         assertTrue(caps.notes.any { it.contains("Depth 0 PROPFIND unsupported") })
         assertTrue(caps.notes.any { it.contains("Depth 1 works") })
-        assertEquals(3, server.requestCount)
+        assertEquals(4, server.requestCount)
         assertEquals("OPTIONS", takeRequest().method)
         val depth0 = takeRequest()
         assertEquals("PROPFIND", depth0.method)
         assertEquals("0", depth0.getHeader("Depth"))
+        assertEquals(primaryBody, depth0.body.readUtf8())
+        val depth0Legacy = takeRequest()
+        assertEquals("PROPFIND", depth0Legacy.method)
+        assertEquals("0", depth0Legacy.getHeader("Depth"))
+        assertEquals(legacyBody, depth0Legacy.body.readUtf8())
         val depth1 = takeRequest()
         assertEquals("PROPFIND", depth1.method)
         assertEquals("1", depth1.getHeader("Depth"))
+        assertEquals(primaryBody, depth1.body.readUtf8())
     }
 
     @Test
     fun methodNotAllowedForOptionsAndAllPropfindDepthsIsReported() {
         server.enqueue(MockResponse().setResponseCode(405))
-        server.enqueue(MockResponse().setResponseCode(405))
-        server.enqueue(MockResponse().setResponseCode(405))
+        // Depth 0: new body then legacy-body retry; Depth 1: same fallback.
+        repeat(4) { server.enqueue(MockResponse().setResponseCode(405)) }
 
         val caps = client.probeCapabilities()
 
@@ -226,7 +241,7 @@ class ServerCapabilitiesTest {
         assertFalse(caps.depth0Supported)
         assertFalse(caps.depth1Supported)
         assertTrue(caps.notes.any { it.contains("Depth 0 PROPFIND unsupported") })
-        assertEquals(3, server.requestCount)
+        assertEquals(5, server.requestCount)
     }
 
     @Test
@@ -390,6 +405,8 @@ class ServerCapabilitiesTest {
                 .addHeader("Allow", "OPTIONS, PROPFIND, COPY, MOVE, LOCK, UNLOCK"),
         )
         server.enqueue(MockResponse().setResponseCode(405))
+        // Retry of the rejected Depth 0 body with the legacy body.
+        server.enqueue(MockResponse().setResponseCode(405))
         server.enqueue(
             rootMultistatus(
                 "<d:resourcetype><d:collection/></d:resourcetype>" +
@@ -415,7 +432,7 @@ class ServerCapabilitiesTest {
         assertTrue(caps.notes.any { it.contains("Depth 1 works") })
         assertTrue(caps.notes.any { it.contains("exclusive") })
         assertTrue(caps.errors.isEmpty())
-        assertEquals(3, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     @Test

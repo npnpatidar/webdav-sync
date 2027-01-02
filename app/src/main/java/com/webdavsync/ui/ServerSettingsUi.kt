@@ -489,16 +489,21 @@ object ServerSettingsUi {
                     "be slower on large folders.",
             )
         }
-        if (!caps.lockSupported) {
-            add(
-                "The server does not advertise locking. Concurrent-change protection relies on " +
-                    "ETag conditional requests.",
-            )
-        } else if (caps.lockCoordinationSupported) {
+        val anyLockingAdvertised = caps.lockSupported ||
+            caps.unlockSupported ||
+            caps.exclusiveWriteLockSupported == true ||
+            caps.sharedWriteLockSupported == true ||
+            caps.lockDiscoverySupported == true
+        if (caps.lockCoordinationSupported) {
             add(
                 "The server advertises full lock coordination (UNLOCK, exclusive write lock and " +
                     "lockdiscovery). Locking is advisory and not used by sync engine; engine lock " +
                     "coordination remains research/deferred, and concurrent-change protection relies on " +
+                    "ETag conditional requests.",
+            )
+        } else if (!anyLockingAdvertised) {
+            add(
+                "The server does not advertise locking. Concurrent-change protection relies on " +
                     "ETag conditional requests.",
             )
         } else {

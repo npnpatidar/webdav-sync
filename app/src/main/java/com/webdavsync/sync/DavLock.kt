@@ -965,6 +965,12 @@ object DavLock {
      * [MAX_PROPSTATS_PER_RESPONSE] propstats fail closed to `null`. Response
      * hrefs are validated for bounds/controls/safe URI shape and compared
      * only; they are never dereferenced or treated as local paths.
+     *
+     * This whole-document strict helper intentionally validates every
+     * response entry, so large Depth-1 listings can fail closed. The
+     * capability probe isolates just the selected root response document
+     * (bounded slice, preserving root namespace declarations) before calling
+     * this helper so unrelated siblings/limits do not degrade the root.
      */
     fun parseLockDiscoveryFromMultistatus(
         xml: String,

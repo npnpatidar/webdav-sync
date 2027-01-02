@@ -1,5 +1,7 @@
 package com.webdavsync.sync
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -7,7 +9,6 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 
 /** ETag flavor observed on the root collection during a capability probe. */
@@ -279,6 +280,12 @@ data class ServerCapabilities(
  * the normalized derived [ServerCapabilities.lockCoordinationSupported]
  * boolean, while decoding always recomputes coordination fail-closed from the
  * three prerequisite fields (legacy reports without it decode to false).
+ *
+ * Wire strictness: every new persisted boolean field must be absent (legacy
+ * default) or a JSON `true`/`false` primitive. Explicit JSON `null`, strings,
+ * numbers, objects and arrays are rejected with [SerializationException]
+ * before any normalization. Nullable fields that are null are omitted on
+ * encode so a written report can always be decoded again.
  */
 object ServerCapabilitiesSerializer : KSerializer<ServerCapabilities> {
     private val delegate = ServerCapabilitiesSurrogate.serializer()
@@ -301,9 +308,12 @@ object ServerCapabilitiesSerializer : KSerializer<ServerCapabilities> {
                 syncCollectionSupported = value.syncCollectionSupported,
                 lockSupported = value.lockSupported,
                 unlockSupported = value.unlockSupported,
-                exclusiveWriteLockSupported = value.exclusiveWriteLockSupported?.let(::JsonPrimitive),
-                sharedWriteLockSupported = value.sharedWriteLockSupported?.let(::JsonPrimitive),
-                lockDiscoverySupported = value.lockDiscoverySupported?.let(::JsonPrimitive),
+                exclusiveWriteLockSupported = value.exclusiveWriteLockSupported
+                    ?.let(::JsonPrimitive) ?: ABSENT_CAPABILITY_FLAG,
+                sharedWriteLockSupported = value.sharedWriteLockSupported
+                    ?.let(::JsonPrimitive) ?: ABSENT_CAPABILITY_FLAG,
+                lockDiscoverySupported = value.lockDiscoverySupported
+                    ?.let(::JsonPrimitive) ?: ABSENT_CAPABILITY_FLAG,
                 lockCoordinationSupported = JsonPrimitive(value.lockCoordinationSupported),
                 copySupported = value.copySupported,
                 moveSupported = value.moveSupported,
@@ -325,12 +335,10 @@ object ServerCapabilitiesSerializer : KSerializer<ServerCapabilities> {
 
     override fun deserialize(decoder: Decoder): ServerCapabilities {
         val s = decoder.decodeSerializableValue(delegate)
-        // Validate the persisted derived field's wire type (missing legacy is
-        // okay -> false); its value is never trusted, always recomputed below.
-        if (s.lockCoordinationSupported == JsonNull) {
-            throw SerializationException("Invalid boolean for lockCoordinationSupported")
-        }
-        s.lockCoordinationSupported.strictBooleanOrNull("lockCoordinationSupported")
+        // Validate the persisted derived field's wire type: missing legacy is
+        // allowed; null/non-boolean is rejected. Its value is never trusted and
+        // is always recomputed fail-closed from the prerequisites below.
+        decodeOptionalStrictBoolean(s.lockCoordinationSupported, "lockCoordinationSupported")
         return ServerCapabilities(
             davClasses = s.davClasses,
             allowedMethods = s.allowedMethods,
@@ -344,9 +352,18 @@ object ServerCapabilitiesSerializer : KSerializer<ServerCapabilities> {
             syncCollectionSupported = s.syncCollectionSupported,
             lockSupported = s.lockSupported,
             unlockSupported = s.unlockSupported,
-            exclusiveWriteLockSupported = s.exclusiveWriteLockSupported.strictBooleanOrNull("exclusiveWriteLockSupported"),
-            sharedWriteLockSupported = s.sharedWriteLockSupported.strictBooleanOrNull("sharedWriteLockSupported"),
-            lockDiscoverySupported = s.lockDiscoverySupported.strictBooleanOrNull("lockDiscoverySupported"),
+            exclusiveWriteLockSupported = decodeOptionalStrictBoolean(
+                s.exclusiveWriteLockSupported,
+                "exclusiveWriteLockSupported",
+            ),
+            sharedWriteLockSupported = decodeOptionalStrictBoolean(
+                s.sharedWriteLockSupported,
+                "sharedWriteLockSupported",
+            ),
+            lockDiscoverySupported = decodeOptionalStrictBoolean(
+                s.lockDiscoverySupported,
+                "lockDiscoverySupported",
+            ),
             copySupported = s.copySupported,
             moveSupported = s.moveSupported,
             mkcolSupported = s.mkcolSupported,
@@ -366,23 +383,31 @@ object ServerCapabilitiesSerializer : KSerializer<ServerCapabilities> {
 }
 
 /**
- * Strict wire validation for persisted lock capability booleans: only JSON
- * `true`/`false` primitives are accepted. Strings such as `"true"`, numbers
- * and objects fail closed so corrupt persisted reports reject the whole blob.
- * Missing/null nullable fields decode to null; persisted derived
- * lockCoordinationSupported is ignored here and recomputed fail-closed.
+ * Sentinel default for the persisted lock/coordination wire fields. Identity
+ * comparison (`===`) distinguishes a missing legacy JSON key from an explicit
+ * `null` (which decodes to [kotlinx.serialization.json.JsonNull]).
  */
-private fun JsonElement?.strictBooleanOrNull(field: String): Boolean? = when (this) {
-    null, JsonNull -> null
-    is JsonPrimitive -> {
-        if (isString || (content != "true" && content != "false")) {
-            throw SerializationException("Invalid boolean for $field")
-        }
-        content == "true"
+private val ABSENT_CAPABILITY_FLAG: JsonElement = JsonPrimitive("\u0000__wds_absent_capability_flag__")
+
+/**
+ * Strict wire validation for persisted lock capability fields: only JSON
+ * `true`/`false` primitives are accepted. Explicit null, strings such as
+ * `"true"`, numbers, objects and arrays fail closed so corrupt persisted
+ * reports reject the whole blob. Missing fields keep legacy defaults.
+ */
+private fun decodeOptionalStrictBoolean(raw: JsonElement, field: String): Boolean? {
+    if (raw === ABSENT_CAPABILITY_FLAG) return null
+    if (raw !is JsonPrimitive || raw.isString) {
+        throw SerializationException("Invalid boolean for $field")
     }
-    else -> throw SerializationException("Invalid boolean for $field")
+    return when (raw.content) {
+        "true" -> true
+        "false" -> false
+        else -> throw SerializationException("Invalid boolean for $field")
+    }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 private data class ServerCapabilitiesSurrogate(
     val davClasses: Set<Int> = emptySet(),
@@ -397,10 +422,14 @@ private data class ServerCapabilitiesSurrogate(
     val syncCollectionSupported: Boolean = false,
     val lockSupported: Boolean = false,
     val unlockSupported: Boolean = false,
-    val exclusiveWriteLockSupported: JsonElement? = null,
-    val sharedWriteLockSupported: JsonElement? = null,
-    val lockDiscoverySupported: JsonElement? = null,
-    val lockCoordinationSupported: JsonElement? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val exclusiveWriteLockSupported: JsonElement = ABSENT_CAPABILITY_FLAG,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val sharedWriteLockSupported: JsonElement = ABSENT_CAPABILITY_FLAG,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val lockDiscoverySupported: JsonElement = ABSENT_CAPABILITY_FLAG,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val lockCoordinationSupported: JsonElement = ABSENT_CAPABILITY_FLAG,
     val copySupported: Boolean = false,
     val moveSupported: Boolean = false,
     val mkcolSupported: Boolean = false,

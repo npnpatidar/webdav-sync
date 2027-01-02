@@ -243,6 +243,70 @@ class DavLockCapabilityTest {
     }
 
     @Test
+    fun capabilityWireBooleansRejectExplicitNullAndNonBooleanAndNullsRoundTrip() {
+        val nullableReport = ServerCapabilities(
+            lockSupported = true,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = null,
+            sharedWriteLockSupported = null,
+            lockDiscoverySupported = null,
+        )
+        val profile = ServerProfile(
+            id = "p-null",
+            name = "NAS",
+            baseUrl = "https://nas.local/dav",
+            username = "me",
+            encryptedPassword = "enc",
+            lastCapabilities = nullableReport,
+        )
+        val encoded = StateCodec.encodeProfiles(listOf(profile))
+        for (field in listOf(
+            "exclusiveWriteLockSupported",
+            "sharedWriteLockSupported",
+            "lockDiscoverySupported",
+        )) {
+            assertFalse("null $field should be omitted: $encoded", encoded.contains("\"$field\":null"))
+        }
+        assertTrue(encoded.contains("\"lockCoordinationSupported\":false"))
+        val roundTripped = StateCodec.decodeProfiles(encoded)
+        assertTrue(roundTripped.ok)
+        assertEquals(nullableReport, roundTripped.value.single().lastCapabilities)
+
+        val fields = listOf(
+            "exclusiveWriteLockSupported",
+            "sharedWriteLockSupported",
+            "lockDiscoverySupported",
+            "lockCoordinationSupported",
+        )
+        for (field in fields) {
+            for (value in listOf("null", "\"true\"", "\"false\"", "1", "0", "{}", "[]")) {
+                val corrupt = StateCodec.decodeProfiles(
+                    """[{"id":"p","name":"Bad","baseUrl":"https://h/dav","username":"u","encryptedPassword":"e","lastCapabilities":{"$field":$value}}]""",
+                )
+                assertFalse("field $field value $value should be rejected", corrupt.ok)
+                assertTrue(corrupt.value.isEmpty())
+            }
+        }
+
+        // Forged persisted false with all true prerequisites recomputes true.
+        val forgedFalse = StateCodec.decodeProfiles(
+            """[{"id":"p","name":"Forged","baseUrl":"https://h/dav","username":"u","encryptedPassword":"e","lastCapabilities":{"unlockSupported":true,"exclusiveWriteLockSupported":true,"lockDiscoverySupported":true,"lockCoordinationSupported":false}}]""",
+        )
+        assertTrue(forgedFalse.ok)
+        val forgedFalseCaps = forgedFalse.value.single().lastCapabilities!!
+        assertTrue(forgedFalseCaps.lockCoordinationSupported)
+        assertTrue(
+            StateCodec.encodeProfiles(forgedFalse.value).contains("\"lockCoordinationSupported\":true"),
+        )
+        // Forged persisted true with an unmet prerequisite recomputes false.
+        val forgedTrue = StateCodec.decodeProfiles(
+            """[{"id":"p","name":"Forged","baseUrl":"https://h/dav","username":"u","encryptedPassword":"e","lastCapabilities":{"unlockSupported":false,"exclusiveWriteLockSupported":true,"lockDiscoverySupported":true,"lockCoordinationSupported":true}}]""",
+        )
+        assertTrue(forgedTrue.ok)
+        assertFalse(forgedTrue.value.single().lastCapabilities!!.lockCoordinationSupported)
+    }
+
+    @Test
     fun capabilityReportRoundTripsThroughConfigArchive() {
         val report = ServerCapabilities(
             davClasses = setOf(1, 2),
@@ -420,6 +484,8 @@ class DavLockCapabilityTest {
     fun depthOneFallbackParsesStrictLockCapabilities() {
         server.enqueue(optionsOk())
         server.enqueue(MockResponse().setResponseCode(405))
+        // Retry of the rejected Depth 0 body with the legacy body.
+        server.enqueue(MockResponse().setResponseCode(405))
         server.enqueue(root207(rootProps(supportedLock("exclusive"), "<d:lockdiscovery/>")))
         val caps = client.probeCapabilities()
         assertTrue(caps.errors.isEmpty())
@@ -430,16 +496,275 @@ class DavLockCapabilityTest {
         assertEquals(false, caps.sharedWriteLockSupported)
         assertEquals(true, caps.lockDiscoverySupported)
         assertTrue(caps.lockCoordinationSupported)
-        assertEquals(3, server.requestCount)
+        assertEquals(4, server.requestCount)
         assertEquals("OPTIONS", takeRequest().method)
         val depth0 = takeRequest()
         assertEquals("PROPFIND", depth0.method)
         assertEquals("0", depth0.getHeader("Depth"))
+        val depth0Legacy = takeRequest()
+        assertEquals("PROPFIND", depth0Legacy.method)
+        assertEquals("0", depth0Legacy.getHeader("Depth"))
         val depth1 = takeRequest()
         assertEquals("PROPFIND", depth1.method)
         assertEquals("1", depth1.getHeader("Depth"))
-        assertTrue(depth0.body.readUtf8().contains("<lockdiscovery/>"))
+        val primaryBody = depth0.body.readUtf8()
+        assertTrue(primaryBody.contains("<lockdiscovery/>"))
+        val legacyBody = depth0Legacy.body.readUtf8()
+        assertFalse(legacyBody.contains("<lockdiscovery/>"))
+        assertTrue(legacyBody.contains("<supportedlock/>"))
+        assertTrue(legacyBody.contains("<quota-available-bytes/>"))
+        assertEquals(primaryBody, depth1.body.readUtf8())
+    }
+
+    private fun largeDepthOneMultistatus(): String {
+        val rootResponse =
+            "<d:response><d:href>/dav/</d:href>${rootProps(supportedLock("exclusive"), "<d:lockdiscovery/>")}</d:response>"
+        // Malformed structured siblings (missing href, invalid href) that the
+        // whole-document strict parser would reject.
+        val malformedSiblings =
+            "<d:response><d:propstat><d:prop><d:getetag>\"x\"</d:getetag></d:prop>" +
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>" +
+                "<d:response><d:href>relative/path</d:href><d:propstat><d:prop/>" +
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        val padding = "x".repeat(700)
+        val siblings = (1..400).joinToString("") { i ->
+            "<d:response><d:href>/dav/file-$i.txt</d:href><d:propstat><d:prop>" +
+                "<d:getetag>\"e$i-$padding\"</d:getetag></d:prop>" +
+                "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        }
+        return """<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">$rootResponse$malformedSiblings$siblings</d:multistatus>"""
+    }
+
+    @Test
+    fun depthOneLargeOversizedAndMalformedSiblingsDoNotDegradeRootLockCapabilities() {
+        val body = largeDepthOneMultistatus()
+        assertTrue(body.length > DavLock.MAX_XML_CHARS)
+        assertTrue(
+            body.split("<d:response>").size - 1 > DavLock.MAX_MULTISTATUS_RESPONSES,
+        )
+        server.enqueue(optionsOk())
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(
+            MockResponse().setResponseCode(207)
+                .setHeader("Content-Type", "application/xml; charset=utf-8")
+                .setBody(body),
+        )
+        val caps = client.probeCapabilities()
+        assertTrue(caps.errors.isEmpty())
+        assertFalse(caps.depth0Supported)
+        assertTrue(caps.depth1Supported)
+        assertTrue(caps.propfindRootOk)
+        assertEquals(true, caps.exclusiveWriteLockSupported)
+        assertEquals(false, caps.sharedWriteLockSupported)
+        assertEquals(true, caps.lockDiscoverySupported)
+        assertTrue(caps.lockCoordinationSupported)
+        assertTrue(caps.notes.any { it.contains("supportedlock advertises") && it.contains("exclusive") })
+        assertTrue(caps.notes.any { it.contains("lockdiscovery property is supported") })
+        assertFalse(caps.notes.any { it.contains("malformed") })
+        assertEquals(4, server.requestCount)
+        assertEquals("OPTIONS", takeRequest().method)
+        assertEquals("0", takeRequest().getHeader("Depth"))
+        assertEquals("0", takeRequest().getHeader("Depth"))
+        val depth1 = takeRequest()
+        assertEquals("1", depth1.getHeader("Depth"))
         assertTrue(depth1.body.readUtf8().contains("<lockdiscovery/>"))
+    }
+
+    @Test
+    fun probeRetriesLegacyBodyOnceWhenNewBodyRejectedAtDepthZero() {
+        val primaryBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        val legacyBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        server.enqueue(
+            optionsOk(
+                dav = "1, 2",
+                allow = "OPTIONS, PROPFIND, LOCK, UNLOCK, COPY, MOVE",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(400))
+        server.enqueue(
+            root207(
+                rootProps(
+                    supportedLock("exclusive", "shared"),
+                    "<d:supported-report-set><d:supported-report><d:report>" +
+                        "<d:sync-collection/></d:report></d:supported-report></d:supported-report-set>",
+                    "<d:getetag>\"root-etag\"</d:getetag>",
+                    "<d:quota-available-bytes>1000</d:quota-available-bytes>",
+                    "<d:quota-used-bytes>250</d:quota-used-bytes>",
+                ),
+            ),
+        )
+        val caps = client.probeCapabilities()
+        assertTrue(caps.errors.isEmpty())
+        assertTrue(caps.depth0Supported)
+        assertTrue(caps.depth1Supported)
+        assertTrue(caps.propfindRootOk)
+        assertEquals(true, caps.etagSupported)
+        assertTrue(caps.syncCollectionSupported)
+        assertTrue(caps.lockSupported)
+        assertTrue(caps.unlockSupported)
+        assertTrue(caps.copySupported)
+        assertTrue(caps.moveSupported)
+        assertTrue(caps.quotaSupported)
+        assertEquals(1000L, caps.quotaAvailableBytes)
+        assertEquals(250L, caps.quotaUsedBytes)
+        assertNull(caps.exclusiveWriteLockSupported)
+        assertNull(caps.sharedWriteLockSupported)
+        assertNull(caps.lockDiscoverySupported)
+        assertFalse(caps.lockCoordinationSupported)
+        assertTrue(
+            caps.notes.any {
+                it.contains("Server rejected capability PROPFIND with lockdiscovery property (HTTP 400)") &&
+                    it.contains("retried with legacy PROPFIND body") &&
+                    it.contains("strict lock capability fields are unknown")
+            },
+        )
+        assertTrue(
+            caps.notes.any {
+                it.contains("supportedlock advertises write lock scope(s)") &&
+                    it.contains("legacy probe")
+            },
+        )
+        assertFalse(
+            caps.notes.any {
+                it.contains("lockdiscovery property is unavailable") ||
+                    it.contains("lockdiscovery property is supported")
+            },
+        )
+        assertEquals(3, server.requestCount)
+        assertEquals("OPTIONS", takeRequest().method)
+        val primary = takeRequest()
+        assertEquals("PROPFIND", primary.method)
+        assertEquals("0", primary.getHeader("Depth"))
+        assertEquals(primaryBody, primary.body.readUtf8())
+        val legacy = takeRequest()
+        assertEquals("PROPFIND", legacy.method)
+        assertEquals("0", legacy.getHeader("Depth"))
+        assertEquals(legacyBody, legacy.body.readUtf8())
+    }
+
+    @Test
+    fun probeRetriesLegacyBodyAtDepthOneFallbackPreservingOldCapabilities() {
+        val primaryBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        val legacyBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        server.enqueue(optionsOk(dav = "1", allow = "OPTIONS, PROPFIND, COPY, UNLOCK"))
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(MockResponse().setResponseCode(501))
+        server.enqueue(
+            root207(
+                rootProps(
+                    supportedLock("shared"),
+                    "<d:supported-report-set><d:supported-report><d:report>" +
+                        "<d:sync-collection/></d:report></d:supported-report></d:supported-report-set>",
+                    "<d:quota-available-bytes>64</d:quota-available-bytes>",
+                ),
+            ),
+        )
+        val caps = client.probeCapabilities()
+        assertTrue(caps.errors.isEmpty())
+        assertFalse(caps.depth0Supported)
+        assertTrue(caps.depth1Supported)
+        assertTrue(caps.propfindRootOk)
+        assertTrue(caps.syncCollectionSupported)
+        assertTrue(caps.lockSupported)
+        assertTrue(caps.unlockSupported)
+        assertTrue(caps.copySupported)
+        assertFalse(caps.moveSupported)
+        assertTrue(caps.quotaSupported)
+        assertEquals(64L, caps.quotaAvailableBytes)
+        assertNull(caps.exclusiveWriteLockSupported)
+        assertNull(caps.sharedWriteLockSupported)
+        assertNull(caps.lockDiscoverySupported)
+        assertFalse(caps.lockCoordinationSupported)
+        assertTrue(caps.notes.any { it.contains("Depth 0 PROPFIND unsupported") })
+        assertTrue(caps.notes.any { it.contains("Depth 1 works") })
+        assertTrue(
+            caps.notes.any {
+                it.contains("Server rejected capability PROPFIND with lockdiscovery property (HTTP 501)") &&
+                    it.contains("retried with legacy PROPFIND body")
+            },
+        )
+        assertEquals(5, server.requestCount)
+        assertEquals("OPTIONS", takeRequest().method)
+        val depth0Primary = takeRequest()
+        assertEquals("PROPFIND", depth0Primary.method)
+        assertEquals("0", depth0Primary.getHeader("Depth"))
+        assertEquals(primaryBody, depth0Primary.body.readUtf8())
+        val depth0Legacy = takeRequest()
+        assertEquals("PROPFIND", depth0Legacy.method)
+        assertEquals("0", depth0Legacy.getHeader("Depth"))
+        assertEquals(legacyBody, depth0Legacy.body.readUtf8())
+        val depth1Primary = takeRequest()
+        assertEquals("PROPFIND", depth1Primary.method)
+        assertEquals("1", depth1Primary.getHeader("Depth"))
+        assertEquals(primaryBody, depth1Primary.body.readUtf8())
+        val depth1Legacy = takeRequest()
+        assertEquals("PROPFIND", depth1Legacy.method)
+        assertEquals("1", depth1Legacy.getHeader("Depth"))
+        assertEquals(legacyBody, depth1Legacy.body.readUtf8())
+    }
+
+    @Test
+    fun probeDoesNotRetryLegacyBodyForAuthRateServerOrNetworkFailures() {
+        val primaryBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        for (code in listOf(401, 403, 429, 500, 503)) {
+            val before = server.requestCount
+            server.enqueue(optionsOk())
+            val failure = MockResponse().setResponseCode(code)
+            if (code == 429) failure.addHeader("Retry-After", "0")
+            server.enqueue(failure)
+            val caps = client.probeCapabilities()
+            assertTrue("expected error for $code", caps.errors.isNotEmpty())
+            assertFalse(caps.depth0Supported)
+            assertNull(caps.exclusiveWriteLockSupported)
+            assertNull(caps.sharedWriteLockSupported)
+            assertNull(caps.lockDiscoverySupported)
+            assertFalse(caps.lockCoordinationSupported)
+            assertEquals("no legacy retry for $code", before + 2, server.requestCount)
+            assertEquals("OPTIONS", takeRequest().method)
+            val propfind = takeRequest()
+            assertEquals("PROPFIND", propfind.method)
+            assertEquals("0", propfind.getHeader("Depth"))
+            assertEquals(primaryBody, propfind.body.readUtf8())
+        }
+
+        val before = server.requestCount
+        server.enqueue(optionsOk())
+        server.enqueue(
+            MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST),
+        )
+        val caps = client.probeCapabilities()
+        assertTrue(caps.errors.isNotEmpty())
+        assertFalse(caps.depth0Supported)
+        assertEquals("OPTIONS", takeRequest().method)
+        // OkHttp may retry the broken connection itself, but every PROPFIND
+        // attempt must use the primary body; the probe must not send the
+        // legacy fallback body after a network failure.
+        val propfinds = mutableListOf<RecordedRequest>()
+        while (true) {
+            val req = server.takeRequest(100, TimeUnit.MILLISECONDS) ?: break
+            propfinds += req
+        }
+        assertTrue(propfinds.isNotEmpty())
+        for (propfind in propfinds) {
+            assertEquals("PROPFIND", propfind.method)
+            assertEquals("0", propfind.getHeader("Depth"))
+            val body = propfind.body.readUtf8()
+            assertEquals(primaryBody, body)
+            assertTrue(body.contains("<lockdiscovery/>"))
+        }
+        assertTrue(server.requestCount - before in 2..3)
     }
 
     @Test
@@ -518,12 +843,29 @@ class DavLockCapabilityTest {
             sharedWriteLockSupported = true,
             lockDiscoverySupported = false,
         )
-        val unprovenLines = ServerSettingsUi.capabilitySummary(unproven).sections
+        val unprovenSummary = ServerSettingsUi.capabilitySummary(unproven)
+        val unprovenLines = unprovenSummary.sections
             .single { it.title == "Locking (advisory)" }.lines
         assertTrue(unprovenLines.any { it.startsWith("Exclusive write lock (supportedlock): Not advertised") })
         assertTrue(unprovenLines.any { it.startsWith("Shared write lock (supportedlock): Supported") })
         assertTrue(unprovenLines.any { it.startsWith("Lock discovery (lockdiscovery property): Unavailable") })
         assertTrue(unprovenLines.any { it.startsWith("Lock coordination: Not proven") })
+        assertTrue(unprovenSummary.recommendations.any {
+            it.contains("some locking") && it.contains("not proven") && it.contains("advisory")
+        })
+        assertFalse(unprovenSummary.recommendations.any { it.contains("does not advertise locking") })
+
+        val forgedCoordination = ServerCapabilities(
+            lockSupported = false,
+            unlockSupported = true,
+            exclusiveWriteLockSupported = true,
+            lockDiscoverySupported = true,
+        )
+        val forgedSummary = ServerSettingsUi.capabilitySummary(forgedCoordination)
+        assertTrue(forgedSummary.sections.single { it.title == "Locking (advisory)" }.lines
+            .any { it.startsWith("Lock coordination: Advertised") })
+        assertTrue(forgedSummary.recommendations.any { it.contains("full lock coordination") })
+        assertFalse(forgedSummary.recommendations.any { it.contains("does not advertise locking") })
 
         val unknown = ServerCapabilities().let(ServerSettingsUi::capabilitySummary)
             .sections.single { it.title == "Locking (advisory)" }.lines

@@ -988,11 +988,16 @@ class WebDavClientConformanceTest {
         val capabilityBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
             "<supportedlock/><lockdiscovery/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
+        val legacyBody = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>" +
+            "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/><supported-report-set/>" +
+            "<supportedlock/><quota-available-bytes/><quota-used-bytes/></prop></propfind>"
 
         server.enqueue(
             MockResponse().setResponseCode(405)
                 .addHeader("Allow", "OPTIONS, PROPFIND, LOCK, UNLOCK, COPY, MOVE"),
         )
+        server.enqueue(MockResponse().setResponseCode(501))
+        // Retry of the rejected Depth 0 body with the legacy body.
         server.enqueue(MockResponse().setResponseCode(501))
         server.enqueue(
             rootMultistatus(
@@ -1027,11 +1032,15 @@ class WebDavClientConformanceTest {
         assertEquals("PROPFIND", depth0.method)
         assertEquals("0", depth0.getHeader("Depth"))
         assertEquals(capabilityBody, depth0.body.readUtf8())
+        val depth0Legacy = takeRequest()
+        assertEquals("PROPFIND", depth0Legacy.method)
+        assertEquals("0", depth0Legacy.getHeader("Depth"))
+        assertEquals(legacyBody, depth0Legacy.body.readUtf8())
         val depth1 = takeRequest()
         assertEquals("PROPFIND", depth1.method)
         assertEquals("1", depth1.getHeader("Depth"))
         assertEquals(capabilityBody, depth1.body.readUtf8())
-        assertEquals(3, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     @Test

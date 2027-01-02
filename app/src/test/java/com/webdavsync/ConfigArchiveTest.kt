@@ -31,6 +31,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -446,21 +447,73 @@ class ConfigArchiveTest {
         )
         assertFalse(forged.state.profiles.single().lastCapabilities!!.lockCoordinationSupported)
 
-        // Corrupt non-boolean lock capability fields are rejected as malformed payload.
-        val corruptRaw = transformPayload(payload) { obj ->
+        // Inconsistent persisted coordination false with all true prerequisites
+        // is recomputed true fail-closed from the prerequisites.
+        val forgedFalseRaw = transformPayload(payload) { obj ->
             obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
                 p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
-                    capsObj["exclusiveWriteLockSupported"] = JsonPrimitive("yes")
+                    capsObj["lockCoordinationSupported"] = JsonPrimitive(false)
                 }
             }
         }
-        val corruptErr = expectError {
-            ConfigArchive.importArchive(
-                ConfigArchive.sealRawPayload(corruptRaw, passphrase, created, version),
-                passphrase,
-            )
+        val forgedFalse = ConfigArchive.importArchive(
+            ConfigArchive.sealRawPayload(forgedFalseRaw, passphrase, created, version),
+            passphrase,
+        )
+        val forgedFalseCaps = forgedFalse.state.profiles.single().lastCapabilities!!
+        assertEquals(true, forgedFalseCaps.exclusiveWriteLockSupported)
+        assertEquals(true, forgedFalseCaps.lockDiscoverySupported)
+        assertTrue(forgedFalseCaps.lockCoordinationSupported)
+
+        // Explicit JSON null for any new persisted field is rejected (legacy
+        // missing keys remain accepted as verified above).
+        for (field in listOf(
+            "exclusiveWriteLockSupported",
+            "sharedWriteLockSupported",
+            "lockDiscoverySupported",
+            "lockCoordinationSupported",
+        )) {
+            val nullRaw = transformPayload(payload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                    p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                        capsObj[field] = JsonNull
+                    }
+                }
+            }
+            val nullErr = expectError {
+                ConfigArchive.importArchive(
+                    ConfigArchive.sealRawPayload(nullRaw, passphrase, created, version),
+                    passphrase,
+                )
+            }
+            assertEquals("explicit null should be rejected for $field", ConfigArchiveError.MALFORMED_PAYLOAD, nullErr.error)
         }
-        assertEquals(ConfigArchiveError.MALFORMED_PAYLOAD, corruptErr.error)
+
+        // Strict non-boolean persisted types (string/number/object/array) are
+        // rejected as malformed payloads for the new fields.
+        val corruptCases = listOf(
+            "exclusiveWriteLockSupported" to JsonPrimitive("yes"),
+            "sharedWriteLockSupported" to JsonPrimitive(1),
+            "lockDiscoverySupported" to JsonObject(emptyMap()),
+            "lockCoordinationSupported" to JsonArray(emptyList()),
+            "exclusiveWriteLockSupported" to JsonPrimitive("true"),
+        )
+        for ((field, value) in corruptCases) {
+            val corruptRaw = transformPayload(payload) { obj ->
+                obj["profiles"] = mutateArrayElement(obj["profiles"]!!, 0) { p ->
+                    p["lastCapabilities"] = mutateObject(p["lastCapabilities"]!!) { capsObj ->
+                        capsObj[field] = value
+                    }
+                }
+            }
+            val corruptErr = expectError {
+                ConfigArchive.importArchive(
+                    ConfigArchive.sealRawPayload(corruptRaw, passphrase, created, version),
+                    passphrase,
+                )
+            }
+            assertEquals("corrupt $field should be malformed", ConfigArchiveError.MALFORMED_PAYLOAD, corruptErr.error)
+        }
     }
 
     @Test
