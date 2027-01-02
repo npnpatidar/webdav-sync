@@ -14,13 +14,19 @@ import com.webdavsync.sync.EncryptedNames
 import com.webdavsync.sync.FsNode
 import com.webdavsync.sync.HeadResult
 import com.webdavsync.sync.HttpStatusException
+import com.webdavsync.data.JournalUpdateResult
+import com.webdavsync.data.TransferJournalStore
 import com.webdavsync.sync.JournalCompletion
 import com.webdavsync.sync.JournalCompletionResult
+import com.webdavsync.sync.JournalEncodeResult
 import com.webdavsync.sync.JournalMerge
 import com.webdavsync.sync.JournalMergeStatus
 import com.webdavsync.sync.JournalRuleBinding
+import com.webdavsync.sync.JournalState
 import com.webdavsync.sync.LocalHashCache
 import com.webdavsync.sync.TransferJournal
+import com.webdavsync.sync.TransferJournalCodec
+import com.webdavsync.sync.TransferJournalHooks
 import com.webdavsync.sync.SyncMetrics
 import com.webdavsync.sync.LocalFs
 import com.webdavsync.sync.PropfindEntry
@@ -680,6 +686,7 @@ class FakeRemote : RemoteApi {
         return files.remove(path) != null
     }
 
+    var beforePutReplace: ((String, String?) -> Unit)? = null
     var putReplaceResult: Boolean? = null
     val putReplaceCalls = mutableListOf<Pair<String, String?>>()
     val deleteConditionalCalls = mutableListOf<Pair<String, String?>>()
@@ -687,6 +694,7 @@ class FakeRemote : RemoteApi {
     override fun putReplace(remoteRelativePath: String, body: RequestBody, ifMatchEtag: String?): Boolean {
         val path = norm(remoteRelativePath)
         putReplaceCalls += path to ifMatchEtag
+        beforePutReplace?.invoke(path, ifMatchEtag)
         putReplaceResult?.let { if (!it) return false }
         val buffer = Buffer(); body.writeTo(buffer); files[path] = buffer.readByteArray()
         return true
@@ -752,6 +760,9 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
     var onLoad: ((Int) -> Unit)? = null
     /** Optional hook invoked just after a log entry is appended. */
     var onAppendLog: ((SyncLogEntry) -> Unit)? = null
+    /** Optional observation/crash hooks around rule-scoped record merges. */
+    var beforeUpdateSyncedIfRule: ((String) -> Unit)? = null
+    var afterUpdateSyncedIfRule: ((String, Boolean) -> Unit)? = null
 
     override suspend fun load(): AppState {
         loadCount++
@@ -775,13 +786,18 @@ class InMemorySyncStore(initial: AppState = AppState()) : SyncStore {
         ruleMatches: (FolderRule?, List<ServerProfile>) -> Boolean,
         transform: (List<SyncedFileRecord>) -> List<SyncedFileRecord>,
     ): Boolean {
+        beforeUpdateSyncedIfRule?.invoke(ruleId)
         updateSyncedIfRuleError?.let { error ->
             updateSyncedIfRuleError = null
             throw error
         }
         val fresh = state.rules.firstOrNull { it.id == ruleId }
-        if (!ruleMatches(fresh, state.profiles)) return false
+        if (!ruleMatches(fresh, state.profiles)) {
+            afterUpdateSyncedIfRule?.invoke(ruleId, false)
+            return false
+        }
         state = state.copy(syncedFiles = transform(state.syncedFiles))
+        afterUpdateSyncedIfRule?.invoke(ruleId, true)
         return true
     }
 
@@ -1068,6 +1084,86 @@ class FakeSecrets : SecretCrypto {
     }
 }
 
+/**
+ * Deterministic in-memory [TransferJournalStore] for XFER-07 S3a engine tests.
+ * Mirrors the fail-closed contract: transforms run atomically, invalid/oversize
+ * states are Rejected without replacing state, injected transform failures are
+ * Failed (no commit), and [afterTransformFailure] can simulate a storage write
+ * failure after the transform produced a valid next state. [onCommitted]
+ * observes durable commits for ordering assertions; [beforeTryUpdate] can
+ * throw to simulate process death/failure around a journal write.
+ */
+class FakeJournalStore(
+    initial: JournalState = JournalState(),
+) : TransferJournalStore {
+    var state: JournalState = TransferJournal.normalizeState(initial)
+    val calls = mutableListOf<String>()
+    val committedStates = mutableListOf<JournalState>()
+    var loadError: Exception? = null
+    var clearRuleError: Exception? = null
+    var clearAllError: Exception? = null
+    var beforeTryUpdate: ((JournalState) -> Unit)? = null
+    var transformError: ((JournalState) -> Exception?)? = null
+    /** If this returns true for the validated canonical next state, commit fails. */
+    var afterTransformFailure: ((JournalState) -> Boolean)? = null
+    var onCommitted: ((JournalState) -> Unit)? = null
+
+    override suspend fun load(): JournalState {
+        calls += "load"
+        loadError?.let { throw it }
+        return state
+    }
+
+    override suspend fun update(transform: (JournalState) -> JournalState): JournalState =
+        tryUpdate(transform).state
+
+    override suspend fun tryUpdate(transform: (JournalState) -> JournalState): JournalUpdateResult {
+        calls += "tryUpdate"
+        beforeTryUpdate?.invoke(state)
+        val current = state
+        val next = try {
+            transform(current)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return JournalUpdateResult.Failed(current)
+        }
+        transformError?.invoke(next)?.let { return JournalUpdateResult.Failed(current) }
+        val canonical = TransferJournal.normalizeState(next)
+        val encoded = TransferJournalCodec.encode(canonical)
+        val invalid = encoded as? JournalEncodeResult.Invalid
+        if (invalid != null) {
+            return JournalUpdateResult.Rejected(invalid.reason, current)
+        }
+        if (encoded !is JournalEncodeResult.Valid) {
+            return JournalUpdateResult.Failed(current)
+        }
+        if (afterTransformFailure?.invoke(canonical) == true) {
+            return JournalUpdateResult.Failed(current)
+        }
+        state = canonical
+        committedStates += canonical
+        onCommitted?.invoke(canonical)
+        return JournalUpdateResult.Committed(canonical)
+    }
+
+    override suspend fun clearAll() {
+        calls += "clearAll"
+        clearAllError?.let { throw it }
+        state = JournalState()
+    }
+
+    override suspend fun clearRule(ruleId: String) {
+        calls += "clearRule:$ruleId"
+        clearRuleError?.let { throw it }
+        state = TransferJournal.normalizeState(
+            TransferJournal.removeRule(state, ruleId),
+        )
+    }
+
+    override suspend fun corruptBackup(): String? = null
+}
+
 /** Deterministic 32-byte HMAC key injected by the JVM engine fixture (SYNC-03). */
 val testResumeKey: ByteArray = ByteArray(32) { i -> ((i * 7 + 3) and 0xFF).toByte() }
 
@@ -1104,6 +1200,8 @@ class EngineFixture(
     val secrets: FakeSecrets = FakeSecrets(),
     val resumeKey: ByteArray? = testResumeKey,
     private val resumeKeyProvider: ResumeKeyProvider = ResumeKeyProvider { resumeKey },
+    val journalStore: TransferJournalStore? = null,
+    val journalHooks: TransferJournalHooks = TransferJournalHooks.NONE,
 ) {
     var now: Long = 10_000_000_000L
     var monotonicNow: Long = 1_000_000L
@@ -1115,6 +1213,8 @@ class EngineFixture(
         clock = EngineClock { now },
         monotonicClockMs = { monotonicNow },
         resumeKeyProvider = resumeKeyProvider,
+        journalStore = journalStore,
+        journalHooks = journalHooks,
     )
     init {
         // Provider-created files inherit the fixture clock's mtime so

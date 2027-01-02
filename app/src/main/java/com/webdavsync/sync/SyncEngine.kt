@@ -17,6 +17,7 @@ import com.webdavsync.data.SyncMode
 import com.webdavsync.data.SyncStore
 import com.webdavsync.data.SyncedFileRecord
 import com.webdavsync.data.TransferDiagnosticEntry
+import com.webdavsync.data.TransferJournalStore
 import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
@@ -272,6 +273,16 @@ data class EngineDeps(
      * Android Keystore-backed provider and tests inject a deterministic key.
      */
     val resumeKeyProvider: ResumeKeyProvider = ResumeAuth.FAIL_CLOSED,
+    /**
+     * XFER-07 S3a optional engine write-ahead journal store. Default null
+     * (disabled) preserves exact existing behavior with zero journal calls.
+     * Production wiring intentionally remains null/disabled until the storage
+     * and owner-decision slice (S5/S6); tests/future production inject a
+     * [TransferJournalStore] to enable per-rule-run recording.
+     */
+    val journalStore: TransferJournalStore? = null,
+    /** Test-only journal ordering/crash hooks (never configured by UI/settings). */
+    val journalHooks: TransferJournalHooks = TransferJournalHooks.NONE,
 )
 
 /**
@@ -349,6 +360,8 @@ private fun productionDeps(context: Context, store: Store): EngineDeps {
         secrets = secretCrypto,
         clock = { System.currentTimeMillis() },
         resumeKeyProvider = AndroidResumeKeyProvider(context.applicationContext),
+        // XFER-07 S3a: production journal recording stays disabled by default
+        // (journalStore = null) until S5/S6 owner storage/wiring decisions.
     )
 }
 
@@ -446,6 +459,13 @@ class SyncEngine(
      */
     private val activeHashCacheLock = Any()
     private var activeHashCache: HashCacheSession? = null
+
+    /**
+     * XFER-07 S3a active per-rule-run journal recorder (null when disabled,
+     * i.e. `deps.journalStore == null`). Guarded by [runMutex] serialization.
+     */
+    @Volatile
+    private var activeJournalRecorder: TransferJournalRecorder? = null
 
     private fun setActiveHashCache(session: HashCacheSession?) {
         synchronized(activeHashCacheLock) { activeHashCache = session }
@@ -1139,6 +1159,135 @@ class SyncEngine(
         return summary
     }
 
+    private fun journalSnapshot(
+        local: LocalFile?,
+        record: SyncedFileRecord? = null,
+        remoteSize: Long? = null,
+        remoteEtag: String? = null,
+        remoteModified: Long? = null,
+        backupRef: String? = null,
+    ): JournalSnapshot {
+        val localSize = local?.size?.takeIf { it >= 0L }
+            ?: record?.localSize?.takeIf { it >= 0L }
+            ?: 0L
+        val localModified = local?.lastModified?.takeIf { it > 0L }
+            ?: record?.localModified?.takeIf { it > 0L }
+            ?: 0L
+        val resolvedRemoteSize = remoteSize
+            ?: record?.remoteSize?.takeIf { it >= 0L }
+        val resolvedRemoteModified = remoteModified
+            ?: record?.remoteModified?.takeIf { it > 0L }
+        return JournalSnapshot(
+            localSize = localSize,
+            localModified = localModified,
+            localHash = record?.localHash,
+            remoteSize = resolvedRemoteSize?.takeIf { it >= 0L },
+            remoteEtag = remoteEtag ?: record?.remoteEtag,
+            remoteModified = resolvedRemoteModified?.takeIf { it >= 0L },
+            backupRef = backupRef,
+        )
+    }
+
+    private fun uploadJournalOutcome(outcome: UploadOutcome): JournalOutcome = JournalOutcome(
+        direction = JournalOutcomeDirection.UPLOAD,
+        localSize = outcome.localSize.coerceAtLeast(0L),
+        localModified = outcome.localModified.coerceAtLeast(0L),
+        remoteSize = outcome.remoteSize.coerceAtLeast(0L),
+        remoteModified = (outcome.remoteModified ?: 0L).coerceAtLeast(0L),
+        remoteEtag = outcome.remoteEtag,
+        localHash = outcome.localHash,
+        integrityMismatch = false,
+        tombstone = false,
+        removedRelativePath = null,
+        checksumVerified = outcome.checksumVerified,
+        ambiguousRecovery = outcome.ambiguousRecovery,
+    )
+
+    private fun deleteJournalOutcome(
+        relativePath: String,
+        record: SyncedFileRecord?,
+        remoteSize: Long? = record?.remoteSize,
+        remoteModified: Long? = record?.remoteModified,
+        remoteEtag: String? = record?.remoteEtag,
+        localSize: Long? = record?.localSize,
+        localModified: Long? = record?.localModified,
+        localHash: String? = record?.localHash,
+        tombstone: Boolean = false,
+    ): JournalOutcome = JournalOutcome(
+        direction = JournalOutcomeDirection.UPLOAD,
+        localSize = (localSize ?: 0L).coerceAtLeast(0L),
+        localModified = (localModified ?: 0L).coerceAtLeast(0L),
+        remoteSize = (remoteSize ?: 0L).coerceAtLeast(0L),
+        remoteModified = (remoteModified ?: 0L).coerceAtLeast(0L),
+        remoteEtag = remoteEtag,
+        localHash = localHash,
+        integrityMismatch = false,
+        tombstone = tombstone,
+        removedRelativePath = if (tombstone) null else relativePath,
+        checksumVerified = false,
+        ambiguousRecovery = false,
+    )
+
+    private suspend fun recordJournalFailure(
+        recorder: TransferJournalRecorder,
+        action: JournalAction,
+        relativePath: String,
+        local: LocalFile?,
+        record: SyncedFileRecord?,
+        error: Exception,
+        backupRef: String? = null,
+        ambiguous: Boolean = false,
+    ) {
+        if (!recorder.isStarted) return
+        try {
+            if (error is UploadIntegrityException &&
+                (action == JournalAction.UPLOAD || action == JournalAction.REPLACE_UPLOAD)
+            ) {
+                recorder.recordIntegrityMarker(
+                    action = action,
+                    relativePath = relativePath,
+                    snapshot = journalSnapshot(local = local, record = record),
+                    remoteSize = error.remoteSize,
+                )
+            } else if (ambiguous &&
+                (action == JournalAction.UPLOAD || action == JournalAction.REPLACE_UPLOAD)
+            ) {
+                recorder.recordFailure(
+                    action = action,
+                    relativePath = relativePath,
+                    errorClass = null,
+                    stage = JournalStage.AMBIGUOUS,
+                    backupRef = backupRef,
+                )
+            } else {
+                recorder.recordFailure(
+                    action = action,
+                    relativePath = relativePath,
+                    errorClass = TransferJournalRecorder.errorClassFor(error),
+                    stage = JournalStage.FAILED,
+                    backupRef = backupRef,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Journal failure recording is auxiliary and never crashes sync;
+            // the durable intent remains for S3b reconciliation.
+        }
+    }
+
+    private suspend fun journalSetPhase(phase: JournalRunPhase) {
+        val recorder = activeJournalRecorder ?: return
+        if (!recorder.isStarted) return
+        try {
+            recorder.setPhase(phase)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Run phase metadata is best-effort.
+        }
+    }
+
     private suspend fun runRule(
         rule: FolderRule,
         state: AppState,
@@ -1149,43 +1298,100 @@ class SyncEngine(
         val startedMs = deps.monotonicClockMs()
         val stats = RuleRunStats()
         setActiveHashCache(null)
+        val journalRecorder = if (deps.journalStore != null) {
+            val profile = state.profiles.firstOrNull { it.id == rule.profileId }
+            profile?.let { journalProfile ->
+                TransferJournalRecorder(
+                    journalStore = deps.journalStore,
+                    syncStore = deps.store,
+                    rule = rule,
+                    profile = journalProfile,
+                    clock = { deps.clock.now() },
+                    hooks = deps.journalHooks,
+                ).also { recorder ->
+                    recorder.start(state)
+                    activeJournalRecorder = recorder
+                }
+            }
+        } else {
+            null
+        }
+        var summaryForJournal: RunSummary? = null
         val summary = try {
-            runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
-        } catch (e: CancellationException) {
-            val partial = stats.toSummary(cancelled = true)
-            withContext(kotlinx.coroutines.NonCancellable) {
-                recordRuleObservability(
-                    rule = rule,
-                    summary = partial,
-                    collector = collector,
-                    startedMs = startedMs,
-                )
-            }
-            throw e
-        } catch (e: Exception) {
-            val partial = stats.toSummary(extraErrors = 1)
-            withContext(kotlinx.coroutines.NonCancellable) {
-                recordRuleObservability(
-                    rule = rule,
-                    summary = partial,
-                    collector = collector,
-                    startedMs = startedMs,
-                )
-            }
-            throw RuleRunFailure(partial, e)
-        } finally {
-            // SYNC-01: persist staged hash cache entries/removals on every exit
-            // path (success, early stop, error, cancellation) so interrupted
-            // baselines resume without rehashing completed files.
-            val session = takeActiveHashCache()
-            if (session != null) {
+            val result = try {
+                runRuleInternal(rule, state, safetyApproval, meteredNetwork, collector, stats)
+            } catch (e: CancellationException) {
+                val partial = stats.toSummary(cancelled = true)
                 withContext(kotlinx.coroutines.NonCancellable) {
+                    recordRuleObservability(
+                        rule = rule,
+                        summary = partial,
+                        collector = collector,
+                        startedMs = startedMs,
+                    )
+                }
+                throw e
+            } catch (e: Exception) {
+                val partial = stats.toSummary(extraErrors = 1)
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    recordRuleObservability(
+                        rule = rule,
+                        summary = partial,
+                        collector = collector,
+                        startedMs = startedMs,
+                    )
+                }
+                throw RuleRunFailure(partial, e)
+            }
+            summaryForJournal = result
+            result
+        } finally {
+            try {
+                // SYNC-01: persist staged hash cache entries/removals on every exit
+                // path (success, early stop, error, cancellation) so interrupted
+                // baselines resume without rehashing completed files.
+                val session = takeActiveHashCache()
+                if (session != null) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        try {
+                            session.flush()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Cache persistence is best-effort and never fails sync.
+                        }
+                    }
+                }
+            } finally {
+                val recorder = activeJournalRecorder
+                activeJournalRecorder = null
+                if (recorder != null) {
                     try {
-                        session.flush()
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            if (recorder.isStarted) {
+                                val s = summaryForJournal
+                                val status = when {
+                                    s == null -> JournalRunStatus.INTERRUPTED
+                                    s.paused -> JournalRunStatus.PAUSED
+                                    s.cancelled -> JournalRunStatus.INTERRUPTED
+                                    s.safetyBlocked -> JournalRunStatus.INTERRUPTED
+                                    s.errors > 0 -> JournalRunStatus.INTERRUPTED
+                                    else -> JournalRunStatus.FINISHED
+                                }
+                                val cleanSuccess = s != null &&
+                                    status == JournalRunStatus.FINISHED &&
+                                    s.errors == 0 &&
+                                    !s.paused &&
+                                    !s.cancelled &&
+                                    !s.safetyBlocked &&
+                                    recorder.recordMergeSucceeded
+                                recorder.finish(status, cleanSuccess)
+                            }
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        // Cache persistence is best-effort and never fails sync.
+                        // Journal store failures are fail-safe and never fail sync.
                     }
                 }
             }
@@ -1999,6 +2205,7 @@ class SyncEngine(
         // Honor a pause/cancel requested during scanning/planning before any
         // transfer starts; loops also re-check before every file action.
         shouldStopAtBoundary()
+        journalSetPhase(JournalRunPhase.TRANSFERRING)
 
         try {
         processPlannedUploads(
@@ -2116,6 +2323,7 @@ class SyncEngine(
             verifyRemoteContent = verifyRemoteContent,
         )
         shouldStopAtBoundary()
+        journalSetPhase(JournalRunPhase.DELETING)
         processDeletePropagation(
             client = client,
             rule = rule,
@@ -2157,6 +2365,7 @@ class SyncEngine(
         // an earlier phase observed a stop boundary.
         if (conflictPaths.isNotEmpty() && stopReason == null) {
             progress?.enterPhase(SyncPhase.CONFLICT)
+            journalSetPhase(JournalRunPhase.CONFLICT)
         }
         processConflictCopies(
             client = client,
@@ -2294,6 +2503,7 @@ class SyncEngine(
         val expiry = if (stopped) {
             ExpiryOutcome(0, emptySet(), emptySet(), 0)
         } else {
+            journalSetPhase(JournalRunPhase.DELETING)
             applyExpiry(
                 rule, profile, remoteByPath, protectedPaths, messages, newRecords, pruneKeys,
                 removedRelativePaths, remoteModifiedByPath, remoteEtagByPath, migratedLocalHashes,
@@ -2451,6 +2661,7 @@ class SyncEngine(
         var retriesBefore = 0L
         var outcome: UploadOutcome? = null
         var uploadRetries = 0
+        var journalBegan = false
     }
 
     private class ReplaceDownloadActionState {
@@ -2487,6 +2698,8 @@ class SyncEngine(
         var transferStartedMs = 0L
         var retriesBefore = 0L
         var outcome: UploadOutcome? = null
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class DeleteRemoteActionState {
@@ -2498,6 +2711,8 @@ class SyncEngine(
         var verificationDone = false
         var transferStartedMs = 0L
         var retriesBefore = 0L
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class DeleteLocalActionState {
@@ -2507,6 +2722,8 @@ class SyncEngine(
         var local: LocalFile? = null
         var parent: FsNode? = null
         var transferStartedMs = 0L
+        var journalBegan = false
+        var journalBackupRef: String? = null
     }
 
     private class ConflictActionState {
@@ -2642,8 +2859,22 @@ class SyncEngine(
             progress?.startFile(SyncPhase.UPLOADING, local.relativePath, local.size.takeIf { it >= 0L })
             s.transferStartedMs = deps.monotonicClockMs()
             s.retriesBefore = client.requestRetryCount()
+            val journal = activeJournalRecorder
             try {
-                s.outcome = uploadFile(
+                if (journal != null && !s.journalBegan) {
+                    if (!journal.beginIntent(
+                            action = JournalAction.UPLOAD,
+                            relativePath = path,
+                            snapshot = journalSnapshot(local = local, record = recordByPath[path]),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                }
+                val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, state.remoteDirCache, state.ensuredDirs,
                     disableDepth0Stat = profile.disableDepth0Stat,
@@ -2651,6 +2882,20 @@ class SyncEngine(
                     verifyRemoteContent = verifyRemoteContent,
                 )
                 s.uploadRetries = transferRetriesSince(client, s.retriesBefore)
+                if (journal != null && s.journalBegan) {
+                    journal.afterSideEffect(JournalAction.UPLOAD, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.UPLOAD,
+                            relativePath = path,
+                            outcome = uploadJournalOutcome(outcome),
+                            stage = JournalStage.VERIFIED_DONE,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                s.outcome = outcome
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2710,6 +2955,19 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             state.protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.UPLOAD,
+                        relativePath = path,
+                        local = s.local,
+                        record = recordByPath[path],
+                        error = e,
+                        ambiguous = e !is UploadIntegrityException && isAmbiguousUploadFailure(e),
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -2920,11 +3178,53 @@ class SyncEngine(
 
         private suspend fun trash(path: String, s: DeleteRemoteActionState) {
             if (s.aborted || s.stopped || s.done) return
+            val journal = activeJournalRecorder
+            val record = recordByPath[path]
             try {
-                moveRemoteToTrash(
+                if (journal != null && !s.journalBegan) {
+                    if (!journal.beginIntent(
+                            action = JournalAction.DELETE_REMOTE,
+                            relativePath = path,
+                            snapshot = journalSnapshot(
+                                local = null,
+                                record = record,
+                                remoteSize = remoteByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                            ),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                }
+                val backup = moveRemoteToTrash(
                     client, rule, s.full, path.substringAfterLast('/'),
                     fileNameKey, s.strongEtag, ensuredDirs, now,
                 )
+                if (journal != null && s.journalBegan) {
+                    s.journalBackupRef = backup
+                    journal.afterSideEffect(JournalAction.DELETE_REMOTE, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.DELETE_REMOTE,
+                            relativePath = path,
+                            outcome = deleteJournalOutcome(
+                                relativePath = path,
+                                record = record,
+                                remoteSize = remoteByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                            ),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = backup,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2961,6 +3261,19 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.DELETE_REMOTE,
+                        relativePath = path,
+                        local = null,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = s.journalBackupRef,
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -3082,11 +3395,48 @@ class SyncEngine(
             if (s.aborted || s.skip || s.done) return
             val local = s.local ?: return
             val parent = s.parent ?: return
+            val journal = activeJournalRecorder
+            val record = recordByPath[path]
             try {
-                moveLocalToTrash(
+                if (journal != null && !s.journalBegan) {
+                    if (!journal.beginIntent(
+                            action = JournalAction.DELETE_LOCAL,
+                            relativePath = path,
+                            snapshot = journalSnapshot(local = local, record = record),
+                            stage = JournalStage.IN_FLIGHT,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                }
+                val trashNode = moveLocalToTrash(
                     parent, local.node, path.substringAfterLast('/'), now,
                     root = root,
                 )
+                if (journal != null && s.journalBegan) {
+                    val backupRef = trashNode.name
+                    s.journalBackupRef = backupRef
+                    journal.afterSideEffect(JournalAction.DELETE_LOCAL, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.DELETE_LOCAL,
+                            relativePath = path,
+                            outcome = deleteJournalOutcome(
+                                relativePath = path,
+                                record = record,
+                                localSize = local.size,
+                                localModified = local.lastModified,
+                                localHash = record?.localHash,
+                            ),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = backupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3123,6 +3473,19 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.DELETE_LOCAL,
+                        relativePath = path,
+                        local = s.local,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = s.journalBackupRef,
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -3549,7 +3912,28 @@ class SyncEngine(
             if (s.skip || s.stopped || s.aborted || s.done) return
             if (s.etag != null) return
             val full = s.full
+            val journal = activeJournalRecorder
+            val local = s.local ?: localByPath[path]
             try {
+                if (journal != null && !s.journalBegan) {
+                    if (!journal.beginIntent(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            snapshot = journalSnapshot(
+                                local = local,
+                                record = recordByPath[path],
+                                remoteSize = remoteByPath[path],
+                                remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                remoteModified = remoteModifiedByPath[path],
+                            ),
+                            stage = JournalStage.REMOTE_TRASH_INTENT,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                        return
+                    }
+                    s.journalBegan = true
+                }
                 val check = verifyRemoteUnchangedBeforeMutation(
                     client, full,
                     expectedSize = remoteByPath[path],
@@ -3561,10 +3945,24 @@ class SyncEngine(
                 enforceRemoteUnchangedBeforeMutation(
                     check, rule, full, "replace upload", messages, profile,
                 )
-                moveRemoteToTrash(
+                val backup = moveRemoteToTrash(
                     client, rule, full, path.substringAfterLast('/'),
                     fileNameKey, ifMatchEtag = null, ensuredDirs = ensuredDirs, nowMs = now,
                 )
+                if (journal != null && s.journalBegan) {
+                    s.journalBackupRef = backup
+                    journal.afterSideEffect(JournalAction.REPLACE_UPLOAD, path)
+                    if (!journal.updateStage(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            stage = JournalStage.REMOTE_TRASHED,
+                            backupRef = backup,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3575,8 +3973,39 @@ class SyncEngine(
         private suspend fun upload(path: String, s: ReplaceUploadActionState) {
             if (s.skip || s.stopped || s.aborted || s.done) return
             val local = s.local ?: return
+            val journal = activeJournalRecorder
             try {
-                s.outcome = uploadFile(
+                if (journal != null) {
+                    if (!s.journalBegan) {
+                        if (!journal.beginIntent(
+                                action = JournalAction.REPLACE_UPLOAD,
+                                relativePath = path,
+                                snapshot = journalSnapshot(
+                                    local = local,
+                                    record = recordByPath[path],
+                                    remoteSize = remoteByPath[path],
+                                    remoteEtag = remoteEtagByPath[path] ?: recordEtagByPath[path],
+                                    remoteModified = remoteModifiedByPath[path],
+                                ),
+                                stage = JournalStage.IN_FLIGHT,
+                            )
+                        ) {
+                            handleFailure(path, s, IOException(JOURNAL_UNAVAILABLE_ERROR))
+                            return
+                        }
+                        s.journalBegan = true
+                    } else if (!journal.updateStage(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            stage = JournalStage.IN_FLIGHT,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                val outcome = uploadFile(
                     client, rule, local, passphrase, fileNameKey, folderNameKey,
                     listing, remoteDirCache, ensuredDirs,
                     replaceEtag = s.etag,
@@ -3584,6 +4013,21 @@ class SyncEngine(
                     onProgress = { progress?.updateCurrentFileBytes(it) },
                     verifyRemoteContent = verifyRemoteContent,
                 )
+                if (journal != null && s.journalBegan) {
+                    journal.afterSideEffect(JournalAction.REPLACE_UPLOAD, path)
+                    if (!journal.recordOutcome(
+                            action = JournalAction.REPLACE_UPLOAD,
+                            relativePath = path,
+                            outcome = uploadJournalOutcome(outcome),
+                            stage = JournalStage.VERIFIED_DONE,
+                            backupRef = s.journalBackupRef,
+                        )
+                    ) {
+                        handleFailure(path, s, IOException(JOURNAL_WRITE_FAILED_ERROR))
+                        return
+                    }
+                }
+                s.outcome = outcome
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -3640,6 +4084,20 @@ class SyncEngine(
             progress?.failFile()
             stats.incErrors()
             protectedPaths += path
+            activeJournalRecorder?.let { recorder ->
+                if (s.journalBegan) {
+                    recordJournalFailure(
+                        recorder = recorder,
+                        action = JournalAction.REPLACE_UPLOAD,
+                        relativePath = path,
+                        local = s.local ?: replaceLocal,
+                        record = recordByPath[path],
+                        error = e,
+                        backupRef = s.journalBackupRef,
+                        ambiguous = e !is UploadIntegrityException && isAmbiguousUploadFailure(e),
+                    )
+                }
+            }
             collector.record(
                 failureDiagnostic(
                     rule = rule,
@@ -9229,11 +9687,15 @@ class SyncEngine(
         // RuleRecordCommitter/commitBatch lock and batching queue; every
         // commit point passes its full current merge context so the final
         // persisted state is identical to the previous direct Store write.
-        return if (recordCommitter != null) {
+        val merged = if (recordCommitter != null) {
             recordCommitter.commitBatch(newRecords, executeCommit)
         } else {
             executeCommit(newRecords)
         }
+        // XFER-07 S3a auxiliary hook: records are not trimmed until a clean
+        // normal run finalizes after this merge actually persisted.
+        activeJournalRecorder?.onRecordMerge(rule.id, merged)
+        return merged
     }
 
     /**
@@ -9598,6 +10060,30 @@ class SyncEngine(
                 return
             }
             val doc = s.doc ?: return
+            val journal = activeJournalRecorder
+            var journalBegan = false
+            if (journal != null) {
+                if (!journal.beginIntent(
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        snapshot = journalSnapshot(
+                            local = localByPath[path],
+                            record = record,
+                            remoteSize = remoteByPath[path],
+                            remoteEtag = record.remoteEtag,
+                            remoteModified = record.remoteModified,
+                        ),
+                        stage = JournalStage.IN_FLIGHT,
+                    )
+                ) {
+                    failed++
+                    protectedPaths += path
+                    messages += "${rule.name}: delete expired $path failed: $JOURNAL_UNAVAILABLE_ERROR"
+                    s.done = true
+                    return
+                }
+                journalBegan = true
+            }
             val deleteResult: Boolean? = try {
                 deps.fs.delete(doc)
             } catch (e: CancellationException) {
@@ -9607,17 +10093,61 @@ class SyncEngine(
                 protectedPaths += path
                 messages += "${rule.name}: delete expired $path failed: " +
                     (e.message ?: e.javaClass.simpleName)
+                if (journal != null && journalBegan) {
+                    recordJournalFailure(
+                        recorder = journal,
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        local = localByPath[path],
+                        record = record,
+                        error = e,
+                    )
+                }
                 null
             }
             if (deleteResult == true) {
-                deleted++
-                tombstoneKeys += recordKey(record)
-                hashCache?.invalidate(path)
+                var outcomeRecorded = true
+                if (journal != null && journalBegan) {
+                    journal.afterSideEffect(JournalAction.EXPIRY_DELETE, path)
+                    outcomeRecorded = journal.recordOutcome(
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        outcome = deleteJournalOutcome(
+                            relativePath = path,
+                            record = record,
+                            remoteSize = remoteByPath[path],
+                            remoteModified = record.remoteModified,
+                            remoteEtag = record.remoteEtag,
+                            tombstone = true,
+                        ),
+                        stage = JournalStage.VERIFIED_DONE,
+                    )
+                    if (!outcomeRecorded) {
+                        failed++
+                        protectedPaths += path
+                        messages += "${rule.name}: delete expired $path failed: $JOURNAL_WRITE_FAILED_ERROR"
+                    }
+                }
+                if (outcomeRecorded) {
+                    deleted++
+                    tombstoneKeys += recordKey(record)
+                    hashCache?.invalidate(path)
+                }
             } else if (deleteResult == false) {
                 failed++
                 protectedPaths += path
                 messages += "${rule.name}: delete expired $path failed " +
                     "(provider refused delete)"
+                if (journal != null && journalBegan) {
+                    recordJournalFailure(
+                        recorder = journal,
+                        action = JournalAction.EXPIRY_DELETE,
+                        relativePath = path,
+                        local = localByPath[path],
+                        record = record,
+                        error = IOException("provider refused expired delete"),
+                    )
+                }
             }
             s.done = true
         }
